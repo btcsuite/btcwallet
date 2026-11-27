@@ -776,8 +776,8 @@ func (w *Wallet) handleDerivePrivKey(r derivePrivKeyReq) {
 // encrypted account material through the same account-secret contract.
 //
 // This resolver is used by the path-driven entry points DerivePrivKey and
-// ComputeRawSig/PSBT, which have only a derivation path. SignDigest signs in
-// the vault instead.
+// PSBT signing, which have only a derivation path. SignDigest and the other
+// ComputeRawSig requests sign in the vault instead.
 // Address-driven paths reach the same resolver through privKeyForAddressInfo
 // once the store has resolved the address to its derivation info, so both
 // address the account by number.
@@ -1605,15 +1605,13 @@ func (w *Wallet) ComputeRawSig(ctx context.Context, params *RawSigParams) (
 
 // handleComputeRawSig delivers the result of an accepted component request.
 func (w *Wallet) handleComputeRawSig(r rawSigReq) {
-	// Reuse raw signing shared with PSBTs and finish key cleanup before
-	// delivery.
-	signature, err := w.computeRawSig(r.ctx, r.params, nil)
+	signature, err := w.computeRawSigInVault(r.ctx, r.params)
 	r.respChan <- rawSigResp{signature: signature, err: err}
 }
 
-// computeRawSig signs and zeroes its key inside the accepted request. With
-// signer set, the tweaked key must be signer, as PSBT records name keys, before
-// it signs.
+// computeRawSig signs a PSBT input inside the accepted request: Wallet derives
+// the key, checks that the tweaked key matches signer, signs, and zeroes the
+// key.
 func (w *Wallet) computeRawSig(ctx context.Context, params *RawSigParams,
 	signer []byte) (RawSignature, error) {
 
@@ -1628,7 +1626,7 @@ func (w *Wallet) computeRawSig(ctx context.Context, params *RawSigParams,
 		return nil, fmt.Errorf("%w: %w", ErrInvalidSignParam, err)
 	}
 
-	if signer != nil && !recordKeyIs(signer, privKey.PubKey()) {
+	if !recordKeyIs(signer, privKey.PubKey()) {
 		return nil, fmt.Errorf("%w: derived key differs",
 			ErrSigningKeyMismatch)
 	}
