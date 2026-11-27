@@ -62,10 +62,12 @@ type RPCClient struct {
 	// Notifications() or Rescan() is called.
 	legacyNotificationsActive atomic.Bool
 
-	quit    chan struct{}
-	wg      sync.WaitGroup
-	started bool
-	quitMtx sync.Mutex
+	quit        chan struct{}
+	wg          sync.WaitGroup
+	startDone   chan struct{}
+	connectDone chan struct{}
+	started     bool
+	quitMtx     sync.Mutex
 
 	// batchClients provides isolated HTTP POST batch RPC clients so
 	// concurrent callers avoid shared batchList corruption and POST
@@ -297,20 +299,21 @@ func (c *RPCClient) SubmitPackage(_ []*wire.MsgTx,
 // function gives up, and therefore will not block forever waiting for the
 // connection to be established to a server that may not exist.
 func (c *RPCClient) Start(ctx context.Context) error {
-	err := c.Connect(c.reconnectAttempts)
-	if err != nil {
+	startDone, connectDone, alreadyStarted, err := c.beginStart(ctx)
+	if err != nil || alreadyStarted {
 		return err
 	}
 
-	// Verify that the server is running on the expected network.
-	net, err := c.GetCurrentNet()
+	defer func() {
+		c.quitMtx.Lock()
+		c.startDone = nil
+		close(startDone)
+		c.quitMtx.Unlock()
+	}()
+
+	err = c.connectAndVerify(connectDone)
 	if err != nil {
-		c.Disconnect()
 		return err
-	}
-	if net != c.chainParams.Net {
-		c.Disconnect()
-		return errors.New("mismatched networks")
 	}
 
 	// Query the initial best block before spawning handler(bs) so
@@ -358,31 +361,153 @@ func (c *RPCClient) Start(ctx context.Context) error {
 	return nil
 }
 
-// signalShutdown closes quit, shuts down both underlying RPC clients, and
-// retires unstarted notification channels without waiting for RPC worker
+// isQuit reports whether shutdown has been signaled on c.quit.
+func (c *RPCClient) isQuit() bool {
+	select {
+	case <-c.quit:
+		return true
+	default:
+		return false
+	}
+}
+
+// beginStart serializes overlapping Start calls, rejects startup once quit is
+// closed, and installs startDone and connectDone for the active dial attempt.
+func (c *RPCClient) beginStart(ctx context.Context) (chan struct{},
+	chan struct{}, bool, error) {
+
+	c.quitMtx.Lock()
+
+	for {
+		if c.isQuit() {
+			c.quitMtx.Unlock()
+
+			return nil, nil, false, rpcclient.ErrClientShutdown
+		}
+
+		if c.startDone == nil {
+			break
+		}
+
+		done := c.startDone
+		c.quitMtx.Unlock()
+
+		select {
+		case <-done:
+		case <-c.quit:
+			return nil, nil, false, rpcclient.ErrClientShutdown
+		case <-ctx.Done():
+			return nil, nil, false, ctx.Err()
+		}
+
+		c.quitMtx.Lock()
+	}
+
+	if c.started {
+		c.quitMtx.Unlock()
+
+		return nil, nil, true, nil
+	}
+
+	startDone := make(chan struct{})
+	connectDone := make(chan struct{})
+	c.startDone = startDone
+	c.connectDone = connectDone
+	c.quitMtx.Unlock()
+
+	return startDone, connectDone, false, nil
+}
+
+// connectAndVerify dials the btcd websocket while connectDone is active,
+// clears connectDone once Connect returns, and checks that the server matches
+// the configured network.
+func (c *RPCClient) connectAndVerify(connectDone chan struct{}) error {
+	var err error
+	if c.isQuit() {
+		err = rpcclient.ErrClientShutdown
+	} else {
+		err = c.Connect(c.reconnectAttempts)
+	}
+
+	c.quitMtx.Lock()
+	c.connectDone = nil
+	close(connectDone)
+	c.quitMtx.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if c.isQuit() {
+		return rpcclient.ErrClientShutdown
+	}
+
+	// Verify that the server is running on the expected network.
+	net, err := c.GetCurrentNet()
+	if err != nil {
+		c.Disconnect()
+
+		return err
+	}
+
+	if net != c.chainParams.Net {
+		c.Disconnect()
+
+		return errors.New("mismatched networks")
+	}
+
+	return nil
+}
+
+// retireQuitLocked closes quit once and, if the handler goroutine was never
+// started, retires eventStream and dequeueNotification. It reports whether
+// this call initiated shutdown. Caller must hold c.quitMtx.
+func (c *RPCClient) retireQuitLocked() bool {
+	if c.isQuit() {
+		return false
+	}
+
+	close(c.quit)
+
+	if !c.started {
+		c.eventStream.close()
+		close(c.dequeueNotification)
+	}
+
+	return true
+}
+
+// signalShutdown closes quit, retires unstarted notification channels, and
+// shuts down both underlying RPC clients without waiting for RPC worker
 // goroutines to exit.
 func (c *RPCClient) signalShutdown() {
 	c.quitMtx.Lock()
-	defer c.quitMtx.Unlock()
+	retired := c.retireQuitLocked()
+	c.quitMtx.Unlock()
 
-	select {
-	case <-c.quit:
-	default:
-		close(c.quit)
-		c.Client.Shutdown()
+	if retired {
+		c.Shutdown()
 		c.batchClients.Shutdown()
-
-		if !c.started {
-			c.eventStream.close()
-			close(c.dequeueNotification)
-		}
 	}
 }
 
 // Stop disconnects the client, signals shutdown of all goroutines started by
 // Start, and waits for both underlying RPC clients to exit.
 func (c *RPCClient) Stop() {
-	c.signalShutdown()
+	c.quitMtx.Lock()
+	retired := c.retireQuitLocked()
+	connectDone := c.connectDone
+	c.quitMtx.Unlock()
+
+	if connectDone != nil {
+		<-connectDone
+	}
+
+	if retired || connectDone != nil {
+		c.Shutdown()
+		c.batchClients.Shutdown()
+	}
+
 	c.Client.WaitForShutdown()
 	c.batchClients.WaitForShutdown()
 }
@@ -706,6 +831,7 @@ func (c *RPCClient) onFilteredBlockConnected(height int32,
 		)
 		if err != nil {
 			log.Errorf("Cannot create filtered block tx: %v", err)
+
 			continue
 		}
 
