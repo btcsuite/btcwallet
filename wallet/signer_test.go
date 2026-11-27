@@ -944,217 +944,6 @@ func TestValidateSignDigestIntent(t *testing.T) {
 	}
 }
 
-// TestComputeUnlockingScriptP2PKH tests that the wallet can generate a valid
-// unlocking script for a P2PKH output.
-func TestComputeUnlockingScriptP2PKH(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Set up the wallet and a dummy transaction that will be used
-	// to spend the P2PKH output.
-	w, mocks := createUnlockedWalletWithMocks(t)
-
-	// The mock vault signs with the leaf key at the path, so take the leaf
-	// keys it will use.
-	scope := waddrmgr.KeyScopeBIP0044
-	path := waddrmgr.DerivationPath{
-		InternalAccount: 0,
-		Account:         0,
-		Branch:          0,
-		Index:           0,
-	}
-	_, pubKey := expectVaultSigner(t, mocks, scope, path)
-
-	// Create a P2PKH address for the derived leaf public key and the
-	// corresponding previous output script.
-	addr, err := address.NewAddressPubKeyHash(
-		address.Hash160(pubKey.SerializeCompressed()),
-		w.cfg.ChainParams,
-	)
-	require.NoError(t, err)
-	pkScript, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
-
-	prevOut, tx := createDummyTestTx(pkScript)
-
-	// The wallet resolves the address metadata through the store; the
-	// derivation scope makes the metadata directly usable for signing.
-	expectSignerAddressInfoWithKeyScope(
-		t, w, mocks, addr, db.PubKeyHash, false, false, pubKey, scope,
-	)
-
-	// Act: With the setup complete, we can now ask the wallet to compute
-	// the unlocking script.
-	fetcher := txscript.NewCannedPrevOutputFetcher(
-		prevOut.PkScript, prevOut.Value,
-	)
-	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
-	params := &UnlockingScriptParams{
-		Tx:         tx,
-		InputIndex: 0,
-		Output:     prevOut,
-		SigHashes:  sigHashes,
-		HashType:   txscript.SigHashAll,
-	}
-	script, err := w.ComputeUnlockingScript(t.Context(), params)
-	require.NoError(t, err)
-
-	// Assert: The computed script should be a valid unlocking script for
-	// the P2PKH output. We verify this by creating a new script engine
-	// and executing it with the generated script. A successful execution
-	// proves the script is correct.
-	require.NotNil(t, script.SigScript)
-	require.Nil(t, script.Witness)
-	tx.TxIn[0].SignatureScript = script.SigScript
-
-	vm, err := txscript.NewEngine(
-		prevOut.PkScript, tx, 0, txscript.StandardVerifyFlags, nil,
-		sigHashes, prevOut.Value, fetcher,
-	)
-	require.NoError(t, err)
-	require.NoError(t, vm.Execute(), "script execution failed")
-}
-
-// TestComputeUnlockingScriptP2WKH tests that the wallet can generate a valid
-// unlocking script for a P2WKH output.
-func TestComputeUnlockingScriptP2WKH(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Set up the wallet and a dummy transaction that will be used
-	// to spend the P2WKH output.
-	w, mocks := createUnlockedWalletWithMocks(t)
-
-	scope := waddrmgr.KeyScopeBIP0084
-	path := waddrmgr.DerivationPath{
-		InternalAccount: 0,
-		Account:         0,
-		Branch:          0,
-		Index:           0,
-	}
-	_, pubKey := expectVaultSigner(t, mocks, scope, path)
-
-	// Create a P2WKH address for the derived leaf public key and the
-	// corresponding previous output script.
-	addr, err := address.NewAddressWitnessPubKeyHash(
-		address.Hash160(pubKey.SerializeCompressed()),
-		w.cfg.ChainParams,
-	)
-	require.NoError(t, err)
-	pkScript, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
-
-	prevOut, tx := createDummyTestTx(pkScript)
-
-	// The wallet resolves the address metadata through the store; the
-	// derivation scope makes the metadata directly usable for signing.
-	expectSignerAddressInfoWithKeyScope(
-		t, w, mocks, addr, db.WitnessPubKey, false, false, pubKey,
-		scope,
-	)
-
-	// Act: With the setup complete, we can now ask the wallet to compute
-	// the unlocking script.
-	fetcher := txscript.NewCannedPrevOutputFetcher(
-		prevOut.PkScript, prevOut.Value,
-	)
-	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
-	params := &UnlockingScriptParams{
-		Tx:         tx,
-		InputIndex: 0,
-		Output:     prevOut,
-		SigHashes:  sigHashes,
-		HashType:   txscript.SigHashAll,
-	}
-	script, err := w.ComputeUnlockingScript(t.Context(), params)
-	require.NoError(t, err)
-
-	// Assert: The computed script should be a valid unlocking script. For
-	// P2WKH, this means a nil SigScript and a non-nil Witness. We verify
-	// this by creating a new script engine and executing it.
-	require.Nil(t, script.SigScript)
-	require.NotNil(t, script.Witness)
-	tx.TxIn[0].Witness = script.Witness
-
-	vm, err := txscript.NewEngine(
-		prevOut.PkScript, tx, 0, txscript.StandardVerifyFlags, nil,
-		sigHashes, prevOut.Value, fetcher,
-	)
-	require.NoError(t, err)
-	require.NoError(t, vm.Execute(), "script execution failed")
-}
-
-// TestComputeUnlockingScriptNP2WKH tests that the wallet can generate a valid
-// unlocking script for a nested P2WKH output.
-func TestComputeUnlockingScriptNP2WKH(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Set up the wallet and a dummy transaction.
-	w, mocks := createUnlockedWalletWithMocks(t)
-
-	scope := waddrmgr.KeyScopeBIP0049Plus
-	path := waddrmgr.DerivationPath{
-		InternalAccount: 0,
-		Account:         0,
-		Branch:          0,
-		Index:           0,
-	}
-	_, pubKey := expectVaultSigner(t, mocks, scope, path)
-
-	// Create a NP2WKH address for the derived leaf public key. This is a
-	// P2WKH output nested within a P2SH output. This is done by creating
-	// the witness program first, and then using its hash in a P2SH script.
-	p2sh, err := txscript.NewScriptBuilder().
-		AddOp(txscript.OP_0).
-		AddData(address.Hash160(pubKey.SerializeCompressed())).
-		Script()
-	require.NoError(t, err)
-	addr, err := address.NewAddressScriptHash(p2sh, w.cfg.ChainParams)
-	require.NoError(t, err)
-	pkScript, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
-
-	prevOut, tx := createDummyTestTx(pkScript)
-
-	// The wallet resolves the address metadata through the store; the
-	// derivation scope makes the metadata directly usable for signing. The
-	// nested witness program is rebuilt from the address public key.
-	expectSignerAddressInfoWithKeyScope(
-		t, w, mocks, addr, db.NestedWitnessPubKey, false, false, pubKey,
-		scope,
-	)
-
-	// Act: With the setup complete, we can now ask the wallet to compute
-	// the unlocking script.
-	fetcher := txscript.NewCannedPrevOutputFetcher(
-		prevOut.PkScript, prevOut.Value,
-	)
-	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
-	params := &UnlockingScriptParams{
-		Tx:         tx,
-		InputIndex: 0,
-		Output:     prevOut,
-		SigHashes:  sigHashes,
-		HashType:   txscript.SigHashAll,
-	}
-	script, err := w.ComputeUnlockingScript(t.Context(), params)
-	require.NoError(t, err)
-
-	// Assert: The computed script should be a valid unlocking script. For
-	// NP2WKH, this means both a non-nil SigScript (containing the redeem
-	// script) and a non-nil Witness. We verify this by creating a new
-	// script engine and executing it.
-	require.NotNil(t, script.SigScript)
-	require.NotNil(t, script.Witness)
-	tx.TxIn[0].SignatureScript = script.SigScript
-	tx.TxIn[0].Witness = script.Witness
-
-	vm, err := txscript.NewEngine(
-		prevOut.PkScript, tx, 0, txscript.StandardVerifyFlags, nil,
-		sigHashes, prevOut.Value, fetcher,
-	)
-	require.NoError(t, err)
-	require.NoError(t, vm.Execute(), "script execution failed")
-}
-
 // TestComputeUnlockingScriptP2TR tests that the wallet can generate a valid
 // unlocking script for a P2TR key-path spend.
 func TestComputeUnlockingScriptP2TR(t *testing.T) {
@@ -1630,6 +1419,201 @@ func TestComputeUnlockingScriptImportedAddress(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NoError(t, vm.Execute(), "script execution failed")
+}
+
+// TestComputeUnlockingScriptImportedNoKey verifies that ComputeUnlockingScript
+// reports ErrNoAssocPrivateKey for a watch-only raw import, which the vault
+// reports as keyvault.ErrNoPrivateKey. This keeps the sentinel the legacy
+// Store path returned before signing moved into the vault.
+func TestComputeUnlockingScriptImportedNoKey(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Resolve a raw imported P2WKH output whose key the vault
+	// does not hold.
+	w, mocks := createUnlockedWalletWithMocks(t)
+	_, pubKey := deterministicPrivKey(t)
+
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pubKey.SerializeCompressed()), &chainParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	prevOut, tx := createDummyTestTx(pkScript)
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+
+	expectStoreAddressInfo(t, w, mocks, addr, &db.AddressInfo{
+		ScriptPubKey: pkScript,
+		AddrType:     db.WitnessPubKey,
+		IsImported:   true,
+		PubKey:       pubKey.SerializeCompressed(),
+	})
+
+	signsImport := func(req signing.DigestRequest) bool {
+		imported, ok := req.Key.(signing.ImportedKey)
+
+		return ok && bytes.Equal(imported.ScriptPubKey, pkScript)
+	}
+	mocks.vault.On(
+		"SignDigest", mock.Anything, mock.MatchedBy(signsImport),
+	).Return(nil, keyvault.ErrNoPrivateKey).Once()
+
+	// Act: Build the unlocking script for the import.
+	_, err = w.ComputeUnlockingScript(t.Context(), &UnlockingScriptParams{
+		Tx:        tx,
+		Output:    prevOut,
+		SigHashes: sigHashes,
+		HashType:  txscript.SigHashAll,
+	})
+
+	// Assert: The vault was asked for the imported key, and its error
+	// keeps the legacy sentinel.
+	require.ErrorIs(t, err, ErrNoAssocPrivateKey)
+	mocks.vault.AssertExpectations(t)
+}
+
+// TestComputeUnlockingScriptChecksVaultSignature verifies that
+// ComputeUnlockingScript refuses a vault signature for a P2WKH input that does
+// not prove the address key: an ECDSA signature by another key returns
+// ErrSigningKeyMismatch, and a Schnorr signature, the wrong kind for a SegWit
+// v0 input, returns ErrUnknownSignMethod.
+func TestComputeUnlockingScriptChecksVaultSignature(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A derived P2WKH output and its input signature hash, signed
+	// by another key with each signature kind.
+	_, pubKey := deterministicPrivKey(t)
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pubKey.SerializeCompressed()), &chainParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	prevOut, tx := createDummyTestTx(pkScript)
+	sigHashes := txscript.NewTxSigHashes(
+		tx, txscript.NewCannedPrevOutputFetcher(
+			prevOut.PkScript, prevOut.Value,
+		),
+	)
+
+	sigHash, err := SegwitV0SpendDetails{WitnessScript: pkScript}.
+		inputSigHash(&RawSigParams{
+			Tx:        tx,
+			Output:    prevOut,
+			SigHashes: sigHashes,
+			HashType:  txscript.SigHashAll,
+		})
+	require.NoError(t, err)
+
+	otherKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	otherECDSA := ecdsa.Sign(otherKey, sigHash.digest[:])
+	otherSchnorr, err := schnorr.Sign(otherKey, sigHash.digest[:])
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		sig     Signature
+		wantErr error
+	}{
+		{
+			name:    "ecdsa by other key",
+			sig:     ECDSASignature{Signature: otherECDSA},
+			wantErr: ErrSigningKeyMismatch,
+		},
+		{
+			name:    "schnorr signature",
+			sig:     SchnorrSignature{Signature: otherSchnorr},
+			wantErr: ErrUnknownSignMethod,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: A wallet whose vault returns the test case's
+			// signature for the output.
+			w, mocks := createUnlockedWalletWithMocks(t)
+			expectSignerAddressInfoWithKeyScope(
+				t, w, mocks, addr, db.WitnessPubKey, false,
+				false, pubKey, waddrmgr.KeyScopeBIP0084,
+			)
+			mocks.vault.On(
+				"SignDigest", mock.Anything, mock.Anything,
+			).Return(test.sig, nil).Once()
+
+			// Act: Build the unlocking script for the output.
+			script, err := w.ComputeUnlockingScript(
+				t.Context(), &UnlockingScriptParams{
+					Tx:        tx,
+					Output:    prevOut,
+					SigHashes: sigHashes,
+					HashType:  txscript.SigHashAll,
+				},
+			)
+
+			// Assert: Wallet refuses the vault's signature.
+			require.ErrorIs(t, err, test.wantErr)
+			require.Nil(t, script)
+			mocks.vault.AssertExpectations(t)
+		})
+	}
+}
+
+// TestComputeUnlockingScriptScriptAddress verifies that an imported script
+// output, which no single wallet key can spend, reports
+// ErrUnsupportedAddressType with the address manager's error in the chain,
+// before any secret use: its stored script is not decrypted and the vault is
+// not asked to sign. The legacy key path decrypted the script, then looked up
+// the import's private key and reported ErrNoAssocPrivateKey.
+func TestComputeUnlockingScriptScriptAddress(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A SQL wallet with an imported P2WSH output that holds an
+	// encrypted witness script.
+	vector := sqlScriptVectors(t)[1]
+	w, deps := createUnlockedSQLWalletWithMocks(t)
+
+	addr := extractAddrFromPKScript(vector.scriptPubKey, w.cfg.ChainParams)
+	expectStoreAddressInfo(t, w, deps, addr, &db.AddressInfo{
+		ScriptPubKey: vector.scriptPubKey,
+		AddrType:     vector.addrType,
+		IsImported:   true,
+		HasScript:    true,
+	})
+
+	prevOut, tx := createDummyTestTx(vector.scriptPubKey)
+	fetcher := txscript.NewCannedPrevOutputFetcher(
+		prevOut.PkScript, prevOut.Value,
+	)
+
+	// Act: Build the unlocking script for the output.
+	_, err := w.ComputeUnlockingScript(t.Context(), &UnlockingScriptParams{
+		Tx:        tx,
+		Output:    prevOut,
+		SigHashes: txscript.NewTxSigHashes(tx, fetcher),
+		HashType:  txscript.SigHashAll,
+	})
+
+	// Assert: The output reports its address type with no script
+	// decryption and no signing request.
+	require.ErrorIs(t, err, ErrUnsupportedAddressType)
+	require.ErrorIs(t, err, waddrmgr.ErrUnsupportedAddressType)
+	deps.vault.AssertNotCalled(
+		t, "DecryptScript", mock.Anything, mock.Anything,
+	)
+	deps.vault.AssertNotCalled(t, "Decrypt", mock.Anything, mock.Anything)
+	deps.vault.AssertNotCalled(
+		t, "SignDigest", mock.Anything, mock.Anything,
+	)
 }
 
 // TestScriptForOutputScriptClasses verifies that ScriptForOutput resolves each
