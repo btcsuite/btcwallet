@@ -84,16 +84,14 @@ func expectStorePubKey(t *testing.T, mocks *mockWalletDeps,
 func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Hold the existing deterministic key resolver inside the vault
-	// so cancellation and Stop happen before the accepted key can be returned.
-	w, deps := createTestWalletWithMocks(t)
+	// Arrange: Hold the SQL vault export so cancellation and Stop happen
+	// before the accepted key can be returned.
+	w, deps := createSQLWalletWithMocks(t)
 	startLoadedWalletForTest(t, w)
 	w.state.toUnlocked()
 
 	path := BIP32Path{KeyScope: waddrmgr.KeyScopeBIP0084}
-	key, _ := expectStoreSignerPrivKey(
-		t, deps, w.id, path.KeyScope, path.DerivationPath,
-	)
+	key, pub := deterministicPrivKey(t)
 	t.Cleanup(key.Zero)
 
 	enteredChan := make(chan struct{})
@@ -101,13 +99,15 @@ func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(releaseChan) })
 	t.Cleanup(unblock)
 
-	for _, call := range deps.vault.ExpectedCalls {
-		call.Run(func(mock.Arguments) {
+	deps.vault.On(
+		"ExportPrivateKey", mock.Anything, signing.DerivedKey(path),
+	).Return(key, nil).Once().Run(
+		func(mock.Arguments) {
 			close(enteredChan)
 
 			<-releaseChan
-		})
-	}
+		},
+	)
 
 	deps.vault.On("Lock").Return().Once()
 
@@ -149,7 +149,7 @@ func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	require.NotNil(t, response.key)
 	defer response.key.Zero()
 
-	require.Equal(t, key.Serialize(), response.key.Serialize())
+	require.True(t, pub.IsEqual(response.key.PubKey()))
 	response.key.Zero()
 	require.True(t, response.key.Key.IsZero())
 	require.NoError(t, <-stoppedChan)
@@ -1087,6 +1087,45 @@ func TestResolveDerivedPrivKeyFromStoreDerivedSuccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wantPriv.Serialize(), gotPriv.Serialize())
 	gotPriv.Zero()
+}
+
+// TestSQLUnsafeSignerExportsImportedKey verifies that an accountless import
+// exports its own key using the output script, without a derivation path.
+func TestSQLUnsafeSignerExportsImportedKey(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Insert through the Store because SQL has no public raw
+	// private-key import method.
+	w := createSQLiteWallet(t, createTestChain(t))
+	imported, pub := deterministicPrivKey(t)
+	ciphertext, err := w.keyVault.Encrypt(
+		waddrmgr.CKTPrivate, imported.Serialize(),
+	)
+	require.NoError(t, err)
+
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pub.SerializeCompressed()), w.cfg.ChainParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	_, err = w.store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			WalletID:            w.id,
+			AddressType:         db.WitnessPubKey,
+			ScriptPubKey:        pkScript,
+			PubKey:              pub.SerializeCompressed(),
+			EncryptedPrivateKey: ciphertext,
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Request the accountless key through the maintained public API.
+	priv, err := w.GetPrivKeyForAddress(t.Context(), addr)
+
+	// Assert: Only the public point enters assertion diagnostics.
+	require.NoError(t, err)
+	require.True(t, pub.IsEqual(priv.PubKey()))
 }
 
 // TestNewAddressOnSQLOnlyAccount verifies that SQL-owned accounts can derive
