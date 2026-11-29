@@ -3030,4 +3030,3 @@ func TestPassphraseSentinelIsReachable(t *testing.T) {
 		ErrEmptyPassphrase,
 	)
 }
-
