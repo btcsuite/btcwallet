@@ -1016,9 +1016,12 @@ func (s *syncer) putTxNotifications(ctx context.Context,
 	return s.applyStoreTxBatch(ctx, matches, block, nil)
 }
 
-// putBlockNotifications records filtered block notifications through the store.
+// putBlockNotifications records filtered block notifications through the store,
+// advancing SyncedTo only when a next-height block directly extends the
+// committed tip hash.
 func (s *syncer) putBlockNotifications(ctx context.Context,
-	matches TxEntries, blockMeta *wtxmgr.BlockMeta) error {
+	matches TxEntries, blockMeta *wtxmgr.BlockMeta,
+	parentHash chainhash.Hash) error {
 
 	if blockMeta == nil {
 		return fmt.Errorf("filtered block is missing metadata: %w",
@@ -1042,6 +1045,14 @@ func (s *syncer) putBlockNotifications(ctx context.Context,
 	}
 
 	if blockMeta.Height == current.Height+1 {
+		// Advance SyncedTo only when the live block directly extends
+		// the committed tip. A competing-branch block leaves SyncedTo
+		// unchanged so advanceChainSync or a later disconnect
+		// reconciles the fork.
+		if parentHash != current.Hash {
+			return nil
+		}
+
 		return s.applyStoreTxBatch(ctx, matches, block, block)
 	}
 
@@ -2210,7 +2221,9 @@ func (s *syncer) processBlockEvent(ctx context.Context,
 			event.RelevantTxs, s.cfg.ChainParams,
 		)
 
-		return s.putBlockNotifications(ctx, matches, event.Block)
+		return s.putBlockNotifications(
+			ctx, matches, event.Block, event.PrevBlock,
+		)
 
 	case chain.EventUnknown:
 		return nil

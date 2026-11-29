@@ -2380,8 +2380,9 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		synctest.Wait()
 
 		ev.blockEvents <- chain.Event{
-			Type:  chain.EventBlockConnected,
-			Block: block,
+			Type:      chain.EventBlockConnected,
+			Block:     block,
+			PrevBlock: tip.Hash,
 		}
 
 		// Assert: Let the worker settle before cleanup verifies persistence

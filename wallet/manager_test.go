@@ -2685,6 +2685,7 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 	require.NoError(t, s.processBlockEvent(t.Context(), chain.Event{
 		Type:        chain.EventBlockConnected,
 		Block:       &replacement,
+		PrevBlock:   stamp.Hash,
 		RelevantTxs: []*wtxmgr.TxRecord{newTx},
 	}))
 	require.NoError(t, s.processBlockEvent(

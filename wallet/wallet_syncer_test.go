@@ -2656,14 +2656,17 @@ func TestProcessFilteredBlockPassesCreditCandidates(t *testing.T) {
 	mockChain.AssertExpectations(t)
 }
 
-// TestProcessFilteredBlockUsesStore verifies that filtered block notifications
-// atomically advance the tip, then retain later payloads at or below that tip
-// with confirming metadata and without another checkpoint.
+// TestProcessFilteredBlockUsesStore verifies that a next-height filtered block
+// notification atomically advances the tip when its PrevBlock matches the
+// committed tip hash, then retains later payloads at or below that tip with
+// confirming metadata and without another checkpoint.
 func TestProcessFilteredBlockUsesStore(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Create a store-backed syncer and a filtered block containing a
-	// wallet-owned transaction output.
+	// Arrange: Create a store-backed syncer at a non-zero height-100 tip
+	// hash and a height-101 filtered block carrying a wallet-owned output
+	// and a matching PrevBlock so the positive parent-continuity check does
+	// not pass by zero-value coincidence.
 	const walletID uint32 = 9
 
 	store := &walletmock.Store{}
@@ -2698,8 +2701,16 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 		Time: blockTime,
 	}
 
+	// Use an explicit non-zero height-100 tip hash matched by PrevBlock so
+	// omitting parent propagation would fail to advance SyncedTo.
+	tipHash := chainhash.Hash{0x08}
 	store.On("GetWallet", mock.Anything, s.cfg.Name).Return(
-		&db.WalletInfo{SyncedTo: &db.Block{Height: 100}}, nil,
+		&db.WalletInfo{
+			SyncedTo: &db.Block{
+				Height: 100,
+				Hash:   tipHash,
+			},
+		}, nil,
 	).Once()
 	store.On("ApplyTxBatch", mock.Anything,
 		matchBlockTxBatch(walletID, tx, addr, received, block),
@@ -2709,6 +2720,7 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 	ev.blockEvents <- chain.Event{
 		Type:        chain.EventBlockConnected,
 		Block:       block,
+		PrevBlock:   tipHash,
 		RelevantTxs: []*wtxmgr.TxRecord{rec},
 	}
 
@@ -2789,15 +2801,18 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 	mockChain.AssertExpectations(t)
 }
 
-// TestProcessFilteredBlockOrder verifies that stale empty metadata, gaps and
-// same-height wrong-branch payloads cannot change the committed checkpoint.
+// TestProcessFilteredBlockOrder verifies that stale empty metadata, gaps,
+// same-height wrong-branch payloads, and disjoint-parent next-height blocks
+// cannot change the committed checkpoint or record transactions.
 func TestProcessFilteredBlockOrder(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name         string
 		current      int32
+		currentHash  chainhash.Hash
 		notification int32
+		prevBlock    chainhash.Hash
 		txs          []*wtxmgr.TxRecord
 	}{
 		{
@@ -2809,14 +2824,26 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 			name:         "wrong branch",
 			current:      102,
 			notification: 102,
-			txs: []*wtxmgr.TxRecord{{
-				MsgTx: *wire.NewMsgTx(1),
-			}},
+			txs: []*wtxmgr.TxRecord{
+				{
+					MsgTx: *wire.NewMsgTx(1),
+				},
+			},
 		},
 		{
 			name:         "gap",
 			current:      100,
 			notification: 102,
+		},
+		{
+			name:         "disjoint parent",
+			current:      100,
+			currentHash:  chainhash.Hash{0x0a},
+			notification: 101,
+			prevBlock:    chainhash.Hash{0xff},
+			txs: []*wtxmgr.TxRecord{
+				reorgRecord(t, 1),
+			},
 		},
 	}
 
@@ -2824,20 +2851,25 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: Permit only the tip read; a nonempty same-height
-			// payload has a different hash, while stale/gap rows carry no tx.
+			// Arrange: Permit only the tip read; mismatched same-height
+			// and disjoint-parent next-height payloads carry a tx so any
+			// unexpected ApplyTxBatch write fails the strict Store mock.
 			store := &walletmock.Store{}
 			s := newTestSyncer(
 				Config{ChainParams: &chainParams},
 				nil, nil, nil, store, 0,
 			)
 			store.On("GetWallet", mock.Anything, s.cfg.Name).Return(
-				&db.WalletInfo{SyncedTo: &db.Block{
-					Height: uint32(test.current),
-				}}, nil,
+				&db.WalletInfo{
+					SyncedTo: &db.Block{
+						Height: uint32(test.current),
+						Hash:   test.currentHash,
+					},
+				}, nil,
 			).Once()
 
-			// Act: Apply the block event through the normal processor.
+			// Act: Apply the block event through the normal processor
+			// with the test case's height, parent hash, and payloads.
 			err := s.processBlockEvent(
 				t.Context(), chain.Event{
 					Type: chain.EventBlockConnected,
@@ -2847,6 +2879,7 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 							Height: test.notification,
 						},
 					},
+					PrevBlock:   test.prevBlock,
 					RelevantTxs: test.txs,
 				},
 			)
