@@ -172,6 +172,11 @@ type Manager struct {
 	// requestChan transfers creation to the Manager runtime owner.
 	requestChan chan createWalletReq
 
+	// stopWalletChan receives managed Wallets that experienced fatal chain
+	// event subscription loss so mainLoop can stop only the affected Wallet
+	// while keeping Manager as sole lifecycle owner.
+	stopWalletChan chan *Wallet
+
 	// wg joins the runtime before normal Stop disposes Wallets and storage.
 	wg sync.WaitGroup
 }
@@ -247,12 +252,13 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 	lifetimeCtx, cancel := context.WithCancel(context.Background())
 
 	m := &Manager{
-		wallets:     make(map[string]*Wallet),
-		requestChan: make(chan createWalletReq),
-		backend:     backend,
-		config:      cfg,
-		lifetimeCtx: lifetimeCtx,
-		cancel:      cancel,
+		wallets:        make(map[string]*Wallet),
+		requestChan:    make(chan createWalletReq),
+		stopWalletChan: make(chan *Wallet),
+		backend:        backend,
+		config:         cfg,
+		lifetimeCtx:    lifetimeCtx,
+		cancel:         cancel,
 	}
 
 	return m, nil
@@ -273,7 +279,7 @@ func (m *Manager) startWallets(ctx context.Context) ([]*Wallet, error) {
 			return wallets, err
 		}
 
-		wallet := newManagedWallet(cfg, walletData)
+		wallet := newManagedWallet(cfg, walletData, m.stopWalletChan)
 		wallets = append(wallets, wallet)
 
 		err = wallet.start(ctx)
@@ -444,8 +450,9 @@ type createWalletResp struct {
 	err    error
 }
 
-// mainLoop serializes Wallet creation until the Manager lifetime is canceled.
-// Normal Stop joins the owner before disposing resources.
+// mainLoop serializes Wallet creation and single-Wallet fatal teardown until
+// the Manager lifetime is canceled. Normal Stop joins the owner before
+// disposing resources.
 func (m *Manager) mainLoop() {
 	for {
 		select {
@@ -456,6 +463,17 @@ func (m *Manager) mainLoop() {
 			err := m.handleCreateWalletReq(req)
 			if err != nil {
 				return
+			}
+
+		// Stop only the affected Wallet synchronously while leaving
+		// healthy sibling Wallets running and retaining its m.wallets
+		// entry so duplicate Create keeps returning ErrWalletExists.
+		case w := <-m.stopWalletChan:
+			err := w.stop()
+			if err != nil {
+				log.Errorf("Failed to stop wallet %q after "+
+					"fatal subscription loss: %v",
+					w.cfg.Name, err)
 			}
 		}
 	}
@@ -614,7 +632,7 @@ func (m *Manager) createWallet(ctx context.Context,
 		return nil, err
 	}
 
-	return newManagedWallet(walletCfg, data), nil
+	return newManagedWallet(walletCfg, data, m.stopWalletChan), nil
 }
 
 // validateInitialAccounts checks resolved scope and script ownership before

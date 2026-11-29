@@ -407,6 +407,11 @@ type Wallet struct {
 	// lifecycle and authentication requests.
 	requestChan chan any
 
+	// fatalStopChan delivers this Wallet to Manager's main actor loop for
+	// single-Wallet terminal teardown when its sync loop suffers fatal
+	// chain event subscription loss.
+	fatalStopChan chan<- *Wallet
+
 	// txSubscribersMu coordinates registration, delivery and closure because
 	// producer and subscription lifetime handlers run concurrently.
 	txSubscribersMu sync.Mutex

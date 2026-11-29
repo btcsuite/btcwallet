@@ -252,9 +252,25 @@ func (w *Wallet) runSyncLoop() {
 			return
 		}
 
-		// TODO(yy): Route fatal ErrEventSubscriptionClosed errors to
-		// Manager via a stopWalletReq so Manager stops only this
-		// Wallet cleanly instead of retrying via backoff.
+		// Fatal subscription loss leaves this Wallet without a live
+		// chain event stream. Send this Wallet to Manager's main loop
+		// for single-Wallet teardown and exit immediately so w.stop()
+		// can join w.wg. Selecting on w.lifetimeCtx prevents deadlock
+		// if aggregate stopWallets cancels this Wallet before Manager
+		// receives the signal.
+		if errors.Is(err, ErrEventSubscriptionClosed) {
+			log.Errorf("Fatal chain event subscription error, "+
+				"stopping wallet: %v", err)
+
+			select {
+			case w.fatalStopChan <- w:
+
+			case <-w.lifetimeCtx.Done():
+			}
+
+			return
+		}
+
 		log.Errorf("Chain sync loop exited with error: %v", err)
 
 		var shouldContinue bool

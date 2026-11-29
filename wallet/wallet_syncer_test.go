@@ -10390,8 +10390,8 @@ func TestAdvanceChainSyncTipHashDivergenceReturnsStateChanged(t *testing.T) {
 
 // TestSyncerOpenSubscriptionSubClosedReturnsFatalError verifies that
 // unexpected subscription closure during watch activation returns
-// ErrEventSubscriptionClosed to the controller retry loop rather than exiting
-// cleanly.
+// ErrEventSubscriptionClosed so the controller can route a fatal Wallet stop
+// through Manager rather than exiting cleanly.
 func TestSyncerOpenSubscriptionSubClosedReturnsFatalError(t *testing.T) {
 	t.Parallel()
 
