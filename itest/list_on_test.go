@@ -438,6 +438,14 @@ var allTestCases = []*testCase{
 		TestFunc: testUnsafeSignerRejectWatchOnly,
 	},
 	{
+		Name:     "unsafe signer reject numberless xpub",
+		TestFunc: testUnsafeSignerRejectNumberlessXPub,
+	},
+	{
+		Name:     "unsafe signer reject numbered xpub",
+		TestFunc: testUnsafeSignerRejectNumberedXPub,
+	},
+	{
 		Name:     "signer sign digest ecdsa",
 		TestFunc: testSignerSignDigestECDSA,
 	},
