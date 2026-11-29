@@ -3031,3 +3031,170 @@ func TestPassphraseSentinelIsReachable(t *testing.T) {
 	)
 }
 
+// TestControllerStopsWalletOnEventSubscriptionBufferFull verifies that a live
+// subscription closing with ErrEventSubscriptionBufferFull stops the wallet
+// rather than leaving it running without chain events.
+func TestControllerStopsWalletOnEventSubscriptionBufferFull(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start a synced wallet with a mock EventSubscription
+		// whose Err returns ErrEventSubscriptionBufferFull once closed.
+		w, deps := createTestWalletWithMocks(t)
+		s := newSyncer(
+			w.cfg, w.addrStore, w.txStore, w, w.store, w.id,
+		)
+		w.sync = s
+		w.state = newWalletState(s)
+
+		ev := newMockEventSub(deps.chain)
+		ev.sub.On("Cancel").Unset()
+		ev.sub.On("Cancel").Return().Once()
+		ev.sub.On("Err").Unset()
+		ev.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull).
+			Once()
+
+		tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
+		deps.store.On("GetWallet", mock.Anything, "").Return(
+			&db.WalletInfo{SyncedTo: tip}, nil,
+		).Times(3)
+		expectMatchingRollbackBatch(deps.store, deps.chain)
+		deps.chain.On("IsCurrent").Return(true).Once()
+		deps.chain.On("SubscribeChainEvents", mock.Anything).
+			Return(ev.sub).Once()
+		deps.chain.On("NotifyBlocks").Return(nil).Once()
+		deps.chain.On("GetBestBlock").Return(
+			&tip.Hash, int32(tip.Height), nil,
+		).Twice()
+		deps.store.On("LoadWatchSet", mock.Anything, w.id).
+			Return(db.WatchSet{}, nil).Once()
+		deps.chain.On(
+			"WatchAddrsFromTip", mock.Anything,
+			[]address.Address(nil),
+		).Return(nil).Once()
+		deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+			WalletID: w.id, UnminedOnly: true,
+		}).Return(nil, nil).Once()
+		deps.vault.On("Lock").Return().Once()
+
+		startLoadedWalletForTest(t, w)
+		w.wg.Go(w.runSyncLoop)
+		synctest.Wait()
+
+		// Act: Close the subscription channels to trigger overflow
+		// teardown in waitForEvent and runSyncLoop.
+		close(ev.blockEvents)
+		close(ev.mempoolTxns)
+		close(ev.done)
+		synctest.Wait()
+
+		// Assert: Wallet lifetime is canceled, lifecycle reached
+		// Stopped, and the subscription expectations were satisfied.
+		require.ErrorIs(t, w.lifetimeCtx.Err(), context.Canceled)
+		require.Equal(
+			t, lifecycleStopped,
+			lifecycle(w.state.lifecycle.Load()),
+		)
+		ev.sub.AssertExpectations(t)
+	})
+}
+
+// TestControllerStopJoinsFatalSubShutdown verifies that a concurrent stop call
+// (such as Manager.Stop) blocks on stopMu until an in-flight fatal
+// subscription teardown finishes locking the vault and transitions to Stopped.
+func TestControllerStopJoinsFatalSubShutdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a synced wallet whose fatal teardown pauses inside
+	// keyVault.Lock while holding stopMu.
+	w, deps := createTestWalletWithMocks(t)
+	s := newSyncer(
+		w.cfg, w.addrStore, w.txStore, w, w.store, w.id,
+	)
+	w.sync = s
+	w.state = newWalletState(s)
+
+	ev := newMockEventSub(deps.chain)
+	ev.sub.On("Cancel").Unset()
+	ev.sub.On("Cancel").Return().Once()
+	ev.sub.On("Err").Unset()
+	ev.sub.On("Err").Return(nil).Once()
+
+	lockEntered := make(chan struct{})
+	releaseLock := make(chan struct{})
+	synced := make(chan struct{})
+
+	tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
+	deps.store.On("GetWallet", mock.Anything, "").Return(
+		&db.WalletInfo{SyncedTo: tip}, nil,
+	).Times(3)
+	expectMatchingRollbackBatch(deps.store, deps.chain)
+	deps.chain.On("IsCurrent").Return(true).Once()
+	deps.chain.On("SubscribeChainEvents", mock.Anything).
+		Return(ev.sub).Once()
+	deps.chain.On("NotifyBlocks").Return(nil).Once()
+	deps.chain.On("GetBestBlock").Return(
+		&tip.Hash, int32(tip.Height), nil,
+	).Twice()
+	deps.store.On("LoadWatchSet", mock.Anything, w.id).
+		Return(db.WatchSet{}, nil).Once()
+	deps.chain.On(
+		"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
+	).Return(nil).Once()
+	deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID: w.id, UnminedOnly: true,
+	}).Run(func(mock.Arguments) {
+		close(synced)
+	}).Return(nil, nil).Once()
+	deps.vault.On("Lock").Run(func(mock.Arguments) {
+		close(lockEntered)
+		<-releaseLock
+	}).Return().Once()
+
+	startLoadedWalletForTest(t, w)
+	w.wg.Go(w.runSyncLoop)
+	<-synced
+
+	// Act: Close the subscription to initiate fatal teardown, wait until
+	// fatal stop holds stopMu at keyVault.Lock, probe stopMu
+	// deterministically, run a concurrent w.stop that captures lifecycle
+	// immediately on return, and release the vault gate.
+	close(ev.blockEvents)
+	close(ev.mempoolTxns)
+	close(ev.done)
+	<-lockEntered
+
+	stopMuHeld := !w.stopMu.TryLock()
+	if !stopMuHeld {
+		w.stopMu.Unlock()
+	}
+
+	type stopOutcome struct {
+		err   error
+		state lifecycle
+	}
+
+	concurrentStop := make(chan stopOutcome, 1)
+	go func() {
+		err := w.stop()
+		concurrentStop <- stopOutcome{
+			err:   err,
+			state: lifecycle(w.state.lifecycle.Load()),
+		}
+	}()
+
+	close(releaseLock)
+
+	outcome := <-concurrentStop
+
+	// Assert: Fatal teardown held stopMu while paused at keyVault.Lock,
+	// and concurrent w.stop returned cleanly after lifecycle reached
+	// Stopped.
+	require.True(t, stopMuHeld)
+	require.NoError(t, outcome.err)
+	require.Equal(t, lifecycleStopped, outcome.state)
+	require.ErrorIs(t, w.lifetimeCtx.Err(), context.Canceled)
+	ev.sub.AssertExpectations(t)
+}

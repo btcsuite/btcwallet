@@ -10287,3 +10287,773 @@ func TestSyncerDisconnectDoesNotRetryIndeterminateCommit(t *testing.T) {
 	})
 }
 
+// TestSyncerSubscriptionOpensAtTipAndClosesOnRewind verifies that syncer opens
+// its EventSubscription only when catching up to the chain tip, transitions to
+// Synced after a tip recheck, and closes the subscription on scanWithRewind.
+func TestSyncerSubscriptionOpensAtTipAndClosesOnRewind(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a store-backed syncer at height 100 matching the
+	// chain tip and expect subscription enrollment, watch refresh, block
+	// notifications, and a subsequent rewind to height 50.
+	const (
+		walletID   uint32 = 41
+		walletName        = "sub-lifecycle"
+	)
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Name:        walletName,
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, walletID,
+	)
+
+	tipHash := chainhash.Hash{0x10}
+	rewindHash := chainhash.Hash{0x05}
+	rewindTime := time.Unix(1710000050, 0).UTC()
+	tipBlock := &db.Block{Height: 100, Hash: tipHash}
+
+	enrolled := newMockEventSub(mockChain)
+	enrolled.sub.On("Cancel").Unset()
+	enrolled.sub.On("Cancel").Return().Once()
+
+	mockChain.On("GetBestBlock").
+		Return(&tipHash, int32(100), nil).Twice()
+	store.On("GetWallet", mock.Anything, walletName).
+		Return(&db.WalletInfo{SyncedTo: tipBlock}, nil).Times(3)
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(enrolled.sub).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Return(db.WatchSet{}, nil).Once()
+	mockChain.On(
+		"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
+	).Return(nil).Once()
+	mockChain.On("NotifyBlocks").Return(nil).Once()
+	store.On(
+		"RewindWallet", mock.Anything, db.RewindWalletParams{
+			WalletID: walletID,
+			Block: db.Block{
+				Height:    50,
+				Hash:      rewindHash,
+				Timestamp: rewindTime,
+			},
+		},
+	).Return(nil).Once()
+
+	// Act: Call advanceChainSync twice to open the subscription and pass
+	// the tip recheck, then trigger a full rewind to height 50.
+	finished, err := s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.NotNil(t, s.sub.Load())
+
+	finished, err = s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.True(t, finished)
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	rewindErr := s.scanWithRewind(t.Context(), &scanReq{
+		typ: scanTypeRewind,
+		startBlock: waddrmgr.BlockStamp{
+			Height:    50,
+			Hash:      rewindHash,
+			Timestamp: rewindTime,
+		},
+	})
+
+	// Assert: Rewind closed the live subscription, invoked Cancel once,
+	// and switched the syncer back to Syncing.
+	require.NoError(t, rewindErr)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	enrolled.sub.AssertExpectations(t)
+
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestSyncerWatchAddrsWithoutSubReturnsNil verifies that watchAddrs returns
+// nil without invoking chain RPCs when no subscription is active.
+func TestSyncerWatchAddrsWithoutSubReturnsNil(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a syncer with no active subscription and a strict
+	// chain mock that forbids WatchAddrsFromTip calls.
+	mockChain := &bwmock.Chain{}
+	s := newTestSyncer(
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, nil, &walletmock.Store{}, 42,
+	)
+
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	// Act: Register an address while no live subscription is open.
+	err = s.watchAddrs(t.Context(), []address.Address{addr})
+
+	// Assert: watchAddrs returns nil without calling the chain backend.
+	require.NoError(t, err)
+	mockChain.AssertExpectations(t)
+}
+
+// TestSyncerWatchAddrsPropagatesSubErrors verifies that watchAddrs propagates
+// subscription closure and buffer-full errors instead of returning nil.
+func TestSyncerWatchAddrsPropagatesSubErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		subErr error
+	}{
+		{
+			name:   "buffer full",
+			subErr: chain.ErrEventSubscriptionBufferFull,
+		},
+		{
+			name:   "canceled",
+			subErr: context.Canceled,
+		},
+	}
+
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Attach a mock subscription whose WatchAddrs
+			// fails with tc.subErr.
+			s := newTestSyncer(
+				Config{ChainParams: &chainParams},
+				nil, nil, nil, &walletmock.Store{}, 0,
+			)
+			sub := &bwmock.EventSubscription{}
+			sub.On(
+				"WatchAddrs", mock.Anything,
+				[]address.Address{addr},
+			).Return(tc.subErr).Once()
+
+			var iface chain.EventSubscription = sub
+			s.sub.Store(&iface)
+
+			// Act: Register an address against the failed
+			// subscription.
+			err := s.watchAddrs(
+				t.Context(), []address.Address{addr},
+			)
+
+			// Assert: The subscription error is propagated to the
+			// caller rather than suppressed.
+			require.ErrorIs(t, err, tc.subErr)
+			sub.AssertExpectations(t)
+		})
+	}
+}
+
+// TestSyncerProcessMempoolTxIgnoresStaleErrors verifies that late best-effort
+// mempool notifications rejected by already-confirmed or conflicting state are
+// ignored idempotently without failing the sync loop.
+func TestSyncerProcessMempoolTxIgnoresStaleErrors(t *testing.T) {
+	t.Parallel()
+
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	tx := subscriptionTx(script, 77)
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		storeErr error
+	}{
+		{
+			name:     "already exists",
+			storeErr: db.ErrTxAlreadyExists,
+		},
+		{
+			name:     "input conflict",
+			storeErr: db.ErrTxInputConflict,
+		},
+		{
+			name:     "invalid parent",
+			storeErr: db.ErrTxInputInvalidParent,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure the store to reject the mempool
+			// write with the stale-tx sentinel error.
+			store := &walletmock.Store{}
+			s := newTestSyncer(
+				Config{ChainParams: &chainParams},
+				nil, nil, nil, store, 43,
+			)
+			store.On("ApplyTxBatch", mock.Anything, mock.Anything).
+				Return(tc.storeErr).Once()
+
+			// Act: Process the late mempool tx record.
+			err := s.processMempoolTx(t.Context(), rec)
+
+			// Assert: Stale mempool conflicts are ignored cleanly.
+			require.NoError(t, err)
+			store.AssertExpectations(t)
+		})
+	}
+}
+
+// TestSyncerProcessMempoolTxPropagatesStoreError verifies that unexpected
+// storage failures during mempool tx processing propagate to the sync loop.
+func TestSyncerProcessMempoolTxPropagatesStoreError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a valid mempool tx record and fail ApplyTxBatch with
+	// a non-stale database error.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(
+		subscriptionTx(script, 78), time.Now(),
+	)
+	require.NoError(t, err)
+
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{ChainParams: &chainParams},
+		nil, nil, nil, store, 44,
+	)
+	store.On("ApplyTxBatch", mock.Anything, mock.Anything).
+		Return(errDBMock).Once()
+
+	// Act: Process the mempool tx record against the failing store.
+	err = s.processMempoolTx(t.Context(), rec)
+
+	// Assert: Non-stale database errors propagate to the caller.
+	require.ErrorIs(t, err, errDBMock)
+	store.AssertExpectations(t)
+}
+
+// TestAdvanceChainSyncTipHashDivergenceReturnsStateChanged verifies that
+// reaching bestHeight with a different tip hash returns ErrStateChanged so the
+// syncer reconciles the fork instead of reporting Synced.
+func TestAdvanceChainSyncTipHashDivergenceReturnsStateChanged(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a syncer at height 100 whose stored hash differs
+	// from the chain backend's best hash at height 100.
+	const (
+		walletID   uint32 = 46
+		walletName        = "divergent-tip"
+	)
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Name:        walletName,
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, walletID,
+	)
+
+	storeHash := chainhash.Hash{0x01}
+	chainHash := chainhash.Hash{0x02}
+
+	mockChain.On("GetBestBlock").
+		Return(&chainHash, int32(100), nil).Once()
+	store.On("GetWallet", mock.Anything, walletName).Return(
+		&db.WalletInfo{
+			SyncedTo: &db.Block{Height: 100, Hash: storeHash},
+		}, nil,
+	).Once()
+
+	// Act: Check sync advancement against the divergent tip hash.
+	finished, err := s.advanceChainSync(t.Context())
+
+	// Assert: Divergence reports ErrStateChanged and does not mark Synced.
+	require.False(t, finished)
+	require.ErrorIs(t, err, ErrStateChanged)
+	require.NotEqual(t, syncStateSynced, s.syncState())
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestSyncerOpenSubscriptionSubClosedReturnsFatalError verifies that
+// unexpected subscription closure during watch activation returns
+// ErrEventSubscriptionClosed so the wallet stops rather than exiting cleanly.
+func TestSyncerOpenSubscriptionSubClosedReturnsFatalError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a syncer at genesis whose enrolled subscription
+	// closes unexpectedly during LoadWatchSet while ctx remains active.
+	const (
+		walletID   uint32 = 47
+		walletName        = "open-sub-closed"
+	)
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Name:        walletName,
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, walletID,
+	)
+
+	genesis := &db.Block{Height: 0, Hash: *chainParams.GenesisHash}
+	enrolled := newMockEventSub(nil)
+	enrolled.sub.On("Cancel").Unset()
+	enrolled.sub.On("Cancel").Return().Once()
+	enrolled.sub.On("Err").Unset()
+	enrolled.sub.On("Err").Return(nil).Once()
+	enrolled.sub.On(
+		"WatchAddrs", mock.Anything, []address.Address(nil),
+	).Return(context.Canceled).Once()
+
+	mockChain.On("IsCurrent").Return(true).Once()
+	mockChain.On("GetBestBlock").
+		Return(chainParams.GenesisHash, int32(0), nil).Once()
+	store.On("GetWallet", mock.Anything, walletName).
+		Return(&db.WalletInfo{SyncedTo: genesis}, nil).Twice()
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(enrolled.sub).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Run(func(mock.Arguments) {
+			close(enrolled.blockEvents)
+			close(enrolled.mempoolTxns)
+			close(enrolled.done)
+		}).Return(db.WatchSet{}, nil).Once()
+
+	// Act: Run the sync worker until watch activation observes the closed
+	// subscription.
+	err := s.run(t.Context())
+
+	// Assert: Worker returns ErrEventSubscriptionClosed rather than
+	// treating subscription closure as a clean shutdown.
+	require.ErrorIs(t, err, ErrEventSubscriptionClosed)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	enrolled.sub.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestSyncerOpenSubscriptionOverflowReturnsFatalError verifies that
+// BlockEvents overflow during watch activation closes the subscription and
+// returns ErrEventSubscriptionClosed wrapping ErrEventSubscriptionBufferFull.
+func TestSyncerOpenSubscriptionOverflowReturnsFatalError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a syncer whose enrolled subscription overflows with
+	// ErrEventSubscriptionBufferFull during LoadWatchSet.
+	const walletID uint32 = 48
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, walletID,
+	)
+
+	enrolled := newMockEventSub(nil)
+	enrolled.sub.On("Cancel").Unset()
+	enrolled.sub.On("Cancel").Return().Once()
+	enrolled.sub.On("Err").Unset()
+	enrolled.sub.On("Err").
+		Return(chain.ErrEventSubscriptionBufferFull).Once()
+	enrolled.sub.On(
+		"WatchAddrs", mock.Anything, []address.Address(nil),
+	).Return(chain.ErrEventSubscriptionBufferFull).Once()
+
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(enrolled.sub).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Run(func(mock.Arguments) {
+			close(enrolled.blockEvents)
+			close(enrolled.mempoolTxns)
+			close(enrolled.done)
+		}).Return(db.WatchSet{}, nil).Once()
+
+	// Act: Open the subscription while overflow happens during watch load.
+	err := s.openSubscription(t.Context())
+
+	// Assert: Overflow returns ErrEventSubscriptionClosed wrapping
+	// ErrEventSubscriptionBufferFull, clears sub, and leaves Syncing.
+	require.ErrorIs(t, err, ErrEventSubscriptionClosed)
+	require.ErrorIs(t, err, chain.ErrEventSubscriptionBufferFull)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	enrolled.sub.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestProcessBlockEventBeforeSyncSkipsAboveTipAndDetachedBranch verifies that
+// scan-time block event replay never persists blocks above SyncedTo or on a
+// detached branch.
+func TestProcessBlockEventBeforeSyncSkipsAboveTipAndDetachedBranch(
+	t *testing.T) {
+
+	t.Parallel()
+
+	tipHash := chainhash.Hash{0x0a}
+	otherHash := chainhash.Hash{0xff}
+	payment := reorgRecord(t, 91)
+
+	tests := []struct {
+		name  string
+		block wtxmgr.BlockMeta
+	}{
+		{
+			name: "above synced tip",
+			block: wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Height: 11, Hash: otherHash},
+			},
+		},
+		{
+			name: "detached branch at tip height",
+			block: wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Height: 10, Hash: otherHash},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Seed synced tip at height 10 with tipHash
+			// and omit ApplyTxBatch so any write fails the mock.
+			const (
+				walletID   uint32 = 49
+				walletName        = "presync-branch-guard"
+			)
+
+			store := &walletmock.Store{}
+			s := newTestSyncer(
+				Config{
+					Name:        walletName,
+					ChainParams: &chainParams,
+				}, nil, nil, nil, store, walletID,
+			)
+			store.On("GetWallet", mock.Anything, walletName).Return(
+				&db.WalletInfo{
+					SyncedTo: &db.Block{
+						Height: 10,
+						Hash:   tipHash,
+					},
+				}, nil,
+			).Once()
+
+			// Act: Replay the queued connected block event.
+			err := s.processBlockEventBeforeSync(
+				t.Context(), chain.Event{
+					Type:        chain.EventBlockConnected,
+					Block:       &tc.block,
+					RelevantTxs: []*wtxmgr.TxRecord{payment},
+				},
+			)
+
+			// Assert: Both above-tip and detached events are
+			// skipped cleanly without writing to the store.
+			require.NoError(t, err)
+			store.AssertExpectations(t)
+		})
+	}
+}
+
+// TestSyncerPreCommitOverflowReturnsFatalError verifies that a pre-commit
+// BlockEvents overflow during short-gap catch-up discards the stale batch
+// without committing and returns ErrEventSubscriptionClosed wrapping
+// ErrEventSubscriptionBufferFull.
+func TestSyncerPreCommitOverflowReturnsFatalError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Sync a store-backed syncer at height 0 with a live
+	// subscription, then overflow sub during the height-1 fetch so
+	// checkForRollbackBeforeCommit observes Done closed before
+	// ApplyScanBatch. Omit ApplyScanBatch so any commit fails the mock.
+	const (
+		walletID   uint32 = 50
+		walletName        = "precommit-overflow-fatal"
+	)
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Name:        walletName,
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+			SyncMethod:  SyncMethodFullBlocks,
+		}, nil, nil, &mockTxPublisher{}, store, walletID,
+	)
+	s.state.Store(uint32(syncStateSynced))
+
+	ev := attachTestSubscription(t, s, mockChain)
+	ev.sub.On("Cancel").Unset()
+	ev.sub.On("Cancel").Return().Once()
+	ev.sub.On("Err").Unset()
+	ev.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull).Once()
+
+	tipHash := chainhash.Hash{0x10}
+	nextBlock := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: tipHash,
+		Timestamp: time.Unix(1710000011, 0),
+	})
+	nextHash := nextBlock.BlockHash()
+
+	mockChain.On("GetBestBlock").
+		Return(&nextHash, int32(1), nil).Once()
+	store.On("GetWallet", mock.Anything, walletName).Return(
+		&db.WalletInfo{
+			SyncedTo: &db.Block{Height: 0, Hash: tipHash},
+		}, nil,
+	).Once()
+	store.On("ListAccounts", mock.Anything, mock.Anything).
+		Return([]db.AccountInfo(nil), nil).Twice()
+	store.On("ListAddresses", mock.Anything, mock.Anything).
+		Return(page.Result[db.AddressInfo, uint32]{}, nil).Once()
+	store.On("ListOutputsToWatch", mock.Anything, walletID).
+		Return([]db.UtxoInfo(nil), nil).Once()
+	mockChain.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{nextHash}, nil).Once()
+	mockChain.On("GetBlockHeaders", []chainhash.Hash{nextHash}).
+		Run(func(mock.Arguments) {
+			// Buffer an older EventBlockConnected before overflow
+			// so BlockEvents remains non-empty when Done closes.
+			ev.blockEvents <- chain.Event{
+				Type: chain.EventBlockConnected,
+				Block: &wtxmgr.BlockMeta{
+					Block: wtxmgr.Block{Height: 1},
+				},
+			}
+			close(ev.blockEvents)
+			close(ev.mempoolTxns)
+			close(ev.done)
+		}).Return([]*wire.BlockHeader{&nextBlock.Header}, nil).Once()
+
+	// Act: Run one sync step across the short-gap catch-up fetch.
+	err := s.runSyncStep(t.Context())
+
+	// Assert: runSyncStep returns ErrEventSubscriptionClosed wrapping
+	// ErrEventSubscriptionBufferFull without calling ApplyScanBatch.
+	require.ErrorIs(t, err, ErrEventSubscriptionClosed)
+	require.ErrorIs(t, err, chain.ErrEventSubscriptionBufferFull)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	ev.sub.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestSyncerRunLiveWatchRefreshClosureReturnsFatalError verifies that when the
+// active subscription closes unexpectedly with nil Err during a post-commit
+// watch refresh, syncer.run classifies it via handleSubClosed and returns
+// ErrEventSubscriptionClosed instead of context.Canceled.
+func TestSyncerRunLiveWatchRefreshClosureReturnsFatalError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a syncer that enrolls a subscription at genesis
+	// before the final readiness check, then scans a 1-block gap with a
+	// matched tx so putSyncBatch runs refreshLiveWatches while the active
+	// subscription closes cleanly.
+	const (
+		walletID   uint32 = 51
+		walletName        = "live-watch-refresh-close-fatal"
+	)
+
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Name:        walletName,
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+			SyncMethod:  SyncMethodFullBlocks,
+		}, nil, nil, &mockTxPublisher{}, store, walletID,
+	)
+
+	genesis := &db.Block{Height: 0, Hash: *chainParams.GenesisHash}
+	recvAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x42}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	recvScript, err := txscript.PayToAddrScript(recvAddr)
+	require.NoError(t, err)
+
+	fundingTx := wire.NewMsgTx(2)
+	fundingTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{
+		Hash: chainhash.Hash{0x07},
+	}, nil, nil))
+	fundingTx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: recvScript})
+
+	block1 := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: *chainParams.GenesisHash,
+		Timestamp: time.Unix(1710000011, 0),
+	})
+	require.NoError(t, block1.AddTransaction(fundingTx))
+	block1Hash := block1.BlockHash()
+
+	enrolled := newMockEventSub(nil)
+	enrolled.sub.On("Cancel").Unset()
+	enrolled.sub.On("Cancel").Return().Once()
+	enrolled.sub.On("Err").Unset()
+	enrolled.sub.On("Err").Return(nil).Once()
+	enrolled.sub.On(
+		"WatchAddrs", mock.Anything, []address.Address(nil),
+	).Return(nil).Once()
+	enrolled.sub.On(
+		"WatchAddrs", mock.Anything, []address.Address(nil),
+	).Return(context.Canceled).Once()
+
+	mockChain.On("IsCurrent").Return(true).Once()
+	mockChain.On("GetBestBlock").
+		Return(chainParams.GenesisHash, int32(0), nil).Once()
+	mockChain.On("GetBestBlock").
+		Return(&block1Hash, int32(1), nil).Once()
+	store.On("GetWallet", mock.Anything, walletName).
+		Return(&db.WalletInfo{SyncedTo: genesis}, nil).Times(3)
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(enrolled.sub).Once()
+	mockChain.On("NotifyBlocks").Return(nil).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Return(db.WatchSet{}, nil).Once()
+	store.On("ListAccounts", mock.Anything, mock.Anything).
+		Return([]db.AccountInfo(nil), nil).Twice()
+	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
+		page.Result[db.AddressInfo, uint32]{
+			Items: []db.AddressInfo{{
+				ScriptPubKey: recvScript,
+			}},
+		}, nil,
+	).Once()
+	store.On("ListOutputsToWatch", mock.Anything, walletID).
+		Return([]db.UtxoInfo(nil), nil).Once()
+	mockChain.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{block1Hash}, nil).Once()
+	mockChain.On("GetBlocks", []chainhash.Hash{block1Hash}).
+		Return([]*wire.MsgBlock{block1}, nil).Once()
+	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Run(func(mock.Arguments) {
+			close(enrolled.blockEvents)
+			close(enrolled.mempoolTxns)
+			close(enrolled.done)
+		}).Return(db.WatchSet{}, nil).Once()
+
+	// Act: Run the sync worker through subscription open and the 1-block
+	// catch-up batch whose post-commit watch refresh observes sub closure.
+	err = s.run(t.Context())
+
+	// Assert: syncer.run classifies the closed subscription as fatal
+	// ErrEventSubscriptionClosed rather than context.Canceled.
+	require.ErrorIs(t, err, ErrEventSubscriptionClosed)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	enrolled.sub.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestSyncerRewindMismatchedBlockPurgesAboveTip verifies that an empty or
+// rewound SQL wallet_blocks row preserved above SyncedTo after RewindWallet
+// is purged when forward catch-up hits db.ErrBlockMismatch on a replacement
+// branch.
+func TestSyncerRewindMismatchedBlockPurgesAboveTip(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite wallet synced to A2 (height 2), rewind it
+	// to A1 (height 1) leaving wallet_blocks row A2 with zero confirmed
+	// txns above SyncedTo, while the chain replaced A2 with B2.
+	ctx := t.Context()
+	store, _, id := newSQLScriptVault(t)
+	src := &bwmock.Chain{}
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chainParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	a1 := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{0xa1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+	a2 := db.Block{
+		Height:    2,
+		Hash:      chainhash.Hash{0xa2},
+		Timestamp: time.Unix(3, 0).UTC(),
+	}
+	b2Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a1.Hash,
+		Timestamp: time.Unix(4, 0).UTC(),
+	})
+	b2Hash := b2Block.BlockHash()
+
+	require.NoError(t, store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     id,
+		SyncedBlocks: []db.Block{genesis, a1, a2},
+	}))
+	require.NoError(t, store.RewindWallet(ctx, db.RewindWalletParams{
+		WalletID: id,
+		Block:    a1,
+	}))
+
+	s := newTestSyncer(
+		Config{
+			Name:        "sql-watch-only-scripts",
+			Chain:       src,
+			ChainParams: &chainParams,
+			SyncMethod:  SyncMethodFullBlocks,
+		}, nil, nil, &mockTxPublisher{}, store, id,
+	)
+
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{b2Hash}, nil).Times(3)
+	src.On("GetBlockHeaders", []chainhash.Hash{b2Hash}).
+		Return([]*wire.BlockHeader{&b2Block.Header}, nil).Times(3)
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&b2Hash, int32(2), nil).Twice()
+	src.On("GetBlockHash", int64(1)).Return(&a1.Hash, nil).Once()
+
+	tipA1 := waddrmgr.BlockStamp{Height: 1, Hash: a1.Hash}
+
+	// Act: First scanBatch hits db.ErrBlockMismatch against preserved row
+	// A2, purges A2 via purgeMismatchedBatchBlocks, and returns nil; second
+	// scanBatch commits replacement block B2 cleanly.
+	require.NoError(t, s.scanBatch(ctx, tipA1, 2))
+	require.NoError(t, s.scanBatch(ctx, tipA1, 2))
+
+	// Assert: SyncedTo advances cleanly to replacement block B2.
+	tip, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, tip.Height)
+	require.Equal(t, b2Hash, tip.Hash)
+}
