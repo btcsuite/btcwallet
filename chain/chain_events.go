@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -64,6 +65,10 @@ type Event struct {
 	// Block carries block metadata for EventBlockConnected and
 	// EventBlockDisconnected.
 	Block *wtxmgr.BlockMeta
+
+	// PrevBlock carries the connected block header's parent hash for
+	// EventBlockConnected, and is zero for EventBlockDisconnected.
+	PrevBlock chainhash.Hash
 
 	// RelevantTxs carries matching txns in block order for
 	// EventBlockConnected, and is nil for EventBlockDisconnected.
@@ -750,9 +755,12 @@ func (s *chainEventStream) publishFilteredBlock(n FilteredBlockConnected) {
 	}
 
 	for l := range s.members {
+		// Forward PrevBlock from the connected header so each
+		// subscriber can check parent continuity locally.
 		s.sendBlockEvent(l, Event{
 			Type:        EventBlockConnected,
 			Block:       n.Block,
+			PrevBlock:   n.PrevBlock,
 			RelevantTxs: byListener[l],
 		})
 	}

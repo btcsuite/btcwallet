@@ -714,8 +714,12 @@ func (c *RPCClient) onFilteredBlockConnected(height int32,
 		Time:  header.Timestamp,
 	}
 
+	// Preserve header.PrevBlock so subscribers can verify live parent
+	// continuity without issuing an extra GetBlockHeader RPC.
 	c.eventStream.publish(FilteredBlockConnected{
-		Block: blk, RelevantTxs: recs,
+		Block:       blk,
+		PrevBlock:   header.PrevBlock,
+		RelevantTxs: recs,
 	})
 }
 

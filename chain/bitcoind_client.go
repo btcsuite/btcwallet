@@ -826,6 +826,8 @@ func (c *BitcoindClient) onFilteredBlockConnected(height int32,
 	header *wire.BlockHeader, relevantTxs []*wtxmgr.TxRecord) {
 
 	if c.shouldNotifyBlocks() {
+		// Preserve header.PrevBlock so subscribers can verify live
+		// parent continuity without issuing an extra header RPC.
 		c.enqueueNotification(FilteredBlockConnected{
 			Block: &wtxmgr.BlockMeta{
 				Block: wtxmgr.Block{
@@ -834,6 +836,7 @@ func (c *BitcoindClient) onFilteredBlockConnected(height int32,
 				},
 				Time: header.Timestamp,
 			},
+			PrevBlock:   header.PrevBlock,
 			RelevantTxs: relevantTxs,
 		})
 	}

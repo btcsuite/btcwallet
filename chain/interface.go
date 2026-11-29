@@ -159,7 +159,12 @@ type (
 	// both block and relevant transaction information in one struct, which
 	// allows atomic updates.
 	FilteredBlockConnected struct {
-		Block       *wtxmgr.BlockMeta
+		Block *wtxmgr.BlockMeta
+
+		// PrevBlock carries the connected block header's parent hash so
+		// subscribers can verify continuity without an extra header RPC.
+		PrevBlock chainhash.Hash
+
 		RelevantTxs []*wtxmgr.TxRecord
 	}
 

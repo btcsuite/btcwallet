@@ -614,12 +614,17 @@ func TestRPCClientScopedWatch(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Verify watched receives parent then child inside one
-	// EventBlockConnected, unwatched receives an empty block event (and no
-	// mempool txns), and legacy Notifications receives parent.
+	// Assert: Verify watched receives parent then child inside one
+	// EventBlockConnected carrying the mined header's non-zero PrevBlock,
+	// unwatched receives an empty block event with the same PrevBlock (and
+	// no mempool txns), and legacy Notifications receives parent.
+	wantPrev := minedBlk.MsgBlock().Header.PrevBlock
+	require.NotEqual(t, chainhash.Hash{}, wantPrev)
+
 	wBlk := waitChainEvent(t, watched.BlockEvents())
 	require.Equal(t, EventBlockConnected, wBlk.Type)
 	require.Equal(t, *minedBlk.Hash(), wBlk.Block.Hash)
+	require.Equal(t, wantPrev, wBlk.PrevBlock)
 	require.Len(t, wBlk.RelevantTxs, 2)
 	require.Equal(t, parentHash, wBlk.RelevantTxs[0].Hash)
 	require.Equal(t, child.TxHash(), wBlk.RelevantTxs[1].Hash)
@@ -627,6 +632,7 @@ func TestRPCClientScopedWatch(t *testing.T) {
 	uBlk := waitChainEvent(t, unwatched.BlockEvents())
 	require.Equal(t, EventBlockConnected, uBlk.Type)
 	require.Equal(t, *minedBlk.Hash(), uBlk.Block.Hash)
+	require.Equal(t, wantPrev, uBlk.PrevBlock)
 	require.Empty(t, uBlk.RelevantTxs)
 
 	select {

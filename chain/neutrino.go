@@ -746,6 +746,9 @@ func (s *NeutrinoClient) GetBlockHeaders(hashes []chainhash.Hash) (
 // channel.
 func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 	header *wire.BlockHeader, relevantTxs []*btcutil.Tx) {
+	// Preserve header.PrevBlock so subscribers can verify live parent
+	// continuity without issuing a GetBlockHeader lookup that can fail on
+	// discarded orphan headers.
 	ntfn := FilteredBlockConnected{
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{
@@ -754,6 +757,7 @@ func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 			},
 			Time: header.Timestamp,
 		},
+		PrevBlock: header.PrevBlock,
 	}
 	for _, tx := range relevantTxs {
 		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx.MsgTx(),

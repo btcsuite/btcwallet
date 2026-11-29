@@ -487,26 +487,38 @@ func TestNeutrinoClientScopedWatch(t *testing.T) {
 	)
 	require.Equal(t, 1, rescanStarts)
 
-	// Emit a filtered block containing a tx paying to addr.
+	// Arrange: Build a tx paying to addr and a header with an explicit
+	// non-zero PrevBlock so a dropped parent copy cannot pass by zero-value
+	// coincidence.
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxOut(wire.NewTxOut(5000, pkScript))
 	txHash := tx.TxHash()
-	hdr := &wire.BlockHeader{Timestamp: time.Now()}
+	prevHash := chainhash.Hash{0x0a}
+	hdr := &wire.BlockHeader{
+		PrevBlock: prevHash,
+		Timestamp: time.Now(),
+	}
+
+	// Act: Deliver the filtered block through NeutrinoClient's
+	// onFilteredBlockConnected callback.
 	client.onFilteredBlockConnected(11, hdr, []*btcutil.Tx{
 		btcutil.NewTx(tx),
 	})
 
-	// Watched receives the tx inside EventBlockConnected; unwatched
-	// receives the block with zero relevant txns.
+	// Assert: Watched receives the tx and non-zero PrevBlock inside
+	// EventBlockConnected; unwatched receives the block with the same
+	// PrevBlock and zero relevant txns.
 	wBlk := waitChainEvent(t, watched.BlockEvents())
 	require.Equal(t, EventBlockConnected, wBlk.Type)
 	require.Equal(t, int32(11), wBlk.Block.Height)
+	require.Equal(t, prevHash, wBlk.PrevBlock)
 	require.Len(t, wBlk.RelevantTxs, 1)
 	require.Equal(t, txHash, wBlk.RelevantTxs[0].Hash)
 
 	uBlk := waitChainEvent(t, unwatched.BlockEvents())
 	require.Equal(t, EventBlockConnected, uBlk.Type)
 	require.Equal(t, int32(11), uBlk.Block.Height)
+	require.Equal(t, prevHash, uBlk.PrevBlock)
 	require.Empty(t, uBlk.RelevantTxs)
 	require.Empty(t, watched.MempoolTxns())
 	require.Empty(t, unwatched.MempoolTxns())

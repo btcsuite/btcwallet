@@ -2213,35 +2213,47 @@ func TestBitcoindScopedWatch(t *testing.T) {
 		t, watched.WatchOutputs(t.Context(), []*wire.OutPoint{scopedOP}),
 	)
 
-	// Drive a mempool tx through filterTx followed by a block containing a
-	// fresh scoped address tx and a scoped outpoint spend.
+	// Arrange: Build a mempool tx and a block with an explicit non-zero
+	// PrevBlock so a missed header-to-event copy cannot pass by zero-value
+	// coincidence, containing a scoped address tx and outpoint spend.
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxOut(wire.NewTxOut(2500, pkScript))
-	_, rec, err := client.filterTx(btcutil.NewTx(tx), nil, true)
-	require.NoError(t, err)
 
 	blockTx := wire.NewMsgTx(wire.TxVersion)
 	blockTx.AddTxOut(wire.NewTxOut(3500, pkScript))
+
 	spendTx := wire.NewMsgTx(wire.TxVersion)
 	spendTx.AddTxIn(wire.NewTxIn(scopedOP, nil, nil))
+
+	prevHash := chainhash.Hash{0x09}
 	block := &wire.MsgBlock{
-		Header: wire.BlockHeader{Timestamp: time.Now()},
+		Header: wire.BlockHeader{
+			PrevBlock: prevHash,
+			Timestamp: time.Now(),
+		},
 		Transactions: []*wire.MsgTx{
 			blockTx,
 			spendTx,
 		},
 	}
+
+	// Act: Drive the mempool tx through filterTx and the connected block
+	// through filterBlock so BitcoindClient publishes both to subscribers.
+	_, rec, err := client.filterTx(btcutil.NewTx(tx), nil, true)
+	require.NoError(t, err)
 	client.filterBlock(block, 10, true)
 
-	// Watched receives the mempool tx on MempoolTxns and the connected
-	// block with blockTx and spendTx on BlockEvents; unwatched receives
-	// only the empty connected block and no mempool txns.
+	// Assert: Watched receives the mempool tx on MempoolTxns and the
+	// connected block with blockTx, spendTx, and non-zero PrevBlock on
+	// BlockEvents; unwatched receives the empty connected block with the
+	// same PrevBlock and no mempool txns.
 	memRec := waitMempoolTx(t, watched.MempoolTxns())
 	require.Equal(t, rec.Hash, memRec.Hash)
 
 	wBlk := waitChainEvent(t, watched.BlockEvents())
 	require.Equal(t, EventBlockConnected, wBlk.Type)
 	require.Equal(t, int32(10), wBlk.Block.Height)
+	require.Equal(t, prevHash, wBlk.PrevBlock)
 	require.Len(t, wBlk.RelevantTxs, 2)
 	require.Equal(t, blockTx.TxHash(), wBlk.RelevantTxs[0].Hash)
 	require.Equal(t, spendTx.TxHash(), wBlk.RelevantTxs[1].Hash)
@@ -2249,6 +2261,7 @@ func TestBitcoindScopedWatch(t *testing.T) {
 	uBlk := waitChainEvent(t, unwatched.BlockEvents())
 	require.Equal(t, EventBlockConnected, uBlk.Type)
 	require.Equal(t, int32(10), uBlk.Block.Height)
+	require.Equal(t, prevHash, uBlk.PrevBlock)
 	require.Empty(t, uBlk.RelevantTxs)
 	require.Empty(t, unwatched.MempoolTxns())
 }
