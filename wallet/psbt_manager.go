@@ -1819,7 +1819,8 @@ func precheckSignPsbtInput(packet *psbt.Packet, idx int,
 }
 
 // checkSignPsbtSighash rejects unsafe SIGHASH_SINGLE on Taproot or parsed
-// legacy inputs while deferring scriptless foreign inputs to Pass 2.
+// ECDSA (legacy and segwit v0) inputs while deferring scriptless foreign
+// inputs to Pass 2.
 func checkSignPsbtSighash(packet *psbt.Packet, idx int,
 	utxo *wire.TxOut) error {
 
@@ -1832,8 +1833,8 @@ func checkSignPsbtSighash(packet *psbt.Packet, idx int,
 	}
 
 	if len(bip) > 0 {
-		scriptCtx, err := ecdsaScriptFor(pInput, utxo)
-		if err == nil && !scriptCtx.witness {
+		_, err := ecdsaScriptFor(pInput, utxo)
+		if err == nil {
 			return refuseSingleWithoutOutput(packet, idx)
 		}
 	}
@@ -2778,13 +2779,12 @@ func (w *Wallet) planBip32Origin(packet *psbt.Packet, idx int,
 		return nil, fmt.Errorf("%w: %w", ErrSigningKeyMismatch, err)
 	}
 
-	// A legacy signature here would sign the constant digest 1, which
-	// any transaction can reuse. Segwit v0 signs a defined digest.
-	if !scriptCtx.witness {
-		err = refuseSingleWithoutOutput(packet, idx)
-		if err != nil {
-			return nil, err
-		}
+	// Both legacy (constant digest 1) and segwit v0 (committing to no
+	// outputs, rejected by txscript/v2 v2.0.1+) are unsafe when
+	// SIGHASH_SINGLE has no matching output, so refuse before key lookup.
+	err = refuseSingleWithoutOutput(packet, idx)
+	if err != nil {
+		return nil, err
 	}
 
 	// Construct SpendDetails for Legacy/SegWit input. An existing record
