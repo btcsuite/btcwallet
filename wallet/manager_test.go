@@ -16,6 +16,7 @@ import (
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest/keyvaultmock"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/walletdb"
@@ -2711,4 +2712,624 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, orphan.Block)
 	require.Len(t, orphan.OwnedOutputs, 1)
+}
+
+// newLifecycleGenesisChain returns a genesis-synced chain mock without
+// registering its own t.Cleanup assertion so newManagerLifecycleTest remains
+// the sole AssertExpectations owner for the mock.
+func newLifecycleGenesisChain() *bwmock.Chain {
+	source := &bwmock.Chain{}
+	source.On("BackEnd").Return("mock").Maybe()
+	source.On("IsCurrent").Return(true).Maybe()
+	source.On("NotifyBlocks").Return(nil).Maybe()
+	source.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Maybe()
+	source.On("GetBestBlock").
+		Return(chainParams.GenesisHash, int32(0), nil).Maybe()
+
+	return source
+}
+
+// mockGenesisWalletData creates one in-memory Wallet store and vault wired for
+// genesis startup and syncer initialization, registering strict expectation
+// cleanup on t. Passing getWalletCalls == 0 skips the default GetWallet
+// expectation so a caller can install a gated first birthday read followed by
+// explicit syncer reads to control startup timing deterministically.
+func mockGenesisWalletData(t *testing.T, id uint32, name string,
+	getWalletCalls int) (*walletData, *walletmock.Store,
+	*keyvaultmock.Vault) {
+
+	t.Helper()
+
+	store := &walletmock.Store{}
+	vault := &keyvaultmock.Vault{}
+	t.Cleanup(func() {
+		store.AssertExpectations(t)
+		vault.AssertExpectations(t)
+	})
+
+	genesis := &db.Block{
+		Hash:   *chainParams.GenesisHash,
+		Height: 0,
+	}
+	info := &db.WalletInfo{
+		ID:            id,
+		Name:          name,
+		BirthdayBlock: genesis,
+		SyncedTo:      genesis,
+	}
+
+	// Only install the default GetWallet expectation when the caller wants
+	// ungated reads; zero leaves GetWallet unset so the caller can gate the
+	// first verifyBirthday read to force deterministic startup ordering.
+	if getWalletCalls > 0 {
+		store.On("GetWallet", mock.Anything, name).
+			Return(info, nil).Times(getWalletCalls)
+	}
+
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID: id,
+	}).Return([]db.AccountInfo{}, nil).Once()
+	store.On("DeleteExpiredLeases", mock.Anything, id).
+		Return(nil).Once()
+	store.On("LoadWatchSet", mock.Anything, id).
+		Return(db.WatchSet{}, nil).Once()
+
+	return &walletData{
+		id:    id,
+		name:  name,
+		store: store,
+		vault: vault,
+	}, store, vault
+}
+
+// TestManagerFatalSubLossStopsOnlyAffectedWallet verifies that overflowing one
+// Wallet's chain event subscription stops only that Wallet via Manager's main
+// loop, locking its live key vault, closing its transaction subscriptions,
+// transitioning to lifecycleStopped, and keeping duplicate Create rejected
+// while a healthy sibling Wallet stays synced and usable.
+func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a SQLite Manager over a two-subscription chain source,
+	// create two spendable Wallets sequentially so each deterministically
+	// claims its subscription, unlock the first Wallet with auto-lock
+	// disabled, and subscribe to its transaction stream.
+	source := bwmock.NewGenesisChain(t, true)
+	source.On("Notifications").Unset()
+
+	subOne := newMockEventSub(source)
+	subOne.sub.On("Err").Unset()
+	subOne.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull).Once()
+	subOne.sub.On("Cancel").Unset()
+	subOne.sub.On("Cancel").Return().Once()
+
+	subTwo := newMockEventSub(source)
+	subTwo.sub.On("Cancel").Unset()
+	subTwo.sub.On("Cancel").Return().Once()
+
+	source.On("SubscribeChainEvents", mock.Anything).Unset()
+	source.On("SubscribeChainEvents", mock.Anything).
+		Return(subOne.sub).Once()
+	source.On("SubscribeChainEvents", mock.Anything).
+		Return(subTwo.sub).Once()
+
+	m := testSQLiteManagerWithChain(t, source)
+
+	firstPass := []byte("first-private")
+	firstParams := CreateWalletParams{
+		Name:              "wallet-first",
+		Mode:              ModeGenSeed,
+		PrivatePassphrase: firstPass,
+		Birthday:          time.Now(),
+	}
+	first, err := m.Create(firstParams)
+	require.NoError(t, err)
+
+	// Wait for first to reach Synced before creating second so subOne
+	// deterministically binds to first and subTwo to second.
+	require.Eventually(t, func() bool {
+		info, infoErr := first.Info(t.Context())
+		return infoErr == nil && info.Synced
+	}, 5*time.Second, time.Millisecond)
+
+	// Unlock with auto-lock disabled and verify the vault is unlocked so
+	// the post-fatal IsLocked check proves teardown cleared live secrets.
+	require.NoError(t, first.Unlock(t.Context(), UnlockRequest{
+		Passphrase: firstPass,
+		Timeout:    -1,
+	}))
+	require.False(t, first.keyVault.IsLocked())
+
+	txEvents, cancelTxSub, err := first.SubscribeTxns(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(cancelTxSub)
+
+	second, err := m.Create(CreateWalletParams{
+		Name:              "wallet-second",
+		Mode:              ModeGenSeed,
+		PrivatePassphrase: []byte("second-private"),
+		Birthday:          time.Now(),
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		info, infoErr := second.Info(t.Context())
+		return infoErr == nil && info.Synced
+	}, 5*time.Second, time.Millisecond)
+
+	// Act: Overflow only the first Wallet's subscription following the real
+	// chain contract (close both delivery channels before Done), wait for
+	// its transaction stream to close, then issue a duplicate Create as a
+	// synchronous barrier proving Manager.mainLoop finished first.stop().
+	close(subOne.blockEvents)
+	close(subOne.mempoolTxns)
+	close(subOne.done)
+
+	select {
+	case _, open := <-txEvents:
+		require.False(t, open)
+
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for tx stream to close")
+	}
+
+	duplicate, dupErr := m.Create(firstParams)
+
+	// Assert: Only the affected Wallet reached lifecycleStopped with its
+	// vault locked and public calls rejected, duplicate Create returns
+	// ErrWalletExists, the sibling stays synced, and Stop succeeds cleanly.
+	// NewGenesisChain already verifies source in t.Cleanup.
+	require.Nil(t, duplicate)
+	require.ErrorIs(t, dupErr, ErrWalletExists)
+	require.Equal(
+		t, lifecycleStopped, lifecycle(first.state.lifecycle.Load()),
+	)
+	require.True(t, first.keyVault.IsLocked())
+
+	_, firstInfoErr := first.Info(t.Context())
+	require.ErrorIs(t, firstInfoErr, ErrWalletStopped)
+
+	secondInfo, err := second.Info(t.Context())
+	require.NoError(t, err)
+	require.True(t, secondInfo.Synced)
+	require.NoError(t, second.Lock(t.Context()))
+
+	require.NoError(t, m.Stop())
+	subOne.sub.AssertExpectations(t)
+	subTwo.sub.AssertExpectations(t)
+}
+
+// TestManagerStopJoinsInFlightFatalWalletTeardown verifies that concurrent
+// Manager.Stop waits for an in-flight single-Wallet fatal teardown in
+// Manager.mainLoop to drain admitted Wallet work and finish keyVault.Lock
+// before closing shared storage.
+func TestManagerStopJoinsInFlightFatalWalletTeardown(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start one in-memory Wallet whose ListLeasedOutputs
+		// handler and keyVault.Lock each pause on an explicit gate so
+		// we can prove backend.close waits until both stages return.
+		// Four GetWallet reads occur: verifyBirthday, initChainSync,
+		// first advanceChainSync (openSubscription), and second
+		// advanceChainSync (ensureSyncedAtTip).
+		firstData, firstStore, firstVault := mockGenesisWalletData(
+			t, 1, "first", 4,
+		)
+		firstStore.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+			WalletID:    1,
+			UnminedOnly: true,
+		}).Return(nil, nil).Once()
+
+		handlerEntered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		releaseHandlerOnce := sync.OnceFunc(func() {
+			close(releaseHandler)
+		})
+
+		firstStore.On("ListLeasedOutputs", mock.Anything, uint32(1)).
+			Run(func(mock.Arguments) {
+				close(handlerEntered)
+				<-releaseHandler
+			}).Return(nil, nil).Once()
+
+		lockEntered := make(chan struct{})
+		releaseLock := make(chan struct{})
+		releaseLockOnce := sync.OnceFunc(func() {
+			close(releaseLock)
+		})
+
+		firstVault.On("Lock").Run(func(mock.Arguments) {
+			close(lockEntered)
+			<-releaseLock
+		}).Return().Once()
+
+		backendClosedCh := make(chan struct{})
+		backend := &managerBackendMock{}
+		backend.On("listWallets", mock.Anything).
+			Return([]*walletData{firstData}, nil).Once()
+		backend.On("close").Run(func(mock.Arguments) {
+			close(backendClosedCh)
+		}).Return(nil).Once()
+
+		source := newLifecycleGenesisChain()
+		sub := newMockEventSub(source)
+		sub.sub.On("Err").Unset()
+		sub.sub.On("Err").
+			Return(chain.ErrEventSubscriptionBufferFull).Once()
+		sub.sub.On("Cancel").Unset()
+		sub.sub.On("Cancel").Return().Once()
+		source.On("SubscribeChainEvents", mock.Anything).
+			Return(sub.sub).Once()
+
+		manager := newManagerLifecycleTest(t, backend, source)
+
+		// Register gate releases and goroutine joins AFTER
+		// newManagerLifecycleTest so LIFO cleanup unblocks held mocks
+		// and finishes launched calls before stopManagerForTest runs.
+		var (
+			leaseDone chan error
+			stopDone  chan error
+		)
+		t.Cleanup(func() {
+			releaseHandlerOnce()
+			releaseLockOnce()
+
+			if leaseDone != nil {
+				<-leaseDone
+			}
+
+			if stopDone != nil {
+				<-stopDone
+			}
+		})
+
+		wallets, err := manager.Start(t.Context())
+		require.NoError(t, err)
+		require.Len(t, wallets, 1)
+		synctest.Wait()
+
+		// Admitted work holds wallets[0].wg so Manager.mainLoop pauses
+		// inside wallets[0].stop() while we invoke concurrent Stop().
+		leaseDone = make(chan error, 1)
+		go func() {
+			_, leaseErr := wallets[0].ListLeasedOutputs(t.Context())
+			leaseDone <- leaseErr
+		}()
+
+		<-handlerEntered
+
+		// Act: Retire the subscription (delivery channels before Done)
+		// so mainLoop enters lifecycleStopping, start concurrent Stop,
+		// prove storage stays open while the lease handler is held,
+		// release the handler so teardown enters keyVault.Lock, prove
+		// storage stays open while Lock is held, then release Lock.
+		close(sub.blockEvents)
+		close(sub.mempoolTxns)
+		close(sub.done)
+		synctest.Wait()
+		require.Equal(
+			t, lifecycleStopping,
+			lifecycle(wallets[0].state.lifecycle.Load()),
+		)
+
+		stopDone = make(chan error, 1)
+		go func() { stopDone <- manager.Stop() }()
+
+		synctest.Wait()
+
+		select {
+		case <-backendClosedCh:
+			require.FailNow(
+				t, "backend closed while admitted handler ran",
+			)
+
+		case <-lockEntered:
+			require.FailNow(
+				t, "vault locked while admitted handler ran",
+			)
+
+		default:
+		}
+
+		releaseHandlerOnce()
+		<-lockEntered
+		synctest.Wait()
+
+		select {
+		case <-backendClosedCh:
+			require.FailNow(
+				t, "backend closed before keyVault.Lock returned",
+			)
+
+		default:
+		}
+
+		releaseLockOnce()
+
+		stopErr := <-stopDone
+		stopDone = nil
+		leaseErr := <-leaseDone
+		leaseDone = nil
+
+		// Assert: Admitted work and concurrent Stop finish cleanly,
+		// backend.close ran only after Lock returned, and the Wallet
+		// reached lifecycleStopped.
+		require.NoError(t, leaseErr)
+		require.NoError(t, stopErr)
+		<-backendClosedCh
+		require.Equal(
+			t, lifecycleStopped,
+			lifecycle(wallets[0].state.lifecycle.Load()),
+		)
+		sub.sub.AssertExpectations(t)
+	})
+}
+
+// TestManagerStartImmediateFatalSubLossSuccess verifies that an immediate
+// ErrEventSubscriptionClosed emitted during Manager.Start before mainLoop
+// begins serializes cleanly after startup completes, stopping only the failed
+// Wallet while keeping a healthy sibling running.
+func TestManagerStartImmediateFatalSubLossSuccess(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Load two in-memory Wallets where the first receives
+		// an already-overflowed subscription (both delivery channels
+		// and Done closed, WatchAddrs returning the overflow error)
+		// and durably blocks on fatalStopChan while the second Wallet's
+		// birthday read is paused. Three GetWallet reads occur on first
+		// (verifyBirthday, initChainSync, advanceChainSync before
+		// WatchAddrs fails in openSubscription); second uses zero in
+		// the helper to install one gated verifyBirthday read plus four
+		// subsequent reads (initChainSync, two advanceChainSync steps,
+		// and the post-start Info check).
+		firstData, _, firstVault := mockGenesisWalletData(
+			t, 1, "first", 3,
+		)
+		firstVault.On("Lock").Return().Once()
+
+		secondData, secondStore, secondVault := mockGenesisWalletData(
+			t, 2, "second", 0,
+		)
+		genesis := &db.Block{
+			Hash:   *chainParams.GenesisHash,
+			Height: 0,
+		}
+		secondInfo := &db.WalletInfo{
+			ID:            2,
+			Name:          "second",
+			BirthdayBlock: genesis,
+			SyncedTo:      genesis,
+		}
+		secondEntered := make(chan struct{})
+		releaseSecond := make(chan struct{})
+		releaseSecondOnce := sync.OnceFunc(func() {
+			close(releaseSecond)
+		})
+
+		secondStore.On("GetWallet", mock.Anything, "second").
+			Run(func(mock.Arguments) {
+				close(secondEntered)
+				<-releaseSecond
+			}).Return(secondInfo, nil).Once()
+		secondStore.On("GetWallet", mock.Anything, "second").
+			Return(secondInfo, nil).Times(4)
+		secondStore.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+			WalletID:    2,
+			UnminedOnly: true,
+		}).Return(nil, nil).Once()
+		secondVault.On("Lock").Return().Once()
+
+		backend := &managerBackendMock{}
+		backend.On("listWallets", mock.Anything).
+			Return([]*walletData{firstData, secondData}, nil).Once()
+		backend.On("close").Return(nil).Once()
+
+		source := newLifecycleGenesisChain()
+		subOne := newMockEventSub(source)
+		close(subOne.blockEvents)
+		close(subOne.mempoolTxns)
+		close(subOne.done)
+		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+			Unset()
+		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+			Return(chain.ErrEventSubscriptionBufferFull).Once()
+		subOne.sub.On("Err").Unset()
+		subOne.sub.On("Err").
+			Return(chain.ErrEventSubscriptionBufferFull).Once()
+		subOne.sub.On("Cancel").Unset()
+		subOne.sub.On("Cancel").Return().Once()
+
+		subTwo := newMockEventSub(source)
+		subTwo.sub.On("Cancel").Unset()
+		subTwo.sub.On("Cancel").Return().Once()
+
+		source.On("SubscribeChainEvents", mock.Anything).
+			Return(subOne.sub).Once()
+		source.On("SubscribeChainEvents", mock.Anything).
+			Return(subTwo.sub).Once()
+
+		manager := newManagerLifecycleTest(t, backend, source)
+
+		type startResult struct {
+			wallets []*Wallet
+			err     error
+		}
+
+		// Register cleanup AFTER newManagerLifecycleTest so LIFO
+		// releases second's gate and drains Start before fixture Stop.
+		var resCh chan startResult
+		t.Cleanup(func() {
+			releaseSecondOnce()
+
+			if resCh != nil {
+				<-resCh
+			}
+		})
+
+		// Act: Start Manager in a goroutine, wait until first's fatal
+		// send is durably blocked before mainLoop exists, then release
+		// second's setup and let mainLoop process the queued stop.
+		resCh = make(chan startResult, 1)
+		go func() {
+			wallets, err := manager.Start(t.Context())
+			resCh <- startResult{
+				wallets: wallets,
+				err:     err,
+			}
+		}()
+
+		<-secondEntered
+		synctest.Wait()
+		releaseSecondOnce()
+
+		res := <-resCh
+		resCh = nil
+
+		synctest.Wait()
+
+		// Assert: Start published both Wallets, the failed Wallet
+		// transitioned cleanly to lifecycleStopped after toStarted(),
+		// the sibling is synced, and Stop succeeds cleanly.
+		require.NoError(t, res.err)
+		require.Len(t, res.wallets, 2)
+		require.Equal(
+			t, lifecycleStopped,
+			lifecycle(res.wallets[0].state.lifecycle.Load()),
+		)
+
+		_, firstInfoErr := res.wallets[0].Info(t.Context())
+		require.ErrorIs(t, firstInfoErr, ErrWalletStopped)
+
+		secondOut, err := res.wallets[1].Info(t.Context())
+		require.NoError(t, err)
+		require.True(t, secondOut.Synced)
+
+		require.NoError(t, manager.Stop())
+		subOne.sub.AssertExpectations(t)
+		subTwo.sub.AssertExpectations(t)
+	})
+}
+
+// TestManagerStartFailureUnblocksFatalStopSignal verifies that an immediate
+// fatal subscription error on an already-started Wallet does not deadlock
+// Manager.Start failure cleanup when a later sibling fails startup, because
+// stopWallets calls w.stop() and cancels w.lifetimeCtx before w.wg.Wait().
+func TestManagerStartFailureUnblocksFatalStopSignal(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start the first Wallet with an already-overflowed
+		// subscription (delivery channels and Done closed, WatchAddrs
+		// failing with overflow) so its sync loop durably blocks on
+		// fatalStopChan before releasing the second Wallet's GetWallet
+		// mock to return startErr. Three GetWallet reads occur on first:
+		// verifyBirthday, initChainSync, and advanceChainSync before
+		// WatchAddrs fails in openSubscription.
+		firstData, _, firstVault := mockGenesisWalletData(
+			t, 1, "first", 3,
+		)
+		firstVault.On("Lock").Return().Once()
+
+		secondStore := &walletmock.Store{}
+		secondVault := &keyvaultmock.Vault{}
+		t.Cleanup(func() {
+			secondStore.AssertExpectations(t)
+			secondVault.AssertExpectations(t)
+		})
+
+		startErr := errors.New("second wallet birthday unavailable")
+		secondEntered := make(chan struct{})
+		failSecond := make(chan struct{})
+		failSecondOnce := sync.OnceFunc(func() {
+			close(failSecond)
+		})
+
+		secondStore.On("GetWallet", mock.Anything, "second").
+			Run(func(mock.Arguments) {
+				close(secondEntered)
+				<-failSecond
+			}).Return(nil, startErr).Once()
+
+		backend := &managerBackendMock{}
+		backend.On("listWallets", mock.Anything).Return([]*walletData{
+			firstData,
+			{
+				id:    2,
+				name:  "second",
+				store: secondStore,
+				vault: secondVault,
+			},
+		}, nil).Once()
+		backend.On("close").Return(nil).Once()
+
+		source := newLifecycleGenesisChain()
+		subOne := newMockEventSub(source)
+		close(subOne.blockEvents)
+		close(subOne.mempoolTxns)
+		close(subOne.done)
+		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+			Unset()
+		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+			Return(chain.ErrEventSubscriptionBufferFull).Once()
+		subOne.sub.On("Err").Unset()
+		subOne.sub.On("Err").
+			Return(chain.ErrEventSubscriptionBufferFull).Once()
+		subOne.sub.On("Cancel").Unset()
+		subOne.sub.On("Cancel").Return().Once()
+		source.On("SubscribeChainEvents", mock.Anything).
+			Return(subOne.sub).Once()
+
+		manager := newManagerLifecycleTest(t, backend, source)
+
+		type startResult struct {
+			wallets []*Wallet
+			err     error
+		}
+
+		// Register cleanup AFTER newManagerLifecycleTest so LIFO
+		// releases second's gate and drains Start before fixture Stop.
+		var resCh chan startResult
+		t.Cleanup(func() {
+			failSecondOnce()
+
+			if resCh != nil {
+				<-resCh
+			}
+		})
+
+		// Act: Start Manager in a goroutine, wait until both the second
+		// Wallet's setup and the first Wallet's fatalStopChan send are
+		// durably blocked, then release the startup failure.
+		resCh = make(chan startResult, 1)
+		go func() {
+			wallets, err := manager.Start(t.Context())
+			resCh <- startResult{
+				wallets: wallets,
+				err:     err,
+			}
+		}()
+
+		<-secondEntered
+		synctest.Wait()
+		failSecondOnce()
+
+		res := <-resCh
+		resCh = nil
+
+		// Assert: Start returns the primary startup error without
+		// deadlocking in stopWallets, publishes no Wallets, and cancels
+		// the subscription once while cleanup verifies lock and close.
+		require.Nil(t, res.wallets)
+		require.ErrorIs(t, res.err, startErr)
+		subOne.sub.AssertExpectations(t)
+	})
 }
