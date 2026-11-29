@@ -647,6 +647,53 @@ func TestRPCClientScopedWatch(t *testing.T) {
 	waitForRelevantTx(t, legacy, &parentHash)
 }
 
+// TestRPCClientP2PKMatchesP2PKH verifies live btcd LoadTxFilter and
+// EventSubscription routing when a subscriber watches solely a P2PKH address
+// and an unwatched key broadcasts a P2PK output paying that same public key.
+func TestRPCClientP2PKMatchesP2PKH(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start btcd regtest, fund a confirmed output for an unwatched
+	// WPKH key, derive a separate recipient's P2PK script and P2PKH watch
+	// address, subscribe watching only that P2PKH address, and sign a spend
+	// paying the recipient's P2PK script.
+	miner := setupBtcdMiner(t)
+	funder := newTestWPKHKey(t)
+	fundOP := fundConfirmedWPKH(t, miner, funder)
+
+	destPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	destPub, err := address.NewAddressPubKey(
+		destPriv.PubKey().SerializeCompressed(),
+		&chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+	destP2PKScript, err := txscript.PayToAddrScript(destPub)
+	require.NoError(t, err)
+
+	destP2PKH := destPub.AddressPubKeyHash()
+
+	client := setupBtcdClient(t, miner)
+	sub := client.SubscribeChainEvents(t.Context())
+	require.NoError(
+		t, sub.WatchAddrs(t.Context(), []address.Address{destP2PKH}),
+	)
+
+	tx := signWPKHSpend(t, fundOP, funder, 10000, destP2PKScript, 9000)
+
+	// Act: Broadcast the signed P2PK payment to btcd and wait for the
+	// subscription's MempoolTxns channel to deliver the routed tx.
+	_, err = client.SendRawTransaction(tx, true)
+	require.NoError(t, err)
+
+	memRec := waitMempoolTx(t, sub.MempoolTxns())
+
+	// Assert: Compare the delivered mempool txid with the broadcast txid
+	// to confirm btcd and chainEventStream routed the P2PK payment to the
+	// sole-P2PKH subscription.
+	require.Equal(t, tx.TxHash(), memRec.Hash)
+}
+
 // TestRPCClientWatchWithoutNotifyBlocks verifies calling WatchAddrs without
 // NotifyBlocks does not stealth-enable legacy BlockConnected notifications on
 // Notifications() while still delivering watched MempoolTxns notifications.

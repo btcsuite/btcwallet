@@ -1676,6 +1676,192 @@ func TestChainEventSubscriptionMatchTx(t *testing.T) {
 	require.Contains(t, wpkhMatched, subWPKH.listener)
 }
 
+// TestChainEventSubscriptionP2PKOutputMatch verifies btcd-scoped one-way
+// pubkey output routing for compressed P2PK, uncompressed P2PK, bare-multisig,
+// and P2PKH scripts.
+func TestChainEventSubscriptionP2PKOutputMatch(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive compressed and uncompressed P2PK, P2PKH, and 1-of-2
+	// bare-multisig scripts from one primary key plus an unwatched peer
+	// key so the subtests isolate pubkey serialization, multisig
+	// extraction, and one-way equivalence from key identity.
+	params := &chaincfg.RegressionNetParams
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	peerPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	compPub, err := address.NewAddressPubKey(
+		priv.PubKey().SerializeCompressed(), params,
+	)
+	require.NoError(t, err)
+	uncompPub, err := address.NewAddressPubKey(
+		priv.PubKey().SerializeUncompressed(), params,
+	)
+	require.NoError(t, err)
+	peerPub, err := address.NewAddressPubKey(
+		peerPriv.PubKey().SerializeCompressed(), params,
+	)
+	require.NoError(t, err)
+
+	compP2PK, err := txscript.PayToAddrScript(compPub)
+	require.NoError(t, err)
+	uncompP2PK, err := txscript.PayToAddrScript(uncompPub)
+	require.NoError(t, err)
+	compP2PKH, err := txscript.PayToAddrScript(compPub.AddressPubKeyHash())
+	require.NoError(t, err)
+	uncompP2PKH, err := txscript.PayToAddrScript(
+		uncompPub.AddressPubKeyHash(),
+	)
+	require.NoError(t, err)
+	compMultisig, err := txscript.MultiSigScript(
+		[]*address.AddressPubKey{compPub, peerPub}, 1,
+	)
+	require.NoError(t, err)
+
+	// Each index identifies the listener enrolled for watches[i] in every
+	// subtest, allowing wantIdx to declare the exact expected match set.
+	const (
+		idxCompP2PK = iota
+		idxCompP2PKH
+		idxUncompP2PKH
+	)
+
+	watches := [][]byte{compP2PK, compP2PKH, uncompP2PKH}
+	tests := []struct {
+		name     string
+		pkScript []byte
+		wantIdx  []int
+	}{
+		{
+			name:     "compressed P2PK matches P2PK and P2PKH",
+			pkScript: compP2PK,
+			wantIdx:  []int{idxCompP2PK, idxCompP2PKH},
+		},
+		{
+			name:     "uncompressed P2PK matches uncompressed P2PKH",
+			pkScript: uncompP2PK,
+			wantIdx:  []int{idxUncompP2PKH},
+		},
+		{
+			name:     "bare multisig matches P2PK and P2PKH",
+			pkScript: compMultisig,
+			wantIdx:  []int{idxCompP2PK, idxCompP2PKH},
+		},
+		{
+			name:     "P2PKH excludes P2PK watch",
+			pkScript: compP2PKH,
+			wantIdx:  []int{idxCompP2PKH},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Enroll one listener per watch script on a
+			// btcd-owned stream and build a tx paying tc.pkScript.
+			stream := newChainEventStream(params, &RPCClient{})
+			listeners := make([]*eventListener, len(watches))
+
+			for i, script := range watches {
+				sub := stream.subscribe(t.Context())
+				_, err := registerWatchKeys(
+					t.Context(), stream, sub.listener,
+					t.Context().Done(),
+					&stream.scriptListeners,
+					&sub.listener.scripts,
+					[]string{string(script)},
+				)
+				require.NoError(t, err)
+
+				listeners[i] = sub.listener
+			}
+
+			tx := wire.NewMsgTx(wire.TxVersion)
+			tx.AddTxOut(wire.NewTxOut(1000, tc.pkScript))
+			rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+			require.NoError(t, err)
+
+			// Act: Hold stream.mu while invoking matchTx because
+			// matched outputs mutate the stream's outpoint index.
+			stream.mu.Lock()
+			matched := stream.matchTx(rec)
+			stream.mu.Unlock()
+
+			// Assert: Enforce exact equality with the expected
+			// listener subset (covering both matches and
+			// exclusions).
+			want := make(
+				map[*eventListener]struct{}, len(tc.wantIdx),
+			)
+			for _, idx := range tc.wantIdx {
+				want[listeners[idx]] = struct{}{}
+			}
+
+			require.Equal(t, want, matched)
+		})
+	}
+}
+
+// TestChainEventSubscriptionDualWatchAutoOutpoint verifies that a btcd
+// listener watching both compressed P2PK and compressed P2PKH records one
+// auto-indexed outpoint reference when a compressed P2PK output hits both
+// watch paths.
+func TestChainEventSubscriptionDualWatchAutoOutpoint(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Enroll one listener watching both compressed P2PK and P2PKH
+	// scripts on a btcd-owned stream and build a tx paying the P2PK
+	// script.
+	params := &chaincfg.RegressionNetParams
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	compPub, err := address.NewAddressPubKey(
+		priv.PubKey().SerializeCompressed(), params,
+	)
+	require.NoError(t, err)
+	compP2PK, err := txscript.PayToAddrScript(compPub)
+	require.NoError(t, err)
+	compP2PKH, err := txscript.PayToAddrScript(compPub.AddressPubKeyHash())
+	require.NoError(t, err)
+
+	stream := newChainEventStream(params, &RPCClient{})
+	subBoth := stream.subscribe(t.Context())
+	_, err = registerWatchKeys(
+		t.Context(), stream, subBoth.listener, t.Context().Done(),
+		&stream.scriptListeners, &subBoth.listener.scripts,
+		[]string{string(compP2PK), string(compP2PKH)},
+	)
+	require.NoError(t, err)
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxOut(wire.NewTxOut(1000, compP2PK))
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+	require.NoError(t, err)
+
+	// Act: Match the P2PK tx under stream.mu so both exact P2PK and P2PKH
+	// lookups hit subBoth, then capture its auto-indexed outpoint refcount.
+	op := wire.OutPoint{
+		Hash:  rec.Hash,
+		Index: 0,
+	}
+
+	stream.mu.Lock()
+	matched := stream.matchTx(rec)
+	refCount := subBoth.listener.outpoints[op]
+
+	stream.mu.Unlock()
+
+	// Assert: subBoth matched once with an outpoint refcount of exactly 1.
+	require.Equal(
+		t, map[*eventListener]struct{}{subBoth.listener: {}}, matched,
+	)
+	require.Equal(t, 1, refCount)
+}
+
 // randTestP2PKHAddr generates a random regtest P2PKH address and its pkScript.
 func randTestP2PKHAddr(t *testing.T) (address.Address, []byte) {
 	t.Helper()
@@ -2264,6 +2450,75 @@ func TestBitcoindScopedWatch(t *testing.T) {
 	require.Equal(t, prevHash, uBlk.PrevBlock)
 	require.Empty(t, uBlk.RelevantTxs)
 	require.Empty(t, unwatched.MempoolTxns())
+}
+
+// TestBitcoindP2PKExcludesP2PKHWatch verifies that BitcoindClient does not
+// route a co-located P2PK output to a P2PKH-only subscriber when a sibling
+// subscriber's watched output causes bitcoind to publish the tx, preventing
+// bitcoind from delivering an output whose subsequent spend its native filter
+// does not track.
+func TestBitcoindP2PKExcludesP2PKHWatch(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start an in-process BitcoindClient so its real Start wiring
+	// initializes the shared stream, enroll a P2PKH-only subscriber for
+	// key A and a sibling watching another P2PKH script, and build a block
+	// containing one tx paying both P2PK(A) and the sibling's script.
+	params := &chaincfg.RegressionNetParams
+	client := newBitcoindStartupTestClient(t, nil)
+	client.chainConn.cfg.ChainParams = params
+	client.chainConn.events = &bitcoindRPCPollingEvents{
+		mempool: newMempool(&mempoolConfig{}),
+	}
+	require.NoError(t, client.Start(t.Context()))
+	atomic.StoreUint32(&client.notifyBlocks, 1)
+
+	privA, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pubA, err := address.NewAddressPubKey(
+		privA.PubKey().SerializeCompressed(), params,
+	)
+	require.NoError(t, err)
+	p2pkScriptA, err := txscript.PayToAddrScript(pubA)
+	require.NoError(t, err)
+
+	siblingAddr, siblingScript := randTestP2PKHAddr(t)
+
+	p2pkhSub := client.SubscribeChainEvents(t.Context())
+	siblingSub := client.SubscribeChainEvents(t.Context())
+	require.NoError(t, p2pkhSub.WatchAddrs(
+		t.Context(), []address.Address{pubA.AddressPubKeyHash()},
+	))
+	require.NoError(t, siblingSub.WatchAddrs(
+		t.Context(), []address.Address{siblingAddr},
+	))
+
+	parentTx := wire.NewMsgTx(wire.TxVersion)
+	parentTx.AddTxOut(wire.NewTxOut(5000, p2pkScriptA))
+	parentTx.AddTxOut(wire.NewTxOut(4000, siblingScript))
+
+	block := &wire.MsgBlock{
+		Header: wire.BlockHeader{
+			Timestamp: time.Now(),
+		},
+		Transactions: []*wire.MsgTx{parentTx},
+	}
+
+	// Act: Drive the block through BitcoindClient.filterBlock so sibling's
+	// watch marks parentTx relevant upstream and publishes it to the
+	// shared stream without adding output 0 to watchedOutPoints.
+	client.filterBlock(block, 10, true)
+
+	// Assert: Only siblingSub receives parentTx, while p2pkhSub receives
+	// the connected block with no relevant txns.
+	siblingBlk := waitChainEvent(t, siblingSub.BlockEvents())
+	require.Equal(t, EventBlockConnected, siblingBlk.Type)
+	require.Len(t, siblingBlk.RelevantTxs, 1)
+	require.Equal(t, parentTx.TxHash(), siblingBlk.RelevantTxs[0].Hash)
+
+	p2pkhBlk := waitChainEvent(t, p2pkhSub.BlockEvents())
+	require.Equal(t, EventBlockConnected, p2pkhBlk.Type)
+	require.Empty(t, p2pkhBlk.RelevantTxs)
 }
 
 // waitLegacyNotification reads the next legacy notification or fails on

@@ -123,7 +123,9 @@ type EventSubscription interface {
 	// WatchAddrs registers addrs on this subscription and delegates to
 	// WatchAddrsFromTip. Received outputs are auto-indexed on delivery;
 	// NotifyBlocks is required for block events and block-confirmed spend
-	// tracking.
+	// tracking. On btcd-backed subscriptions, watching a P2PKH address
+	// also delivers P2PK and bare-multisig outputs whose pubkey hashes to
+	// that P2PKH address, matching btcd's upstream filter.
 	WatchAddrs(ctx context.Context, addrs []address.Address) error
 
 	// WatchOutputs registers points on this subscription and delegates to
@@ -547,39 +549,76 @@ func (s *chainEventStream) recordOutputMatches(
 	}
 }
 
+// matchAddr converts addr to its standard pkScript and records any listeners
+// watching that script for op. Caller must hold s.mu.
+func (s *chainEventStream) matchAddr(addr address.Address, op wire.OutPoint,
+	matched *map[*eventListener]struct{}) {
+
+	// Convert the derived address to the exact script key indexed at
+	// WatchAddrs registration so both bare-multisig P2PK and pubkey-to-
+	// P2PKH equivalence reuse recordOutputMatches for delivery and
+	// idempotent outpoint auto-indexing.
+	pkScript, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		return
+	}
+
+	s.recordOutputMatches(s.scriptListeners[string(pkScript)], op, matched)
+}
+
 // matchOutput checks whether pkScript matches any watched script directly or
-// via extracted bare multisig pubkeys, adding matching listeners to matched
-// and auto-indexing op for them. Caller must hold s.mu.
+// via extracted P2PK and bare-multisig pubkeys (including their equivalent
+// P2PKH watches on btcd-owned streams for legacy btcd+KVDB key equivalence),
+// adding matching listeners to matched and auto-indexing op for them. Caller
+// must hold s.mu.
 func (s *chainEventStream) matchOutput(pkScript []byte, op wire.OutPoint,
 	matched *map[*eventListener]struct{}) {
 
 	s.recordOutputMatches(s.scriptListeners[string(pkScript)], op, matched)
 
-	// Bare multisig scripts do not match a single address pkScript, so
-	// extract their constituent pubkeys and match against P2PK watches
-	// without conflating P2PKH watches.
-	if len(pkScript) == 0 ||
-		pkScript[len(pkScript)-1] != txscript.OP_CHECKMULTISIG {
+	// Enable pubkey-to-P2PKH equivalence only on btcd-owned streams,
+	// matching btcd's wsClientFilter. Non-btcd backends skip PubKeyTy
+	// fallback because exact P2PK watches already matched above.
+	_, matchPubKeyHashEquiv := s.client.(*RPCClient)
+
+	// Only standard P2PK and bare-multisig outputs carry raw pubkeys that
+	// can match another watched script. GetScriptClass runs without
+	// allocating, so P2PKH, P2SH, P2WPKH, P2WSH, P2TR, and OP_RETURN
+	// outputs exit here without address extraction.
+	class := txscript.GetScriptClass(pkScript)
+	if class != txscript.MultiSigTy &&
+		(!matchPubKeyHashEquiv || class != txscript.PubKeyTy) {
 
 		return
 	}
 
-	class, addrs, _, err := txscript.ExtractPkScriptAddrs(
-		pkScript, s.params,
-	)
-	if err != nil || class != txscript.MultiSigTy {
+	// Extract constituent *address.AddressPubKey values using the stream's
+	// network parameters so invalid secp256k1 pubkeys are skipped the same
+	// way btcd filters them.
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, s.params)
+	if err != nil {
 		return
 	}
 
 	for _, addr := range addrs {
-		subScript, err := txscript.PayToAddrScript(addr)
-		if err != nil {
+		// Bare-multisig scripts never equal a single-key script, so
+		// check constituent P2PK watches here; exact P2PK watches for
+		// PubKeyTy were already checked on the fast path above.
+		if class == txscript.MultiSigTy {
+			s.matchAddr(addr, op, matched)
+		}
+
+		// Restrict legacy btcd+KVDB one-way P2PKH equivalence to
+		// btcd-owned streams so non-btcd backends do not route a tx to
+		// a P2PKH-only subscriber whose output their upstream filter
+		// did not match or track.
+		if !matchPubKeyHashEquiv {
 			continue
 		}
 
-		s.recordOutputMatches(
-			s.scriptListeners[string(subScript)], op, matched,
-		)
+		if pka, ok := addr.(*address.AddressPubKey); ok {
+			s.matchAddr(pka.AddressPubKeyHash(), op, matched)
+		}
 	}
 }
 
