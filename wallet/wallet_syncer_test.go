@@ -56,16 +56,76 @@ func newTestSyncer(cfg Config, addrStore waddrmgr.AddrStore,
 		txNotifier:      &Wallet{},
 	}
 
-	// Keep live preparation on the same source/network as historical work.
-	params := cfg.ChainParams
-	if params == nil {
-		params = &chainParams
-	}
-
 	return newSyncer(
 		cfg, addrStore, txStore, manager, store, walletID,
-		newChainSyncer(cfg.Chain, params), make(chan chainEvent, 1),
 	)
+}
+
+// mockEventSub holds a testify mock EventSubscription alongside its writable
+// test channels so tests can configure expectations and inject events cleanly.
+type mockEventSub struct {
+	sub         *bwmock.EventSubscription
+	blockEvents chan chain.Event
+	mempoolTxns chan *wtxmgr.TxRecord
+	done        chan struct{}
+}
+
+// newMockEventSub creates a testify mock EventSubscription backed by buffered
+// block/mempool channels and a done channel. When client is non-nil,
+// WatchAddrs and WatchOutputs delegate to client.WatchAddrsFromTip and
+// client.NotifySpent.
+func newMockEventSub(client *bwmock.Chain) mockEventSub {
+	blockEvents := make(chan chain.Event, 16)
+	mempoolTxns := make(chan *wtxmgr.TxRecord, 16)
+	done := make(chan struct{})
+
+	sub := &bwmock.EventSubscription{}
+	sub.On("BlockEvents").Return((<-chan chain.Event)(blockEvents)).Maybe()
+	sub.On("MempoolTxns").Return((<-chan *wtxmgr.TxRecord)(mempoolTxns)).
+		Maybe()
+	sub.On("Done").Return((<-chan struct{})(done)).Maybe()
+	sub.On("Err").Return(nil).Maybe()
+	sub.On("Cancel").Return().Maybe()
+
+	if client != nil {
+		sub.On("WatchAddrs", mock.Anything, mock.Anything).Return(
+			func(ctx context.Context,
+				addrs []address.Address) error {
+
+				return client.WatchAddrsFromTip(ctx, addrs)
+			},
+		).Maybe()
+		sub.On("WatchOutputs", mock.Anything, mock.Anything).Return(
+			func(_ context.Context,
+				points []*wire.OutPoint) error {
+
+				return client.NotifySpent(points)
+			},
+		).Maybe()
+	}
+
+	return mockEventSub{
+		sub:         sub,
+		blockEvents: blockEvents,
+		mempoolTxns: mempoolTxns,
+		done:        done,
+	}
+}
+
+// attachTestSubscription binds a mock EventSubscription to s for unit tests
+// that drive live event handling or watch refreshes directly without running
+// advanceChainSync through openSubscription.
+func attachTestSubscription(t *testing.T, s *syncer,
+	client *bwmock.Chain) mockEventSub {
+
+	t.Helper()
+
+	ev := newMockEventSub(client)
+
+	var iface chain.EventSubscription = ev.sub
+	s.sub.Store(&iface)
+
+	return ev
 }
 
 // expectDisconnectHeaders arranges one native batch with explicit parent
@@ -99,13 +159,14 @@ func TestSyncerRollbackRejectsStaleBatch(t *testing.T) {
 	state := NewRecoveryState(0, &chainParams, nil)
 	fork := db.Block{}
 	disconnected := db.Block{Height: 100}
-	events := make(chan chainEvent, 1)
 
-	s.chainEventChan = events
-
-	events <- chainEvent{notification: chain.BlockDisconnected{
-		Block: wtxmgr.Block{Height: 100},
-	}}
+	ev := attachTestSubscription(t, s, backend)
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockDisconnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{Height: 100},
+		},
+	}
 
 	store.On("GetWallet", mock.Anything, s.cfg.Name).
 		Return(&db.WalletInfo{SyncedTo: &fork}, nil).Once()
@@ -127,7 +188,9 @@ func TestSyncerRollbackRejectsStaleBatch(t *testing.T) {
 	})
 
 	// Act: Attempt persistence on the actual worker commit boundary.
-	err := s.putSyncBatch(t.Context(), state, []scanResult{fixture.result})
+	err := s.putSyncBatch(
+		t.Context(), state, []scanResult{fixture.result},
+	)
 
 	// Assert: No ApplyScanBatch call is permitted. Old credit and checkpoint
 	// facts cannot be reapplied after the worker's own successful rewind.
@@ -149,8 +212,7 @@ func TestSyncerRollbackTargetedBatch(t *testing.T) {
 		s := newTestSyncer(Config{
 			Chain: backend, ChainParams: &chainParams,
 		}, nil, nil, nil, store, 7)
-		events := make(chan chainEvent, 1)
-		s.chainEventChan = events
+		ev := attachTestSubscription(t, s, backend)
 
 		store.On("ListAccounts", mock.Anything, mock.Anything).
 			Return([]db.AccountInfo(nil), nil).Times(4)
@@ -220,9 +282,12 @@ func TestSyncerRollbackTargetedBatch(t *testing.T) {
 
 		// Act: Queue the disconnect after reading the old branch. Releasing
 		// the read lets that same worker rewind and refetch its target range.
-		events <- chainEvent{notification: chain.BlockDisconnected{
-			Block: wtxmgr.Block{Height: 1, Hash: chainhash.Hash{1}},
-		}}
+		ev.blockEvents <- chain.Event{
+			Type: chain.EventBlockDisconnected,
+			Block: &wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Height: 1, Hash: chainhash.Hash{1}},
+			},
+		}
 
 		close(release)
 
@@ -289,8 +354,7 @@ func TestSyncerRollbackRetainedPayment(t *testing.T) {
 	require.NoError(t, second.AddTransaction(payment))
 
 	hash := second.BlockHash()
-	events := make(chan chainEvent, 1)
-	s.chainEventChan = events
+	ev := attachTestSubscription(t, s, client)
 
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&hash, int32(2), nil).Once()
@@ -302,12 +366,13 @@ func TestSyncerRollbackRetainedPayment(t *testing.T) {
 	// Act: Commit the fetched first block while the next filtered block is
 	// retained by rollback polling. Replay must leave that next height for
 	// historical recovery, even though the live event contains no matches.
-	events <- chainEvent{notification: chain.FilteredBlockConnected{
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockConnected,
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{Height: 2, Hash: hash},
 			Time:  second.Header.Timestamp,
 		},
-	}}
+	}
 
 	err = s.putSyncBatch(t.Context(), state, []scanResult{
 		{
@@ -349,32 +414,39 @@ func TestSyncerRollbackRetainedPayment(t *testing.T) {
 func TestSyncerRollbackRetainedRequestFailure(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Buffer an ordinary event behind fetched history. Distinct
-	// errors expose either lost cause; strict calls keep the live write after
-	// the failed historical attempt without advancing its checkpoint.
+	// Arrange: Buffer a matched event on the synced tip behind fetched
+	// history. Distinct errors expose either lost cause; strict calls keep
+	// the live write after the failed historical attempt without advancing
+	// its checkpoint.
 	eventFailure := errors.New("retained event failed")
+	payment := reorgRecord(t, 7)
 	store := &walletmock.Store{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(Config{}, nil, nil, publisher, store, 7)
-	events := make(chan chainEvent, 1)
-	s.chainEventChan = events
+	ev := attachTestSubscription(t, s, &bwmock.Chain{})
 	state := NewRecoveryState(0, &chainParams, nil)
 	batchCall := store.On("ApplyScanBatch", mock.Anything,
 		mock.Anything).Return(errDBMock).Once()
-	store.On("ApplyTxBatch", mock.Anything, db.TxBatchParams{
-		WalletID:     7,
-		Transactions: []db.CreateTxParams{},
-	}).Return(eventFailure).Once().NotBefore(batchCall)
+	tipRead := store.On("GetWallet", mock.Anything, "").Return(
+		&db.WalletInfo{
+			SyncedTo: &db.Block{Height: 1},
+		}, nil,
+	).Once().NotBefore(batchCall)
+	store.On(
+		"ApplyTxBatch", mock.Anything, mock.Anything,
+	).Return(eventFailure).Once().NotBefore(tipRead)
 	t.Cleanup(func() {
 		store.AssertExpectations(t)
 		publisher.AssertExpectations(t)
 	})
 
-	events <- chainEvent{notification: chain.FilteredBlockConnected{
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockConnected,
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{Height: 1},
 		},
-	}}
+		RelevantTxs: []*wtxmgr.TxRecord{payment},
+	}
 
 	// Act: The pre-commit check retains the queued event. Its deferred
 	// handler must still run after the historical Store call fails.
@@ -408,8 +480,7 @@ func TestSyncerRollbackTargetedEventFailure(t *testing.T) {
 	}, nil, nil, publisher, store, 7)
 	s.state.Store(uint32(syncStateSynced))
 
-	events := make(chan chainEvent, 1)
-	s.chainEventChan = events
+	ev := attachTestSubscription(t, s, backend)
 
 	store.On("ListAccounts", mock.Anything, mock.Anything).
 		Return([]db.AccountInfo(nil), nil).Twice()
@@ -428,22 +499,33 @@ func TestSyncerRollbackTargetedEventFailure(t *testing.T) {
 		headers[i] = &wire.BlockHeader{Timestamp: time.Unix(1, 0)}
 	}
 
+	payment := reorgRecord(t, 7)
+
 	backend.On("GetBlockHashes", int64(1), int64(recoveryBatchSize)).
 		Return(hashes, nil).Once()
 	backend.On("GetBlockHeaders", hashes).Run(func(mock.Arguments) {
-		// Use a prepared progress event so Store failure exercises the
-		// retained handler without reintroducing Wallet-side matching.
-		events <- chainEvent{notification: chain.FilteredBlockConnected{
-			Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: 1}},
-		}}
+		// Queue one matched block event on the synced tip so Store
+		// failure exercises the retained handler without advancing the
+		// checkpoint.
+		ev.blockEvents <- chain.Event{
+			Type: chain.EventBlockConnected,
+			Block: &wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Height: 1},
+			},
+			RelevantTxs: []*wtxmgr.TxRecord{payment},
+		}
 	}).Return(headers, nil).Once()
 	batchCall := store.On("ApplyScanBatch", mock.Anything, mock.Anything).
 		Return(nil).Once()
+	tipRead := store.On("GetWallet", mock.Anything, "").Return(
+		&db.WalletInfo{
+			SyncedTo: &db.Block{Height: 1},
+		}, nil,
+	).Once().NotBefore(batchCall)
 	eventFailure := errors.New("retained targeted event failed")
-	failed := store.On("ApplyTxBatch", mock.Anything, db.TxBatchParams{
-		WalletID:     7,
-		Transactions: []db.CreateTxParams{},
-	}).Return(eventFailure).Once().NotBefore(batchCall)
+	failed := store.On(
+		"ApplyTxBatch", mock.Anything, mock.Anything,
+	).Return(eventFailure).Once().NotBefore(tipRead)
 	lastHashes := []chainhash.Hash{{1}}
 	backend.On("GetBlockHashes", int64(recoveryBatchSize+1),
 		int64(recoveryBatchSize+1)).Return(lastHashes, nil).
@@ -649,7 +731,6 @@ func TestSyncerRollbackDuringBackendSync(t *testing.T) {
 		client.On("IsCurrent").Unset()
 		client.On("IsCurrent").Return(false).Once()
 		client.On("IsCurrent").Return(true).Once()
-		client.On("NotifyBlocks").Return(nil).Once()
 		client.On("GetBestBlock").Unset()
 		client.On("GetBestBlock").Return(&hash, int32(1), nil).Once()
 		client.On("GetBlockHashes", int64(1), int64(1)).
@@ -657,8 +738,6 @@ func TestSyncerRollbackDuringBackendSync(t *testing.T) {
 		client.On("GetBlocks", []chainhash.Hash{hash}).
 			Return([]*wire.MsgBlock{block}, nil).Once()
 
-		events := make(chan chainEvent, 1)
-		s.chainEventChan = events
 		initialized := make(chan error, 1)
 		workerDone := make(chan struct{})
 		ctx, cancel := context.WithCancel(t.Context())
@@ -669,28 +748,21 @@ func TestSyncerRollbackDuringBackendSync(t *testing.T) {
 			<-workerDone
 		}()
 
-		// Act: Deliver the incomplete observation before the backend becomes
-		// current. Let initialization consume it before checking progress.
+		// Act: Wait for backend readiness without opening a live
+		// subscription, then advance through historical catch-up.
 		go func() {
 			defer close(workerDone)
 
 			initialized <- s.initChainSync(ctx)
 		}()
 
-		events <- chainEvent{notification: chain.FilteredBlockConnected{
-			Block: &wtxmgr.BlockMeta{
-				Block: wtxmgr.Block{Height: 1, Hash: hash},
-				Time:  block.Header.Timestamp,
-			},
-		}}
-
 		synctest.Wait()
 
 		current, err := s.store.GetWallet(t.Context(), s.cfg.Name)
 		require.NoError(t, err)
 		require.Equal(t, before.SyncedTo, current.SyncedTo)
-		require.Empty(t, initialized)
 		require.NoError(t, <-initialized)
+		require.Nil(t, s.sub.Load())
 		finished, err := s.advanceChainSync(t.Context())
 
 		// Assert: Startup did not checkpoint past an incomplete watch set.
@@ -1292,28 +1364,20 @@ func TestInitChainSync(t *testing.T) {
 	// Mock backend synchronization check.
 	mockChain.On("IsCurrent").Return(true).Once()
 
-	// Registration reads an empty watch set before enabling blocks.
-	store.On("LoadWatchSet", mock.Anything, uint32(0)).
-		Return(db.WatchSet{}, nil).Once()
-	mockChain.On(
-		"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
-	).Return(nil).Once()
-
-	mockChain.On("NotifyBlocks").Return(nil).Once()
-
 	// The synced tip read at the start of the rollback check. A height of 0
 	// means checkRollback reads the tip and returns without scanning any
 	// block ranges.
 	store.On("GetWallet", mock.Anything, mock.Anything).Return(
 		&db.WalletInfo{}, nil).Once()
 
-	// Act: Initialize against the matching Store tip and empty persisted
-	// interests, allowing the existing worker to enable block notifications.
+	// Act: Initialize against the matching Store tip; watch installation
+	// and block notifications are deferred until openSubscription at tip.
 	err := s.initChainSync(t.Context())
 
-	// Assert: The coherent read and both native setup calls complete once;
-	// strict expectations also reject the former separate refresh reads.
+	// Assert: Initialization checks backend sync and rollback without
+	// enrolling a live subscription prematurely.
 	require.NoError(t, err)
+	require.Nil(t, s.sub.Load())
 
 	store.AssertExpectations(t)
 	mockChain.AssertExpectations(t)
@@ -1722,14 +1786,30 @@ func TestAdvanceChainSync(t *testing.T) {
 	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 100})
 
 	// Case 1: Test advancement when the wallet is already synced to the
-	// best block.
+	// best block. The first call opens the live subscription and returns
+	// false for one tip recheck; the second call transitions to Synced.
 	mockChain.On(
 		"GetBestBlock",
-	).Return(&chainhash.Hash{}, int32(100), nil).Once()
+	).Return(&chainhash.Hash{}, int32(100), nil).Twice()
+	ev := newMockEventSub(mockChain)
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(ev.sub).Once()
+	store.On("LoadWatchSet", mock.Anything, walletID).
+		Return(db.WatchSet{}, nil).Once()
+	mockChain.On(
+		"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
+	).Return(nil).Once()
+	mockChain.On("NotifyBlocks").Return(nil).Once()
 
-	// Act & Assert: Advance the chain sync and verify that it correctly
-	// identifies the synced state.
+	// Act & Assert: First call opens the subscription and requests a tip
+	// recheck; second call observes the active subscription and enters
+	// Synced.
 	finished, err := s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.NotNil(t, s.sub.Load())
+
+	finished, err = s.advanceChainSync(t.Context())
 	require.NoError(t, err)
 	require.True(t, finished)
 	require.Equal(t, syncStateSynced, s.syncState())
@@ -1830,13 +1910,14 @@ func TestAdvanceChainSync(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
-// liveMatches builds Manager-prepared event data for processor tests using
-// the real output parser without subscribing a chain source.
+// liveMatches builds parsed tx match entries for syncer tests using the real
+// output parser without subscribing a chain source.
 func liveMatches(recs ...*wtxmgr.TxRecord) TxEntries {
 	return prepareTxMatches(recs, &chainParams)
 }
 
-// TestHandleChainUpdate verifies notification handling.
+// TestHandleChainUpdate verifies processBlockEvent unknown-event handling and
+// processMempoolTx persistence.
 func TestHandleChainUpdate(t *testing.T) {
 	t.Parallel()
 
@@ -1854,18 +1935,12 @@ func TestHandleChainUpdate(t *testing.T) {
 		store, walletID,
 	)
 
-	// Case 1: Test handling of a BlockConnected notification. The filtered
-	// block notification owns the later Store update.
-	meta := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: 100}}
-
-	// Act & Assert: Verify that a BlockConnected notification is
-	// correctly processed.
-	err := s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockConnected(meta),
-	})
+	// Case 1: Test handling of an unknown block event type, which is a
+	// safe no-op.
+	err := s.processBlockEvent(t.Context(), chain.Event{})
 	require.NoError(t, err)
 
-	// Case 2: Test handling of a RelevantTx notification, which records the
+	// Case 2: Test handling of a mempool transaction, which records the
 	// transaction through the store batch path.
 	tx := wire.NewMsgTx(1)
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
@@ -1873,12 +1948,9 @@ func TestHandleChainUpdate(t *testing.T) {
 	store.On("ApplyTxBatch", mock.Anything, mock.Anything).Return(
 		nil).Once()
 
-	// Act & Assert: Verify that a RelevantTx notification is correctly
+	// Act & Assert: Verify that a mempool tx notification is correctly
 	// processed.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.RelevantTx{TxRecord: rec},
-		matches:      liveMatches(rec),
-	})
+	err = s.processMempoolTx(t.Context(), rec)
 	require.NoError(t, err)
 	store.AssertExpectations(t)
 }
@@ -2055,10 +2127,11 @@ func TestProcessRelevantTxUsesStore(t *testing.T) {
 	const walletID uint32 = 7
 
 	store := &walletmock.Store{}
+	mockChain := &bwmock.Chain{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(
-		Config{ChainParams: &chainParams}, nil, nil, publisher,
-		store, walletID,
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, publisher, store, walletID,
 	)
 
 	addr, err := address.NewAddressPubKeyHash(
@@ -2076,20 +2149,15 @@ func TestProcessRelevantTxUsesStore(t *testing.T) {
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, received)
 	require.NoError(t, err)
 
-	mailbox := make(chan chainEvent, 1)
-
-	s.chainEventChan = mailbox
-	mailbox <- chainEvent{
-		notification: chain.RelevantTx{TxRecord: rec},
-		matches:      liveMatches(rec),
-	}
+	ev := attachTestSubscription(t, s, &bwmock.Chain{})
+	ev.mempoolTxns <- rec
 
 	store.On("ApplyTxBatch", mock.Anything,
 		matchUnminedTxBatch(walletID, tx, addr, received),
 	).Return(nil).Once()
 
-	// Act: Consume an unconfirmed Manager-prepared notification through the
-	// SQL processor mailbox, with no raw source dependency.
+	// Act: Consume an unconfirmed transaction from MempoolTxns through the
+	// SQL processor event loop.
 	err = s.waitForEvent(t.Context())
 
 	// Assert: The notification was written through the store batch API.
@@ -2137,12 +2205,9 @@ func TestProcessRelevantTxPreservesUnminedMetadata(t *testing.T) {
 			require.NoError(t, w.store.ApplyTxBatch(t.Context(), params))
 		}).Return(nil).Once()
 
-	// Act: Replay the prepared chain observation through the existing syncer
+	// Act: Replay the mempool observation through the existing syncer
 	// boundary; only the batch transaction reconciles current user metadata.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.RelevantTx{TxRecord: rec},
-		matches:      liveMatches(rec),
-	})
+	err = s.processMempoolTx(t.Context(), rec)
 
 	// Assert: Replay and the user edit both survive through public reads.
 	// This literal mock has no constructor cleanup, so verify it once here.
@@ -2186,10 +2251,7 @@ func TestProcessRelevantTxUsesBareMultisigMember(t *testing.T) {
 		matchUnminedTxBatch(walletID, tx, memberAddr, received),
 	).Return(nil).Once()
 
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.RelevantTx{TxRecord: rec},
-		matches:      liveMatches(rec),
-	})
+	err = s.processMempoolTx(t.Context(), rec)
 	require.NoError(t, err)
 	store.AssertExpectations(t)
 }
@@ -2237,10 +2299,11 @@ func TestProcessRelevantTxUsesStoreConfirmedBlock(t *testing.T) {
 	const walletID uint32 = 8
 
 	store := &walletmock.Store{}
+	mockChain := &bwmock.Chain{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(
-		Config{ChainParams: &chainParams}, nil, nil, publisher,
-		store, walletID,
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, publisher, store, walletID,
 	)
 
 	addr, err := address.NewAddressPubKeyHash(
@@ -2273,10 +2336,7 @@ func TestProcessRelevantTxUsesStoreConfirmedBlock(t *testing.T) {
 	).Return(nil).Once()
 
 	// Act: Process a confirmed relevant transaction notification.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.RelevantTx{TxRecord: rec, Block: block},
-		matches:      liveMatches(rec),
-	})
+	err = s.putTxNotifications(t.Context(), liveMatches(rec), block)
 
 	// Assert: The batch carries the confirming block but leaves the sync
 	// tip untouched. The mock registers only ApplyTxBatch (and address
@@ -2422,10 +2482,11 @@ func TestProcessFilteredBlockBareMultisigCandidate(t *testing.T) {
 	const walletID uint32 = 11
 
 	store := &walletmock.Store{}
+	mockChain := &bwmock.Chain{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(
-		Config{ChainParams: &chainParams}, nil, nil, publisher,
-		store, walletID,
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, publisher, store, walletID,
 	)
 
 	members, pkScript := newBareMultisigScript(t)
@@ -2451,19 +2512,18 @@ func TestProcessFilteredBlockBareMultisigCandidate(t *testing.T) {
 		matchMultisigCandidateBatch(walletID, tx, members, block),
 	).Return(nil).Once()
 
-	// Act: Process a filtered block connected notification.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.FilteredBlockConnected{
-			Block:       block,
-			RelevantTxs: []*wtxmgr.TxRecord{rec},
-		},
-		matches: liveMatches(rec),
+	// Act: Process a block connected event.
+	err = s.processBlockEvent(t.Context(), chain.Event{
+		Type:        chain.EventBlockConnected,
+		Block:       block,
+		RelevantTxs: []*wtxmgr.TxRecord{rec},
 	})
 
 	// Assert: The member credit candidates were written through the store batch
 	// API instead of being dropped.
 	require.NoError(t, err)
 	store.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
 }
 
 // matchCandidateTxShape reports whether the batch carries exactly the one
@@ -2533,10 +2593,11 @@ func TestProcessFilteredBlockPassesCreditCandidates(t *testing.T) {
 	const walletID uint32 = 13
 
 	store := &walletmock.Store{}
+	mockChain := &bwmock.Chain{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(
-		Config{ChainParams: &chainParams}, nil, nil, publisher,
-		store, walletID,
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, publisher, store, walletID,
 	)
 
 	firstAddr, err := address.NewAddressPubKeyHash(
@@ -2581,19 +2642,18 @@ func TestProcessFilteredBlockPassesCreditCandidates(t *testing.T) {
 		matchCandidateBatch(walletID, tx, wantCandidates, block),
 	).Return(nil).Once()
 
-	// Act: Process a filtered block connected notification.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.FilteredBlockConnected{
-			Block:       block,
-			RelevantTxs: []*wtxmgr.TxRecord{rec},
-		},
-		matches: liveMatches(rec),
+	// Act: Process a block connected event.
+	err = s.processBlockEvent(t.Context(), chain.Event{
+		Type:        chain.EventBlockConnected,
+		Block:       block,
+		RelevantTxs: []*wtxmgr.TxRecord{rec},
 	})
 
 	// Assert: All output addresses were carried as candidates and left
 	// unresolved for the Store batch.
 	require.NoError(t, err)
 	store.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
 }
 
 // TestProcessFilteredBlockUsesStore verifies that filtered block notifications
@@ -2607,10 +2667,11 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 	const walletID uint32 = 9
 
 	store := &walletmock.Store{}
+	mockChain := &bwmock.Chain{}
 	publisher := &mockTxPublisher{}
 	s := newTestSyncer(
-		Config{ChainParams: &chainParams}, nil, nil, publisher,
-		store, walletID,
+		Config{Chain: mockChain, ChainParams: &chainParams},
+		nil, nil, publisher, store, walletID,
 	)
 
 	addr, err := address.NewAddressPubKeyHash(
@@ -2644,19 +2705,15 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 		matchBlockTxBatch(walletID, tx, addr, received, block),
 	).Return(nil).Once()
 
-	mailbox := make(chan chainEvent, 1)
-
-	s.chainEventChan = mailbox
-	mailbox <- chainEvent{
-		notification: chain.FilteredBlockConnected{
-			Block:       block,
-			RelevantTxs: []*wtxmgr.TxRecord{rec},
-		},
-		matches: liveMatches(rec),
+	ev := attachTestSubscription(t, s, mockChain)
+	ev.blockEvents <- chain.Event{
+		Type:        chain.EventBlockConnected,
+		Block:       block,
+		RelevantTxs: []*wtxmgr.TxRecord{rec},
 	}
 
-	// Act: Apply a Manager-prepared filtered block on the existing worker's
-	// mailbox path, preserving its atomic transaction/checkpoint boundary.
+	// Act: Apply a connected block event on the subscription path,
+	// preserving its atomic transaction/checkpoint boundary.
 	err = s.waitForEvent(t.Context())
 
 	// Assert: The first representation writes effects and checkpoint together.
@@ -2677,11 +2734,12 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 		),
 	).Return(nil).Once()
 
-	// Act: Deliver the second representation through the same mailbox after
-	// its block has become the committed tip.
-	mailbox <- chainEvent{
-		notification: chain.FilteredBlockConnected{Block: block},
-		matches:      liveMatches(late),
+	// Act: Deliver the second representation through the same subscription
+	// after its block has become the committed tip.
+	ev.blockEvents <- chain.Event{
+		Type:        chain.EventBlockConnected,
+		Block:       block,
+		RelevantTxs: []*wtxmgr.TxRecord{late},
 	}
 
 	err = s.waitForEvent(t.Context())
@@ -2716,9 +2774,10 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 
 	// Act: Deliver the older representation after the mocked catch-up; the
 	// worker must resolve its identity from recorded history instead of tip102.
-	mailbox <- chainEvent{
-		notification: chain.FilteredBlockConnected{Block: block},
-		matches:      liveMatches(historical),
+	ev.blockEvents <- chain.Event{
+		Type:        chain.EventBlockConnected,
+		Block:       block,
+		RelevantTxs: []*wtxmgr.TxRecord{historical},
 	}
 
 	err = s.waitForEvent(t.Context())
@@ -2727,6 +2786,7 @@ func TestProcessFilteredBlockUsesStore(t *testing.T) {
 	// every exact read and transaction-only batch must have been consumed.
 	require.NoError(t, err)
 	store.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
 }
 
 // TestProcessFilteredBlockOrder verifies that stale empty metadata, gaps and
@@ -2738,7 +2798,7 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 		name         string
 		current      int32
 		notification int32
-		matches      TxEntries
+		txs          []*wtxmgr.TxRecord
 	}{
 		{
 			name:         "stale",
@@ -2749,9 +2809,9 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 			name:         "wrong branch",
 			current:      102,
 			notification: 102,
-			matches: liveMatches(&wtxmgr.TxRecord{
+			txs: []*wtxmgr.TxRecord{{
 				MsgTx: *wire.NewMsgTx(1),
-			}),
+			}},
 		},
 		{
 			name:         "gap",
@@ -2767,25 +2827,27 @@ func TestProcessFilteredBlockOrder(t *testing.T) {
 			// Arrange: Permit only the tip read; a nonempty same-height
 			// payload has a different hash, while stale/gap rows carry no tx.
 			store := &walletmock.Store{}
-			s := newTestSyncer(Config{}, nil, nil, nil, store, 0)
+			s := newTestSyncer(
+				Config{ChainParams: &chainParams},
+				nil, nil, nil, store, 0,
+			)
 			store.On("GetWallet", mock.Anything, s.cfg.Name).Return(
 				&db.WalletInfo{SyncedTo: &db.Block{
 					Height: uint32(test.current),
 				}}, nil,
 			).Once()
 
-			// Act: Apply the prepared block through the normal processor.
-			err := s.processChainEvent(
-				t.Context(), chainEvent{
-					notification: chain.FilteredBlockConnected{
-						Block: &wtxmgr.BlockMeta{
-							Block: wtxmgr.Block{
-								Hash:   chainhash.Hash{1},
-								Height: test.notification,
-							},
+			// Act: Apply the block event through the normal processor.
+			err := s.processBlockEvent(
+				t.Context(), chain.Event{
+					Type: chain.EventBlockConnected,
+					Block: &wtxmgr.BlockMeta{
+						Block: wtxmgr.Block{
+							Hash:   chainhash.Hash{1},
+							Height: test.notification,
 						},
 					},
-					matches: test.matches,
+					RelevantTxs: test.txs,
 				},
 			)
 
@@ -2843,7 +2905,9 @@ func TestProcessFilteredBlockHistoryIdentity(t *testing.T) {
 			// Arrange: Require the current tip and the older height's hash
 			// read, with no batch expectation to permit unauthorised effects.
 			store := &walletmock.Store{}
-			s := newTestSyncer(Config{}, nil, nil, nil, store, 0)
+			s := newTestSyncer(
+				Config{ChainParams: &chainParams}, nil, nil, nil, store, 0,
+			)
 			store.On("GetWallet", mock.Anything, s.cfg.Name).Return(
 				&db.WalletInfo{SyncedTo: &db.Block{Height: 102}}, nil,
 			).Once()
@@ -2857,18 +2921,17 @@ func TestProcessFilteredBlockHistoryIdentity(t *testing.T) {
 
 			// Act: Process a nonempty older payload on the usual event path;
 			// the supplied block identity must be checked before any batch.
-			err := s.processChainEvent(t.Context(), chainEvent{
-				notification: chain.FilteredBlockConnected{
-					Block: &wtxmgr.BlockMeta{
-						Block: wtxmgr.Block{
-							Hash:   chainhash.Hash{1},
-							Height: 101,
-						},
+			err := s.processBlockEvent(t.Context(), chain.Event{
+				Type: chain.EventBlockConnected,
+				Block: &wtxmgr.BlockMeta{
+					Block: wtxmgr.Block{
+						Hash:   chainhash.Hash{1},
+						Height: 101,
 					},
 				},
-				matches: liveMatches(&wtxmgr.TxRecord{
+				RelevantTxs: []*wtxmgr.TxRecord{{
 					MsgTx: *wire.NewMsgTx(1),
-				}),
+				}},
 			})
 
 			// Assert: Only unexpected read errors propagate; wrong or missing
@@ -3060,10 +3123,12 @@ func TestPutSyncBatchStore(t *testing.T) {
 	const walletID uint32 = 11
 
 	store := &walletmock.Store{}
+	client := createTestChain(t)
 	s := newTestSyncer(
-		Config{Chain: createTestChain(t)}, nil, nil, &mockTxPublisher{},
+		Config{Chain: client}, nil, nil, &mockTxPublisher{},
 		store, walletID,
 	)
+	attachTestSubscription(t, s, client)
 	fixture := newStoreScanBatchFixture(t)
 	scanState := NewRecoveryState(0, &chainParams, nil)
 	seedScanStateAccountID(scanState, fixture)
@@ -3100,10 +3165,12 @@ func TestPutTargetedBatchStore(t *testing.T) {
 	const walletID uint32 = 12
 
 	store := &walletmock.Store{}
+	client := createTestChain(t)
 	s := newTestSyncer(
-		Config{Chain: createTestChain(t)}, nil, nil, &mockTxPublisher{},
+		Config{Chain: client}, nil, nil, &mockTxPublisher{},
 		store, walletID,
 	)
+	attachTestSubscription(t, s, client)
 	fixture := newStoreScanBatchFixture(t)
 	scanState := NewRecoveryState(0, &chainParams, nil)
 	seedScanStateAccountID(scanState, fixture)
@@ -4233,9 +4300,10 @@ func TestRefreshLiveWatches(t *testing.T) {
 	chainSource.On("NotifySpent", []*wire.OutPoint{&outpoint}).
 		Return(nil).Once()
 
-	// Act: Refresh through the same method used by initialization and by
+	// Act: Refresh through the same method used by openSubscription and by
 	// the worker after committed scan results introduce new interests.
-	err = s.refreshLiveWatches(t.Context())
+	ev := newMockEventSub(chainSource)
+	err = s.refreshLiveWatches(t.Context(), ev.sub)
 
 	// Assert: Both native calls preserve the Store-selected identities;
 	// expectations verify one coherent read and one installation per group.
@@ -4265,7 +4333,8 @@ func TestRefreshLiveWatchesStoreError(t *testing.T) {
 		Return(db.WatchSet{}, errDBMock).Once()
 
 	// Act: Attempt the worker's refresh against the failed snapshot lookup.
-	err := s.refreshLiveWatches(t.Context())
+	ev := newMockEventSub(chainSource)
+	err := s.refreshLiveWatches(t.Context(), ev.sub)
 
 	// Assert: Callers can identify the Store failure through error wrapping,
 	// and the strict mocks verify the single read without native activation.
@@ -4302,7 +4371,8 @@ func TestRefreshLiveWatchesInvalidScript(t *testing.T) {
 	).Once()
 
 	// Act: Refresh from the snapshot containing no receiving address.
-	err := s.refreshLiveWatches(t.Context())
+	ev := newMockEventSub(chainSource)
+	err := s.refreshLiveWatches(t.Context(), ev.sub)
 
 	// Assert: Preserve the scan reader's identifiable missing-address failure;
 	// strict mocks verify one snapshot read and forbid native activation.
@@ -4994,12 +5064,11 @@ func TestWaitForEvent(t *testing.T) {
 		store, uint32(0),
 	)
 
-	// Mock chain notifications channel.
-	notificationChan := make(chan chainEvent, 1)
-	s.chainEventChan = notificationChan
+	// Attach an active subscription to feed events into waitForEvent.
+	ev := attachTestSubscription(t, s, mockChain)
 
 	// Case 1: Test event handling when a chain notification arrives.
-	notificationChan <- chainEvent{notification: chain.BlockConnected{}}
+	ev.blockEvents <- chain.Event{}
 
 	// Act & Assert: Call waitForEvent and verify it correctly processes
 	// the arriving notification.
@@ -5052,7 +5121,7 @@ func TestWaitForEventTargetedScanResults(t *testing.T) {
 
 			mockChain := &bwmock.Chain{}
 			s.cfg.Chain = mockChain
-			s.chainSyncer = newChainSyncer(mockChain, s.cfg.ChainParams)
+			attachTestSubscription(t, s, mockChain)
 
 			mockChain.On("GetBestBlock").Run(func(mock.Arguments) {
 				require.Equal(
@@ -5091,6 +5160,7 @@ func TestWaitForEventRewindFailure(t *testing.T) {
 	mockChain := &bwmock.Chain{}
 	s := newTestSyncer(Config{Chain: mockChain}, nil, nil, nil, store, 0)
 	s.state.Store(uint32(syncStateSynced))
+	attachTestSubscription(t, s, mockChain)
 
 	start := waddrmgr.BlockStamp{
 		Hash:      chainhash.Hash{50},
@@ -5141,7 +5211,12 @@ func TestSyncerFullRun(t *testing.T) {
 	// across the scanned batch, so no rollback occurs.
 	expectMatchingRollbackBatch(store, mockChain)
 
-	// Registration reads an empty watch set before enabling blocks.
+	// openSubscription enrolls a live subscription, reads an empty watch
+	// set, registers it, and enables blocks, then advanceChainSync rechecks
+	// the tip before entering Synced.
+	ev := newMockEventSub(mockChain)
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(ev.sub).Once()
 	store.On("LoadWatchSet", mock.Anything, uint32(0)).
 		Return(db.WatchSet{}, nil).Once()
 	mockChain.On(
@@ -5150,15 +5225,17 @@ func TestSyncerFullRun(t *testing.T) {
 
 	mockChain.On("NotifyBlocks").Return(nil).Once()
 
-	// Mock advancement to the current best block.
+	// Mock advancement to the current best block (once to open the
+	// subscription, once for the post-subscribe tip recheck).
 	mockChain.On(
 		"GetBestBlock",
-	).Return(&chainhash.Hash{}, int32(100), nil).Once()
+	).Return(&chainhash.Hash{}, int32(100), nil).Twice()
 
-	// Mock retrieval of unmined transactions through the store.
-	store.On("ListTxns", mock.Anything, mock.Anything).Return(
-		[]db.TxInfo(nil), nil,
-	).Once()
+	// Mock retrieval of unmined txns once synced.
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    0,
+		UnminedOnly: true,
+	}).Return([]db.TxInfo(nil), nil).Once()
 
 	// Set up for the event waiting phase of the run loop.
 	ctx, cancel := context.WithCancel(t.Context())
@@ -5542,37 +5619,6 @@ func TestInitChainSync_Errors(t *testing.T) {
 		// Assert: Verify error.
 		require.ErrorContains(t, err, "db error")
 	})
-
-	t.Run("NotifyBlocks_Failure", func(t *testing.T) {
-		t.Parallel()
-
-		// Arrange: Setup a store-backed syncer where block notifications
-		// fail.
-		mockChain := &bwmock.Chain{}
-		store := &walletmock.Store{}
-		s := newTestSyncer(
-			Config{Chain: mockChain}, nil, nil, nil,
-			store, 0,
-		)
-
-		mockChain.On("IsCurrent").Return(true).Maybe()
-		expectSyncedTip(store, waddrmgr.BlockStamp{Height: 0})
-
-		// Registration reads an empty watch set before enabling blocks.
-		store.On("LoadWatchSet", mock.Anything, uint32(0)).
-			Return(db.WatchSet{}, nil).Once()
-		mockChain.On(
-			"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
-		).Return(nil).Once()
-
-		mockChain.On("NotifyBlocks").Return(errNotify).Once()
-
-		// Act: Attempt initialization.
-		err := s.initChainSync(t.Context())
-
-		// Assert: Verify error.
-		require.ErrorContains(t, err, "unable to start block notifications")
-	})
 }
 
 // TestHandleScanReq_Errors verifies handleScanReq error paths.
@@ -5762,6 +5808,7 @@ func TestWaitForEvent_ContextCancelled(t *testing.T) {
 		Config{Chain: mockChain}, nil, nil, nil,
 		&walletmock.Store{}, 0,
 	)
+	attachTestSubscription(t, s, mockChain)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -6038,12 +6085,13 @@ func TestFilterBatch_NilFilter(t *testing.T) {
 	require.Equal(t, hash, matched[0])
 }
 
-// TestInitChainSync_NotifyBlocksError verifies error propagation.
-func TestInitChainSync_NotifyBlocksError(t *testing.T) {
+// TestOpenSubscriptionNotifyBlocksError verifies error propagation and
+// subscription teardown when NotifyBlocks fails.
+func TestOpenSubscriptionNotifyBlocksError(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Setup a store-backed syncer whose block-notification request
-	// fails.
+	// fails while opening a live subscription.
 	mockChain := &bwmock.Chain{}
 	store := &walletmock.Store{}
 	s := newTestSyncer(
@@ -6051,7 +6099,11 @@ func TestInitChainSync_NotifyBlocksError(t *testing.T) {
 		store, 0,
 	)
 
-	mockChain.On("IsCurrent").Return(true).Once()
+	ev := newMockEventSub(mockChain)
+	ev.sub.On("Cancel").Unset()
+	ev.sub.On("Cancel").Return().Once()
+	mockChain.On("SubscribeChainEvents", mock.Anything).
+		Return(ev.sub).Once()
 
 	// Registration reads an empty watch set before enabling blocks.
 	store.On("LoadWatchSet", mock.Anything, uint32(0)).
@@ -6062,14 +6114,16 @@ func TestInitChainSync_NotifyBlocksError(t *testing.T) {
 
 	mockChain.On("NotifyBlocks").Return(errNotify).Once()
 
-	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 0})
+	// Act: Attempt to open the live subscription.
+	err := s.openSubscription(t.Context())
 
-	// Act: Attempt chain sync initialization.
-	err := s.initChainSync(t.Context())
-
-	// Assert: Verify failure surfaces the block-notification error.
+	// Assert: Verify failure surfaces the block-notification error and
+	// leaves no active subscription.
 	require.ErrorContains(t, err, "unable to start block notifications")
+	require.Nil(t, s.sub.Load())
+	ev.sub.AssertExpectations(t)
 	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
 }
 
 // TestScanBatchHeadersOnly_Errors verifies error paths.
@@ -6253,12 +6307,12 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			defer mockChain.AssertExpectations(t)
 
 			s.cfg.Chain = mockChain
-			s.chainSyncer = newChainSyncer(mockChain, s.cfg.ChainParams)
+			attachTestSubscription(t, s, mockChain)
 			s.cfg.SyncMethod = SyncMethodAuto
 			s.cfg.MaxCFilterItems = 100
 			s.cfg.RecoveryWindow = testScanRecoveryWindow
 			other.cfg.Chain = mockChain
-			other.chainSyncer = newChainSyncer(mockChain, other.cfg.ChainParams)
+			attachTestSubscription(t, other, mockChain)
 
 			syncedToBefore, err := s.syncedTo(t.Context())
 			require.NoError(t, err)
@@ -6379,7 +6433,7 @@ func TestScanWithTargets_Empty(t *testing.T) {
 	defer mockChain.AssertExpectations(t)
 
 	s.cfg.Chain = mockChain
-	s.chainSyncer = newChainSyncer(mockChain, s.cfg.ChainParams)
+	attachTestSubscription(t, s, mockChain)
 	s.cfg.SyncMethod = SyncMethodAuto
 	s.cfg.MaxCFilterItems = 100
 	s.cfg.RecoveryWindow = testScanRecoveryWindow
@@ -6591,7 +6645,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 
 		mockChain := &bwmock.Chain{}
 		s.cfg.Chain = mockChain
-		s.chainSyncer = newChainSyncer(mockChain, s.cfg.ChainParams)
+		attachTestSubscription(t, s, mockChain)
 		s.cfg.RecoveryWindow = testScanRecoveryWindow
 
 		req := &scanReq{
@@ -6624,7 +6678,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 
 		mockChain := &bwmock.Chain{}
 		s.cfg.Chain = mockChain
-		s.chainSyncer = newChainSyncer(mockChain, s.cfg.ChainParams)
+		attachTestSubscription(t, s, mockChain)
 		s.cfg.RecoveryWindow = testScanRecoveryWindow
 
 		req := &scanReq{
@@ -6730,6 +6784,7 @@ func TestAdvanceChainSyncUsesStoreSyncedTo(t *testing.T) {
 		Config{Name: walletName, Chain: chain}, nil, nil, nil,
 		store, walletID,
 	)
+	attachTestSubscription(t, s, chain)
 
 	chain.On("GetBestBlock").Return(
 		&syncedTo.Hash, int32(syncedTo.Height), nil,
@@ -6951,36 +7006,6 @@ func TestScanWithRewindRoutesStoreRewind(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
-// TestHandleChainUpdate_SpecialNotifs verifies RescanProgress and
-// RescanFinished.
-func TestHandleChainUpdate_SpecialNotifs(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Setup a syncer for special notification handling.
-	mockAddrStore := &bwmock.AddrStore{}
-	s := newTestSyncer(
-		Config{}, mockAddrStore, nil, nil, &walletmock.Store{}, 0,
-	)
-
-	// 1. RescanProgress
-	// Act: Handle RescanProgress.
-	err := s.processChainEvent(t.Context(), chainEvent{
-		notification: &chain.RescanProgress{
-			Height: 100, Hash: chainhash.Hash{0x01},
-		},
-	})
-	require.NoError(t, err)
-
-	// 2. RescanFinished
-	// Act: Handle RescanFinished.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: &chain.RescanFinished{
-			Height: 100, Hash: &chainhash.Hash{0x01},
-		},
-	})
-	require.NoError(t, err)
-}
-
 // TestSyncStateString verifies String representations.
 func TestSyncStateString(t *testing.T) {
 	t.Parallel()
@@ -7190,12 +7215,8 @@ func TestRunSyncStep_Success(t *testing.T) {
 	store.On("ListTxns", mock.Anything, mock.Anything).Return(
 		[]db.TxInfo{}, nil).Once()
 
-	notifChan := make(chan chainEvent, 1)
-	s.chainEventChan = notifChan
-
-	notifChan <- chainEvent{
-		notification: chain.BlockConnected{Block: wtxmgr.Block{Height: 101}},
-	}
+	ev := attachTestSubscription(t, s, mockChain)
+	ev.blockEvents <- chain.Event{}
 
 	// Act: Execute a sync step.
 	err := s.runSyncStep(t.Context())
@@ -7516,13 +7537,14 @@ func TestDispatchScanStrategy_AutoError(t *testing.T) {
 	require.ErrorIs(t, err, errOther)
 }
 
-// TestAdvanceChainSync_SmallGap verifies the silent sync path.
+// TestAdvanceChainSync_SmallGap verifies the silent sync path retains the
+// active subscription handle across a small gap.
 func TestAdvanceChainSync_SmallGap(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Setup a store-backed syncer that is currently ready and one
-	// block behind. The wallet has no accounts to scan, so the scan batch
-	// only advances the synced tip.
+	// Arrange: Setup a store-backed syncer that is currently ready with an
+	// active subscription and one block behind. The wallet has no accounts
+	// to scan, so the scan batch only advances the synced tip.
 	mockChain := &bwmock.Chain{}
 	store := &walletmock.Store{}
 
@@ -7532,29 +7554,41 @@ func TestAdvanceChainSync_SmallGap(t *testing.T) {
 	)
 	s.state.Store(uint32(syncStateSynced))
 
-	mockChain.On("GetBestBlock").Return(&chainhash.Hash{}, int32(101),
+	ev := attachTestSubscription(t, s, mockChain)
+
+	tipHash := chainhash.Hash{0x10}
+	hashes, headers := linkedDisconnectHeaders(tipHash, 1, 1)
+
+	mockChain.On("GetBestBlock").Return(&hashes[0], int32(101),
 		nil).Once()
-	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 100})
+	expectSyncedTip(store, waddrmgr.BlockStamp{
+		Height: 100,
+		Hash:   tipHash,
+	})
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
 		([]db.AccountInfo)(nil), nil).Twice()
 	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Maybe()
+		page.Result[db.AddressInfo, uint32]{}, nil).Once()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		([]db.UtxoInfo)(nil), nil).Once()
 	mockChain.On("GetBlockHashes", int64(101), int64(101)).Return(
-		[]chainhash.Hash{{0x01}}, nil).Once()
-	mockChain.On("GetBlockHeaders", mock.Anything).Return(
-		[]*wire.BlockHeader{{}}, nil).Once()
+		hashes, nil).Once()
+	mockChain.On("GetBlockHeaders", hashes).Return(
+		headers, nil).Once()
 	store.On("ApplyScanBatch", mock.Anything, mock.Anything).Return(
 		nil).Once()
 
 	// Act: Advance chain sync.
 	finished, err := s.advanceChainSync(t.Context())
 
-	// Assert: A one-block gap does not revoke operation admission.
+	// Assert: A one-block gap keeps operation admission and retains the
+	// same active subscription handle.
 	require.NoError(t, err)
 	require.False(t, finished)
 	require.Equal(t, syncStateSynced, s.syncState())
+	require.NotNil(t, s.sub.Load())
+	require.Same(t, ev.sub, *s.sub.Load())
+	mockChain.AssertExpectations(t)
 	store.AssertExpectations(t)
 }
 
@@ -7571,6 +7605,7 @@ func TestRunSyncStep_BroadcastError(t *testing.T) {
 		Config{Chain: mockChain}, nil, nil, nil,
 		store, uint32(0),
 	)
+	attachTestSubscription(t, s, mockChain)
 
 	mockChain.On("GetBestBlock").Return(&chainhash.Hash{}, int32(100),
 		nil).Once()
@@ -7750,9 +7785,10 @@ func TestAdvanceChainSyncStoreSyncedTip(t *testing.T) {
 		&mockTxPublisher{},
 		store, walletID,
 	)
+	attachTestSubscription(t, s, mockChain)
 
 	mockChain.On("GetBestBlock").Return(
-		&chainhash.Hash{}, int32(100), nil,
+		&chainhash.Hash{0x01}, int32(100), nil,
 	).Once()
 	store.On("GetWallet", mock.Anything, "store-sync").Return(
 		&db.WalletInfo{
@@ -7809,12 +7845,14 @@ func TestDispatchScanStrategy_AutoDefaultThreshold(t *testing.T) {
 	require.Len(t, results, 1)
 }
 
-// TestAdvanceChainSync_LargeGap verifies the explicit syncing state.
+// TestAdvanceChainSync_LargeGap verifies the explicit syncing state and
+// subscription retirement across a large gap.
 func TestAdvanceChainSync_LargeGap(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Setup a store-backed syncer for a large sync gap where the
-	// syncing state is set before the scan runs.
+	// Arrange: Setup a store-backed syncer with an active subscription for
+	// a large sync gap (10 > syncStateSwitchThreshold) where the
+	// subscription is retired and syncing state is set before scanning.
 	mockChain := &bwmock.Chain{}
 	store := &walletmock.Store{}
 
@@ -7822,35 +7860,46 @@ func TestAdvanceChainSync_LargeGap(t *testing.T) {
 		Config{Chain: mockChain}, nil, nil, nil,
 		store, uint32(0),
 	)
+	s.state.Store(uint32(syncStateSynced))
 
-	mockChain.On("GetBestBlock").Return(&chainhash.Hash{}, int32(110),
+	ev := attachTestSubscription(t, s, mockChain)
+	ev.sub.On("Cancel").Unset()
+	ev.sub.On("Cancel").Return().Once()
+
+	tipHash := chainhash.Hash{0x10}
+	hashes, headers := linkedDisconnectHeaders(tipHash, 10, 1)
+
+	mockChain.On("GetBestBlock").Return(&hashes[len(hashes)-1], int32(110),
 		nil).Once()
-	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 100})
-
-	// The scan over the gap reads empty scan data and advances the synced
-	// tip through the store batch. These use Maybe() because the assertion
-	// only cares that the syncing state is set, which happens before the
-	// scan.
+	expectSyncedTip(store, waddrmgr.BlockStamp{
+		Height: 100,
+		Hash:   tipHash,
+	})
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
-		([]db.AccountInfo)(nil), nil).Maybe()
+		([]db.AccountInfo)(nil), nil).Twice()
 	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Maybe()
+		page.Result[db.AddressInfo, uint32]{}, nil).Once()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
-		([]db.UtxoInfo)(nil), nil).Maybe()
-	mockChain.On("GetBlockHashes", mock.Anything, mock.Anything).Return(
-		[]chainhash.Hash{{0x01}}, nil).Maybe()
-	mockChain.On("GetBlockHeaders", mock.Anything).Return(
-		[]*wire.BlockHeader{{}}, nil).Maybe()
+		([]db.UtxoInfo)(nil), nil).Once()
+	mockChain.On("GetBlockHashes", int64(101), int64(110)).Return(
+		hashes, nil).Once()
+	mockChain.On("GetBlockHeaders", hashes).Return(
+		headers, nil).Once()
 	store.On("ApplyScanBatch", mock.Anything, mock.Anything).Return(
-		nil).Maybe()
+		nil).Once()
 
 	// Act: Advance chain sync.
 	finished, err := s.advanceChainSync(t.Context())
 
-	// Assert: Verify state transition to syncing.
+	// Assert: Verify subscription closure and transition to syncing.
 	require.NoError(t, err)
 	require.False(t, finished)
+	require.Nil(t, s.sub.Load())
 	require.Equal(t, uint32(syncStateSyncing), s.state.Load())
+	ev.sub.AssertExpectations(t)
+
+	mockChain.AssertExpectations(t)
+	store.AssertExpectations(t)
 }
 
 // TestCheckRollbackStoreSyncedTip verifies a Store tip above a shorter backend
@@ -8049,6 +8098,7 @@ func TestLiveWatchSyncBatchCancellation(t *testing.T) {
 	s := newTestSyncer(
 		Config{Chain: client}, nil, nil, nil, store, 0,
 	)
+	ev := attachTestSubscription(t, s, nil)
 	fixture := newStoreScanBatchFixture(t)
 	scanState := NewRecoveryState(0, &chainParams, nil)
 	seedScanStateAccountID(scanState, fixture)
@@ -8058,16 +8108,16 @@ func TestLiveWatchSyncBatchCancellation(t *testing.T) {
 			cancel()
 		}).Return(nil).Once()
 
-	// The snapshot read may finish despite cancellation; its context and
-	// native registration must still retain the worker shutdown signal.
+	// The snapshot read may finish despite cancellation; its context must
+	// still retain the worker shutdown signal so sub.WatchAddrs cancels
+	// before reaching the chain client.
 	canceled := mock.MatchedBy(func(ctx context.Context) bool {
 		return errors.Is(ctx.Err(), context.Canceled)
 	})
 	store.On("LoadWatchSet", canceled, uint32(0)).
 		Return(db.WatchSet{}, nil).Once()
-	client.On(
-		"WatchAddrsFromTip", canceled, []address.Address(nil),
-	).Return(context.Canceled).Once()
+	ev.sub.On("WatchAddrs", canceled, []address.Address(nil)).
+		Return(context.Canceled).Once()
 
 	// Act: Commit the batch and attempt its watch registration
 	// using the same context that the sync worker receives.
@@ -8076,8 +8126,9 @@ func TestLiveWatchSyncBatchCancellation(t *testing.T) {
 	)
 
 	// Assert: Cancellation reaches the caller after the commit,
-	// and strict mocks permit no outpoint registration afterward.
+	// and strict mocks permit no address or outpoint registration.
 	require.ErrorIs(t, err, context.Canceled)
+	ev.sub.AssertExpectations(t)
 	store.AssertExpectations(t)
 	client.AssertExpectations(t)
 }
@@ -8098,6 +8149,7 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 	w.sync = s
 	w.state = newWalletState(s)
 	s.state.Store(uint32(syncStateRescanning))
+	ev := attachTestSubscription(t, s, nil)
 	startLoadedWalletForTest(t, w)
 
 	// Matching tips would report live readiness during rescanning. Read
@@ -8123,16 +8175,16 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 			cancel()
 		}).Return(nil).Once()
 
-	// The snapshot read may finish despite cancellation; its context and
-	// native registration must still retain the worker shutdown signal.
+	// The snapshot read may finish despite cancellation; its context must
+	// still retain the worker shutdown signal so sub.WatchAddrs cancels
+	// before reaching the chain client.
 	canceled := mock.MatchedBy(func(ctx context.Context) bool {
 		return errors.Is(ctx.Err(), context.Canceled)
 	})
 	store.On("LoadWatchSet", canceled, uint32(0)).
 		Return(db.WatchSet{}, nil).Once()
-	client.On(
-		"WatchAddrsFromTip", canceled, []address.Address(nil),
-	).Return(context.Canceled).Once()
+	ev.sub.On("WatchAddrs", canceled, []address.Address(nil)).
+		Return(context.Canceled).Once()
 
 	// Act: Commit the batch and attempt its watch registration
 	// using the same context that the sync worker receives.
@@ -8141,9 +8193,10 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 	)
 
 	// Assert: Readiness is already false at the commit, cancellation reaches
-	// registration, and shared mock cleanup rejects outpoint registration.
+	// registration, and strict mocks reject backend watch registration.
 	require.False(t, committing.Synced)
 	require.ErrorIs(t, err, context.Canceled)
+	ev.sub.AssertExpectations(t)
 }
 
 // TestLiveWatchTargetedCommitUncertainty keeps readiness revoked when the
@@ -8158,6 +8211,7 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 	w.sync = s
 	w.state = newWalletState(s)
 	s.state.Store(uint32(syncStateRescanning))
+	attachTestSubscription(t, s, deps.chain)
 	startLoadedWalletForTest(t, w)
 
 	fixture := newStoreScanBatchFixture(t)
@@ -8189,17 +8243,11 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 	require.False(t, info.Synced)
 }
 
-// newLiveWatchManager creates a SQLite wallet with mocked chain notifications
-// so tests can control registration and block delivery.
-func newLiveWatchManager(t *testing.T) (*Manager, *bwmock.Chain, *Wallet,
-	chan any) {
-
+// newLiveWatchManager creates a SQLite wallet with mocked chain event
+// subscriptions so tests can control registration and event delivery.
+func newLiveWatchManager(t *testing.T) (*Manager, *bwmock.Chain, *Wallet) {
 	t.Helper()
 	client := createTestChain(t)
-	notifications := make(chan any, 1)
-
-	client.On("Notifications").Unset()
-	client.On("Notifications").Return((<-chan any)(notifications)).Once()
 	manager := testSQLiteManagerWithChain(t, client)
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).Unset()
 	client.On("NotifySpent", mock.Anything).Unset()
@@ -8219,7 +8267,7 @@ func newLiveWatchManager(t *testing.T) (*Manager, *bwmock.Chain, *Wallet,
 	})
 	require.NoError(t, err)
 
-	return manager, client, w, notifications
+	return manager, client, w
 }
 
 // TestLiveWatchScanRetry restores a watch whose registration failed after its
@@ -8229,9 +8277,24 @@ func TestLiveWatchScanRetry(t *testing.T) {
 
 	// Arrange: Keep the real sync worker waiting for backend readiness while
 	// preparing one funding block and an external spend of its only credit.
-	manager, client, w, notifications := newLiveWatchManager(t)
-	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+	manager, client, w := newLiveWatchManager(t)
+
+	evOne := newMockEventSub(client)
+	evTwo := newMockEventSub(client)
+	enrolledOne := make(chan struct{})
+	enrolledTwo := make(chan struct{})
+
+	client.On("SubscribeChainEvents", mock.Anything).Unset()
+	client.On("SubscribeChainEvents", mock.Anything).Run(
+		func(mock.Arguments) {
+			close(enrolledOne)
+		},
+	).Return(evOne.sub).Once()
+	client.On("SubscribeChainEvents", mock.Anything).Run(
+		func(mock.Arguments) {
+			close(enrolledTwo)
+		},
+	).Return(evTwo.sub).Once()
 
 	recv, err := w.NewAddress(
 		t.Context(), NewAccountSelectorByName(
@@ -8286,7 +8349,8 @@ func TestLiveWatchScanRetry(t *testing.T) {
 		}).Return(errors.New("registration rejected")).Once()
 	client.On("NotifySpent", []*wire.OutPoint{&point}).
 		Run(func(mock.Arguments) {
-			notifications <- chain.RelevantTx{TxRecord: record}
+			<-enrolledTwo
+			evTwo.mempoolTxns <- record
 		}).Return(nil).Once()
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(chainParams.GenesisHash, int32(0), nil)
@@ -8324,8 +8388,9 @@ func TestLiveWatchScanRetry(t *testing.T) {
 		txNotifier:      w,
 	}
 
-	// Declare both readiness calls before releasing the worker; the retry
-	// uses the same already-open gate and the existing backoff path.
+	// Declare both initChainSync readiness calls before releasing the
+	// worker; the retry uses the same already-open gate and existing
+	// backoff path.
 	ready := make(chan struct{})
 
 	client.On("IsCurrent").Unset()
@@ -8336,6 +8401,9 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	// Finish initial synchronization at genesis before introducing the small
 	// gap; a startup-only test would never begin in the ready state.
 	close(ready)
+
+	<-enrolledOne
+
 	require.Eventually(t, func() bool {
 		info, err := w.Info(t.Context())
 		return err == nil && info.Synced
@@ -8344,12 +8412,10 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&hash, int32(1), nil)
 
-	// Act: Announce one new block and hold registration after its commit.
-	// The small-gap path must revoke readiness despite reaching the new tip.
-	notifications <- chain.BlockConnected{
-		Block: wtxmgr.Block{Hash: hash, Height: 1},
-		Time:  block.Header.Timestamp,
-	}
+	// Act: Wake the idle loop so advanceChainSync scans height 1 and holds
+	// registration after its commit. The small-gap path must revoke
+	// readiness despite reaching the new tip.
+	evOne.blockEvents <- chain.Event{}
 
 	<-registering
 
@@ -8386,9 +8452,7 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 
 	// Arrange: Keep the worker waiting for backend readiness and prepare a
 	// historical payment that only the explicitly driven rescan discovers.
-	_, client, w, _ := newLiveWatchManager(t)
-	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+	_, client, w := newLiveWatchManager(t)
 
 	recv, err := w.NewAddress(
 		t.Context(), NewAccountSelectorByName(
@@ -8430,6 +8494,7 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 	}))
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&hash, int32(1), nil)
+	attachTestSubscription(t, s, client)
 
 	finished, err := s.advanceChainSync(t.Context())
 	require.NoError(t, err)
@@ -8565,8 +8630,9 @@ func TestScanBatchAncestry(t *testing.T) {
 	client.On("GetBlocks", connectedHashes).
 		Return([]*wire.MsgBlock{first, connected}, nil).Once()
 
-	// Only the connected retry commits a credit and refreshes its live watch;
-	// the fixture owns verification of these required calls during cleanup.
+	// Only the connected retry commits a credit and refreshes its live watch
+	// on the active subscription; the fixture verifies these calls on cleanup.
+	attachTestSubscription(t, s, client)
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Once()
 	client.On("NotifySpent", []*wire.OutPoint{
@@ -8664,7 +8730,7 @@ func TestTxSubscriptionPostCommitRead(t *testing.T) {
 			w, deps := createStartedWalletWithMocks(t)
 			s := newSyncer(
 				w.cfg, w.addrStore, w.txStore, w,
-				deps.store, w.id, w.chainSyncer, w.chainEventChan,
+				deps.store, w.id,
 			)
 			events, _, err := w.SubscribeTxns(t.Context())
 			require.NoError(t, err)
@@ -8723,7 +8789,7 @@ func TestTxSubscriptionCommitFailure(t *testing.T) {
 	w, deps := createStartedWalletWithMocks(t)
 	s := newSyncer(
 		w.cfg, w.addrStore, w.txStore, w,
-		deps.store, w.id, w.chainSyncer, w.chainEventChan,
+		deps.store, w.id,
 	)
 	events, _, err := w.SubscribeTxns(t.Context())
 	require.NoError(t, err)
@@ -8804,8 +8870,9 @@ func TestManagerRollbackKvdbSparseFork(t *testing.T) {
 
 	// Act on a known empty disconnected tip. Missing hashes must not hide
 	// the older mined orphan or require any discarded orphan header.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected{
+	err = s.processBlockEvent(t.Context(), chain.Event{
+		Type: chain.EventBlockDisconnected,
+		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{Height: 4, Hash: tip.Hash},
 			Time:  tip.Timestamp,
 		},
@@ -8873,8 +8940,9 @@ func TestManagerRollbackKvdbHeaderFailure(t *testing.T) {
 
 	// Act on a known empty disconnected tip. Missing hashes must not hide
 	// the older mined orphan or require any discarded orphan header.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected{
+	err = s.processBlockEvent(t.Context(), chain.Event{
+		Type: chain.EventBlockDisconnected,
+		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{Height: 4, Hash: tip.Hash},
 			Time:  tip.Timestamp,
 		},
@@ -8936,11 +9004,14 @@ func TestManagerRollbackKvdbEmptyAboveTip(t *testing.T) {
 	}
 
 	// Act on the unknown empty block first, then on the actual mined orphan.
-	require.NoError(t, s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected(reorgBlock(3)),
+	block3 := reorgBlock(3)
+	require.NoError(t, s.processBlockEvent(t.Context(), chain.Event{
+		Type:  chain.EventBlockDisconnected,
+		Block: &block3,
 	}))
-	require.NoError(t, s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected(old),
+	require.NoError(t, s.processBlockEvent(t.Context(), chain.Event{
+		Type:  chain.EventBlockDisconnected,
+		Block: &old,
 	}))
 
 	// Assert the lower matching notification detached its history without
@@ -9027,8 +9098,9 @@ func TestManagerRollbackKvdbCoinbaseDescendants(t *testing.T) {
 		chainhash.Hash{11}, canonical.Hash)
 
 	// Act through the owning worker, which resolves and persists its rewind.
-	require.NoError(t, s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected(old),
+	require.NoError(t, s.processBlockEvent(t.Context(), chain.Event{
+		Type:  chain.EventBlockDisconnected,
+		Block: &old,
 	}))
 
 	// Assert pending records and credits survive immediately, the canonical
@@ -9273,8 +9345,9 @@ func TestManagerRollbackKvdbOrphanCoinbaseSpends(t *testing.T) {
 
 	// Act through the Wallet worker so partitioning and replay
 	// must distinguish the two branches within the same atomic recovery.
-	err = s.processChainEvent(t.Context(), chainEvent{
-		notification: chain.BlockDisconnected(old),
+	err = s.processBlockEvent(t.Context(), chain.Event{
+		Type:  chain.EventBlockDisconnected,
+		Block: &old,
 	})
 
 	// Assert the full manager stamp survives, the canonical coinbase stays
@@ -9526,6 +9599,7 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 		ChainParams: &chainParams,
 	}
 	s := newTestSyncer(cfg, nil, nil, nil, store, id)
+	attachTestSubscription(t, s, source)
 	w := &Wallet{
 		cfg:         cfg,
 		store:       store,
@@ -9868,13 +9942,10 @@ func TestSyncerRetriesFailedDisconnect(t *testing.T) {
 		Block: wtxmgr.Block{Height: 1, Hash: a1.Hash},
 		Time:  a1.Timestamp,
 	}
-	require.NoError(t, s.processChainEventBeforeSync(ctx, chainEvent{
-		notification: chain.FilteredBlockConnected{
-			Block:       &a1Meta,
-			RelevantTxs: []*wtxmgr.TxRecord{payment},
-		},
-		matches: liveMatches(payment),
-	}))
+	require.NoError(t, s.putTxNotifications(
+		ctx, prepareTxMatches([]*wtxmgr.TxRecord{payment}, &chainParams),
+		&a1Meta,
+	))
 
 	b1Header := &wire.BlockHeader{
 		PrevBlock: genesis.Hash,
@@ -9895,14 +9966,12 @@ func TestSyncerRetriesFailedDisconnect(t *testing.T) {
 	src.On("GetBlockHeaders", []chainhash.Hash{b1.Hash}).
 		Return([]*wire.BlockHeader{b1Header}, nil).Once()
 	src.On("GetBlockHash", int64(0)).Return(&genesis.Hash, nil).Once()
-	src.On("WatchAddrsFromTip", mock.Anything, []address.Address(nil)).
-		Return(nil).Once()
-	src.On("NotifyBlocks").Return(nil).Once()
 
 	// Act: Deliver the disconnect during transient failure, then run
 	// initChainSync to replay it and scan replacement block B1.
-	firstErr := s.processChainEvent(ctx, chainEvent{
-		notification: chain.BlockDisconnected(a1Meta),
+	firstErr := s.processBlockEvent(ctx, chain.Event{
+		Type:  chain.EventBlockDisconnected,
+		Block: &a1Meta,
 	})
 	retryErr := s.initChainSync(ctx)
 	batchErr := store.ApplyScanBatch(ctx, db.ScanBatchParams{
@@ -9915,104 +9984,14 @@ func TestSyncerRetriesFailedDisconnect(t *testing.T) {
 	})
 
 	// Assert: The transient failure retained pendingDisconnect, retry
-	// detached the orphaned confirmation and cleared pendingDisconnect, and
-	// scanning replacement block B1 succeeds cleanly.
+	// detached the orphaned confirmation and cleared pendingDisconnect,
+	// and scanning replacement block B1 succeeds cleanly.
 	require.ErrorContains(t, firstErr, "transient")
 	require.NoError(t, retryErr)
 	require.Nil(t, s.pendingDisconnect)
 	require.NoError(t, batchErr)
 	require.NoError(t, getTxErr)
 	require.Nil(t, txInfo.Block)
-}
-
-// TestSyncerWaitForRetryServicesEvent verifies that waitForRetry processes a
-// queued mailbox event before the retry timer expires and pauses mailbox reads
-// once a failed disconnect is retained in pendingDisconnect.
-func TestSyncerWaitForRetryServicesEvent(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		t.Helper()
-
-		// Arrange: Queue a failing BlockDisconnected followed by a
-		// second disconnect event so waitForRetry must pause mailbox
-		// reads after retaining the first failure.
-		retry := make(chan time.Time)
-		src := &bwmock.Chain{}
-		src.On("IsCurrent").Return(false).Once()
-		t.Cleanup(func() { src.AssertExpectations(t) })
-
-		events := make(chan chainEvent, 2)
-		s := newTestSyncer(Config{Chain: src}, nil, nil, nil, nil, 1)
-		s.chainEventChan = events
-
-		meta1 := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: 5}}
-		meta2 := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: 4}}
-
-		events <- chainEvent{notification: chain.BlockDisconnected(meta1)}
-
-		events <- chainEvent{notification: chain.BlockDisconnected(meta2)}
-
-		// Act: Start waitForRetry, wait until the worker processes the
-		// first event and blocks on the retry channel without draining
-		// the second event, then release retry.
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- s.waitForRetry(t.Context(), retry)
-		}()
-
-		synctest.Wait()
-		close(retry)
-
-		err := <-errCh
-
-		// Assert: waitForRetry returns nil, retains only the first
-		// failed disconnect, and leaves the second event unread.
-		require.NoError(t, err)
-		require.Equal(t, &meta1, s.pendingDisconnect)
-		require.Len(t, events, 1)
-	})
-}
-
-// TestSyncerWaitUntilBackendSyncedPausesPendingDisconnect verifies that
-// waitUntilBackendSynced does not consume queued mailbox events while a
-// previously failed disconnect awaits retry in pendingDisconnect.
-func TestSyncerWaitUntilBackendSyncedPausesPendingDisconnect(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		t.Helper()
-
-		// Arrange: Configure a syncer with a retained pendingDisconnect
-		// and one queued event in chainEventChan while the backend
-		// becomes current on its next poll tick.
-		src := &bwmock.Chain{}
-		src.On("IsCurrent").Return(false).Once()
-		src.On("IsCurrent").Return(true).Once()
-		t.Cleanup(func() { src.AssertExpectations(t) })
-
-		events := make(chan chainEvent, 1)
-		s := newTestSyncer(Config{Chain: src}, nil, nil, nil, nil, 1)
-		s.chainEventChan = events
-
-		pending := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: 5}}
-		s.pendingDisconnect = &pending
-
-		events <- chainEvent{
-			notification: chain.BlockDisconnected(wtxmgr.BlockMeta{
-				Block: wtxmgr.Block{Height: 4},
-			}),
-		}
-
-		// Act: Wait for backend sync to advance past the 1-second poll
-		// tick inside synctest fake time.
-		err := s.waitUntilBackendSynced(t.Context())
-
-		// Assert: waitUntilBackendSynced succeeds once the backend is
-		// current while leaving the queued mailbox event unread.
-		require.NoError(t, err)
-		require.Len(t, events, 1)
-	})
 }
 
 // TestSyncerDisconnectBlockRevokesSyncedState verifies that disconnecting a
@@ -10158,7 +10137,9 @@ func TestSyncerApplyDisconnectSkipsCanonicalBlock(t *testing.T) {
 	src.On("GetBestBlock").Return(&source.Hash, source.Height, nil).Once()
 
 	// Act: Apply disconnect for the still-canonical block.
-	err := s.applyDisconnect(t.Context(), block, 2, fork, source)
+	err := s.applyDisconnect(
+		t.Context(), block, 2, fork, source,
+	)
 
 	// Assert: applyDisconnect succeeds without calling Store.DisconnectBlock.
 	require.NoError(t, err)
@@ -10305,3 +10286,4 @@ func TestSyncerDisconnectDoesNotRetryIndeterminateCommit(t *testing.T) {
 		require.Nil(t, s.pendingDisconnect)
 	})
 }
+

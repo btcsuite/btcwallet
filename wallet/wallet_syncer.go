@@ -61,6 +61,13 @@ var (
 	// ErrNoScanTargets is returned when a targeted rescan is requested with
 	// no targets.
 	ErrNoScanTargets = errors.New("at least one target must be specified")
+
+	// ErrEventSubscriptionClosed is returned when the active chain event
+	// subscription closes unexpectedly or overflows its block event buffer,
+	// leaving the wallet unable to process chain events.
+	ErrEventSubscriptionClosed = errors.New(
+		"chain event subscription closed",
+	)
 )
 
 const (
@@ -232,10 +239,6 @@ type chainProcessor interface {
 	// run executes the main synchronization loop.
 	run(ctx context.Context) error
 
-	// waitForRetry services eligible events until the Wallet's retry timer
-	// expires or its lifetime ends.
-	waitForRetry(ctx context.Context, retry <-chan time.Time) error
-
 	// requestScan submits a rescan job to the syncer.
 	requestScan(ctx context.Context, req *scanReq) error
 
@@ -245,6 +248,10 @@ type chainProcessor interface {
 	// syncedTo reads the processed wallet tip with the caller's context so
 	// eligibility decisions use committed wallet state.
 	syncedTo(ctx context.Context) (waddrmgr.BlockStamp, error)
+
+	// watchAddrs registers newly derived, imported, or published addresses
+	// on the active subscription when synced.
+	watchAddrs(ctx context.Context, addrs []address.Address) error
 }
 
 // txManager combines the Wallet capabilities used by the syncer for
@@ -288,23 +295,97 @@ type syncer struct {
 	// observations while Wallet retains subscriber state and lifecycle.
 	txManager txManager
 
-	// chainSyncer owns subscriptions and prepares live matches for this
-	// processor; every maintained Wallet receives its Manager's instance.
-	chainSyncer    chainRouter
-	chainEventChan <-chan chainEvent
+	// sub holds the active per-Wallet chain event subscription while
+	// synced, or nil while catching up, rewinding, or waiting for retry.
+	sub atomic.Pointer[chain.EventSubscription]
 
 	// pendingDisconnect retains the first failed live disconnect so the
 	// next initialization replays it before startup rollback or later
-	// mailbox events can overtake it.
+	// subscription events can overtake it.
 	pendingDisconnect *wtxmgr.BlockMeta
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
 var _ chainProcessor = (*syncer)(nil)
 
-// refreshLiveWatches registers stored addresses and outpoints for transaction
-// notifications. The Store selects the addresses and outputs to watch.
-func (s *syncer) refreshLiveWatches(ctx context.Context) error {
+// closeSubscription retires any active chain event subscription so live
+// notifications stop arriving while the syncer catches up, rewinds, or exits.
+func (s *syncer) closeSubscription() {
+	sub := s.sub.Swap(nil)
+	if sub == nil {
+		return
+	}
+
+	(*sub).Cancel()
+}
+
+// openSubscription enrolls a fresh chain event subscription, publishes it for
+// concurrent watchAddrs callers, installs the persisted watch set, and enables
+// block notifications. On error, the subscription is closed before returning.
+func (s *syncer) openSubscription(ctx context.Context) error {
+	sub := s.cfg.Chain.SubscribeChainEvents(ctx)
+
+	// Publish the subscription before reading the persisted watch set so a
+	// concurrent NewAddress or Broadcast registers directly on sub instead
+	// of landing between LoadWatchSet and publication.
+	s.sub.Store(&sub)
+
+	err := s.refreshLiveWatches(ctx, sub)
+	if err != nil {
+		select {
+		case <-sub.Done():
+			return s.handleSubClosed(ctx, sub)
+		default:
+		}
+
+		s.closeSubscription()
+
+		return err
+	}
+
+	// Explicitly request connected/disconnected block notifications. Only
+	// the bitcoind and neutrino wrappers enable block notifications as a
+	// side effect of WatchAddrsFromTip; btcd's NotifyReceived registers
+	// only address notifications, so without this call a btcd-backed wallet
+	// would stop receiving live block connect/disconnect events. The call
+	// is idempotent on wrappers that already enabled notifications.
+	err = s.cfg.Chain.NotifyBlocks()
+	if err != nil {
+		s.closeSubscription()
+
+		return fmt.Errorf("unable to start block notifications: %w",
+			err)
+	}
+
+	return nil
+}
+
+// watchAddrs registers addresses on the active subscription when synced. When
+// no subscription is active (catching up or rewinding), persisted addresses
+// are picked up by subsequent catch-up scans and tip watch installation.
+func (s *syncer) watchAddrs(ctx context.Context,
+	addrs []address.Address) error {
+
+	sub := s.sub.Load()
+	if sub == nil {
+		return nil
+	}
+
+	// Propagate all subscription errors directly, including
+	// context.Canceled if closeSubscription concurrently retires sub
+	// during a large-gap transition, rewind, or transient sync exit.
+	// Failing that narrow race window is safe: persisted addresses remain
+	// intact (and SQL reuses the unused child on retry), and broadcast
+	// aborts before sending the raw tx rather than suppressing
+	// subscription errors to nil.
+	return (*sub).WatchAddrs(ctx, addrs)
+}
+
+// refreshLiveWatches registers stored addresses and outpoints on the given
+// subscription. The Store selects the addresses and outputs to watch.
+func (s *syncer) refreshLiveWatches(ctx context.Context,
+	sub chain.EventSubscription) error {
+
 	// Read both interest groups together so retries cannot combine address
 	// and output selections from separately timed storage snapshots.
 	watches, err := s.store.LoadWatchSet(ctx, s.walletID)
@@ -329,7 +410,7 @@ func (s *syncer) refreshLiveWatches(ctx context.Context) error {
 
 	// Wallet shutdown must still cancel registration. A later sync
 	// initialization reads the persisted watch set again.
-	err = s.chainSyncer.watchAddresses(ctx, s.walletID, addrs)
+	err = sub.WatchAddrs(ctx, addrs)
 	if err != nil {
 		return fmt.Errorf("register addresses: %w", err)
 	}
@@ -338,13 +419,14 @@ func (s *syncer) refreshLiveWatches(ctx context.Context) error {
 		return nil
 	}
 
-	// Bind each registration pointer to its distinct output in the snapshot.
+	// Bind each registration pointer to its distinct output in the
+	// snapshot.
 	outpoints := make([]*wire.OutPoint, 0, len(watches.OutPoints))
 	for i := range watches.OutPoints {
 		outpoints = append(outpoints, &watches.OutPoints[i])
 	}
 
-	return s.chainSyncer.watchOutpoints(ctx, s.walletID, outpoints)
+	return sub.WatchOutputs(ctx, outpoints)
 }
 
 // watchAddress decodes a receiving script for live and recovery watches.
@@ -367,23 +449,19 @@ func (s *syncer) watchAddress(script []byte) (address.Address, error) {
 // newSyncer creates a new syncer instance. The Store and its wallet ID are
 // mandatory: every migrated runtime path reads and writes through the Store,
 // so there is no nil-store fallback. The notifier observes successful commits
-// without owning persistence or scan lifecycle. The Manager's required routing
-// owner and inbox supply prepared live events to this existing worker.
+// without owning persistence or scan lifecycle.
 func newSyncer(cfg Config, addrStore waddrmgr.AddrStore,
 	txStore wtxmgr.TxStore, txManager txManager, store db.Store,
-	walletID uint32, chainSyncer chainRouter,
-	events <-chan chainEvent) *syncer {
+	walletID uint32) *syncer {
 
 	return &syncer{
-		cfg:            cfg,
-		addrStore:      addrStore,
-		txStore:        txStore,
-		scanReqChan:    make(chan *scanReq, 1),
-		txManager:      txManager,
-		store:          store,
-		walletID:       walletID,
-		chainSyncer:    chainSyncer,
-		chainEventChan: events,
+		cfg:         cfg,
+		addrStore:   addrStore,
+		txStore:     txStore,
+		scanReqChan: make(chan *scanReq, 1),
+		txManager:   txManager,
+		store:       store,
+		walletID:    walletID,
 	}
 }
 
@@ -393,9 +471,9 @@ func (s *syncer) syncState() syncState {
 }
 
 // initChainSync performs the initial setup for the chain synchronization loop.
-// This includes waiting for the backend to sync, checking for rollbacks, and
-// enabling block notifications. It returns an error if any of these setup
-// steps fail.
+// This includes waiting for the backend to sync, retrying any pending
+// disconnect, and checking for rollbacks. Live subscriptions and watches are
+// opened only once catch-up reaches the chain tip.
 func (s *syncer) initChainSync(ctx context.Context) error {
 	// Wait for the backend to be synced to the network. We require the
 	// backend to be synced before we start scanning to ensure we have a
@@ -407,8 +485,8 @@ func (s *syncer) initChainSync(ctx context.Context) error {
 		return fmt.Errorf("unable to wait for backend sync: %w", err)
 	}
 
-	// Retry a previously failed live disconnect before startup rollback so
-	// an orphaned confirmation above the saved checkpoint is not dropped.
+	// Retry a failed live disconnect before startup rollback so an
+	// orphaned confirmation above the saved checkpoint is not dropped.
 	if s.pendingDisconnect != nil {
 		err = s.disconnectBlock(ctx, *s.pendingDisconnect)
 		if err != nil {
@@ -422,64 +500,7 @@ func (s *syncer) initChainSync(ctx context.Context) error {
 		return fmt.Errorf("unable to check for rollback: %w", err)
 	}
 
-	// A retry may follow a committed scan whose registration failed.
-	// Register stored addresses and outpoints even if the tip is current.
-	//
-	// TODO(yy): Avoid rereading and registering the full set on each retry
-	// while preserving registration that failed after a committed scan.
-	err = s.refreshLiveWatches(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Explicitly request connected/disconnected block notifications. Only
-	// the bitcoind and neutrino wrappers enable block notifications as a
-	// side effect of NotifyReceived; btcd's NotifyReceived (the embedded
-	// rpcclient method) registers only address notifications, so without
-	// this call a btcd-backed wallet would stop receiving live block
-	// connect/disconnect events. The call is idempotent on the wrappers
-	// that already enabled notifications, so it is safe for all backends.
-	err = s.chainSyncer.notifyBlocks(ctx)
-	if err != nil {
-		return fmt.Errorf("unable to start block "+
-			"notifications: %w", err)
-	}
-
 	return nil
-}
-
-// waitForRetry lets the worker service mailbox events across retries while the
-// Wallet controls the retry deadline.
-func (s *syncer) waitForRetry(ctx context.Context,
-	retry <-chan time.Time) error {
-
-	for {
-		// Pause mailbox reads while a failed disconnect awaits retry so
-		// queued events cannot overtake the pending rewind.
-		events := s.chainEventChan
-		if s.pendingDisconnect != nil {
-			events = nil
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-
-		case <-retry:
-			return nil
-
-		case event := <-events:
-			err := s.processChainEventBeforeSync(ctx, event)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-
-			if err != nil {
-				log.Errorf("Chain event processing failed "+
-					"during retry: %v", err)
-			}
-		}
-	}
 }
 
 // waitUntilBackendSynced blocks until the chain backend considers itself
@@ -496,20 +517,7 @@ func (s *syncer) waitUntilBackendSynced(ctx context.Context) error {
 	defer t.Stop()
 
 	for {
-		// Pause mailbox reads while a failed disconnect awaits retry so
-		// queued events cannot overtake the pending rewind.
-		events := s.chainEventChan
-		if s.pendingDisconnect != nil {
-			events = nil
-		}
-
 		select {
-		case event := <-events:
-			err := s.processChainEventBeforeSync(ctx, event)
-			if err != nil {
-				return err
-			}
-
 		case <-t.C:
 			if s.cfg.Chain.IsCurrent() {
 				return nil
@@ -800,12 +808,14 @@ func (s *syncer) findForkPoint(localHashes []*chainhash.Hash,
 
 // run executes the main synchronization loop.
 func (s *syncer) run(ctx context.Context) error {
+	// Always retire any active live subscription when this worker exits so
+	// no subscription outlives the syncer run or leaks during backoff.
+	defer s.closeSubscription()
+
 	// Initialize the chain sync state.
 	err := s.initChainSync(ctx)
 	if err != nil {
-		if errors.Is(err, context.Canceled) ||
-			errors.Is(err, ErrWalletShuttingDown) {
-
+		if isShutdownErr(ctx, err) {
 			return nil
 		}
 
@@ -815,10 +825,16 @@ func (s *syncer) run(ctx context.Context) error {
 	for {
 		err := s.runSyncStep(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) ||
-				errors.Is(err, ErrWalletShuttingDown) {
-
+			if isShutdownErr(ctx, err) {
 				return nil
+			}
+
+			if sub := s.sub.Load(); sub != nil {
+				select {
+				case <-(*sub).Done():
+					return s.handleSubClosed(ctx, *sub)
+				default:
+				}
 			}
 
 			s.state.Store(uint32(syncStateSyncing))
@@ -826,6 +842,16 @@ func (s *syncer) run(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// isShutdownErr reports whether err represents a clean worker shutdown rather
+// than a transient dependency or subscription cancellation.
+func isShutdownErr(ctx context.Context, err error) bool {
+	if errors.Is(err, ErrWalletShuttingDown) {
+		return true
+	}
+
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
 // runSyncStep performs a single iteration of the synchronization loop. It
@@ -1019,6 +1045,15 @@ func (s *syncer) putBlockNotifications(ctx context.Context,
 		return s.applyStoreTxBatch(ctx, matches, block, block)
 	}
 
+	return s.putSupplementalBlockMatches(ctx, matches, block, current)
+}
+
+// putSupplementalBlockMatches records matched transactions for an already
+// synced height on the committed branch without advancing SyncedTo.
+func (s *syncer) putSupplementalBlockMatches(ctx context.Context,
+	matches TxEntries, block *db.Block,
+	current waddrmgr.BlockStamp) error {
+
 	// Empty supplemental payloads cannot add effects, so they need no
 	// historical lookup after the checkpoint has already passed them.
 	if len(matches) == 0 {
@@ -1146,21 +1181,24 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 
 	// Retained observations must not checkpoint an unfetched next block:
 	// live matches can omit recovery addresses until historical scanning.
-	// An empty mailbox returns a zero event and needs no deferred handler.
-	if pending.notification != nil {
-		defer func() {
+	defer func() {
+		if pending.Type != chain.EventUnknown {
 			resultErr = errors.Join(
-				resultErr, s.processChainEventBeforeSync(ctx, pending),
+				resultErr,
+				s.processBlockEventBeforeSync(ctx, pending),
 			)
-		}()
-	}
+		}
+	}()
 
 	params, err := s.storeScanBatchParams(scanState, results, true)
 	if err != nil {
 		return err
 	}
 
-	refreshWatches := len(params.Horizons) > 0 || len(params.Transactions) > 0
+	sub := s.sub.Load()
+
+	refreshWatches := sub != nil &&
+		(len(params.Horizons) > 0 || len(params.Transactions) > 0)
 	if refreshWatches {
 		// Clear readiness before publishing the tip. Normal catch-up
 		// restores it only after watch registration succeeds.
@@ -1183,10 +1221,12 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
 	}
 
-	// A committed horizon or credit can introduce watches after startup;
-	// finish registration before catch-up reports this batch complete.
+	// A committed horizon or credit can introduce watches while a live
+	// subscription is open; finish registration before catch-up reports
+	// this batch complete. When no subscription is open, openSubscription
+	// installs the full persisted watch set before entering Synced.
 	if refreshWatches {
-		return s.refreshLiveWatches(ctx)
+		return s.refreshLiveWatches(ctx, *sub)
 	}
 
 	return nil
@@ -1223,11 +1263,17 @@ func (s *syncer) putTargetedBatch(ctx context.Context,
 		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
 	}
 
-	// Targeted scans can also store new addresses and outputs. Register
-	// them after the commit using the scan worker's lifetime context.
+	// Targeted scans run only while synced with an active subscription and
+	// can store new addresses and outputs; register them before restoring
+	// Rescanning.
 	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
-		return s.refreshLiveWatches(ctx)
+		err = s.refreshLiveWatches(ctx, *s.sub.Load())
+		if err != nil {
+			return err
+		}
 	}
+
+	s.state.Store(uint32(syncStateRescanning))
 
 	return nil
 }
@@ -1900,12 +1946,12 @@ func (s *syncer) dispatchScanStrategy(ctx context.Context,
 
 // advanceChainSync checks if the wallet is behind the chain tip and processes
 // a batch of blocks if necessary. It returns (syncFinished, error) where
-// syncFinished is true if the wallet is caught up to the best known tip, and
-// false if a sync operation was performed (or attempted) indicating that the
-// caller should continue polling.
+// syncFinished is true if the wallet is caught up to the best known tip with
+// an active live subscription, and false if a sync operation or subscription
+// setup was performed indicating that the caller should continue polling.
 func (s *syncer) advanceChainSync(ctx context.Context) (bool, error) {
 	// Check the chain tip.
-	_, bestHeight, err := s.cfg.Chain.GetBestBlock()
+	bestHash, bestHeight, err := s.cfg.Chain.GetBestBlock()
 	if err != nil {
 		// An error getting best block height means we couldn't
 		// determine sync status. We are NOT finished, and an error
@@ -1923,25 +1969,18 @@ func (s *syncer) advanceChainSync(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	// If the wallet is caught up to the best known tip, log this and
-	// return.
 	if syncedTo.Height >= bestHeight {
-		s.state.Store(uint32(syncStateSynced))
-		log.Infof("Wallet is synced to chain tip: height=%d",
-			syncedTo.Height)
-
-		return true, nil
+		return s.ensureSyncedAtTip(ctx, syncedTo, bestHash, bestHeight)
 	}
 
 	// Calculate the gap.
 	gap := bestHeight - syncedTo.Height
 
-	// If the gap is large (> 6 blocks), we treat it as a major event
-	// requiring Syncing state protection. Smaller gaps keep requests available
-	// until putSyncBatch clears readiness for watch registration at commit.
-	isLargeGap := gap > syncStateSwitchThreshold
-
-	if isLargeGap {
+	// If the gap is large (> 6 blocks), retire any active subscription and
+	// switch to explicit Syncing state so catch-up runs without bounded
+	// live delivery pressure.
+	if gap > syncStateSwitchThreshold {
+		s.closeSubscription()
 		s.state.Store(uint32(syncStateSyncing))
 	}
 
@@ -1960,6 +1999,43 @@ func (s *syncer) advanceChainSync(ctx context.Context) (bool, error) {
 	// is NOT finished. Caller should continue looping to process the next
 	// batch.
 	return false, nil
+}
+
+// ensureSyncedAtTip verifies exact tip equality, opens a live subscription if
+// none is active (returning false so one final tip check closes any 0-1 block
+// window during watch installation), and transitions the syncer to Synced.
+func (s *syncer) ensureSyncedAtTip(ctx context.Context,
+	syncedTo waddrmgr.BlockStamp, bestHash *chainhash.Hash,
+	bestHeight int32) (bool, error) {
+
+	if syncedTo.Height != bestHeight || syncedTo.Hash != *bestHash {
+		return false, fmt.Errorf("wallet tip %d (%v) diverges from "+
+			"chain tip %d (%v): %w", syncedTo.Height,
+			syncedTo.Hash, bestHeight, bestHash, ErrStateChanged)
+	}
+
+	sub := s.sub.Load()
+	if sub == nil {
+		err := s.openSubscription(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		return false, nil
+	}
+
+	// Reconcile a subscription that retired after publication before
+	// marking Synced.
+	select {
+	case <-(*sub).Done():
+		return false, s.handleSubClosed(ctx, *sub)
+	default:
+	}
+
+	s.state.Store(uint32(syncStateSynced))
+	log.Infof("Wallet is synced to chain tip: height=%d", syncedTo.Height)
+
+	return true, nil
 }
 
 // scanBatch fetches and processes a batch of blocks from the chain backend. It
@@ -2011,64 +2087,188 @@ func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
 	}
 
 	// Process Batch (Update). We do this in a single DB transaction.
-	return s.putSyncBatch(ctx, scanState, results)
-}
-
-// handleChainUpdate logs legacy rescan progress. The Wallet worker applies
-// disconnects and matching payments before they reach this handler.
-func (s *syncer) handleChainUpdate(n any) {
-	switch msg := n.(type) {
-	case *chain.RescanProgress:
-		log.Debugf("Rescanned through block %v (height %d)",
-			msg.Hash, msg.Height)
-
-	// Consume and log the legacy RescanFinished notification. We no longer
-	// perform state updates here as the new controller- driven sync loop
-	// manages wallet synchronization.
-	case *chain.RescanFinished:
-		log.Debugf("Received legacy RescanFinished notification for "+
-			"block %v (height %d). No wallet state updates "+
-			"performed.", msg.Hash, msg.Height)
-	}
-}
-
-// processChainEventBeforeSync handles initialization, retry and scan-time
-// observations without checkpointing past payments omitted by live watches.
-func (s *syncer) processChainEventBeforeSync(ctx context.Context,
-	event chainEvent) error {
-
-	// Known matches are safe to record, but historical scanning must still
-	// visit this height after recovery and watch registration finish. Leave
-	// malformed metadata to the ordinary handler's existing validation.
-	if block, ok := event.notification.(chain.FilteredBlockConnected); ok &&
-		block.Block != nil {
-
-		return s.putTxNotifications(ctx, event.matches, block.Block)
+	err = s.putSyncBatch(ctx, scanState, results)
+	if errors.Is(err, db.ErrBlockMismatch) {
+		return s.purgeMismatchedBatchBlocks(ctx, results, err)
 	}
 
-	return s.processChainEvent(ctx, event)
+	return err
 }
 
-// processChainEvent orders a Wallet rewind with the same worker's payment
-// and historical writes. Manager supplies the matches for this stream.
-func (s *syncer) processChainEvent(ctx context.Context,
-	event chainEvent) error {
+// purgeMismatchedBatchBlocks disconnects any stored block rows colliding with
+// results (such as SQL wallet_blocks rows preserved above SyncedTo after
+// RewindWallet) so forward catch-up can retry cleanly. If no colliding block
+// row was found, it returns mismatchErr unchanged.
+func (s *syncer) purgeMismatchedBatchBlocks(ctx context.Context,
+	results []scanResult, mismatchErr error) error {
 
-	switch n := event.notification.(type) {
-	case chain.BlockDisconnected:
-		return s.disconnectBlock(ctx, wtxmgr.BlockMeta(n))
+	var purged bool
 
-	case chain.RelevantTx:
-		return s.putTxNotifications(ctx, event.matches, n.Block)
+	for i := range results {
+		res := results[i]
 
-	case chain.FilteredBlockConnected:
-		return s.putBlockNotifications(ctx, event.matches, n.Block)
+		height, err := db.Int64ToUint32(int64(res.meta.Height))
+		if err != nil {
+			return err
+		}
+
+		blocks, err := s.store.ListSyncedBlocks(
+			ctx, db.ListSyncedBlocksQuery{
+				WalletID:    s.walletID,
+				StartHeight: height,
+				EndHeight:   height,
+			},
+		)
+		if errors.Is(err, db.ErrBlockNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		stored := blocks[0]
+		if stored.Hash == res.meta.Hash {
+			continue
+		}
+
+		storedHeight, err := db.Uint32ToInt32(stored.Height)
+		if err != nil {
+			return err
+		}
+
+		meta := wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   stored.Hash,
+				Height: storedHeight,
+			},
+			Time: stored.Timestamp,
+		}
+
+		err = s.disconnectBlock(ctx, meta)
+		if err != nil {
+			return err
+		}
+
+		purged = true
+	}
+
+	if purged {
+		return nil
+	}
+
+	return mismatchErr
+}
+
+// processBlockEventBeforeSync handles scan-time block observations without
+// checkpointing past payments omitted by live watches or persisting blocks
+// above the synced tip or on a detached branch.
+func (s *syncer) processBlockEventBeforeSync(ctx context.Context,
+	event chain.Event) error {
+
+	if event.Type != chain.EventBlockConnected || event.Block == nil {
+		return s.processBlockEvent(ctx, event)
+	}
+
+	if len(event.RelevantTxs) == 0 {
+		return nil
+	}
+
+	current, err := s.syncedTo(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Leave heights above SyncedTo for advanceChainSync so a disconnected
+	// uncheckpointed block row can never linger above the tip if the
+	// subscription is later retired.
+	if event.Block.Height > current.Height {
+		return nil
+	}
+
+	block, err := storeBlockFromBlockMeta(*event.Block)
+	if err != nil {
+		return err
+	}
+
+	matches := prepareTxMatches(event.RelevantTxs, s.cfg.ChainParams)
+
+	return s.putSupplementalBlockMatches(ctx, matches, block, current)
+}
+
+// processBlockEvent orders a Wallet rewind with the same worker's payment
+// and historical writes for one strictly-ordered block lifecycle event.
+func (s *syncer) processBlockEvent(ctx context.Context,
+	event chain.Event) error {
+
+	switch event.Type {
+	case chain.EventBlockDisconnected:
+		return s.disconnectBlock(ctx, *event.Block)
+
+	case chain.EventBlockConnected:
+		matches := prepareTxMatches(
+			event.RelevantTxs, s.cfg.ChainParams,
+		)
+
+		return s.putBlockNotifications(ctx, matches, event.Block)
+
+	case chain.EventUnknown:
+		return nil
 
 	default:
-		s.handleChainUpdate(event.notification)
+		return nil
+	}
+}
+
+// processMempoolTx records one best-effort unconfirmed transaction from the
+// active subscription. Because MempoolTxns is delivered independently of
+// BlockEvents, a late mempool notification for an already-confirmed or
+// superseded transaction is ignored rather than restarting the sync loop.
+func (s *syncer) processMempoolTx(ctx context.Context,
+	rec *wtxmgr.TxRecord) error {
+
+	matches := prepareTxMatches([]*wtxmgr.TxRecord{rec}, s.cfg.ChainParams)
+
+	err := s.putTxNotifications(ctx, matches, nil)
+	if isStaleMempoolTxErr(err) {
+		log.Debugf("Ignoring stale mempool tx %v: %v", rec.Hash, err)
 
 		return nil
 	}
+
+	return err
+}
+
+// isStaleMempoolTxErr reports whether a mempool write failed because confirmed
+// chain state has already recorded, conflicted with, or invalidated the tx.
+func isStaleMempoolTxErr(err error) bool {
+	return errors.Is(err, db.ErrTxAlreadyExists) ||
+		errors.Is(err, db.ErrTxInputConflict) ||
+		errors.Is(err, db.ErrTxInputInvalidParent)
+}
+
+// handleSubClosed closes any active subscription reference and returns
+// ErrEventSubscriptionClosed (wrapping the subscription's terminal error when
+// present) to the controller retry loop rather than continuing without chain
+// events.
+func (s *syncer) handleSubClosed(ctx context.Context,
+	sub chain.EventSubscription) error {
+
+	s.closeSubscription()
+	s.state.Store(uint32(syncStateSyncing))
+
+	select {
+	case <-sub.Done():
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	subErr := sub.Err()
+	if subErr != nil {
+		return fmt.Errorf("%w: %w", ErrEventSubscriptionClosed, subErr)
+	}
+
+	return ErrEventSubscriptionClosed
 }
 
 // handleScanReq processes a user-initiated rescan request.
@@ -2089,39 +2289,71 @@ func (s *syncer) handleScanReq(ctx context.Context,
 	return s.scanWithRewind(ctx, req)
 }
 
-// checkForRollbackBeforeCommit handles a queued disconnect before a
-// scan commits. It returns ordinary queued events unprocessed; callers apply
-// them after the batch attempt, preserving prepared matches and result order.
+// checkForRollbackBeforeCommit handles a queued disconnect before a scan
+// commits. It returns an ordinary queued connected block event unprocessed so
+// callers can apply it after the batch attempt without advancing SyncedTo.
 func (s *syncer) checkForRollbackBeforeCommit(ctx context.Context) (
-	chainEvent, error) {
+	chain.Event, error) {
+
+	sub := s.sub.Load()
+	if sub == nil {
+		return chain.Event{}, nil
+	}
+
+	// Check subscription closure before reading BlockEvents so a closed or
+	// overflowed subscription with older buffered events still fails
+	// immediately instead of committing past dropped disconnects.
+	select {
+	case <-(*sub).Done():
+		return chain.Event{}, s.handleSubClosed(ctx, *sub)
+	default:
+	}
 
 	select {
-	case event := <-s.chainEventChan:
-		if _, ok := event.notification.(chain.BlockDisconnected); !ok {
+	case event, ok := <-(*sub).BlockEvents():
+		if !ok {
+			return chain.Event{}, s.handleSubClosed(ctx, *sub)
+		}
+
+		if event.Type != chain.EventBlockDisconnected {
 			return event, nil
 		}
 
-		err := s.processChainEvent(ctx, event)
+		err := s.processBlockEvent(ctx, event)
 		if err != nil {
-			return chainEvent{}, err
+			return chain.Event{}, err
 		}
 
-		// Rollback has completed, invalidating this batch's fetched history.
-		// ErrStateChanged makes targeted scans reload and refetch their range;
-		// normal catch-up restarts through its existing retry/backoff loop.
-		return chainEvent{}, ErrStateChanged
+		// Rollback has completed, invalidating this batch's fetched
+		// history. ErrStateChanged makes targeted scans reload and
+		// refetch their range; normal catch-up restarts through its
+		// existing retry/backoff loop.
+		return chain.Event{}, ErrStateChanged
 
 	default:
-		return chainEvent{}, nil
+		return chain.Event{}, nil
 	}
 }
 
-// waitForEvent blocks until a notification, rescan job, or context
-// cancellation occurs, processing the event accordingly.
+// waitForEvent blocks until a block event, mempool transaction, rescan job, or
+// context cancellation occurs, processing the event accordingly.
 func (s *syncer) waitForEvent(ctx context.Context) error {
+	sub := *s.sub.Load()
+
 	select {
-	case event := <-s.chainEventChan:
-		return s.processChainEvent(ctx, event)
+	case event, ok := <-sub.BlockEvents():
+		if !ok {
+			return s.handleSubClosed(ctx, sub)
+		}
+
+		return s.processBlockEvent(ctx, event)
+
+	case rec, ok := <-sub.MempoolTxns():
+		if !ok {
+			return s.handleSubClosed(ctx, sub)
+		}
+
+		return s.processMempoolTx(ctx, rec)
 
 	// Handle synchronous rescan or resync requests submitted via the
 	// controller.
@@ -2189,6 +2421,12 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 	log.Infof("Rewinding sync status from %d to %d for rescan",
 		current.Height, req.startBlock.Height)
 
+	// Retire the live subscription and mark the wallet syncing before
+	// rewinding so full historical catch-up runs without bounded live
+	// delivery pressure.
+	s.closeSubscription()
+	s.state.Store(uint32(syncStateSyncing))
+
 	err = s.rewindWallet(ctx, req.startBlock)
 	if err != nil {
 		log.Errorf("Failed to rewind sync status: %v", err)
@@ -2235,7 +2473,8 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 		}
 	}()
 
-	// Failed registration keeps readiness revoked until initialization retries.
+	// Failed registration keeps readiness revoked until initialization
+	// retries.
 	defer s.state.CompareAndSwap(
 		uint32(syncStateRescanning), uint32(syncStateSynced),
 	)
@@ -2275,22 +2514,27 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 		}
 
 		// Keep the range's own result separate from retained live work:
-		// a failed observation must not discard the remaining account scan.
+		// a failed observation must not discard the remaining account
+		// scan.
 		pending, err := s.checkForRollbackBeforeCommit(ctx)
 		if err == nil {
 			err = s.putTargetedBatch(ctx, scanState, results)
 		}
 
-		// The selected accounts cannot prove full-wallet historical coverage.
-		// Replay known matches without a checkpoint; preserve any error until
-		// this accepted range finishes. An empty event remains a no-op.
-		pendingErr := s.processChainEventBeforeSync(ctx, pending)
+		// The selected accounts cannot prove full-wallet historical
+		// coverage. Replay known matches without a checkpoint; preserve
+		// any error until this accepted range finishes. An empty poll
+		// remains a no-op.
+		pendingErr := s.processBlockEventBeforeSync(ctx, pending)
 		eventErr = errors.Join(eventErr, pendingErr)
 
 		if errors.Is(err, ErrStateChanged) {
-			// A rollback discards this attempt, not the accepted request.
-			// Reload horizons and refetch its original range on the new tip.
-			scanState, bestHeight, err = s.loadTargetedScanTip(ctx, req.targets)
+			// A rollback discards this attempt, not the accepted
+			// request. Reload horizons and refetch its original
+			// range on the new tip.
+			scanState, bestHeight, err = s.loadTargetedScanTip(
+				ctx, req.targets,
+			)
 			if err != nil {
 				return err
 			}
@@ -2303,8 +2547,6 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 		if err != nil {
 			return err
 		}
-
-		s.state.Store(uint32(syncStateRescanning))
 
 		// Advance startHeight; batch size is bounded.
 		startHeight += int32(len(results))
@@ -2999,8 +3241,8 @@ func (s *syncer) resolveDisconnectFork(block db.Block,
 
 // findCanonicalBlockHashes binds the affected Wallet heights and candidate
 // fork to one source tip. Hashes read by height can span different branches.
-// On success, a present nil entry proves absence above the captured tip.
-// On error, callers must discard the map because it may contain partial proof.
+// On success, a present nil entry proves absence above the captured tip. On
+// error, callers must discard the map because it may contain partial proof.
 func (s *syncer) findCanonicalBlockHashes(ctx context.Context,
 	observed uint32, committedHeight int32,
 	fork, source waddrmgr.BlockStamp) (map[uint32]*chainhash.Hash, error) {
@@ -3165,7 +3407,7 @@ func (s *syncer) disconnectBlock(ctx context.Context,
 		} else if s.pendingDisconnect == nil {
 			// Retain the first failed disconnect so the next
 			// initChainSync replays it before checkRollback or
-			// later mailbox events.
+			// later subscription events.
 			pending := event
 			s.pendingDisconnect = &pending
 		}

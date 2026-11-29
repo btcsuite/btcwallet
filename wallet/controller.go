@@ -251,6 +251,9 @@ func (w *Wallet) runSyncLoop() {
 			return
 		}
 
+		// TODO(yy): Route fatal ErrEventSubscriptionClosed errors to
+		// Manager via a stopWalletReq so Manager stops only this
+		// Wallet cleanly instead of retrying via backoff.
 		log.Errorf("Chain sync loop exited with error: %v", err)
 
 		var shouldContinue bool
@@ -289,15 +292,16 @@ func (w *Wallet) waitForBackoff(startTime time.Time, backoff time.Duration,
 
 	log.Infof("Restarting sync loop in %v...", backoff)
 
-	// The worker knows which events can still be processed while its
-	// first failed disconnect awaits another attempt.
-	err := w.sync.waitForRetry(w.lifetimeCtx, timerFn(backoff))
-	if err != nil {
+	// No live subscription is open during retry backoff, so wait directly
+	// for either wallet shutdown or the retry timer.
+	select {
+	case <-w.lifetimeCtx.Done():
 		log.Debug("Backoff interrupted by wallet shutdown")
 		return 0, false
-	}
 
-	return min(backoff*backoffMultiplier, maxBackoff), true
+	case <-timerFn(backoff):
+		return min(backoff*backoffMultiplier, maxBackoff), true
+	}
 }
 
 // performRuntimeSetup executes the synchronous initialization tasks required
@@ -337,9 +341,7 @@ func (w *Wallet) performRuntimeSetup(startCtx context.Context) error {
 	return nil
 }
 
-// stop performs the Wallet's complete terminal teardown synchronously. The
-// Manager serializes lifecycle operations, so this method never runs alongside
-// start or another stop and needs no additional synchronization primitive.
+// stop performs the Wallet's complete terminal teardown synchronously.
 func (w *Wallet) stop() error {
 	// A Wallet stopped before its first Start has no workers to cancel or
 	// join, but it must still become terminal so a retained pointer cannot
