@@ -12,8 +12,9 @@
   block identity and canonical-frontier semantics.
 - **Supersedes:** [ADR 0002](0002-controller-syncer-architecture.md).
 - **Amended by:** [ADR 0017](0017-manager-chain-routing.md) for direct Wallet
-  subscriptions, sync-lifecycle watch ownership, and Wallet-owned history and
-  rollback.
+  subscriptions, sync-lifecycle watch ownership, Wallet-owned history and
+  rollback, and Manager-owned single-Wallet fatal shutdown on subscription
+  loss.
 - **Superseded by:** None.
 
 ## 1. Problem
@@ -32,7 +33,8 @@ recovery are wallet-scoped.
 
 ### Constraints
 
-- Every durable Wallet owned by a Running Manager is active.
+- Every durable Wallet owned by a Running Manager is active, except a Wallet
+  privately stopped by Manager after fatal chain event subscription loss.
 - No accepted Wallet call or chain operation may outlive the Store.
 - One waiter's cancellation cannot cancel accepted aggregate work.
 - Cleanup ownership and error order are deterministic.
@@ -51,7 +53,9 @@ Initialized Manager with terminal states:
 startup succeeds with an empty set; otherwise it is the complete active set in
 stable Wallet-ID order. Each successful caller receives a separate
 caller-owned slice copy. Running has no dormant, unloaded, restartable, or
-independently stoppable Wallet.
+publicly stoppable Wallet; only Manager may privately stop an individual
+Wallet on fatal chain event subscription loss while keeping it registered in
+the set.
 
 One Start outcome is fixed before publication. The first accepted terminal
 cause wins: publication returns the stable set; owner cancellation returns its
@@ -84,10 +88,12 @@ without canceling the accepted rotation. A caller that keeps waiting receives
 the Vault's result.
 
 Manager admission is separate and returns `ErrManagerStopped` after Stopping
-begins. Manager passes no lifecycle capability into Wallet. The final surface
-removes public Wallet and Controller Start/Stop plus Manager StartWallet,
-StopWallet, Load, Unload, and Close, without aliases or a replacement lookup.
-A retained Wallet pointer is inert after Manager Stop.
+begins. Manager passes no lifecycle capability into Wallet, except a private
+send-only channel through which a Wallet may signal its own fatal chain event
+subscription loss while Manager retains sole authority to execute startup and
+teardown. The final surface removes public Wallet and Controller Start/Stop
+plus Manager StartWallet, StopWallet, Load, Unload, and Close, without aliases
+or a replacement lookup. A retained Wallet pointer is inert after Manager Stop.
 
 ### 3.3 Create and publication
 
@@ -138,7 +144,9 @@ resumes only from proven state.
 - Historical-rescan failures remain Wallet-scoped.
 - Fatal Wallet invariants, indeterminate persistence, processor failures, or
   unsafe shared state stop Manager unless isolation preserves the complete
-  active-set invariant.
+  active-set invariant, except that fatal chain event subscription loss stops
+  only the affected Wallet through Manager's actor loop while sibling Wallets
+  and Manager remain Running.
 
 `Manager.Stop(ctx)` rejects new Manager work, settles accepted Start and
 Create, freezes the Wallet set, closes source admission, joins the source,
@@ -208,7 +216,8 @@ It requires a durable lease protocol beyond this process-local contract.
 ### Positive
 
 - Lifecycle, shared state, and Store closure each have one owner.
-- Running means the complete Wallet set is active.
+- Running means the complete Wallet set is active, except for any Wallet
+  privately stopped by Manager after fatal chain event subscription loss.
 - Wallet calls and chain work drain before Store closure.
 - Historical recovery cannot mutate canonical state.
 

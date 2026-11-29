@@ -9,8 +9,9 @@
 
 - **Amends:** [ADR 0006](0006-wtxmgr-sql-schema.md) for Wallet-owned block
   identity and references, and [ADR 0015](0015-sql-shared-chain-ownership.md)
-  for direct Wallet subscriptions, sync-lifecycle watch ownership, and
-  Wallet-owned history and rollback.
+  for direct Wallet subscriptions, sync-lifecycle watch ownership,
+  Wallet-owned history and rollback, and Manager-owned single-Wallet fatal
+  shutdown on subscription loss.
 - **Supersedes:** None.
 - **Amended by:** None.
 - **Superseded by:** None.
@@ -76,12 +77,11 @@ backoff, or full rewind:
   [ADR 0005](0005-no-auto-rescan-on-import.md).
 - On block-stream overflow or unexpected subscription closure observed while
   relying on an active live subscription, the syncer retires its subscription
-  and returns an error to the controller loop, which currently logs the error
-  and retries via backoff while sibling Wallets remain unaffected; routing
-  fatal subscription loss to Manager for clean individual Wallet shutdown is
-  deferred to a dedicated follow-up. Retiring an existing subscription to enter
-  large-gap catch-up or full rewind simply cancels it and catches up from
-  persisted state.
+  and returns `ErrEventSubscriptionClosed` to the controller loop, which routes
+  a single-Wallet fatal stop signal to Manager's actor loop so only the
+  affected Wallet stops cleanly while sibling Wallets remain unaffected.
+  Retiring an existing subscription to enter large-gap catch-up or full rewind
+  simply cancels it and catches up from persisted state.
 - Decoupling targeted account rescans from the single live-event goroutine so
   account rescans do not block live block processing or other accounts'
   operations is deferred to a dedicated follow-up.
@@ -157,9 +157,9 @@ recover out-of-order history, reducing storage savings and adding joins.
 - Each Wallet matches events, manages its own subscription lifecycle, and
   recovers independently. A rewind or block-stream overflow affects only that
   Wallet; if its live subscription overflows or closes unexpectedly, the
-  syncer retires its subscription and returns an error to the controller retry
-  loop while sibling Wallets keep running (routing fatal subscription loss to
-  Manager for individual Wallet shutdown is deferred to a follow-up).
+  syncer retires its subscription and returns `ErrEventSubscriptionClosed` to
+  the controller loop, which routes single-Wallet shutdown through Manager's
+  actor loop while sibling Wallets keep running.
 - Initial block download, large-gap historical catch-up, and full rescans run
   with zero live subscription buffer pressure.
 - Mempool bursts drop best-effort notifications without disrupting ordered
@@ -182,9 +182,8 @@ recover out-of-order history, reducing storage savings and adding joins.
 - **Wallet layer**: Removes Manager's shared router and legacy notification
   drain; each Wallet's sync worker owns sync-scoped subscription lifecycle,
   split event handling, and subscription retirement returning
-  `ErrEventSubscriptionClosed` to the controller retry loop on subscription
-  loss (with Manager-routed individual Wallet shutdown deferred to a
-  follow-up).
+  `ErrEventSubscriptionClosed` to the controller loop, which routes
+  single-Wallet teardown to Manager's actor loop.
 - **Storage layer**: Stores Wallet-scoped SQL block observations,
   confirmations, and checkpoints with atomic per-Wallet rewind.
 
