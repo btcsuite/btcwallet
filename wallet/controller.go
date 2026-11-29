@@ -200,7 +200,11 @@ func (w *Wallet) start(startCtx context.Context) error {
 		return err
 	}
 
-	// 3. Start background goroutines using the existing Wallet lifetime.
+	// 3. Start background goroutines using the existing Wallet lifetime
+	// and mark the wallet started under stopMu so an immediate fatal
+	// worker shutdown cannot observe the Starting state before toStarted.
+	w.stopMu.Lock()
+
 	w.wg.Add(1)
 
 	// Startup bounds setup; each admitted request retains its own context
@@ -218,6 +222,9 @@ func (w *Wallet) start(startCtx context.Context) error {
 
 	// 4. Mark the wallet as fully started.
 	err = w.state.toStarted()
+
+	w.stopMu.Unlock()
+
 	if err != nil {
 		return err
 	}
@@ -248,6 +255,25 @@ func (w *Wallet) runSyncLoop() {
 		// requested to stop, so we shouldn't restart.
 		if err == nil {
 			log.Info("Chain sync loop exited normally")
+			return
+		}
+
+		// A closed or overflowed live subscription leaves the wallet
+		// unable to process chain events, so stop the wallet instead
+		// of retrying.
+		if errors.Is(err, ErrEventSubscriptionClosed) {
+			log.Errorf("Chain event subscription closed, "+
+				"stopping wallet: %v", err)
+
+			// Cancel immediately so mainLoop begins exiting, then
+			// complete terminal stop asynchronously because
+			// runSyncLoop itself is tracked by w.wg.
+			w.cancel()
+
+			go func() {
+				_ = w.stop()
+			}()
+
 			return
 		}
 
@@ -289,15 +315,16 @@ func (w *Wallet) waitForBackoff(startTime time.Time, backoff time.Duration,
 
 	log.Infof("Restarting sync loop in %v...", backoff)
 
-	// The worker knows which events can still be processed while its
-	// first failed disconnect awaits another attempt.
-	err := w.sync.waitForRetry(w.lifetimeCtx, timerFn(backoff))
-	if err != nil {
+	// No live subscription is open during retry backoff, so wait directly
+	// for either wallet shutdown or the retry timer.
+	select {
+	case <-w.lifetimeCtx.Done():
 		log.Debug("Backoff interrupted by wallet shutdown")
 		return 0, false
-	}
 
-	return min(backoff*backoffMultiplier, maxBackoff), true
+	case <-timerFn(backoff):
+		return min(backoff*backoffMultiplier, maxBackoff), true
+	}
 }
 
 // performRuntimeSetup executes the synchronous initialization tasks required
@@ -337,10 +364,13 @@ func (w *Wallet) performRuntimeSetup(startCtx context.Context) error {
 	return nil
 }
 
-// stop performs the Wallet's complete terminal teardown synchronously. The
-// Manager serializes lifecycle operations, so this method never runs alongside
-// start or another stop and needs no additional synchronization primitive.
+// stop performs the Wallet's complete terminal teardown synchronously. stopMu
+// serializes external Manager shutdown with fatal worker-initiated shutdown so
+// every caller returns only after all workers exit and the wallet is Stopped.
 func (w *Wallet) stop() error {
+	w.stopMu.Lock()
+	defer w.stopMu.Unlock()
+
 	// A Wallet stopped before its first Start has no workers to cancel or
 	// join, but it must still become terminal so a retained pointer cannot
 	// start a new runtime later.

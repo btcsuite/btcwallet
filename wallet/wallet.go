@@ -369,6 +369,11 @@ type Wallet struct {
 	// background goroutines to finish during a graceful shutdown.
 	wg sync.WaitGroup
 
+	// stopMu serializes terminal stop transitions between Manager.Stop and
+	// internal worker-initiated shutdown so every caller waits until all
+	// workers exit and the wallet reaches the Stopped state.
+	stopMu sync.Mutex
+
 	// cfg holds the static configuration parameters provided when the
 	// wallet was created or loaded.
 	cfg Config
