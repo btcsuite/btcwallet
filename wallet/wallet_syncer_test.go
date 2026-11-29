@@ -9653,7 +9653,6 @@ func TestSyncerRejectsChangedDisconnectProof(t *testing.T) {
 
 	// Assert: The tip change rejects the proof and leaves history intact.
 	require.ErrorContains(t, err, "disconnect source tip changed")
-	require.Equal(t, &event, s.pendingDisconnect)
 	checkRetainedProofHistory(t, s, event.Hash, reward, spend)
 }
 
@@ -9680,109 +9679,7 @@ func TestSyncerRejectsBrokenDisconnectAncestry(t *testing.T) {
 
 	// Assert: The broken link rejects the proof before any write.
 	require.ErrorContains(t, err, "disconnect ancestry changed")
-	require.Equal(t, &event, s.pendingDisconnect)
 	checkRetainedProofHistory(t, s, event.Hash, reward, spend)
-}
-
-// TestSyncerRetriesFailedDisconnect verifies that a live disconnect failing
-// with a transient backend error is retained in pendingDisconnect, replayed at
-// the start of initChainSync before checkRollback, and clears orphaned tx
-// confirmations recorded above the saved checkpoint.
-func TestSyncerRetriesFailedDisconnect(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Seed a SQLite Wallet at genesis, record a live payment in
-	// orphaned block A1 at height 1 above the checkpoint, and inject a
-	// transient GetBestBlock error on the first disconnect attempt.
-	ctx := t.Context()
-	store, _, id := newSQLScriptVault(t)
-	src := &bwmock.Chain{}
-	t.Cleanup(func() { src.AssertExpectations(t) })
-
-	genesis := db.Block{
-		Height:    0,
-		Hash:      *chainParams.GenesisHash,
-		Timestamp: time.Unix(1, 0).UTC(),
-	}
-	a1 := db.Block{
-		Height:    1,
-		Hash:      chainhash.Hash{11},
-		Timestamp: time.Unix(2, 0).UTC(),
-	}
-	b1 := db.Block{
-		Height:    1,
-		Hash:      chainhash.Hash{22},
-		Timestamp: time.Unix(3, 0).UTC(),
-	}
-
-	require.NoError(t, store.ApplyScanBatch(ctx, db.ScanBatchParams{
-		WalletID:     id,
-		SyncedBlocks: []db.Block{genesis},
-	}))
-
-	s := newTestSyncer(
-		Config{
-			Name:        "sql-watch-only-scripts",
-			Chain:       src,
-			ChainParams: &chainParams,
-		}, nil, nil, nil, store, id,
-	)
-
-	payment := reorgRecord(t, 21)
-	a1Meta := wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{Height: 1, Hash: a1.Hash},
-		Time:  a1.Timestamp,
-	}
-	require.NoError(t, s.putTxNotifications(
-		ctx, prepareTxMatches([]*wtxmgr.TxRecord{payment}, &chainParams),
-		&a1Meta,
-	))
-
-	b1Header := &wire.BlockHeader{
-		PrevBlock: genesis.Hash,
-		Timestamp: b1.Timestamp,
-	}
-
-	// First disconnect attempt fails with a transient GetBestBlock error.
-	src.On("IsCurrent").Return(true).Once()
-	src.On("GetBestBlock").
-		Return((*chainhash.Hash)(nil), int32(0), errors.New("transient")).
-		Once()
-
-	// Retry inside initChainSync succeeds and verifies B1 links to genesis.
-	src.On("IsCurrent").Return(true).Times(2)
-	src.On("GetBestBlock").Return(&b1.Hash, int32(1), nil).Times(2)
-	src.On("GetBlockHashes", int64(1), int64(1)).
-		Return([]chainhash.Hash{b1.Hash}, nil).Once()
-	src.On("GetBlockHeaders", []chainhash.Hash{b1.Hash}).
-		Return([]*wire.BlockHeader{b1Header}, nil).Once()
-	src.On("GetBlockHash", int64(0)).Return(&genesis.Hash, nil).Once()
-
-	// Act: Deliver the disconnect during transient failure, then run
-	// initChainSync to replay it and scan replacement block B1.
-	firstErr := s.processBlockEvent(ctx, chain.Event{
-		Type:  chain.EventBlockDisconnected,
-		Block: &a1Meta,
-	})
-	retryErr := s.initChainSync(ctx)
-	batchErr := store.ApplyScanBatch(ctx, db.ScanBatchParams{
-		WalletID:     id,
-		SyncedBlocks: []db.Block{b1},
-	})
-	txInfo, getTxErr := store.GetTx(ctx, db.GetTxQuery{
-		WalletID: id,
-		Txid:     payment.Hash,
-	})
-
-	// Assert: The transient failure retained pendingDisconnect, retry
-	// detached the orphaned confirmation and cleared pendingDisconnect,
-	// and scanning replacement block B1 succeeds cleanly.
-	require.ErrorContains(t, firstErr, "transient")
-	require.NoError(t, retryErr)
-	require.Nil(t, s.pendingDisconnect)
-	require.NoError(t, batchErr)
-	require.NoError(t, getTxErr)
-	require.Nil(t, txInfo.Block)
 }
 
 // TestSyncerDisconnectBlockRevokesSyncedState verifies that disconnecting a
@@ -9889,10 +9786,9 @@ func TestSyncerReconcileDisconnectRejectsNonCurrentChain(t *testing.T) {
 	// Act: Attempt to disconnect while the backend is not current.
 	err := s.disconnectBlock(t.Context(), meta)
 
-	// Assert: The disconnect fails with a non-current error, retains
-	// pendingDisconnect, and performs zero Store reads.
+	// Assert: The disconnect fails with a non-current error and performs
+	// zero Store reads.
 	require.ErrorContains(t, err, "disconnect source is not current")
-	require.Equal(t, &meta, s.pendingDisconnect)
 }
 
 // TestSyncerApplyDisconnectSkipsCanonicalBlock verifies that applyDisconnect
@@ -9934,148 +9830,6 @@ func TestSyncerApplyDisconnectSkipsCanonicalBlock(t *testing.T) {
 
 	// Assert: applyDisconnect succeeds without calling Store.DisconnectBlock.
 	require.NoError(t, err)
-}
-
-// TestSyncerDisconnectDoesNotRetryIndeterminateCommit verifies that an
-// indeterminate Store.DisconnectBlock commit error neither schedules a new
-// pendingDisconnect nor leaves an already pending retry armed for replay in
-// initChainSync.
-func TestSyncerDisconnectDoesNotRetryIndeterminateCommit(t *testing.T) {
-	t.Parallel()
-
-	t.Run("live disconnect", func(t *testing.T) {
-		t.Parallel()
-
-		// Arrange: Configure a strict mock Store whose DisconnectBlock
-		// returns db.ErrIndeterminateCommit once.
-		ctx := t.Context()
-		store := &walletmock.Store{}
-		src := &bwmock.Chain{}
-		t.Cleanup(func() {
-			store.AssertExpectations(t)
-			src.AssertExpectations(t)
-		})
-
-		s := newTestSyncer(
-			Config{
-				Name:        "indeterminate-live-disconnect",
-				Chain:       src,
-				ChainParams: &chainParams,
-			}, nil, nil, nil, store, 8,
-		)
-
-		genesis := db.Block{Height: 0, Hash: *chainParams.GenesisHash}
-		orphan := db.Block{Height: 1, Hash: chainhash.Hash{11}}
-		replacement := db.Block{Height: 1, Hash: chainhash.Hash{22}}
-		header := &wire.BlockHeader{PrevBlock: genesis.Hash}
-
-		store.On("GetWallet", mock.Anything, s.cfg.Name).
-			Return(&db.WalletInfo{SyncedTo: &genesis}, nil).Once()
-		store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
-			WalletID:    8,
-			StartHeight: 0,
-			EndHeight:   0,
-		}).Return([]db.Block{genesis}, nil).Once()
-		store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
-			WalletID: 8, StartHeight: 1, EndHeight: math.MaxInt32,
-		}).Return([]db.TxInfo(nil), nil).Once()
-		store.On(
-			"DisconnectBlock", mock.Anything, uint32(8), orphan,
-			&genesis,
-			map[uint32]*chainhash.Hash{1: &replacement.Hash},
-		).Return(db.ErrIndeterminateCommit).Once()
-
-		src.On("IsCurrent").Return(true).Once()
-		src.On("GetBestBlock").
-			Return(&replacement.Hash, int32(1), nil).Times(2)
-		src.On("GetBlockHash", int64(0)).
-			Return(&genesis.Hash, nil).Once()
-		src.On("GetBlockHashes", int64(1), int64(1)).
-			Return([]chainhash.Hash{replacement.Hash}, nil).Once()
-		src.On("GetBlockHeaders", []chainhash.Hash{replacement.Hash}).
-			Return([]*wire.BlockHeader{header}, nil).Once()
-
-		// Act: Process the live disconnect that returns an
-		// indeterminate commit error.
-		err := s.disconnectBlock(ctx, wtxmgr.BlockMeta{
-			Block: wtxmgr.Block{Height: 1, Hash: orphan.Hash},
-		})
-
-		// Assert: ErrIndeterminateCommit is returned without scheduling
-		// pendingDisconnect for replay.
-		require.ErrorIs(t, err, db.ErrIndeterminateCommit)
-		require.Nil(t, s.pendingDisconnect)
-	})
-
-	t.Run("pending retry", func(t *testing.T) {
-		t.Parallel()
-
-		// Arrange: Arm pendingDisconnect from an earlier transient
-		// failure, then return db.ErrIndeterminateCommit on replay.
-		ctx := t.Context()
-		store := &walletmock.Store{}
-		src := &bwmock.Chain{}
-		t.Cleanup(func() {
-			store.AssertExpectations(t)
-			src.AssertExpectations(t)
-		})
-
-		s := newTestSyncer(
-			Config{
-				Name:        "indeterminate-pending-retry",
-				Chain:       src,
-				ChainParams: &chainParams,
-			}, nil, nil, nil, store, 9,
-		)
-
-		genesis := db.Block{Height: 0, Hash: *chainParams.GenesisHash}
-		orphan := db.Block{Height: 1, Hash: chainhash.Hash{33}}
-		replacement := db.Block{Height: 1, Hash: chainhash.Hash{44}}
-		header := &wire.BlockHeader{PrevBlock: genesis.Hash}
-
-		pending := wtxmgr.BlockMeta{
-			Block: wtxmgr.Block{Height: 1, Hash: orphan.Hash},
-		}
-		s.pendingDisconnect = &pending
-
-		store.On("GetWallet", mock.Anything, s.cfg.Name).
-			Return(&db.WalletInfo{SyncedTo: &genesis}, nil).Once()
-		store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
-			WalletID:    9,
-			StartHeight: 0,
-			EndHeight:   0,
-		}).Return([]db.Block{genesis}, nil).Once()
-		store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
-			WalletID: 9, StartHeight: 1, EndHeight: math.MaxInt32,
-		}).Return([]db.TxInfo(nil), nil).Once()
-		store.On(
-			"DisconnectBlock", mock.Anything, uint32(9), orphan,
-			&genesis,
-			map[uint32]*chainhash.Hash{1: &replacement.Hash},
-		).Return(db.ErrIndeterminateCommit).Once()
-
-		// initChainSync checks IsCurrent once in waitUntilBackendSynced
-		// and once inside reconcileDisconnect.
-		src.On("IsCurrent").Return(true).Times(2)
-		src.On("GetBestBlock").
-			Return(&replacement.Hash, int32(1), nil).Times(2)
-		src.On("GetBlockHash", int64(0)).
-			Return(&genesis.Hash, nil).Once()
-		src.On("GetBlockHashes", int64(1), int64(1)).
-			Return([]chainhash.Hash{replacement.Hash}, nil).Once()
-		src.On("GetBlockHeaders", []chainhash.Hash{replacement.Hash}).
-			Return([]*wire.BlockHeader{header}, nil).Once()
-
-		// Act: Replay the armed pendingDisconnect through
-		// initChainSync.
-		err := s.initChainSync(ctx)
-
-		// Assert: ErrIndeterminateCommit is propagated and
-		// pendingDisconnect is cleared so DisconnectBlock cannot run a
-		// second time.
-		require.ErrorIs(t, err, db.ErrIndeterminateCommit)
-		require.Nil(t, s.pendingDisconnect)
-	})
 }
 
 // TestSyncerSubscriptionOpensAtTipAndClosesOnRewind verifies that syncer opens

@@ -298,11 +298,6 @@ type syncer struct {
 	// synced, or nil while catching up, rewinding, or waiting for retry.
 	sub atomic.Pointer[chain.EventSubscription]
 
-	// pendingDisconnect retains the first failed live disconnect so the
-	// next initialization replays it before startup rollback or later
-	// subscription events can overtake it.
-	pendingDisconnect *wtxmgr.BlockMeta
-
 	// pendingTxNotifications retains committed block tx hashes in FIFO
 	// order (capped at TxSubscriptionQueueLimit) until ensureSyncedAtTip.
 	pendingTxNotifications []chainhash.Hash
@@ -478,9 +473,9 @@ func (s *syncer) syncState() syncState {
 }
 
 // initChainSync performs the initial setup for the chain synchronization loop.
-// This includes waiting for the backend to sync, retrying any pending
-// disconnect, and checking for rollbacks. Live subscriptions and watches are
-// opened only once catch-up reaches the chain tip.
+// This includes waiting for the backend to sync and checking for rollbacks.
+// Live subscriptions and watches are opened only once catch-up reaches the
+// chain tip.
 func (s *syncer) initChainSync(ctx context.Context) error {
 	// Wait for the backend to be synced to the network. We require the
 	// backend to be synced before we start scanning to ensure we have a
@@ -490,15 +485,6 @@ func (s *syncer) initChainSync(ctx context.Context) error {
 	err := s.waitUntilBackendSynced(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to wait for backend sync: %w", err)
-	}
-
-	// Retry a failed live disconnect before startup rollback so an
-	// orphaned confirmation above the saved checkpoint is not dropped.
-	if s.pendingDisconnect != nil {
-		err = s.disconnectBlock(ctx, *s.pendingDisconnect)
-		if err != nil {
-			return fmt.Errorf("retry pending disconnect: %w", err)
-		}
 	}
 
 	// Check for any reorgs that happened while we were down.
@@ -540,7 +526,11 @@ func (s *syncer) waitUntilBackendSynced(ctx context.Context) error {
 // It checks if the wallet's synced tip is still on the main chain, and if not,
 // rewinds the wallet state to the common ancestor.
 // If no recorded ancestor is found for a non-genesis tip, it returns
-// db.ErrBlockNotFound without rewinding.
+// db.ErrBlockNotFound without rewinding. An orphaned pre-birthday checkpoint
+// is intentionally not handled here: wallet creation backs non-zero birthdays
+// off by waddrmgr.BirthdaySafetyMargin (48 hours, ~288 mainnet blocks) and
+// anchors a zero birthday at genesis, so a 48-hour mainnet reorg is outside
+// the wallet's finality assumptions and threat model.
 func (s *syncer) checkRollback(ctx context.Context) error {
 	// Keep traversal tied to the committed Wallet tip; individual batches
 	// retain their existing Store reads and atomic Store rewind boundary.
@@ -3308,25 +3298,10 @@ func (s *syncer) disconnectBlock(ctx context.Context,
 
 	source, err := s.reconcileDisconnect(ctx, event)
 	if err != nil {
-		// Do not schedule or keep a retry after an indeterminate
-		// commit: the Store write may have committed and Store
-		// prohibits retrying the mutation.
-		if errors.Is(err, db.ErrIndeterminateCommit) {
-			s.pendingDisconnect = nil
-		} else if s.pendingDisconnect == nil {
-			// Retain the first failed disconnect so the next
-			// initChainSync replays it before checkRollback or
-			// later subscription events.
-			pending := event
-			s.pendingDisconnect = &pending
-		}
-
 		s.state.Store(uint32(syncStateSyncing))
 
 		return err
 	}
-
-	s.pendingDisconnect = nil
 
 	state := s.syncState()
 	if state != syncStateSynced && state != syncStateRescanning {
