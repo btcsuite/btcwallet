@@ -341,11 +341,10 @@ type Wallet struct {
 	// inside the vault, plus the lock lifecycle.
 	keyVault keyvault.Vault
 
-	// unsafeVault is the same vault as keyVault, seen through its raw
-	// Decrypt. Only callers that still take plaintext secrets out of the
-	// vault use it, so each of them is visible at its call site.
-	//
-	// TODO(gus): remove this field once no Wallet code calls Decrypt.
+	// unsafeVault is the same vault as keyVault, seen through the methods
+	// that take plaintext secrets out of the vault: raw Decrypt and the
+	// UnsafeSigner key export. Only those callers use it, so each of them is
+	// visible at its call site.
 	unsafeVault keyvault.UnsafeVault
 
 	// store provides access to database operations used by wallet managers.

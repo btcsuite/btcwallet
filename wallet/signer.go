@@ -131,13 +131,15 @@ type UnsafeSigner interface {
 	// DerivePrivKey derives a private key from a full BIP-32 derivation
 	// path.
 	//
-	// DANGER: This method exports sensitive key material.
+	// DANGER: This method exports an independent key owned by the caller,
+	// who must zero it after use. Lock does not clear the returned key.
 	DerivePrivKey(ctx context.Context, path BIP32Path) (
 		*btcec.PrivateKey, error)
 
 	// GetPrivKeyForAddress returns the private key for a given address.
 	//
-	// DANGER: This method exports sensitive key material.
+	// DANGER: This method exports an independent key owned by the caller,
+	// who must zero it after use. Lock does not clear the returned key.
 	GetPrivKeyForAddress(ctx context.Context, a address.Address) (
 		*btcec.PrivateKey, error)
 }
@@ -726,33 +728,20 @@ func (w *Wallet) DerivePubKey(ctx context.Context,
 
 // handleDerivePrivKey delivers the result of an accepted component request.
 func (w *Wallet) handleDerivePrivKey(r derivePrivKeyReq) {
-	// Transfer the exported key to its waiting caller, which owns zeroing it.
-	key, err := w.derivePathPrivKey(r.ctx, r.path)
-	r.respChan <- privKeyResp{key: key, err: err}
-}
+	// kvdb wallets keep the legacy Store-and-Decrypt export.
+	if w.addrStore != nil {
+		key, err := w.resolveDerivedPrivKeyFromStore(
+			r.ctx, r.path.KeyScope, r.path.DerivationPath,
+		)
+		r.respChan <- privKeyResp{key: key, err: err}
 
-// derivePathPrivKey resolves the private key at a full BIP-32 path for export.
-//
-// The private key is resolved entirely through the durable store: the
-// account-level extended private key is fetched by the path's BIP44 account
-// number, decrypted through unsafeVault, and the branch and index derived
-// locally. This single path covers both SQL-backed and kvdb-backed wallets
-// because the kvdb store adapter exports the legacy address manager's
-// encrypted account material through the same account-secret contract.
-//
-// UnsafeSigner.DerivePrivKey uses it; signing operations keep the key in the
-// vault instead. Address-driven exports reach the same resolver through
-// privKeyForAddressInfo once the store has resolved the address to its
-// derivation info, so both address the account by number.
-//
-// The returned private key is owned by the caller, who is responsible for
-// zeroing it once it is no longer needed.
-func (w *Wallet) derivePathPrivKey(ctx context.Context, path BIP32Path) (
-	*btcec.PrivateKey, error) {
+		return
+	}
 
-	return w.resolveDerivedPrivKeyFromStore(
-		ctx, path.KeyScope, path.DerivationPath,
+	key, err := w.unsafeVault.ExportPrivateKey(
+		r.ctx, signing.DerivedKey(r.path),
 	)
+	r.respChan <- privKeyResp{key: key, err: mapAccountSecretErr(err)}
 }
 
 // derivePathPubKey derives the public key at a BIP-32 path from its account's
@@ -1255,7 +1244,7 @@ func revealedTapscriptLeaf(tapscript *waddrmgr.Tapscript) ([]byte, error) {
 // A watch-only account (no encrypted private material) yields
 // ErrWatchOnlyAccount, and an account that is not in the store yields
 // ErrAccountNotInStore. The returned private key is owned by the caller, who
-// is responsible for zeroing it once signing completes.
+// is responsible for zeroing it after use.
 func (w *Wallet) resolveDerivedPrivKeyFromStore(ctx context.Context,
 	keyScope waddrmgr.KeyScope,
 	path waddrmgr.DerivationPath) (*btcec.PrivateKey, error) {
@@ -1307,8 +1296,9 @@ func mapAccountSecretErr(err error) error {
 //
 // The Wallet signing APIs (SignDigest, ComputeRawSig, ComputeUnlockingScript,
 // SignPsbt and FinalizePsbt) and ECDH no longer use this UnsafeVault path on
-// either backend. It remains for private-key export, which the legacy RPC
-// signmessage still signs with through PrivKeyForAddress.
+// either backend, nor does SQL UnsafeSigner. It remains for kvdb UnsafeSigner
+// exports and the deprecated PrivKeyForAddress, which the legacy RPC
+// signmessage still signs with.
 func deriveStoredAccountChildKey(vault keyvault.UnsafeVault,
 	encAccountPriv []byte,
 	path waddrmgr.DerivationPath) (*btcec.PrivateKey, error) {
@@ -1466,7 +1456,8 @@ func (w *Wallet) handleComputeRawSig(r rawSigReq) {
 // path.
 //
 // DANGER: This method exports sensitive key material. Once admitted, the call
-// waits for key delivery despite cancellation. The caller must zero the key.
+// waits for key delivery despite cancellation. The caller owns the independent
+// key and must zero it after use; Lock does not clear it.
 func (w *Wallet) DerivePrivKey(ctx context.Context, path BIP32Path) (
 	*btcec.PrivateKey, error) {
 
@@ -1496,7 +1487,8 @@ func (w *Wallet) DerivePrivKey(ctx context.Context, path BIP32Path) (
 // GetPrivKeyForAddress returns the private key for a given address.
 //
 // DANGER: This method exports sensitive key material. Once admitted, the call
-// waits for key delivery despite cancellation. The caller must zero the key.
+// waits for key delivery despite cancellation. The caller owns the independent
+// key and must zero it after use; Lock does not clear it.
 func (w *Wallet) GetPrivKeyForAddress(ctx context.Context, a address.Address) (
 	*btcec.PrivateKey, error) {
 
@@ -1545,9 +1537,49 @@ func (w *Wallet) PrivKeyForAddress(a address.Address) (
 // handleGetPrivKeyForAddress delivers the result of an accepted component
 // request.
 func (w *Wallet) handleGetPrivKeyForAddress(r privKeyForAddressReq) {
-	// Reuse address-key lookup and transfer the exported key to its caller.
-	key, err := w.privKeyForAddress(r.ctx, r.addr)
+	// kvdb wallets keep the legacy Store-and-Decrypt export.
+	if w.addrStore != nil {
+		key, err := w.privKeyForAddress(r.ctx, r.addr)
+		r.respChan <- privKeyResp{key: key, err: err}
+
+		return
+	}
+
+	key, err := w.exportPrivateKeyForAddress(r.ctx, r.addr)
 	r.respChan <- privKeyResp{key: key, err: err}
+}
+
+// exportPrivateKeyForAddress resolves only public address metadata in Wallet
+// and selects the key as signing does. The SQL vault resolves and exports the
+// selected private key.
+func (w *Wallet) exportPrivateKeyForAddress(ctx context.Context,
+	a address.Address) (*btcec.PrivateKey, error) {
+
+	scriptPubKey, err := txscript.PayToAddrScript(a)
+	if err != nil {
+		return nil, fmt.Errorf("pay to addr script: %w", err)
+	}
+
+	info, err := w.getAddressInfoByScript(ctx, scriptPubKey)
+	if errors.Is(err, ErrAddressNotFound) {
+		return nil, ErrNoAssocPrivateKey
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("priv key for address: %w", err)
+	}
+
+	selector, mapErr, err := addressKey(info, scriptPubKey)
+	if err != nil {
+		return nil, err
+	}
+
+	key, err := w.unsafeVault.ExportPrivateKey(ctx, selector)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+
+	return key, nil
 }
 
 // privKeyForAddress resolves the private key for a wallet address through the
