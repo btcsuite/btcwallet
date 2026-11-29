@@ -131,6 +131,16 @@ func (m *Vault) PubKey(ctx context.Context,
 	return pub, args.Error(1)
 }
 
+// ExportPrivateKey forwards to the configured testify expectations.
+func (m *Vault) ExportPrivateKey(ctx context.Context,
+	selector signing.KeySelector) (*btcec.PrivateKey, error) {
+
+	args := m.Called(ctx, selector)
+	key, _ := args.Get(0).(*btcec.PrivateKey)
+
+	return key, args.Error(1)
+}
+
 // SignDigest forwards to the configured testify expectations. A test may
 // return a function of the request to compute the signature from it.
 func (m *Vault) SignDigest(ctx context.Context,

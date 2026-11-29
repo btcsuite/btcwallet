@@ -120,18 +120,25 @@ type Vault interface {
 		signing.Signature, error)
 }
 
-// UnsafeVault is a Vault that also decrypts any stored ciphertext and returns
-// the plaintext to the caller.
+// UnsafeVault is a Vault that exposes plaintext secrets to its callers.
 //
 // Decrypt hands secret material, including private keys, to code outside the
 // vault, so the vault cannot clear it or make Lock wait for its use. ADR 0010
-// replaces each caller with a typed vault operation. Do not add new callers.
+// replaces each Decrypt caller with a typed vault operation. Do not add new
+// Decrypt callers.
 type UnsafeVault interface {
 	Vault
 
 	// Decrypt decrypts ciphertext key material with the selected crypto key
 	// type. The caller owns the plaintext and must clear it.
 	Decrypt(keyType waddrmgr.CryptoKeyType, ciphertext []byte) ([]byte, error)
+
+	// ExportPrivateKey returns an independent copy of the selected key for
+	// SQL UnsafeSigner. The caller must zero it after use; Lock cannot clear
+	// the copy. Selector, lock, and Store errors follow Vault.PubKey. Legacy
+	// vaults return ErrNotImplemented.
+	ExportPrivateKey(ctx context.Context, selector signing.KeySelector) (
+		*btcec.PrivateKey, error)
 }
 
 // ErrPublicPassphraseUnsupported reports that a backend was asked to rotate a
