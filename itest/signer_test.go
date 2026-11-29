@@ -898,6 +898,75 @@ func testUnsafeSignerGetPrivKeyForAddress(h *bwtest.HarnessTest) {
 	)
 }
 
+// testUnsafeSignerRejectNumberlessXPub checks that an owned child without a
+// local account number cannot export an unrelated key.
+func testUnsafeSignerRejectNumberlessXPub(h *bwtest.HarnessTest) {
+	// Arrange: Create an external account in a wallet that can sign for its
+	// local accounts; the wallet-level watch-only gate cannot mask refusal.
+	ctx := h.Context()
+	keys := deterministicImportedAccountKeys(h)
+	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
+	h.NewWalletAddressOfType(w, keys.addrType)
+	fingerprint := wallet.MasterFingerprint(keys.masterKeyFingerprint)
+	account, err := w.ImportAccount(ctx, wallet.ImportAccountParams{
+		Name:                 "unsafe signer external xpub",
+		XPub:                 keys.accountKey,
+		AddrType:             keys.addrType,
+		MasterKeyFingerprint: &fingerprint,
+	}, false)
+	require.NoError(h, err)
+	info, err := w.NewAddress(
+		ctx, wallet.NewAccountSelectorByName(keys.scope, account.AccountName),
+		false,
+	)
+	require.NoError(h, err)
+	require.Nil(h, info.Derivation)
+
+	// Act: Request the key for the owned external child.
+	key, err := w.GetPrivKeyForAddress(ctx, info.Addr)
+
+	// Assert: The incomplete path never selects the local default account.
+	require.ErrorIs(h, err, wallet.ErrNoAssocPrivateKey)
+	require.Nil(h, key, "expected no private key")
+}
+
+// testUnsafeSignerRejectNumberedXPub checks that a complete origin does not
+// confer private-key access when the account holds only an XPub.
+func testUnsafeSignerRejectNumberedXPub(h *bwtest.HarnessTest) {
+	// Arrange: A declared custom scope makes the imported XPub's account
+	// number available to both extraction entry points.
+	ctx := h.Context()
+	keys := deterministicImportedAccountKeys(h)
+	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
+	fingerprint := wallet.MasterFingerprint(keys.masterKeyFingerprint)
+	scope := waddrmgr.KeyScope{Purpose: 1017, Coin: keys.scope.Coin}
+	schema := waddrmgr.ScopeAddrMap[keys.scope]
+	account, err := w.ImportAccount(ctx, wallet.ImportAccountParams{
+		Name:                 "unsafe signer numbered xpub",
+		XPub:                 keys.otherAccountKey,
+		Scope:                &scope,
+		AddrSchema:           &schema,
+		MasterKeyFingerprint: &fingerprint,
+	}, false)
+	require.NoError(h, err)
+	info, err := w.NewAddress(
+		ctx, wallet.NewAccountSelectorByName(scope, account.AccountName), false,
+	)
+	require.NoError(h, err)
+	require.NotNil(h, info.Derivation)
+	path := createSignerPath(info.Derivation)
+
+	// Act: Request the external key using its path and its owned address.
+	pathKey, pathErr := w.DerivePrivKey(ctx, path)
+	addrKey, addrErr := w.GetPrivKeyForAddress(ctx, info.Addr)
+
+	// Assert: Both lookups report the account's missing private authority.
+	require.ErrorIs(h, pathErr, wallet.ErrWatchOnlyAccount)
+	require.Nil(h, pathKey, "expected no path key")
+	require.ErrorIs(h, addrErr, wallet.ErrWatchOnlyAccount)
+	require.Nil(h, addrKey, "expected no address key")
+}
+
 // testUnsafeSignerRejectUnknownPath checks the stable absence error for an
 // uncreated account in an otherwise materialized scope.
 func testUnsafeSignerRejectUnknownPath(h *bwtest.HarnessTest) {
