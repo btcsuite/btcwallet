@@ -303,6 +303,11 @@ type syncer struct {
 	// next initialization replays it before startup rollback or later
 	// subscription events can overtake it.
 	pendingDisconnect *wtxmgr.BlockMeta
+
+	// pendingTargetedScan retains an accepted targeted rescan interrupted
+	// by subscription overflow so runSyncStep catches up to tip and opens
+	// a fresh subscription before replaying it.
+	pendingTargetedScan *scanReq
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -2337,6 +2342,22 @@ func (s *syncer) checkForRollbackBeforeCommit(ctx context.Context) (
 // waitForEvent blocks until a block event, mempool transaction, rescan job, or
 // context cancellation occurs, processing the event accordingly.
 func (s *syncer) waitForEvent(ctx context.Context) error {
+	// Replay an already-accepted targeted rescan before reading new jobs
+	// or live events from the select so overflow recovery finishes prior
+	// work first. Clearing the slot before dispatch lets the same request
+	// be deferred again if the fresh subscription overflows.
+	if s.pendingTargetedScan != nil {
+		err := ctx.Err()
+		if err != nil {
+			return err
+		}
+
+		job := s.pendingTargetedScan
+		s.pendingTargetedScan = nil
+
+		return s.handleScanEvent(ctx, job)
+	}
+
 	sub := *s.sub.Load()
 
 	select {
@@ -2458,29 +2479,37 @@ func (s *syncer) loadTargetedScanTip(ctx context.Context,
 
 // scanWithTargets performs a targeted rescan for specific accounts without
 // rewinding the global sync state.
-func (s *syncer) scanWithTargets(ctx context.Context,
-	req *scanReq) (resultErr error) {
+func (s *syncer) scanWithTargets(ctx context.Context, req *scanReq) error {
+	err, eventErr := s.runTargetedScan(ctx, req)
+	if eventErr != nil || s.sub.Load() == nil {
+		s.state.Store(uint32(syncStateSyncing))
+	}
 
-	// A retained live-event failure must reach the ordinary worker retry
-	// policy, but only after this accepted account range has finished.
-	var eventErr error
-	defer func() {
-		if eventErr != nil {
-			s.state.Store(uint32(syncStateSyncing))
+	if eventErr != nil {
+		err = errors.Join(err, eventErr)
+	}
 
-			resultErr = errors.Join(resultErr, eventErr)
-		}
-	}()
-
-	// Failed registration keeps readiness revoked until initialization
+	// Failed registration, retained live-event errors, or a retired
+	// subscription keep readiness revoked until catch-up or initialization
 	// retries.
-	defer s.state.CompareAndSwap(
+	s.state.CompareAndSwap(
 		uint32(syncStateRescanning), uint32(syncStateSynced),
 	)
 
+	return err
+}
+
+// runTargetedScan executes the targeted batch scan loop, separating scan range
+// errors from retained live-event errors so a failed live observation does not
+// abort the remaining account scan.
+func (s *syncer) runTargetedScan(ctx context.Context,
+	req *scanReq) (error, error) {
+
+	var eventErr error
+
 	scanState, bestHeight, err := s.loadTargetedScanTip(ctx, req.targets)
 	if err != nil {
-		return err
+		return err, nil
 	}
 
 	startHeight := req.startBlock.Height
@@ -2504,30 +2533,32 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 			ctx, scanState, startHeight, endHeight,
 		)
 		if err != nil {
-			return err
+			return err, eventErr
 		}
 
 		if len(results) == 0 {
 			return fmt.Errorf("%w: fetchAndFilterBlocks returned "+
-				"0 results", ErrScanBatchEmpty)
+				"0 results", ErrScanBatchEmpty), eventErr
 		}
 
-		// Keep the range's own result separate from retained live work:
-		// a failed observation must not discard the remaining account
-		// scan.
-		pending, err := s.checkForRollbackBeforeCommit(ctx)
-		if err == nil {
-			err = s.putTargetedBatch(ctx, scanState, results)
-		}
-
-		// The selected accounts cannot prove full-wallet historical
-		// coverage. Replay known matches without a checkpoint; preserve
-		// any error until this accepted range finishes. An empty poll
-		// remains a no-op.
-		pendingErr := s.processBlockEventBeforeSync(ctx, pending)
+		batchErr, pendingErr := s.applyTargetedBatch(
+			ctx, scanState, results,
+		)
 		eventErr = errors.Join(eventErr, pendingErr)
 
-		if errors.Is(err, ErrStateChanged) {
+		// If subscription loss retired the live subscription during
+		// pre-commit rollback checking or post-commit watch refresh,
+		// defer this accepted request in Syncing state so catch-up or
+		// retry via initChainSync opens a fresh subscription before
+		// replaying it.
+		deferred, deferErr := s.deferTargetedScanOnSubLoss(
+			req, batchErr,
+		)
+		if deferred {
+			return deferErr, eventErr
+		}
+
+		if errors.Is(batchErr, ErrStateChanged) {
 			// A rollback discards this attempt, not the accepted
 			// request. Reload horizons and refetch its original
 			// range on the new tip.
@@ -2535,7 +2566,7 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 				ctx, req.targets,
 			)
 			if err != nil {
-				return err
+				return err, eventErr
 			}
 
 			startHeight = req.startBlock.Height
@@ -2543,8 +2574,8 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 			continue
 		}
 
-		if err != nil {
-			return err
+		if batchErr != nil {
+			return batchErr, eventErr
 		}
 
 		// Advance startHeight; batch size is bounded.
@@ -2553,7 +2584,48 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 
 	log.Infof("Targeted rescan complete")
 
-	return nil
+	return nil, eventErr
+}
+
+// deferTargetedScanOnSubLoss saves req for replay whenever the live
+// subscription was retired during a targeted batch. Clean overflow recovery
+// yields nil for immediate catch-up; reconciliation or stream errors propagate
+// for backoff retry while preserving req.
+func (s *syncer) deferTargetedScanOnSubLoss(req *scanReq,
+	batchErr error) (bool, error) {
+
+	if s.sub.Load() != nil {
+		return false, nil
+	}
+
+	s.pendingTargetedScan = req
+
+	if batchErr == nil || errors.Is(batchErr, ErrStateChanged) {
+		return true, nil
+	}
+
+	return true, batchErr
+}
+
+// applyTargetedBatch checks for a queued disconnect before committing one
+// targeted batch, then replays any retained non-disconnect block event without
+// advancing SyncedTo.
+func (s *syncer) applyTargetedBatch(ctx context.Context,
+	scanState *RecoveryState, results []scanResult) (error, error) {
+
+	// Keep the range's own result separate from retained live work: a
+	// failed observation must not discard the remaining account scan.
+	pending, err := s.checkForRollbackBeforeCommit(ctx)
+	if err == nil {
+		err = s.putTargetedBatch(ctx, scanState, results)
+	}
+
+	// The selected accounts cannot prove full-wallet historical coverage.
+	// Replay known matches without a checkpoint; preserve any error until
+	// this accepted range finishes. An empty poll remains a no-op.
+	pendingErr := s.processBlockEventBeforeSync(ctx, pending)
+
+	return err, pendingErr
 }
 
 // storeScanHorizons loads account horizon data through the store. Targets are

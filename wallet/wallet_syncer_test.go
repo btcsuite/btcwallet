@@ -11057,3 +11057,280 @@ func TestSyncerRewindMismatchedBlockPurgesAboveTip(t *testing.T) {
 	require.EqualValues(t, 2, tip.Height)
 	require.Equal(t, b2Hash, tip.Hash)
 }
+
+// TestSyncerTargetedScanOverflowDefersAndReplaysKVDB verifies that when
+// BlockEvents overflows during an accepted targeted rescan, runTargetedScan
+// defers the request in Syncing state and replays it through waitForEvent once
+// a fresh subscription is opened at tip.
+func TestSyncerTargetedScanOverflowDefersAndReplaysKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) whose block
+	// A1 contains an unrecorded historical payment. Overflow sub during
+	// the initial targeted batch fetch, then let runSyncStep resubscribe
+	// and replay the deferred request.
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSynced))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, 125)
+	paymentHash := paymentTx.TxHash()
+
+	a1Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: genesis.Hash,
+		Timestamp: time.Unix(2, 0).UTC(),
+	})
+	require.NoError(t, a1Block.AddTransaction(paymentTx))
+	a1Hash := a1Block.BlockHash()
+	a1 := db.Block{
+		Height:    1,
+		Hash:      a1Hash,
+		Timestamp: a1Block.Header.Timestamp,
+	}
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	sub := attachTestSubscription(t, s, src)
+
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&a1Hash, int32(1), nil).Times(5)
+	src.On("GetBlockHashes", int64(0), int64(1)).
+		Return([]chainhash.Hash{genesis.Hash, a1Hash}, nil).Once()
+	src.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{a1Hash}, nil).Twice()
+
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a1Hash}).
+		Run(func(mock.Arguments) {
+			sub.sub.On("Err").Unset()
+			sub.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull)
+			close(sub.blockEvents)
+			close(sub.mempoolTxns)
+			close(sub.done)
+		}).Return([]*wire.MsgBlock{a1Block}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{a1Hash}).
+		Return([]*wire.MsgBlock{a1Block}, nil).Once().
+		NotBefore(firstBlocks)
+
+	src.On("SubscribeChainEvents", mock.Anything).Return(
+		func(ctx context.Context) chain.EventSubscription {
+			return newMockEventSub(src).sub
+		},
+	).Once()
+	src.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Twice()
+	src.On("NotifySpent", mock.Anything).Return(nil).Once()
+	src.On("NotifyBlocks").Return(nil).Once()
+
+	req := &scanReq{
+		typ:        scanTypeTargeted,
+		startBlock: waddrmgr.BlockStamp{Height: 1},
+		targets: []waddrmgr.AccountScope{{
+			Scope:   waddrmgr.KeyScopeBIP0084,
+			Account: 0,
+		}},
+	}
+
+	// Act: Run the targeted scan across overflow, then drive runSyncStep
+	// to open a fresh subscription and replay the deferred scan.
+	require.NoError(t, s.handleScanEvent(ctx, req))
+	require.Equal(t, req, s.pendingTargetedScan)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+
+	require.NoError(t, s.runSyncStep(ctx))
+	require.NoError(t, s.runSyncStep(ctx))
+
+	// Assert: The deferred targeted rescan replayed, cleared
+	// pendingTargetedScan, restored Synced, and recorded the payment.
+	require.Nil(t, s.pendingTargetedScan)
+	require.NotNil(t, s.sub.Load())
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentHash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfo.Block)
+	require.Equal(t, a1Hash, txInfo.Block.Hash)
+}
+
+// TestSyncerTargetedScanOverflowReconcileErrorReplaysKVDB verifies that when
+// overflow reconciliation fails with a transient RPC error during an accepted
+// targeted rescan, the syncer preserves pendingTargetedScan across retry
+// backoff and replays it to recover the historical payment once resubscribed.
+func TestSyncerTargetedScanOverflowReconcileErrorReplaysKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) whose block
+	// A1 contains an unrecorded historical payment. Overflow sub during
+	// the targeted scan fetch and fail the first rollback hash RPC.
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSynced))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, 126)
+	paymentHash := paymentTx.TxHash()
+
+	a1Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: genesis.Hash,
+		Timestamp: time.Unix(2, 0).UTC(),
+	})
+	require.NoError(t, a1Block.AddTransaction(paymentTx))
+	a1Hash := a1Block.BlockHash()
+	a1 := db.Block{
+		Height:    1,
+		Hash:      a1Hash,
+		Timestamp: a1Block.Header.Timestamp,
+	}
+
+	// Persist SyncedBlocks up to A1 without recording paymentTx so only
+	// the targeted rescan recovers it.
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	sub := attachTestSubscription(t, s, src)
+
+	src.On("IsCurrent").Return(true).Twice()
+	src.On("GetBestBlock").Return(&a1Hash, int32(1), nil).Times(6)
+
+	failRollback := src.On("GetBlockHashes", int64(0), int64(1)).
+		Return([]chainhash.Hash(nil), errChainMock).Once()
+	src.On("GetBlockHashes", int64(0), int64(1)).
+		Return([]chainhash.Hash{genesis.Hash, a1Hash}, nil).Once().
+		NotBefore(failRollback)
+
+	src.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{a1Hash}, nil).Twice()
+
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a1Hash}).
+		Run(func(mock.Arguments) {
+			sub.sub.On("Err").Unset()
+			sub.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull)
+			close(sub.blockEvents)
+			close(sub.mempoolTxns)
+			close(sub.done)
+		}).Return([]*wire.MsgBlock{a1Block}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{a1Hash}).
+		Return([]*wire.MsgBlock{a1Block}, nil).Once().
+		NotBefore(firstBlocks)
+
+	src.On("SubscribeChainEvents", mock.Anything).Return(
+		func(ctx context.Context) chain.EventSubscription {
+			return newMockEventSub(src).sub
+		},
+	).Once()
+	src.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Twice()
+	src.On("NotifySpent", mock.Anything).Return(nil).Once()
+	src.On("NotifyBlocks").Return(nil).Once()
+
+	req := &scanReq{
+		typ:        scanTypeTargeted,
+		startBlock: waddrmgr.BlockStamp{Height: 1},
+		targets: []waddrmgr.AccountScope{{
+			Scope:   waddrmgr.KeyScopeBIP0084,
+			Account: 0,
+		}},
+	}
+
+	// Act: Trigger overflow + transient rollback RPC error during the
+	// accepted targeted scan, then recover via initChainSync and
+	// runSyncStep to resubscribe and replay the deferred request.
+	err = s.handleScanEvent(ctx, req)
+	require.ErrorIs(t, err, errChainMock)
+	require.Equal(t, req, s.pendingTargetedScan)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+
+	require.NoError(t, s.initChainSync(ctx))
+	require.NoError(t, s.runSyncStep(ctx))
+	require.NoError(t, s.runSyncStep(ctx))
+
+	// Assert: The deferred targeted rescan replayed after recovery,
+	// cleared pendingTargetedScan, and recorded the historical payment.
+	require.Nil(t, s.pendingTargetedScan)
+	require.NotNil(t, s.sub.Load())
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentHash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfo.Block)
+	require.Equal(t, a1Hash, txInfo.Block.Hash)
+}
