@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -41,35 +42,53 @@ func NewGenesisChain(tb testing.TB, current bool) *Chain {
 	tb.Helper()
 
 	params := &chaincfg.RegressionNetParams
-	chain := &Chain{}
+	m := &Chain{}
 
 	// Tests can replace these defaults when registration is under test.
-	chain.On("BackEnd").Return("mock").Maybe()
-	chain.On("Notifications").Return((<-chan any)(nil)).Maybe()
-	chain.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+	sub := &EventSubscription{}
+	sub.On("BlockEvents").Return((<-chan chain.Event)(nil)).Maybe()
+	sub.On("MempoolTxns").Return((<-chan *wtxmgr.TxRecord)(nil)).Maybe()
+	sub.On("Done").Return((<-chan struct{})(nil)).Maybe()
+	sub.On("Err").Return(nil).Maybe()
+	sub.On("Cancel").Return().Maybe()
+	sub.On("WatchAddrs", mock.Anything, mock.Anything).Return(
+		func(ctx context.Context, addrs []address.Address) error {
+			return m.WatchAddrsFromTip(ctx, addrs)
+		},
+	).Maybe()
+	sub.On("WatchOutputs", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, points []*wire.OutPoint) error {
+			return m.NotifySpent(points)
+		},
+	).Maybe()
+
+	m.On("BackEnd").Return("mock").Maybe()
+	m.On("Notifications").Return((<-chan any)(nil)).Maybe()
+	m.On("SubscribeChainEvents", mock.Anything).Return(sub).Maybe()
+	m.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Maybe()
-	chain.On("NotifySpent", mock.Anything).Return(nil).Maybe()
-	chain.On("IsCurrent").Return(current).Maybe()
+	m.On("NotifySpent", mock.Anything).Return(nil).Maybe()
+	m.On("IsCurrent").Return(current).Maybe()
 
 	// Only a current backend subscribes after completing startup sync.
 	if current {
-		chain.On("NotifyBlocks").Return(nil).Maybe()
+		m.On("NotifyBlocks").Return(nil).Maybe()
 	}
 
-	chain.On("GetBestBlock").Return(
+	m.On("GetBestBlock").Return(
 		params.GenesisHash, int32(0), nil,
 	).Maybe()
-	chain.On("GetBlockHash", int64(0)).Return(
+	m.On("GetBlockHash", int64(0)).Return(
 		params.GenesisHash, nil,
 	).Maybe()
-	chain.On("GetBlockHeader", params.GenesisHash).Return(
+	m.On("GetBlockHeader", params.GenesisHash).Return(
 		&params.GenesisBlock.Header, nil,
 	).Maybe()
 	tb.Cleanup(func() {
-		chain.AssertExpectations(tb)
+		m.AssertExpectations(tb)
 	})
 
-	return chain
+	return m
 }
 
 // Start implements the chain.Interface interface.
