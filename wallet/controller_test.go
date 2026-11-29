@@ -2220,9 +2220,14 @@ func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
 		}
 		deps.store.On("GetWallet", mock.Anything, "").Return(
 			&db.WalletInfo{SyncedTo: tip}, nil,
-		).Times(5)
+		).Times(6)
 		expectMatchingRollbackBatch(deps.store, deps.chain)
-		deps.chain.On("IsCurrent").Return(true).Once()
+		deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+			WalletID:    w.id,
+			StartHeight: tip.Height + 1,
+			EndHeight:   math.MaxInt32,
+		}).Return(nil, nil).Once()
+		deps.chain.On("IsCurrent").Return(true).Twice()
 		ev := newMockEventSub(deps.chain)
 		deps.chain.On("SubscribeChainEvents", mock.Anything).
 			Return(ev.sub).Once()
@@ -2258,10 +2263,11 @@ func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
 
 		synctest.Wait()
 
-		// Verify the worker reached the blocked maintenance call before
-		// reading Info and releasing the failure. Cleanup's Once check
-		// only verifies the final count, not this checkpoint.
-		deps.store.AssertNumberOfCalls(t, "ListTxns", 1)
+		// Verify the worker reached the blocked maintenance call after
+		// pre-subscribe above-tip cleanup before reading Info and
+		// releasing the failure. Cleanup's Once check only verifies
+		// the final count, not this checkpoint.
+		deps.store.AssertNumberOfCalls(t, "ListTxns", 2)
 		before, err := w.Info(t.Context())
 		require.NoError(t, err)
 		require.True(t, before.Synced)
@@ -2304,9 +2310,14 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
 		deps.store.On("GetWallet", mock.Anything, "").Return(
 			&db.WalletInfo{SyncedTo: tip}, nil,
-		).Times(6)
+		).Times(7)
 		expectMatchingRollbackBatch(deps.store, deps.chain)
-		deps.chain.On("IsCurrent").Return(true).Once()
+		deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+			WalletID:    w.id,
+			StartHeight: tip.Height + 1,
+			EndHeight:   math.MaxInt32,
+		}).Return(nil, nil).Once()
+		deps.chain.On("IsCurrent").Return(true).Twice()
 		deps.chain.On("SubscribeChainEvents", mock.Anything).
 			Return(ev.sub).Once()
 		deps.chain.On("NotifyBlocks").Return(nil).Once()

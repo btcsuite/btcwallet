@@ -1705,6 +1705,12 @@ func TestScanBatch(t *testing.T) {
 		"GetBlockHeaders", hashes,
 	).Return([]*wire.BlockHeader{{Timestamp: timestamp}}, nil).Once()
 
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    0,
+		StartHeight: 11,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
+
 	// Even without matches the full scan must retain the complete block
 	// identity and advance synchronization without transaction/horizon writes.
 	store.On("ApplyScanBatch", mock.Anything, db.ScanBatchParams{
@@ -1791,6 +1797,12 @@ func TestAdvanceChainSync(t *testing.T) {
 	mockChain.On(
 		"GetBestBlock",
 	).Return(&chainhash.Hash{}, int32(100), nil).Twice()
+	mockChain.On("IsCurrent").Return(true).Once()
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    walletID,
+		StartHeight: 101,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	ev := newMockEventSub(mockChain)
 	mockChain.On("SubscribeChainEvents", mock.Anything).
 		Return(ev.sub).Once()
@@ -5203,8 +5215,8 @@ func TestSyncerFullRun(t *testing.T) {
 		store, uint32(0),
 	)
 
-	// Mock initial chain sync sequence.
-	mockChain.On("IsCurrent").Return(true).Once()
+	// Mock initial chain sync sequence and pre-subscribe readiness check.
+	mockChain.On("IsCurrent").Return(true).Twice()
 	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 100})
 
 	// Mock rollback check dependencies. The store and the remote chain agree
@@ -5231,7 +5243,13 @@ func TestSyncerFullRun(t *testing.T) {
 		"GetBestBlock",
 	).Return(&chainhash.Hash{}, int32(100), nil).Twice()
 
-	// Mock retrieval of unmined txns once synced.
+	// Mock above-tip detached block cleanup during ensureSyncedAtTip and
+	// retrieval of unmined txns once synced.
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    0,
+		StartHeight: 101,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 		WalletID:    0,
 		UnminedOnly: true,
@@ -7087,6 +7105,11 @@ func TestRunSyncStep_Unfinished(t *testing.T) {
 		[]chainhash.Hash{{0x01}}, nil).Once()
 	mockChain.On("GetBlockHeaders", mock.Anything).Return(
 		[]*wire.BlockHeader{{}}, nil).Once()
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    0,
+		StartHeight: 91,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	store.On("ApplyScanBatch", mock.Anything, mock.Anything).Return(
 		nil).Maybe()
 
@@ -7885,6 +7908,11 @@ func TestAdvanceChainSync_LargeGap(t *testing.T) {
 		hashes, nil).Once()
 	mockChain.On("GetBlockHeaders", hashes).Return(
 		headers, nil).Once()
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    0,
+		StartHeight: 101,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	store.On("ApplyScanBatch", mock.Anything, mock.Anything).Return(
 		nil).Once()
 
@@ -8396,7 +8424,7 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	client.On("IsCurrent").Unset()
 	client.On("IsCurrent").Run(func(mock.Arguments) {
 		<-ready
-	}).Return(true).Twice()
+	}).Return(true).Times(4)
 
 	// Finish initial synchronization at genesis before introducing the small
 	// gap; a startup-only test would never begin in the ready state.
@@ -9463,7 +9491,7 @@ func TestSyncerCollectsDisconnectEvidence(t *testing.T) {
 	// Act on the Wallet checkpoint and captured tip. The unrelated headers
 	// bridge the RPC boundary but contribute no Wallet history to rewind.
 	got, err := s.findCanonicalBlockHashes(
-		t.Context(), observed, 1, fork, tip,
+		t.Context(), observed, 1, fork, tip, nil,
 	)
 
 	// Assert that both stored heights retain their linked identities, the
@@ -9510,7 +9538,7 @@ func TestSyncerRejectsMismatchedDisconnectFork(t *testing.T) {
 	// Act through the collector so it verifies the captured header and
 	// checks its parent against the proposed fork.
 	_, err := s.findCanonicalBlockHashes(
-		t.Context(), tipHeight, fork.Height, fork, tip,
+		t.Context(), tipHeight, fork.Height, fork, tip, nil,
 	)
 
 	// Assert that the fork mismatch stops evidence collection before the
@@ -10137,8 +10165,8 @@ func TestSyncerApplyDisconnectSkipsCanonicalBlock(t *testing.T) {
 	src.On("GetBestBlock").Return(&source.Hash, source.Height, nil).Once()
 
 	// Act: Apply disconnect for the still-canonical block.
-	err := s.applyDisconnect(
-		t.Context(), block, 2, fork, source,
+	_, err := s.applyDisconnect(
+		t.Context(), block, 2, fork, source, nil,
 	)
 
 	// Assert: applyDisconnect succeeds without calling Store.DisconnectBlock.
@@ -10322,8 +10350,14 @@ func TestSyncerSubscriptionOpensAtTipAndClosesOnRewind(t *testing.T) {
 
 	mockChain.On("GetBestBlock").
 		Return(&tipHash, int32(100), nil).Twice()
+	mockChain.On("IsCurrent").Return(true).Once()
 	store.On("GetWallet", mock.Anything, walletName).
-		Return(&db.WalletInfo{SyncedTo: tipBlock}, nil).Times(3)
+		Return(&db.WalletInfo{SyncedTo: tipBlock}, nil).Times(4)
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    walletID,
+		StartHeight: 101,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	mockChain.On("SubscribeChainEvents", mock.Anything).
 		Return(enrolled.sub).Once()
 	store.On("LoadWatchSet", mock.Anything, walletID).
@@ -10630,11 +10664,16 @@ func TestSyncerOpenSubscriptionSubClosedReturnsFatalError(t *testing.T) {
 		"WatchAddrs", mock.Anything, []address.Address(nil),
 	).Return(context.Canceled).Once()
 
-	mockChain.On("IsCurrent").Return(true).Once()
+	mockChain.On("IsCurrent").Return(true).Twice()
 	mockChain.On("GetBestBlock").
 		Return(chainParams.GenesisHash, int32(0), nil).Once()
 	store.On("GetWallet", mock.Anything, walletName).
-		Return(&db.WalletInfo{SyncedTo: genesis}, nil).Twice()
+		Return(&db.WalletInfo{SyncedTo: genesis}, nil).Times(3)
+	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
+		WalletID:    walletID,
+		StartHeight: 1,
+		EndHeight:   math.MaxInt32,
+	}).Return([]db.TxInfo(nil), nil).Once()
 	mockChain.On("SubscribeChainEvents", mock.Anything).
 		Return(enrolled.sub).Once()
 	store.On("LoadWatchSet", mock.Anything, walletID).
@@ -11056,4 +11095,553 @@ func TestSyncerRewindMismatchedBlockPurgesAboveTip(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, tip.Height)
 	require.Equal(t, b2Hash, tip.Hash)
+}
+
+// TestSyncerCatchUpReminedBelowDetachedTargetedBlockKVDB verifies that
+// unsynced KVDB catch-up purges a detached targeted-rescan confirmation above
+// the current batch's end height before committing a replacement block that
+// remines the same tx at a lower height, preventing an ErrTxAlreadyExists
+// retry wedge.
+func TestSyncerCatchUpReminedBelowDetachedTargetedBlockKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) with a
+	// targeted-rescan confirmation of paymentTx in detached block A3
+	// (height 3) while the canonical chain reorged to shorter tip B2
+	// (height 2) remining paymentTx inside the first catch-up batch.
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSyncing))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	a1 := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{0xa1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, 129)
+	paymentRec, err := wtxmgr.NewTxRecordFromMsgTx(
+		paymentTx, time.Unix(3, 0).UTC(),
+	)
+	require.NoError(t, err)
+
+	a3Meta := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 3, Hash: chainhash.Hash{0xa3}},
+		Time:  time.Unix(3, 0).UTC(),
+	}
+	require.NoError(t, s.putTxNotifications(
+		ctx, prepareTxMatches(
+			[]*wtxmgr.TxRecord{paymentRec}, &chaincfg.SimNetParams,
+		), &a3Meta,
+	))
+
+	b2Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a1.Hash,
+		Timestamp: time.Unix(4, 0).UTC(),
+	})
+	require.NoError(t, b2Block.AddTransaction(paymentTx))
+	b2Hash := b2Block.BlockHash()
+
+	src.On("IsCurrent").Return(true).Twice()
+	src.On("GetBestBlock").Return(&b2Hash, int32(2), nil).Times(6)
+	src.On("GetBlockHash", int64(1)).Return(&a1.Hash, nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{b2Hash}, nil).Times(3)
+	src.On("GetBlockHeaders", []chainhash.Hash{b2Hash}).
+		Return([]*wire.BlockHeader{&b2Block.Header}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{b2Hash}).
+		Return([]*wire.MsgBlock{b2Block}, nil).Twice()
+	src.On("SubscribeChainEvents", mock.Anything).Return(
+		func(ctx context.Context) chain.EventSubscription {
+			return newMockEventSub(src).sub
+		},
+	).Once()
+	src.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	src.On("NotifySpent", mock.Anything).Return(nil).Once()
+	src.On("NotifyBlocks").Return(nil).Once()
+
+	// Act: Drive unsynced advanceChainSync steps through detached A3 purge,
+	// replacement B2 commit, subscription setup, and final readiness check.
+	finished, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, finished)
+
+	finished, err = s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, finished)
+
+	finished, err = s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, finished)
+
+	finished, err = s.advanceChainSync(ctx)
+
+	// Assert: SyncedTo advances to B2, Synced state is reached, and
+	// paymentTx is confirmed in B2 rather than wedging on
+	// ErrTxAlreadyExists.
+	require.NoError(t, err)
+	require.True(t, finished)
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	tip, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, tip.Height)
+	require.Equal(t, b2Hash, tip.Hash)
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentRec.Hash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfo.Block)
+	require.Equal(t, b2Hash, txInfo.Block.Hash)
+}
+
+// TestSyncerCatchUpPreservesCanonicalBlockAboveBatchKVDB verifies that when a
+// stored confirmed block above the current batch's end height is still
+// canonical, reconcileBatchMismatchedTxBlocks treats it as a no-op so catch-up
+// commits the batch without spinning on ErrStateChanged.
+func TestSyncerCatchUpPreservesCanonicalBlockAboveBatchKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) with a
+	// still-canonical confirmation in A3 (height 3) while reconciling a
+	// batch ending at A2 (height 2).
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSyncing))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	a1 := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{0xa1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, 130)
+	paymentRec, err := wtxmgr.NewTxRecordFromMsgTx(
+		paymentTx, time.Unix(4, 0).UTC(),
+	)
+	require.NoError(t, err)
+
+	a2Header := wire.BlockHeader{
+		PrevBlock: a1.Hash,
+		Timestamp: time.Unix(3, 0).UTC(),
+	}
+	a2Hash := a2Header.BlockHash()
+
+	a3Header := wire.BlockHeader{
+		PrevBlock: a2Hash,
+		Timestamp: time.Unix(4, 0).UTC(),
+	}
+	a3Hash := a3Header.BlockHash()
+
+	a3Meta := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 3, Hash: a3Hash},
+		Time:  a3Header.Timestamp,
+	}
+	require.NoError(t, s.putTxNotifications(
+		ctx, prepareTxMatches(
+			[]*wtxmgr.TxRecord{paymentRec}, &chaincfg.SimNetParams,
+		), &a3Meta,
+	))
+
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&a3Hash, int32(3), nil).Twice()
+	src.On("GetBlockHash", int64(1)).Return(&a1.Hash, nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(3)).
+		Return([]chainhash.Hash{a2Hash, a3Hash}, nil).Once()
+	src.On("GetBlockHeaders", []chainhash.Hash{a2Hash, a3Hash}).
+		Return([]*wire.BlockHeader{&a2Header, &a3Header}, nil).Once()
+
+	results := []scanResult{
+		{
+			meta: &wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Height: 2, Hash: a2Hash},
+				Time:  a2Header.Timestamp,
+			},
+			parentHash: a1.Hash,
+		},
+	}
+
+	// Act: Reconcile batch ending at A2 while canonical A3 is confirmed
+	// above the batch's end height.
+	err = s.reconcileBatchMismatchedTxBlocks(ctx, results)
+
+	// Assert: Reconcile returns nil without triggering ErrStateChanged and
+	// preserves paymentTx's confirmation in canonical A3.
+	require.NoError(t, err)
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentRec.Hash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfo.Block)
+	require.Equal(t, a3Hash, txInfo.Block.Hash)
+}
+
+// TestSyncerEnsureSyncedAtTipPurgesDetachedAboveTipKVDB verifies that when the
+// canonical chain tip already equals SyncedTo (a shorter-tip reorg where
+// forward scanBatch does not run), ensureSyncedAtTip purges any detached
+// confirmation retained above SyncedTo and yields without opening a
+// subscription until the next sync step.
+func TestSyncerEnsureSyncedAtTipPurgesDetachedAboveTipKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) with an
+	// orphaned targeted confirmation in detached block B2 (height 2) while
+	// the canonical chain tip is already at A1 (height 1) and no live
+	// subscription is open.
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSyncing))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	a1 := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{0xa1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, 131)
+	paymentRec, err := wtxmgr.NewTxRecordFromMsgTx(
+		paymentTx, time.Unix(3, 0).UTC(),
+	)
+	require.NoError(t, err)
+
+	b2Meta := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 2, Hash: chainhash.Hash{0xb2}},
+		Time:  time.Unix(3, 0).UTC(),
+	}
+	require.NoError(t, s.putTxNotifications(
+		ctx, prepareTxMatches(
+			[]*wtxmgr.TxRecord{paymentRec}, &chaincfg.SimNetParams,
+		), &b2Meta,
+	))
+
+	src.On("IsCurrent").Return(true).Times(3)
+	src.On("GetBestBlock").Return(&a1.Hash, int32(1), nil).Times(5)
+	src.On("GetBlockHash", int64(1)).Return(&a1.Hash, nil).Once()
+	src.On("SubscribeChainEvents", mock.Anything).Return(
+		func(ctx context.Context) chain.EventSubscription {
+			return newMockEventSub(src).sub
+		},
+	).Once()
+	src.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	src.On("NotifySpent", mock.Anything).Return(nil).Once()
+	src.On("NotifyBlocks").Return(nil).Once()
+
+	// Act: First advanceChainSync enters ensureSyncedAtTip at A1, purges
+	// detached B2 above tip, and yields before opening a subscription.
+	finished, err := s.advanceChainSync(ctx)
+
+	// Assert: First step returns false without subscribing and unconfirms
+	// the detached B2 tx.
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.Nil(t, s.sub.Load())
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentRec.Hash,
+	})
+	require.NoError(t, err)
+	require.Nil(t, txInfo.Block)
+
+	// Act: Subsequent steps open the fresh live subscription and transition
+	// to Synced at A1.
+	finished, err = s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.NotNil(t, s.sub.Load())
+
+	finished, err = s.advanceChainSync(ctx)
+
+	// Assert: Syncer reaches Synced at A1 with the detached tx unconfirmed.
+	require.NoError(t, err)
+	require.True(t, finished)
+	require.Equal(t, syncStateSynced, s.syncState())
+}
+
+// TestSyncerCatchUpDiscardsStaleBatchBelowCanonicalTipKVDB verifies that when
+// unsynced catch-up fetches a shorter fork batch B2 and the chain switches
+// back to A1 -> A2 -> A3 before commit, reconcileBatchMismatchedTxBlocks binds
+// B2 into A3's canonical ancestry proof, discards B2 with ErrStateChanged
+// instead of committing txB2 alongside canonical txA3, and retries cleanly onto
+// A2..A3.
+func TestSyncerCatchUpDiscardsStaleBatchBelowCanonicalTipKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB wallet synced to A1 (height 1) with txA3
+	// confirmed in A3 (height 3) on A1 -> A2 -> A3, while catch-up first
+	// fetches fork block B2 containing txB2 before the chain switches back
+	// to A3.
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSyncing))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	a1 := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{0xa1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var payTo address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrs, err := scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		payTo = addrs[0].Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	txA3 := subscriptionTx(pkScript, 132)
+	recA3, err := wtxmgr.NewTxRecordFromMsgTx(txA3, time.Unix(4, 0).UTC())
+	require.NoError(t, err)
+
+	txB2 := subscriptionTx(pkScript, 133)
+	recB2, err := wtxmgr.NewTxRecordFromMsgTx(txB2, time.Unix(3, 0).UTC())
+	require.NoError(t, err)
+
+	a2Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a1.Hash,
+		Timestamp: time.Unix(3, 0).UTC(),
+	})
+	a2Hash := a2Block.BlockHash()
+
+	a3Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a2Hash,
+		Timestamp: time.Unix(4, 0).UTC(),
+	})
+	require.NoError(t, a3Block.AddTransaction(txA3))
+	a3Hash := a3Block.BlockHash()
+
+	a3Meta := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 3, Hash: a3Hash},
+		Time:  a3Block.Header.Timestamp,
+	}
+	require.NoError(t, s.putTxNotifications(
+		ctx, prepareTxMatches(
+			[]*wtxmgr.TxRecord{recA3}, &chaincfg.SimNetParams,
+		), &a3Meta,
+	))
+
+	b2Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a1.Hash,
+		Timestamp: time.Unix(5, 0).UTC(),
+	})
+	require.NoError(t, b2Block.AddTransaction(txB2))
+	b2Hash := b2Block.BlockHash()
+
+	// Step 1 observes fork tip B2 (height 2) and fetches B2, then the chain
+	// switches back to A3 (height 3) before batch reconciliation runs.
+	src.On("GetBestBlock").Return(&b2Hash, int32(2), nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{b2Hash}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{b2Hash}).
+		Return([]*wire.MsgBlock{b2Block}, nil).Once()
+
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&a3Hash, int32(3), nil).Times(3)
+	src.On("GetBlockHash", int64(1)).Return(&a1.Hash, nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(3)).
+		Return([]chainhash.Hash{a2Hash, a3Hash}, nil).Twice()
+	src.On("GetBlockHeaders", []chainhash.Hash{a2Hash, a3Hash}).
+		Return(
+			[]*wire.BlockHeader{&a2Block.Header, &a3Block.Header},
+			nil,
+		).Once()
+	src.On("GetBlocks", []chainhash.Hash{a2Hash, a3Hash}).
+		Return([]*wire.MsgBlock{a2Block, a3Block}, nil).Once()
+
+	// Act: First advanceChainSync fetches displaced fork B2, sees A2 != B2
+	// while proving A3 canonical, and discards B2 without backoff.
+	finished, err := s.advanceChainSync(ctx)
+
+	// Assert: Fork txB2 is never persisted, SyncedTo remains at A1, and
+	// canonical txA3 remains confirmed in A3.
+	require.NoError(t, err)
+	require.False(t, finished)
+
+	tip, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, tip.Height)
+	require.Equal(t, a1.Hash, tip.Hash)
+
+	_, err = s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     recB2.Hash,
+	})
+	require.ErrorIs(t, err, db.ErrTxNotFound)
+
+	txInfoA3, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     recA3.Hash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfoA3.Block)
+	require.Equal(t, a3Hash, txInfoA3.Block.Hash)
+
+	// Act: Second advanceChainSync fetches and commits canonical A2..A3.
+	finished, err = s.advanceChainSync(ctx)
+
+	// Assert: SyncedTo advances cleanly to A3 with txA3 confirmed and txB2
+	// still absent.
+	require.NoError(t, err)
+	require.False(t, finished)
+
+	tip, err = s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, tip.Height)
+	require.Equal(t, a3Hash, tip.Hash)
+
+	_, err = s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     recB2.Hash,
+	})
+	require.ErrorIs(t, err, db.ErrTxNotFound)
 }

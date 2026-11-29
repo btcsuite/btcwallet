@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -641,9 +642,11 @@ func (s *syncer) checkRollbackBatch(ctx context.Context,
 	}
 	source := waddrmgr.BlockStamp{Hash: *bestHash, Height: bestHeight}
 
-	return 0, true, s.applyDisconnect(
-		ctx, *observed, syncedTo.Height, fork, source,
+	_, err = s.applyDisconnect(
+		ctx, *observed, syncedTo.Height, fork, source, nil,
 	)
+
+	return 0, true, err
 }
 
 // resolveMissingHistoricalBlock accepts a missing historical block when the
@@ -1177,6 +1180,16 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	pending, err := s.checkForRollbackBeforeCommit(ctx)
 	if err != nil {
 		return err
+	}
+
+	// Without a live subscription, reconcile any stored confirmed blocks at
+	// or above this batch's start height before advancing SyncedTo so
+	// detached confirmations cannot linger or block remined txns on KVDB.
+	if s.sub.Load() == nil {
+		err = s.reconcileBatchMismatchedTxBlocks(ctx, results)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Retained observations must not checkpoint an unfetched next block:
@@ -2016,7 +2029,23 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 
 	sub := s.sub.Load()
 	if sub == nil {
-		err := s.openSubscription(ctx)
+		if !s.cfg.Chain.IsCurrent() {
+			return false, errors.New("backend not current for " +
+				"subscription setup")
+		}
+
+		// Clear any detached confirmations retained above a shorter
+		// canonical tip before enrolling a fresh live subscription.
+		purged, err := s.purgeDetachedBlocksAboveTip(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		if purged {
+			return false, nil
+		}
+
+		err = s.openSubscription(ctx)
 		if err != nil {
 			return false, err
 		}
@@ -2158,6 +2187,176 @@ func (s *syncer) purgeMismatchedBatchBlocks(ctx context.Context,
 	}
 
 	return mismatchErr
+}
+
+// reconcileBatchMismatchedTxBlocks checks stored confirmed blocks at or above
+// results' start height while no live subscription is active. Any stored block
+// whose hash differs from results or that lies detached above results' end
+// height (or whose canonical proof disagrees with results' end block) forces
+// ErrStateChanged so the caller retries with fresh tip and checkpoint state.
+func (s *syncer) reconcileBatchMismatchedTxBlocks(ctx context.Context,
+	results []scanResult) error {
+
+	if results[len(results)-1].meta.Height < 1 {
+		return nil
+	}
+
+	startHeight, err := db.Int64ToUint32(
+		max(int64(1), int64(results[0].meta.Height)),
+	)
+	if err != nil {
+		return err
+	}
+
+	txns, err := s.store.ListTxns(ctx, db.ListTxnsQuery{
+		WalletID:    s.walletID,
+		StartHeight: startHeight,
+		EndHeight:   math.MaxInt32,
+	})
+	if err != nil {
+		return err
+	}
+
+	metas, err := sortedTxBlockMetas(txns)
+	if err != nil {
+		return err
+	}
+
+	if len(metas) == 0 {
+		return nil
+	}
+
+	batchEnd, err := storeBlockFromBlockMeta(*results[len(results)-1].meta)
+	if err != nil {
+		return err
+	}
+
+	return s.disconnectMismatchedTxBlocks(ctx, results, metas, batchEnd)
+}
+
+// disconnectMismatchedTxBlocks disconnects stored confirmed blocks in metas
+// whose hash differs from results or that are detached above results' height
+// range. For blocks above results' range, batchEnd is bound into the same
+// canonical ancestry proof so a displaced fork batch is discarded with
+// ErrStateChanged even when the higher confirmation remains canonical.
+func (s *syncer) disconnectMismatchedTxBlocks(ctx context.Context,
+	results []scanResult, metas []wtxmgr.BlockMeta,
+	batchEnd *db.Block) error {
+
+	batchHashes := make(map[int32]chainhash.Hash, len(results))
+	for i := range results {
+		batchHashes[results[i].meta.Height] = results[i].meta.Hash
+	}
+
+	for _, meta := range metas {
+		fetchedHash, ok := batchHashes[meta.Height]
+		if ok && fetchedHash == meta.Hash {
+			continue
+		}
+
+		var checkBatchEnd *db.Block
+		if !ok {
+			checkBatchEnd = batchEnd
+		}
+
+		retry, err := s.disconnectBlockWithStatus(
+			ctx, meta, checkBatchEnd,
+		)
+		if err != nil {
+			return err
+		}
+
+		if ok || retry {
+			return ErrStateChanged
+		}
+	}
+
+	return nil
+}
+
+// purgeDetachedBlocksAboveTip disconnects orphaned confirmed blocks retained
+// above SyncedTo whose disconnect events were dropped (such as on BlockEvents
+// overflow, large-gap subscription retirement, or retry backoff) before opening
+// a fresh live subscription at a shorter canonical tip. It returns true when
+// one or more above-tip blocks were passed to disconnectBlock.
+func (s *syncer) purgeDetachedBlocksAboveTip(
+	ctx context.Context) (bool, error) {
+
+	syncedTo, err := s.syncedTo(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if syncedTo.Height < 0 || syncedTo.Height == math.MaxInt32 {
+		return false, nil
+	}
+
+	minHeight, err := db.Int64ToUint32(int64(syncedTo.Height) + 1)
+	if err != nil {
+		return false, err
+	}
+
+	txns, err := s.store.ListTxns(ctx, db.ListTxnsQuery{
+		WalletID:    s.walletID,
+		StartHeight: minHeight,
+		EndHeight:   math.MaxInt32,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	metas, err := sortedTxBlockMetas(txns)
+	if err != nil {
+		return false, err
+	}
+
+	for _, meta := range metas {
+		err = s.disconnectBlock(ctx, meta)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	return len(metas) > 0, nil
+}
+
+// sortedTxBlockMetas extracts the unique confirmed blocks referenced by txns
+// in ascending height order.
+func sortedTxBlockMetas(txns []db.TxInfo) ([]wtxmgr.BlockMeta, error) {
+	blocksByHeight := make(map[uint32]db.Block, len(txns))
+	heights := make([]uint32, 0, len(txns))
+
+	for i := range txns {
+		blk := txns[i].Block
+		if _, ok := blocksByHeight[blk.Height]; ok {
+			continue
+		}
+
+		blocksByHeight[blk.Height] = *blk
+		heights = append(heights, blk.Height)
+	}
+
+	slices.Sort(heights)
+
+	metas := make([]wtxmgr.BlockMeta, 0, len(heights))
+	for _, h := range heights {
+		blk := blocksByHeight[h]
+
+		blkHeight, err := db.Uint32ToInt32(blk.Height)
+		if err != nil {
+			return nil, err
+		}
+
+		metas = append(metas, wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   blk.Hash,
+				Height: blkHeight,
+			},
+			Time: blk.Timestamp,
+		})
+	}
+
+	return metas, nil
 }
 
 // processBlockEventBeforeSync handles scan-time block observations without
@@ -3240,11 +3439,15 @@ func (s *syncer) resolveDisconnectFork(block db.Block,
 
 // findCanonicalBlockHashes binds the affected Wallet heights and candidate
 // fork to one source tip. Hashes read by height can span different branches.
-// On success, a present nil entry proves absence above the captured tip. On
-// error, callers must discard the map because it may contain partial proof.
+// When batchEnd is non-nil, its height is also recorded in the same canonical
+// proof so callers can verify whether a fetched batch belongs to the canonical
+// branch without an extra header walk. On success, a present nil entry proves
+// absence above the captured tip. On error, callers must discard the map
+// because it may contain partial proof.
 func (s *syncer) findCanonicalBlockHashes(ctx context.Context,
 	observed uint32, committedHeight int32,
-	fork, source waddrmgr.BlockStamp) (map[uint32]*chainhash.Hash, error) {
+	fork, source waddrmgr.BlockStamp,
+	batchEnd *db.Block) (map[uint32]*chainhash.Hash, error) {
 
 	// Widen before adding one so a fork at MaxInt32 cannot overflow.
 	start, err := db.Int64ToUint32(int64(fork.Height) + 1)
@@ -3264,8 +3467,9 @@ func (s *syncer) findCanonicalBlockHashes(ctx context.Context,
 		return nil, fmt.Errorf("disconnect history: %w", err)
 	}
 
-	// Include empty committed blocks and confirmations that were learned
-	// before a scan reached them. Above-tip entries stay explicitly absent.
+	// Include empty committed blocks, confirmations that were learned
+	// before a scan reached them, and any optional batch endpoint.
+	// Above-tip entries stay explicitly absent.
 	canonical := map[uint32]*chainhash.Hash{observed: nil}
 	for h := start; int64(h) <= int64(committedHeight); h++ {
 		canonical[h] = nil
@@ -3273,6 +3477,10 @@ func (s *syncer) findCanonicalBlockHashes(ctx context.Context,
 
 	for _, tx := range history {
 		canonical[tx.Block.Height] = nil
+	}
+
+	if batchEnd != nil {
+		canonical[batchEnd.Height] = nil
 	}
 
 	// The fork anchors the destination of the rewind as well as the
@@ -3396,7 +3604,19 @@ func (s *syncer) readDisconnectWindow(ctx context.Context, low, high uint32,
 func (s *syncer) disconnectBlock(ctx context.Context,
 	event wtxmgr.BlockMeta) error {
 
-	source, err := s.reconcileDisconnect(ctx, event)
+	_, err := s.disconnectBlockWithStatus(ctx, event, nil)
+
+	return err
+}
+
+// disconnectBlockWithStatus resolves canonical evidence before atomically
+// rewinding this Wallet. It reports true when the store disconnected event or
+// when a non-nil batchEnd disagrees with the proven canonical hash at its
+// height.
+func (s *syncer) disconnectBlockWithStatus(ctx context.Context,
+	event wtxmgr.BlockMeta, batchEnd *db.Block) (bool, error) {
+
+	source, retry, err := s.reconcileDisconnect(ctx, event, batchEnd)
 	if err != nil {
 		// Do not schedule or keep a retry after an indeterminate
 		// commit: the Store write may have committed and Store
@@ -3413,14 +3633,14 @@ func (s *syncer) disconnectBlock(ctx context.Context,
 
 		s.state.Store(uint32(syncStateSyncing))
 
-		return err
+		return false, err
 	}
 
 	s.pendingDisconnect = nil
 
 	state := s.syncState()
 	if state != syncStateSynced && state != syncStateRescanning {
-		return nil
+		return retry, nil
 	}
 
 	tip, err := s.syncedTo(ctx)
@@ -3428,33 +3648,37 @@ func (s *syncer) disconnectBlock(ctx context.Context,
 		s.state.Store(uint32(syncStateSyncing))
 	}
 
-	return err
+	return retry, err
 }
 
 // reconcileDisconnect verifies the stored history against the captured chain
-// tip and applies the rewind. Its caller uses that tip to check readiness.
+// tip and applies the rewind. Its caller uses that tip to check readiness and
+// the boolean result to detect an applied disconnect or a stale batchEnd proof.
 func (s *syncer) reconcileDisconnect(ctx context.Context,
-	event wtxmgr.BlockMeta) (waddrmgr.BlockStamp, error) {
+	event wtxmgr.BlockMeta, batchEnd *db.Block) (
+	waddrmgr.BlockStamp, bool, error) {
 
 	var source waddrmgr.BlockStamp
 
 	if !s.cfg.Chain.IsCurrent() {
-		return source, errors.New("disconnect source is not current")
+		return source, false, errors.New("disconnect source is not " +
+			"current")
 	}
 
 	block, err := storeBlockFromBlockMeta(event)
 	if err != nil {
-		return source, fmt.Errorf("disconnect block: %w", err)
+		return source, false, fmt.Errorf("disconnect block: %w", err)
 	}
 
 	synced, err := s.syncedTo(ctx)
 	if err != nil {
-		return source, err
+		return source, false, err
 	}
 
 	sourceHash, sourceHeight, err := s.cfg.Chain.GetBestBlock()
 	if err != nil {
-		return source, fmt.Errorf("disconnect source tip: %w", err)
+		return source, false, fmt.Errorf("disconnect source tip: %w",
+			err)
 	}
 
 	if synced.Height != sourceHeight || synced.Hash != *sourceHash {
@@ -3465,29 +3689,38 @@ func (s *syncer) reconcileDisconnect(ctx context.Context,
 		ctx, event.Height-1, sourceHeight, synced,
 	)
 	if err != nil {
-		return source, err
+		return source, false, err
 	}
 
 	source = waddrmgr.BlockStamp{Hash: *sourceHash, Height: sourceHeight}
-	err = s.applyDisconnect(ctx, *block, synced.Height, fork, source)
+	retry, err := s.applyDisconnect(
+		ctx, *block, synced.Height, fork, source, batchEnd,
+	)
 
-	return source, err
+	return source, retry, err
 }
 
 // applyDisconnect verifies the collected fork against the captured source
-// before a live notification or divergent startup changes Wallet history.
+// before a live notification or divergent startup changes Wallet history. When
+// batchEnd is non-nil, its height is bound into the same canonical ancestry
+// proof and a mismatch against the proven canonical hash also reports true
+// without mutating the store.
 func (s *syncer) applyDisconnect(ctx context.Context, block db.Block,
-	committedHeight int32, fork, source waddrmgr.BlockStamp) error {
+	committedHeight int32, fork, source waddrmgr.BlockStamp,
+	batchEnd *db.Block) (bool, error) {
 
 	canonical, err := s.findCanonicalBlockHashes(
-		ctx, block.Height, committedHeight, fork, source,
+		ctx, block.Height, committedHeight, fork, source, batchEnd,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if block.Hash.IsEqual(canonical[block.Height]) {
-		return nil
+		staleBatch := batchEnd != nil &&
+			!batchEnd.Hash.IsEqual(canonical[batchEnd.Height])
+
+		return staleBatch, nil
 	}
 
 	err = s.store.DisconnectBlock(
@@ -3495,8 +3728,8 @@ func (s *syncer) applyDisconnect(ctx context.Context, block db.Block,
 		canonical,
 	)
 	if err != nil {
-		return fmt.Errorf("disconnect Wallet history: %w", err)
+		return false, fmt.Errorf("disconnect Wallet history: %w", err)
 	}
 
-	return nil
+	return true, nil
 }
