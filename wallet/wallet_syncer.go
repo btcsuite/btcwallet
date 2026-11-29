@@ -2463,8 +2463,8 @@ func isStaleMempoolTxErr(err error) bool {
 
 // handleSubClosed closes any active subscription reference and returns
 // ErrEventSubscriptionClosed (wrapping the subscription's terminal error when
-// present) to the controller retry loop rather than continuing without chain
-// events.
+// present) so the controller routes the affected Wallet to Manager for a fatal
+// stop rather than retrying or continuing without chain events.
 func (s *syncer) handleSubClosed(ctx context.Context,
 	sub chain.EventSubscription) error {
 

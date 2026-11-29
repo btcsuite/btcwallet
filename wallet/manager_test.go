@@ -742,11 +742,12 @@ func newManagerLifecycleTest(t *testing.T,
 	// Manager owns the service lifetime; fixture Stop joins before assertions.
 	lifetimeCtx, cancel := context.WithCancel(context.Background())
 	manager := &Manager{
-		lifetimeCtx: lifetimeCtx,
-		cancel:      cancel,
-		wallets:     make(map[string]*Wallet),
-		requestChan: make(chan createWalletReq),
-		backend:     backend,
+		lifetimeCtx:    lifetimeCtx,
+		cancel:         cancel,
+		wallets:        make(map[string]*Wallet),
+		requestChan:    make(chan createWalletReq),
+		stopWalletChan: make(chan *Wallet),
+		backend:        backend,
 		config: ManagerConfig{
 			ChainSource: source,
 			ChainParams: chainParams,

@@ -5,9 +5,13 @@ import (
 	"time"
 )
 
-// newManagedWallet constructs a Wallet from backend-validated storage data.
-// The backend remains the owner of every resource referenced by data.
-func newManagedWallet(cfg Config, data *walletData) *Wallet {
+// newManagedWallet constructs a Wallet from backend-validated storage data and
+// binds fatalStopChan so fatal sync subscription loss routes single-Wallet
+// teardown back to Manager's actor loop. The backend remains the owner of every
+// resource referenced by data.
+func newManagedWallet(cfg Config, data *walletData,
+	fatalStopChan chan<- *Wallet) *Wallet {
+
 	lockTimer := time.NewTimer(0)
 	if !lockTimer.Stop() {
 		<-lockTimer.C
@@ -25,6 +29,7 @@ func newManagedWallet(cfg Config, data *walletData) *Wallet {
 		unsafeVault:       data.vault,
 		txStore:           data.transactionStore,
 		requestChan:       make(chan any),
+		fatalStopChan:     fatalStopChan,
 		lifetimeCtx:       lifetimeCtx,
 		cancel:            cancel,
 		lockTimer:         lockTimer,
