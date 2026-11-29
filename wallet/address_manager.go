@@ -655,15 +655,20 @@ type derivationInfoResp struct {
 // SQL wallets return the unused child with the lowest derivation index on the
 // selected branch, so repeated calls reuse the same address until the wallet
 // records it as used. Only when the branch has no unused child is exactly one
-// fresh child allocated, using the same atomic path as NewBulkAddresses. The
-// selected address is registered from the chain tip before it is returned;
-// Neutrino keeps its existing history behavior. Once admitted, registration
-// completes even if the caller cancels, and every error returns a zero
-// AddressInfo. A failed or canceled delivery leaves the committed child
-// unused, so a later call selects it again instead of allocating another.
-// ErrIndeterminateCommit never implies that a child is reusable.
+// fresh child allocated, using the same atomic path as NewBulkAddresses. Once
+// admitted, registration completes even if the caller cancels, and every error
+// returns a zero AddressInfo. A failed or canceled delivery leaves the
+// committed child unused, so a later call selects it again instead of
+// allocating another. ErrIndeterminateCommit never implies that a child is
+// reusable.
 //
-// Kvdb wallets allocate and notify the next child on every call.
+// Kvdb wallets allocate the next child on every call.
+//
+// For both backends, when a live chain subscription is active, the selected
+// address is registered on it before returning (Neutrino keeps its existing
+// history behavior); while catching up or rewinding without a live
+// subscription, the persisted address is registered when the live subscription
+// opens at the chain tip.
 //
 // NoChainSync accounts return ErrAccountOperationUnsupported before any
 // address is selected, allocated, or registered, because their address use is
@@ -841,12 +846,14 @@ func (w *Wallet) newDerivedAddressParams(selector AccountSelector,
 // NewBulkAddresses force-allocates fresh addresses instead of reusing unused
 // children. Large unused gaps can hinder seed recovery. Count must be 1..100;
 // internal selects the change branch. SQL commits atomically, then registers
-// the entire batch using the existing chain backend behavior (including
-// Neutrino history). Kvdb and NoChainSync accounts are unsupported.
-// Every error returns a nil batch, even when allocation committed. Cancellation
-// cannot abandon admitted registration; ErrIndeterminateCommit never implies
-// that children are reusable. Terminal exhaustion inserts no batch addresses
-// but consumes all attempted indexes, including valid candidates.
+// the entire batch on the active live subscription when synced (Neutrino keeps
+// its existing history behavior) or defers watch installation until the live
+// subscription opens at tip when catching up or rewinding. Kvdb and
+// NoChainSync accounts are unsupported. Every error returns a nil batch, even
+// when allocation committed. Cancellation cannot abandon admitted
+// registration; ErrIndeterminateCommit never implies that children are
+// reusable. Terminal exhaustion inserts no batch addresses but consumes all
+// attempted indexes, including valid candidates.
 func (w *Wallet) NewBulkAddresses(ctx context.Context, selector AccountSelector,
 	internal bool, count uint32) ([]AddressInfo, error) {
 
@@ -918,7 +925,9 @@ func (w *Wallet) allocateDerivedAddresses(ctx context.Context,
 }
 
 // deliverStoreAddresses converts committed addresses to public metadata and
-// registers them from the chain tip before the caller may observe them. Only
+// registers them on the active live subscription before the caller may observe
+// them; when no live subscription is open during catch-up or rewind, watch
+// registration is deferred until the subscription opens at the chain tip. Only
 // the Wallet lifetime can cancel registration; caller cancellation is checked
 // afterwards so committed destinations are never left half-registered.
 func (w *Wallet) deliverStoreAddresses(ctx context.Context,
@@ -939,7 +948,7 @@ func (w *Wallet) deliverStoreAddresses(ctx context.Context,
 	}
 
 	//nolint:contextcheck // Only the Wallet lifetime may cancel registration.
-	err := w.chainSyncer.watchAddresses(w.lifetimeCtx, w.id, addrs)
+	err := w.sync.watchAddrs(w.lifetimeCtx, addrs)
 	if err != nil {
 		return nil, err
 	}
@@ -1090,10 +1099,11 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 		return AddressInfo{}, err
 	}
 
-	// Declare ownership before native activation can emit the new payment.
-	err = w.chainSyncer.notifyReceived(
-		ctx, w.id, []address.Address{info.Addr},
-	)
+	// Register the newly derived address on the active subscription when
+	// synced; persisted addresses are covered by catch-up and tip watches.
+	//
+	//nolint:contextcheck // Only the Wallet lifetime may cancel registration.
+	err = w.sync.watchAddrs(w.lifetimeCtx, []address.Address{info.Addr})
 	if err != nil {
 		return AddressInfo{}, err
 	}
@@ -1349,10 +1359,13 @@ func listAddressesQuery(walletID uint32, req page.Request[uint32],
 
 // ImportPublicKey imports a public key for tracking in either Wallet root mode.
 // SQL stores it as an accountless raw address without an HD derivation path.
-// Success includes registering the address with the chain backend using the
-// Wallet lifetime context. Registration failure retains the committed address
-// and repeating the import retries its watch without changing stored data.
-// Full nodes install live watches; Neutrino retains its notification rescan.
+// When a live subscription is active, success includes registering the address
+// on it using the Wallet lifetime context; when catching up or rewinding
+// without an active subscription, the persisted address is registered when the
+// live subscription opens at the chain tip. Registration failure retains the
+// committed address and repeating the import retries its watch without
+// changing stored data. Full nodes install live watches; Neutrino retains its
+// notification rescan. Historical recovery continues to follow ADR 0005.
 // ErrIndeterminateCommit returns no success and does not automatically retry
 // an uncertain SQL commit.
 func (w *Wallet) ImportPublicKey(ctx context.Context, pubKey *btcec.PublicKey,
@@ -1452,11 +1465,14 @@ func (w *Wallet) importRawAddress(ctx context.Context,
 // Imports matching an existing Wallet/output script retain its first
 // tapscript. Later reveals are not merged or substituted, and a key-only
 // import is not upgraded by a later script-bearing request.
-// Success includes registering the address with the chain backend using the
-// Wallet lifetime context and returns stored metadata for duplicates.
-// Registration failure returns no address but preserves committed data for a
-// repeated import. Full nodes install live watches; Neutrino retains its
-// notification rescan. ErrIndeterminateCommit returns no success and does not
+// When a live subscription is active, success includes registering the address
+// on it using the Wallet lifetime context and returns stored metadata for
+// duplicates; when catching up or rewinding without an active subscription,
+// the persisted address is registered when the live subscription opens at the
+// chain tip. Registration failure returns no address but preserves committed
+// data for a repeated import. Full nodes install live watches; Neutrino
+// retains its notification rescan. Historical recovery continues to follow
+// ADR 0005. ErrIndeterminateCommit returns no success and does not
 // automatically retry an uncertain SQL commit.
 func (w *Wallet) ImportTaprootScript(ctx context.Context,
 	tapscript waddrmgr.Tapscript) (AddressInfo, error) {
