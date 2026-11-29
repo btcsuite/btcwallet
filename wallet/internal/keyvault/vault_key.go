@@ -12,6 +12,27 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/signing"
 )
 
+// ExportPrivateKey returns an independent copy for UnsafeSigner. The caller
+// owns the returned key and must zero it after use.
+func (v *WalletVault) ExportPrivateKey(ctx context.Context,
+	selector signing.KeySelector) (*btcec.PrivateKey, error) {
+
+	var exported *btcec.PrivateKey
+
+	err := v.useKey(ctx, selector, func(key *btcec.PrivateKey) error {
+		// Copy the scalar before useKey clears its working key.
+		exported = btcec.PrivKeyFromScalar(&key.Key)
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("wallet %d vault ExportPrivateKey: %w",
+			v.walletID, err)
+	}
+
+	return exported, nil
+}
+
 // PubKey returns the public key of the selected private key. See Vault for
 // the lock and cleanup contract.
 func (v *WalletVault) PubKey(ctx context.Context,
@@ -39,8 +60,9 @@ func (v *WalletVault) PubKey(ctx context.Context,
 // vault, both before the Store read. The read runs without the guard, so a
 // Lock can still land before the guard is taken; the guarded phase checks the
 // lock again. use is vault code, not caller code: it must not keep the key,
-// call the Store or call another vault method. Every secret is cleared before
-// useKey returns or panics.
+// call the Store or call another vault method. ExportPrivateKey is the one
+// exception that copies the key out, for UnsafeSigner. Every secret is
+// cleared before useKey returns or panics.
 func (v *WalletVault) useKey(ctx context.Context, sel signing.KeySelector,
 	use func(*btcec.PrivateKey) error) error {
 
