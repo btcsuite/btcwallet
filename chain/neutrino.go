@@ -568,6 +568,20 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 		return s.rescan.Update(neutrino.AddAddrs(addrs...))
 	}
 
+	// Release clientMtx around the chain-service lookup while rescanMtx
+	// serializes rescan startup (matching Rescan). Pinning the tip here
+	// prevents ordinary forward blocks past bestBlock from being skipped
+	// before the async rescan goroutine initializes, though rescan startup
+	// and Subscribe(0) remain asynchronous.
+	s.clientMtx.Unlock()
+
+	bestBlock, err := s.CS.BestBlock()
+	if err != nil {
+		return fmt.Errorf("can't get chain service's best block: %w",
+			err)
+	}
+
+	s.clientMtx.Lock()
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
 
@@ -583,6 +597,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 			OnFilteredBlockConnected: s.onFilteredBlockConnected,
 			OnBlockDisconnected:      s.onBlockDisconnected,
 		}),
+		neutrino.StartBlock(bestBlock),
 		neutrino.StartTime(s.startTime),
 		neutrino.QuitChan(s.rescanQuit),
 		neutrino.WatchAddrs(addrs...),
