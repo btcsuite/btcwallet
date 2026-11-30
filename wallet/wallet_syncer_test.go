@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11090,4 +11091,678 @@ func TestSyncerRewindMismatchedBlockPurgesAboveTip(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, tip.Height)
 	require.Equal(t, b2Hash, tip.Hash)
+}
+
+// mockTxNotifier records syncer tx notification calls via testify mock.Mock.
+type mockTxNotifier struct {
+	mock.Mock
+}
+
+// notifyTx records one tx notification invocation for expectation checks.
+func (m *mockTxNotifier) notifyTx(ctx context.Context, txHash chainhash.Hash) {
+	m.Called(ctx, txHash)
+}
+
+// requireNoTxEvent verifies that a public Wallet tx subscription currently
+// holds no buffered notification.
+func requireNoTxEvent(t *testing.T, events <-chan *TxEvent) {
+	t.Helper()
+
+	select {
+	case ev, open := <-events:
+		require.Failf(
+			t, "unexpected tx notification",
+			"open=%v event=%v", open, ev,
+		)
+	default:
+	}
+}
+
+// requireWalletSynced queries Wallet.Info and asserts its public Synced state,
+// returning the snapshot for follow-up tip assertions.
+func requireWalletSynced(t *testing.T, ctx context.Context, w *Wallet,
+	want bool) *Info {
+
+	t.Helper()
+
+	info, err := w.Info(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, info.Synced)
+
+	return info
+}
+
+// newOwnedBlock constructs a block linking to prev with the given transactions
+// and returns both the block and its canonical BlockHash.
+func newOwnedBlock(t *testing.T, prev chainhash.Hash, ts time.Time,
+	txns ...*wire.MsgTx) (*wire.MsgBlock, chainhash.Hash) {
+
+	t.Helper()
+
+	block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: prev,
+		Timestamp: ts,
+	})
+	for _, tx := range txns {
+		require.NoError(t, block.AddTransaction(tx))
+	}
+
+	return block, block.BlockHash()
+}
+
+// newDeferralFixture prepares a real SQLite-backed Wallet subscribed via
+// SubscribeTxns along with an owned output script and full-block syncer handle.
+func newDeferralFixture(t *testing.T) (*Manager, *Wallet, *bwmock.Chain,
+	*syncer, []byte, <-chan *TxEvent) {
+
+	t.Helper()
+
+	ctx := t.Context()
+	manager, client, w := newLiveWatchManager(t)
+
+	recv, err := w.NewAddress(ctx, NewAccountSelectorByName(
+		waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
+	), false)
+	require.NoError(t, err)
+
+	script, err := txscript.PayToAddrScript(recv.Addr)
+	require.NoError(t, err)
+
+	events, _, err := w.SubscribeTxns(ctx)
+	require.NoError(t, err)
+
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+
+	return manager, w, client, s, script, events
+}
+
+// seedScannedBlock records block at height in the Wallet Store without its
+// transactions so a subsequent targeted rescan discovers them on an already
+// synced tip.
+func seedScannedBlock(t *testing.T, ctx context.Context, s *syncer,
+	block *wire.MsgBlock, hash chainhash.Hash, height uint32) {
+
+	t.Helper()
+
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID: s.walletID,
+		SyncedBlocks: []db.Block{
+			{
+				Hash:      hash,
+				Height:    height,
+				Timestamp: block.Header.Timestamp,
+			},
+		},
+	}))
+}
+
+// newDefaultTargetedScanReq builds a targeted scan request for the default
+// BIP84 account starting at height.
+func newDefaultTargetedScanReq(height int32) *scanReq {
+	return &scanReq{
+		typ:        scanTypeTargeted,
+		startBlock: waddrmgr.BlockStamp{Height: height},
+		targets: []waddrmgr.AccountScope{
+			{
+				Scope:   waddrmgr.KeyScopeBIP0084,
+				Account: waddrmgr.DefaultAccountNum,
+			},
+		},
+	}
+}
+
+// TestSyncerCatchUpDefersTxNotificationsUntilSynced verifies that catch-up
+// batches committed without an active subscription keep Wallet.SubscribeTxns
+// silent across subscription enrollment and deliver the confirmed TxEvent only
+// once advanceChainSync verifies tip equality in Synced state.
+func TestSyncerCatchUpDefersTxNotificationsUntilSynced(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare a real SQLite Wallet subscribed via SubscribeTxns
+	// with no live chain subscription yet and one owned tx in block 1.
+	ctx := t.Context()
+	_, w, client, s, script, events := newDeferralFixture(t)
+
+	tx := subscriptionTx(script, 9)
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, time.Unix(1, 0).UTC(), tx,
+	)
+	point := wire.OutPoint{Hash: tx.TxHash()}
+	enrolled := newMockEventSub(client)
+
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").Return(&block1Hash, int32(1), nil)
+	client.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{block1Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
+		Return([]*wire.MsgBlock{block1}, nil).Once()
+	client.On("SubscribeChainEvents", mock.Anything).Unset()
+	client.On("SubscribeChainEvents", mock.Anything).
+		Return(enrolled.sub).Once()
+	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&point}).
+		Return(nil).Once()
+	client.On("NotifyBlocks").Return(nil).Once()
+
+	// Act: Advance catch-up to commit block 1 without a live subscription,
+	// enroll the live subscription on the next step without entering
+	// Synced, and confirm tip equality on the final step.
+	caughtUp, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+	requireNoTxEvent(t, events)
+	requireWalletSynced(t, ctx, w, false)
+
+	enrolledDone, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, enrolledDone)
+	requireNoTxEvent(t, events)
+	requireWalletSynced(t, ctx, w, false)
+
+	synced, err := s.advanceChainSync(ctx)
+
+	// Assert: Verify SubscribeTxns delivers the confirmed TxEvent only once
+	// watches are installed and the Wallet reports Synced at block 1.
+	require.NoError(t, err)
+	require.True(t, synced)
+
+	info := requireWalletSynced(t, ctx, w, true)
+	require.Equal(t, block1Hash, info.SyncedTo.Hash)
+
+	event := receiveTxSubscription(t, events)
+	require.Equal(t, tx.TxHash(), event.Detail.Hash)
+	require.NotNil(t, event.Detail.Block)
+	require.Equal(t, block1Hash, event.Detail.Block.Hash)
+	require.EqualValues(t, 1, event.Detail.Block.Height)
+	requireNoTxEvent(t, events)
+	enrolled.sub.AssertExpectations(t)
+}
+
+// TestSyncerSmallGapCatchUpDefersTxNotificationUntilSynced verifies that a
+// small-gap catch-up commit with an active subscription and a queued
+// supplemental block event keeps Wallet.SubscribeTxns silent past watch
+// refresh and delivers both confirmed TxEvents in FIFO order once Synced.
+func TestSyncerSmallGapCatchUpDefersTxNotificationUntilSynced(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite Wallet at canonical block 1 (whose
+	// suppTx is not yet recorded), sync at height 1 with an active
+	// subscription, then expose block 2 carrying batchTx while buffering a
+	// supplemental EventBlockConnected for block 1's suppTx.
+	ctx := t.Context()
+	_, w, client, s, script, events := newDeferralFixture(t)
+	ev := attachTestSubscription(t, s, client)
+
+	block1Time := time.Unix(1, 0).UTC()
+	suppTx := subscriptionTx(script, 12)
+	suppRec, err := wtxmgr.NewTxRecordFromMsgTx(suppTx, block1Time)
+	require.NoError(t, err)
+
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, block1Time, suppTx,
+	)
+	batchTx := subscriptionTx(script, 11)
+	block2, block2Hash := newOwnedBlock(
+		t, block1Hash, time.Unix(2, 0).UTC(), batchTx,
+	)
+	point := wire.OutPoint{Hash: batchTx.TxHash()}
+
+	seedScannedBlock(t, ctx, s, block1, block1Hash, 1)
+
+	var (
+		watchesRefreshed bool
+		eventsAtWatch    int
+	)
+
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").
+		Return(&block1Hash, int32(1), nil).Once()
+	client.On("GetBestBlock").
+		Return(&block2Hash, int32(2), nil).Times(4)
+	client.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{block2Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block2Hash}).
+		Return([]*wire.MsgBlock{block2}, nil).Once()
+	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			watchesRefreshed = true
+			eventsAtWatch = len(events)
+		}).Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&point}).
+		Return(nil).Once()
+
+	initialSynced, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.True(t, initialSynced)
+
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockConnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   block1Hash,
+				Height: 1,
+			},
+			Time: block1Time,
+		},
+		PrevBlock:   *chainParams.GenesisHash,
+		RelevantTxs: []*wtxmgr.TxRecord{suppRec},
+	}
+
+	// Act: Run the small-gap catch-up step that revokes readiness, commits
+	// batchTx in block 2, refreshes watches, and applies the deferred
+	// supplemental event for block 1, then confirm tip 2 on the next step.
+	caughtUp, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+	require.True(t, watchesRefreshed)
+	require.Zero(t, eventsAtWatch)
+	requireNoTxEvent(t, events)
+	requireWalletSynced(t, ctx, w, false)
+
+	synced, err := s.advanceChainSync(ctx)
+
+	// Assert: Verify SubscribeTxns receives both confirmed events in commit
+	// order only once the Wallet returns to Synced at block 2.
+	require.NoError(t, err)
+	require.True(t, synced)
+	requireWalletSynced(t, ctx, w, true)
+
+	first := receiveTxSubscription(t, events)
+	require.Equal(t, batchTx.TxHash(), first.Detail.Hash)
+	require.NotNil(t, first.Detail.Block)
+	require.Equal(t, block2Hash, first.Detail.Block.Hash)
+	require.EqualValues(t, 2, first.Detail.Block.Height)
+
+	second := receiveTxSubscription(t, events)
+	require.Equal(t, suppTx.TxHash(), second.Detail.Hash)
+	require.NotNil(t, second.Detail.Block)
+	require.Equal(t, block1Hash, second.Detail.Block.Hash)
+	require.EqualValues(t, 1, second.Detail.Block.Height)
+	requireNoTxEvent(t, events)
+	ev.sub.AssertExpectations(t)
+}
+
+// TestSyncerTargetedBatchDefersTxNotificationsUntilSynced verifies that a
+// mailbox-queued targeted rescan keeps Wallet.SubscribeTxns silent when the
+// backend tip advances during watch registration, even after scanWithTargets
+// restores Synced, and delivers the confirmed TxEvent only after
+// advanceChainSync catches up and confirms the new tip.
+func TestSyncerTargetedBatchDefersTxNotificationsUntilSynced(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite Wallet at already-scanned block 1 without
+	// the owned tx, sync at height 1, and advance the backend tip to block
+	// 2 inside NotifySpent during the targeted rescan's watch refresh.
+	ctx := t.Context()
+	_, w, client, s, script, events := newDeferralFixture(t)
+
+	tx := subscriptionTx(script, 13)
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, time.Unix(1, 0).UTC(), tx,
+	)
+	block2, block2Hash := newOwnedBlock(
+		t, block1Hash, time.Unix(2, 0).UTC(),
+	)
+	point := wire.OutPoint{Hash: tx.TxHash()}
+
+	seedScannedBlock(t, ctx, s, block1, block1Hash, 1)
+
+	ev := attachTestSubscription(t, s, client)
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").
+		Return(&block1Hash, int32(1), nil).Times(3)
+	client.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{block1Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
+		Return([]*wire.MsgBlock{block1}, nil).Once()
+	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	notifySpent := client.On("NotifySpent", []*wire.OutPoint{&point}).
+		Return(nil).Once()
+	client.On("GetBestBlock").
+		Return(&block2Hash, int32(2), nil).
+		Times(4).NotBefore(notifySpent)
+	client.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{block2Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block2Hash}).
+		Return([]*wire.MsgBlock{block2}, nil).Once()
+
+	initialSynced, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.True(t, initialSynced)
+	requireWalletSynced(t, ctx, w, true)
+
+	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(1)))
+
+	// Act: Consume the queued targeted scan through waitForEvent so
+	// scanWithTargets completes its Rescanning-to-Synced exit while the tip
+	// moves to block 2, then drive advanceChainSync to catch up block 2 and
+	// confirm tip equality.
+	err = s.waitForEvent(ctx)
+	require.NoError(t, err)
+	require.Equal(t, syncStateSynced, s.syncState())
+	requireNoTxEvent(t, events)
+	requireWalletSynced(t, ctx, w, false)
+
+	caughtUp, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+	requireNoTxEvent(t, events)
+
+	synced, err := s.advanceChainSync(ctx)
+
+	// Assert: Verify SubscribeTxns stayed silent across the tip advance and
+	// catch-up commit, delivering the confirmed TxEvent only once block 2
+	// was verified in Synced state.
+	require.NoError(t, err)
+	require.True(t, synced)
+
+	finalInfo := requireWalletSynced(t, ctx, w, true)
+	require.Equal(t, block2Hash, finalInfo.SyncedTo.Hash)
+
+	event := receiveTxSubscription(t, events)
+	require.Equal(t, tx.TxHash(), event.Detail.Hash)
+	require.NotNil(t, event.Detail.Block)
+	require.Equal(t, block1Hash, event.Detail.Block.Hash)
+	require.EqualValues(t, 1, event.Detail.Block.Height)
+	require.EqualValues(t, 2, event.Detail.Confirmations)
+	requireNoTxEvent(t, events)
+	ev.sub.AssertExpectations(t)
+}
+
+// TestSyncerTargetedBatchWatchRefreshErrorDefersNotify verifies that when a
+// mailbox-queued targeted rescan fails watch registration, the error escapes
+// handleScanEvent so syncer.run retires the failed subscription without
+// notifying, and retry installs persisted watches on a replacement subscription
+// before delivering the confirmed TxEvent on Wallet.SubscribeTxns.
+func TestSyncerTargetedBatchWatchRefreshErrorDefersNotify(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite Manager Wallet at block 1 without the
+	// owned tx, configure two live subscriptions for the worker's initial
+	// run and retry, and fail the targeted rescan's NotifySpent once.
+	ctx := t.Context()
+	manager, w, client, s, script, events := newDeferralFixture(t)
+
+	tx := subscriptionTx(script, 14)
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, time.Unix(1, 0).UTC(), tx,
+	)
+	point := wire.OutPoint{Hash: tx.TxHash()}
+
+	seedScannedBlock(t, ctx, s, block1, block1Hash, 1)
+
+	evOne := newMockEventSub(client)
+	evTwo := newMockEventSub(client)
+	enrolledOne := make(chan struct{})
+	enrolledTwo := make(chan struct{})
+	retired := make(chan struct{})
+	failing := make(chan struct{})
+	reinstalled := make(chan struct{})
+
+	release := make(chan struct{})
+	defer close(release)
+
+	evOne.sub.On("Cancel").Unset()
+	evOne.sub.On("Cancel").Run(func(mock.Arguments) {
+		close(retired)
+	}).Return().Once()
+
+	client.On("SubscribeChainEvents", mock.Anything).Unset()
+	client.On("SubscribeChainEvents", mock.Anything).Run(
+		func(mock.Arguments) {
+			close(enrolledOne)
+		},
+	).Return(evOne.sub).Once()
+	client.On("SubscribeChainEvents", mock.Anything).Run(
+		func(mock.Arguments) {
+			close(enrolledTwo)
+		},
+	).Return(evTwo.sub).Once()
+
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").Return(&block1Hash, int32(1), nil)
+	client.On("GetBlockHashes", int64(0), int64(1)).Return(
+		[]chainhash.Hash{*chainParams.GenesisHash, block1Hash}, nil,
+	).Twice()
+	client.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{block1Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
+		Return([]*wire.MsgBlock{block1}, nil).Once()
+	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Times(3)
+	client.On("NotifyBlocks").Return(nil).Twice()
+	client.On("NotifySpent", []*wire.OutPoint{&point}).Run(
+		func(mock.Arguments) {
+			close(failing)
+			<-release
+		},
+	).Return(errChainMock).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&point}).Run(
+		func(mock.Arguments) {
+			close(reinstalled)
+		},
+	).Return(nil).Once()
+
+	ready := make(chan struct{})
+
+	client.On("IsCurrent").Unset()
+	client.On("IsCurrent").Run(func(mock.Arguments) {
+		<-ready
+	}).Return(true).Twice()
+
+	// Act: Start the real worker to reach Synced on evOne, queue the
+	// targeted rescan via the mailbox, verify silence while watch refresh
+	// fails, and release the failure so syncer.run retires evOne and
+	// recovers on evTwo.
+	close(ready)
+
+	<-enrolledOne
+
+	require.Eventually(t, func() bool {
+		info, err := w.Info(ctx)
+
+		return err == nil && info.Synced
+	}, 5*time.Second, time.Millisecond)
+
+	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(1)))
+
+	<-failing
+
+	requireWalletSynced(t, ctx, w, false)
+	requireNoTxEvent(t, events)
+
+	release <- struct{}{}
+
+	// Assert: Verify syncer.run retired the failed subscription, enrolled
+	// the replacement subscription with persisted watches, and delivered
+	// the confirmed TxEvent once back in Synced state.
+	<-retired
+	<-enrolledTwo
+	<-reinstalled
+
+	event := receiveTxSubscription(t, events)
+	require.Equal(t, tx.TxHash(), event.Detail.Hash)
+	require.NotNil(t, event.Detail.Block)
+	require.Equal(t, block1Hash, event.Detail.Block.Hash)
+	require.EqualValues(t, 1, event.Detail.Block.Height)
+	requireWalletSynced(t, ctx, w, true)
+	requireNoTxEvent(t, events)
+	require.NoError(t, manager.Stop())
+	evOne.sub.AssertExpectations(t)
+	evTwo.sub.AssertExpectations(t)
+}
+
+// TestSyncerLiveBlockDefersTxNotificationUntilTipConfirmed verifies that a
+// live EventBlockConnected commit keeps Wallet.SubscribeTxns silent across a
+// multi-block burst until advanceChainSync catches up and verifies the newer
+// tip.
+func TestSyncerLiveBlockDefersTxNotificationUntilTipConfirmed(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Bring a real SQLite Wallet to Synced at genesis with an
+	// active subscription, prepare live block 1 carrying an owned tx while
+	// backend tip is already at block 2.
+	ctx := t.Context()
+	_, w, client, s, script, events := newDeferralFixture(t)
+	ev := attachTestSubscription(t, s, client)
+
+	initialSynced, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.True(t, initialSynced)
+
+	block1Time := time.Unix(1, 0).UTC()
+	tx := subscriptionTx(script, 15)
+	rec1, err := wtxmgr.NewTxRecordFromMsgTx(tx, block1Time)
+	require.NoError(t, err)
+
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, block1Time, tx,
+	)
+	block2, block2Hash := newOwnedBlock(
+		t, block1Hash, time.Unix(2, 0).UTC(),
+	)
+
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").Return(&block2Hash, int32(2), nil)
+	client.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{block2Hash}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{block2Hash}).
+		Return([]*wire.MsgBlock{block2}, nil).Once()
+
+	// Act: Commit live block 1 while block 2 is already the backend tip,
+	// drive advanceChainSync through the height-2 catch-up commit, and
+	// confirm tip equality on the subsequent advanceChainSync.
+	err = s.processBlockEvent(ctx, chain.Event{
+		Type: chain.EventBlockConnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   block1Hash,
+				Height: 1,
+			},
+			Time: block1.Header.Timestamp,
+		},
+		PrevBlock:   *chainParams.GenesisHash,
+		RelevantTxs: []*wtxmgr.TxRecord{rec1},
+	})
+	require.NoError(t, err)
+	requireNoTxEvent(t, events)
+	requireWalletSynced(t, ctx, w, false)
+
+	caughtUp, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+	requireNoTxEvent(t, events)
+
+	synced, err := s.advanceChainSync(ctx)
+
+	// Assert: Verify SubscribeTxns stayed silent while behind block 2 and
+	// delivered the confirmed block-1 TxEvent once block 2 was verified in
+	// Synced state.
+	require.NoError(t, err)
+	require.True(t, synced)
+
+	info := requireWalletSynced(t, ctx, w, true)
+	require.Equal(t, block2Hash, info.SyncedTo.Hash)
+
+	event := receiveTxSubscription(t, events)
+	require.Equal(t, tx.TxHash(), event.Detail.Hash)
+	require.NotNil(t, event.Detail.Block)
+	require.Equal(t, block1Hash, event.Detail.Block.Hash)
+	require.EqualValues(t, 1, event.Detail.Block.Height)
+	require.EqualValues(t, 2, event.Detail.Confirmations)
+	requireNoTxEvent(t, events)
+	ev.sub.AssertExpectations(t)
+}
+
+// TestSyncerQueueTxNotificationsDropOldestLimit verifies that
+// queueTxNotifications enforces the TxSubscriptionQueueLimit cap using
+// drop-oldest FIFO eviction for both incremental overflow and oversized
+// single batches.
+func TestSyncerQueueTxNotificationsDropOldestLimit(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build distinct CreateTxParams batches that exercise exact
+	// fill, incremental overflow by two items, and a single batch exceeding
+	// TxSubscriptionQueueLimit by three items.
+	makeParams := func(start, count uint32) ([]db.CreateTxParams,
+		[]chainhash.Hash) {
+
+		params := make([]db.CreateTxParams, count)
+		hashes := make([]chainhash.Hash, count)
+
+		for i := range count {
+			tx := subscriptionTx([]byte{txscript.OP_TRUE}, start+i)
+			params[i] = db.CreateTxParams{Tx: tx}
+			hashes[i] = tx.TxHash()
+		}
+
+		return params, hashes
+	}
+
+	s := &syncer{}
+	initialParams, initialHashes := makeParams(0, TxSubscriptionQueueLimit)
+	extraParams, extraHashes := makeParams(TxSubscriptionQueueLimit, 2)
+	oversizedParams, oversizedHashes := makeParams(
+		2*TxSubscriptionQueueLimit, TxSubscriptionQueueLimit+3,
+	)
+
+	// Act: Fill the queue to capacity, append two more items to trigger
+	// incremental drop-oldest eviction, and then enqueue an oversized batch
+	// larger than the full queue limit.
+	s.queueTxNotifications(initialParams)
+	s.queueTxNotifications(extraParams)
+	afterIncremental := slices.Clone(s.pendingTxNotifications)
+
+	s.queueTxNotifications(oversizedParams)
+
+	// Assert: Verify both phases retain exactly TxSubscriptionQueueLimit
+	// newest hashes in FIFO order.
+	expectedIncremental := append(
+		slices.Clone(initialHashes[2:]), extraHashes...,
+	)
+	require.Equal(t, expectedIncremental, afterIncremental)
+	require.Equal(t, oversizedHashes[3:], s.pendingTxNotifications)
+}
+
+// TestSyncerFlushTxNotificationsStopsOnCancel verifies that
+// flushTxNotifications clears the queue and stops notifying remaining hashes
+// once the worker context is canceled mid-flush.
+func TestSyncerFlushTxNotificationsStopsOnCancel(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed two queued hashes and cancel ctx inside the first
+	// notifyTx callback so the second hash must never be delivered.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	notifier := &mockTxNotifier{}
+	s := &syncer{
+		txManager: struct {
+			txRebroadcaster
+			txNotifier
+		}{
+			txNotifier: notifier,
+		},
+	}
+	firstHash := chainhash.Hash{0x51}
+	secondHash := chainhash.Hash{0x52}
+	s.pendingTxNotifications = []chainhash.Hash{firstHash, secondHash}
+
+	notifier.On("notifyTx", ctx, firstHash).
+		Run(func(mock.Arguments) {
+			cancel()
+		}).Return().Once()
+
+	// Act: Flush the queued hashes with the cancellable worker context.
+	s.flushTxNotifications(ctx)
+
+	// Assert: Verify the queue is cleared and only the first hash reached
+	// notifyTx before cancellation halted the loop.
+	require.Empty(t, s.pendingTxNotifications)
+	notifier.AssertExpectations(t)
 }
