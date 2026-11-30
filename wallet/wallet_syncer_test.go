@@ -11827,3 +11827,467 @@ func TestSyncerLiveModeFlushesDeferredTxNotifications(t *testing.T) {
 	require.Equal(t, testRescanTipThree, tip.Height)
 	require.Equal(t, block3Hash, tip.Hash)
 }
+
+// setupCatchUpSyncerAtA1KVDB creates a real KVDB syncer seeded at height 1
+// (A1) with no live subscription, a 1-address recovery window, and a strict
+// chain mock verified via t.Cleanup, plus the unmined next block header A2.
+func setupCatchUpSyncerAtA1KVDB(t *testing.T) (*syncer, *bwmock.Chain,
+	*waddrmgr.Manager, walletdb.DB, db.Block, *wire.MsgBlock) {
+
+	t.Helper()
+
+	ctx := t.Context()
+	s, mgr, dbConn := newStoreScanSyncer(t)
+	src := &bwmock.Chain{}
+	s.cfg.Chain = src
+	s.cfg.SyncMethod = SyncMethodFullBlocks
+	s.cfg.RecoveryWindow = 1
+	s.state.Store(uint32(syncStateSyncing))
+
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chaincfg.SimNetParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	hashesA, headersA := linkedDisconnectHeaders(genesis.Hash, 2, 1)
+	a1 := db.Block{
+		Height:    1,
+		Hash:      hashesA[0],
+		Timestamp: headersA[0].Timestamp.UTC(),
+	}
+	require.NoError(t, s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     s.walletID,
+		SyncedBlocks: []db.Block{genesis, a1},
+	}))
+
+	return s, src, mgr, dbConn, a1, wire.NewMsgBlock(headersA[1])
+}
+
+// watchInFlightPaymentKVDB derives five BIP84 external addresses on account 0
+// so the fifth lies beyond a 1-address lookahead, appends a payment tx to
+// a2Block, and registers that address via watchAddrs during an in-flight batch.
+func watchInFlightPaymentKVDB(t *testing.T, ctx context.Context, s *syncer,
+	mgr *waddrmgr.Manager, dbConn walletdb.DB, a2Block *wire.MsgBlock,
+	seed uint32) (address.Address, chainhash.Hash, error) {
+
+	t.Helper()
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var addrs []waddrmgr.ManagedAddress
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		var nextErr error
+
+		addrs, nextErr = scoped.NextExternalAddresses(
+			tx.ReadWriteBucket(waddrmgrNamespaceKey), 0, 5,
+		)
+
+		return nextErr
+	})
+	require.NoError(t, err)
+
+	payTo := addrs[len(addrs)-1].Address()
+	pkScript, err := txscript.PayToAddrScript(payTo)
+	require.NoError(t, err)
+
+	paymentTx := subscriptionTx(pkScript, seed)
+	require.NoError(t, a2Block.AddTransaction(paymentTx))
+
+	return payTo, paymentTx.TxHash(),
+		s.watchAddrs(ctx, []address.Address{payTo})
+}
+
+// assertCommittedA2Payment verifies that SyncedTo advanced to height 2 at
+// a2Hash and that paymentHash was recorded in that block.
+func assertCommittedA2Payment(t *testing.T, ctx context.Context, s *syncer,
+	a2Hash, paymentHash chainhash.Hash) {
+
+	t.Helper()
+
+	tip, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, tip.Height)
+	require.Equal(t, a2Hash, tip.Hash)
+
+	txInfo, err := s.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: s.walletID,
+		Txid:     paymentHash,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, txInfo.Block)
+	require.EqualValues(t, 2, txInfo.Block.Height)
+	require.Equal(t, a2Hash, txInfo.Block.Hash)
+}
+
+// TestSyncerScanBatchCoversInFlightWatchedAddrKVDB verifies that an address
+// derived beyond the recovery window and passed to watchAddrs while a catch-up
+// scanBatch is in flight without a live subscription is scanned across the
+// verified batch hash and committed atomically alongside SyncedTo.
+func TestSyncerScanBatchCoversInFlightWatchedAddrKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB syncer at height 1 (A1) with no live
+	// subscription. During GetBlocks of A2, derive an address beyond
+	// lookahead, append a payment to A2, and call watchAddrs so scanBatch
+	// reconciles it before committing.
+	ctx := t.Context()
+	s, src, mgr, dbConn, _, a2Block := setupCatchUpSyncerAtA1KVDB(t)
+	a2Hash := a2Block.BlockHash()
+
+	var (
+		paymentHash chainhash.Hash
+		watchErr    error
+	)
+
+	src.On("GetBestBlock").Return(&a2Hash, int32(2), nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{a2Hash}, nil).Once()
+
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Run(func(mock.Arguments) {
+			_, paymentHash, watchErr = watchInFlightPaymentKVDB(
+				t, ctx, s, mgr, dbConn, a2Block, 131,
+			)
+		}).Return([]*wire.MsgBlock{a2Block}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Return([]*wire.MsgBlock{a2Block}, nil).Once().
+		NotBefore(firstBlocks)
+
+	// Act: Run one advanceChainSync iteration to fetch A2, run the
+	// in-flight delta pass for the newly watched address, and commit.
+	finished, err := s.advanceChainSync(ctx)
+
+	// Assert: The single catch-up batch committed both SyncedTo at A2 and
+	// the payment to the newly derived address with only one
+	// GetBlockHashes lookup.
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.NoError(t, watchErr)
+	assertCommittedA2Payment(t, ctx, s, a2Hash, paymentHash)
+}
+
+// TestSyncerScanBatchCoversInFlightWatchedAddrWithSubKVDB verifies that a
+// small-gap catch-up scanBatch running while an active subscription is
+// attached still triggers the in-flight delta pass when watchAddrs is called.
+func TestSyncerScanBatchCoversInFlightWatchedAddrWithSubKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB syncer at height 1 (A1) with an active
+	// subscription attached so gap=1 stays in small-gap catch-up mode.
+	// During GetBlocks of A2, derive a past-lookahead address, append a
+	// payment to A2, and watch it through the active subscription.
+	ctx := t.Context()
+	s, src, mgr, dbConn, _, a2Block := setupCatchUpSyncerAtA1KVDB(t)
+	a2Hash := a2Block.BlockHash()
+	ev := attachTestSubscription(t, s, nil)
+	s.state.Store(uint32(syncStateSynced))
+	t.Cleanup(func() { ev.sub.AssertExpectations(t) })
+
+	var (
+		payTo        address.Address
+		paymentHash  chainhash.Hash
+		watchErr     error
+		watchedAddrs []address.Address
+	)
+
+	firstWatch := ev.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			addrs, ok := args.Get(1).([]address.Address)
+			require.True(t, ok)
+
+			watchedAddrs = append(watchedAddrs, addrs...)
+		}).Return(nil).Once()
+	ev.sub.On("WatchAddrs", mock.Anything, mock.Anything).
+		Return(nil).Once().NotBefore(firstWatch)
+	ev.sub.On("WatchOutputs", mock.Anything, mock.Anything).
+		Return(nil).Once().NotBefore(firstWatch)
+
+	src.On("GetBestBlock").Return(&a2Hash, int32(2), nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{a2Hash}, nil).Once()
+
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Run(func(mock.Arguments) {
+			payTo, paymentHash, watchErr = watchInFlightPaymentKVDB(
+				t, ctx, s, mgr, dbConn, a2Block, 133,
+			)
+		}).Return([]*wire.MsgBlock{a2Block}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Return([]*wire.MsgBlock{a2Block}, nil).Once().
+		NotBefore(firstBlocks)
+
+	// Act: Drive the small-gap catch-up batch while watching a newly
+	// derived address through the active subscription.
+	finished, err := s.advanceChainSync(ctx)
+
+	// Assert: The live subscription received the watch and remained
+	// attached while the delta scan committed A2's payment and SyncedTo.
+	require.NoError(t, err)
+	require.False(t, finished)
+	require.NoError(t, watchErr)
+	assertCommittedA2Payment(t, ctx, s, a2Hash, paymentHash)
+	require.Equal(t, []address.Address{payTo}, watchedAddrs)
+	require.NotNil(t, s.sub.Load())
+}
+
+// TestSyncerScanBatchInFlightWatchScanErrorAndRetryKVDB verifies that a
+// transient chain error during the in-flight delta scan aborts scanBatch
+// without advancing SyncedTo, and that the subsequent retry loads the
+// persisted address directly through loadFullScanState in a single block pass.
+func TestSyncerScanBatchInFlightWatchScanErrorAndRetryKVDB(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real KVDB syncer at height 1 (A1) with no live sub;
+	// fail the delta GetBlocks call once, then serve A2 once on retry.
+	ctx := t.Context()
+	s, src, mgr, dbConn, a1, a2Block := setupCatchUpSyncerAtA1KVDB(t)
+	a2Hash := a2Block.BlockHash()
+
+	var (
+		paymentHash chainhash.Hash
+		watchErr    error
+	)
+
+	src.On("GetBestBlock").Return(&a2Hash, int32(2), nil).Twice()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{a2Hash}, nil).Twice()
+
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Run(func(mock.Arguments) {
+			_, paymentHash, watchErr = watchInFlightPaymentKVDB(
+				t, ctx, s, mgr, dbConn, a2Block, 132,
+			)
+		}).Return([]*wire.MsgBlock{a2Block}, nil).Once()
+	failedDelta := src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Return([]*wire.MsgBlock(nil), errChainMock).Once().
+		NotBefore(firstBlocks)
+	src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Return([]*wire.MsgBlock{a2Block}, nil).Once().
+		NotBefore(failedDelta)
+
+	// Act: Run advanceChainSync once to trigger the delta scan failure,
+	// verify SyncedTo stayed at A1, then retry advanceChainSync so
+	// loadFullScanState covers the persisted address directly.
+	finished, err := s.advanceChainSync(ctx)
+	require.ErrorIs(t, err, errChainMock)
+	require.False(t, finished)
+	require.NoError(t, watchErr)
+
+	tipBeforeRetry, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, tipBeforeRetry.Height)
+	require.Equal(t, a1.Hash, tipBeforeRetry.Hash)
+
+	finished, err = s.advanceChainSync(ctx)
+
+	// Assert: The retry succeeded with a single GetBlocks pass, advancing
+	// SyncedTo to A2 and recording the payment from persisted state.
+	require.NoError(t, err)
+	require.False(t, finished)
+	assertCommittedA2Payment(t, ctx, s, a2Hash, paymentHash)
+}
+
+// TestSyncerScanBatchInFlightWatchMergesSharedTx verifies that when a single
+// transaction pays both an address from the initial batch snapshot and an
+// address watched mid-batch, ApplyScanBatch receives one CreateTxParams entry
+// combining both credit candidates.
+func TestSyncerScanBatchInFlightWatchMergesSharedTx(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a zero-window syncer where initialAddr is loaded at
+	// batch start, newAddr is watched during GetBlocks, and one tx in A2
+	// pays both addresses.
+	ctx := t.Context()
+	src := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Chain:          src,
+			ChainParams:    &chainParams,
+			SyncMethod:     SyncMethodFullBlocks,
+			RecoveryWindow: 0,
+		}, nil, nil, nil, store, 71,
+	)
+
+	t.Cleanup(func() {
+		src.AssertExpectations(t)
+		store.AssertExpectations(t)
+	})
+
+	initialAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x11}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	initialScript, err := txscript.PayToAddrScript(initialAddr)
+	require.NoError(t, err)
+
+	newAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x22}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	newScript, err := txscript.PayToAddrScript(newAddr)
+	require.NoError(t, err)
+
+	a1Hash := chainhash.Hash{0xa1}
+	a2Block := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: a1Hash,
+		Timestamp: time.Unix(2, 0).UTC(),
+	})
+	sharedTx := subscriptionTx(initialScript, 134)
+	sharedTx.AddTxOut(&wire.TxOut{Value: 2000, PkScript: newScript})
+	require.NoError(t, a2Block.AddTransaction(sharedTx))
+	a2Hash := a2Block.BlockHash()
+
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:      71,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	}).Return([]db.AccountInfo(nil), nil).Times(3)
+
+	firstAddrs := store.On("ListAddresses", mock.Anything, mock.Anything).
+		Return(page.Result[db.AddressInfo, uint32]{
+			Items: []db.AddressInfo{{ScriptPubKey: initialScript}},
+		}, nil).Once()
+	store.On("ListAddresses", mock.Anything, mock.Anything).
+		Return(page.Result[db.AddressInfo, uint32]{
+			Items: []db.AddressInfo{
+				{ScriptPubKey: initialScript},
+				{ScriptPubKey: newScript},
+			},
+		}, nil).Once().NotBefore(firstAddrs)
+	store.On("ListOutputsToWatch", mock.Anything, uint32(71)).
+		Return([]db.UtxoInfo(nil), nil).Once()
+
+	var (
+		watchErr       error
+		capturedParams db.ScanBatchParams
+	)
+
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{a2Hash}, nil).Once()
+	firstBlocks := src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Run(func(mock.Arguments) {
+			watchErr = s.watchAddrs(ctx, []address.Address{newAddr})
+		}).Return([]*wire.MsgBlock{a2Block}, nil).Once()
+	src.On("GetBlocks", []chainhash.Hash{a2Hash}).
+		Return([]*wire.MsgBlock{a2Block}, nil).Once().
+		NotBefore(firstBlocks)
+	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			params, ok := args.Get(1).(db.ScanBatchParams)
+			require.True(t, ok)
+
+			capturedParams = params
+		}).Return(nil).Once()
+
+	// Act: Run scanBatch across block 2 while newAddr is watched mid-batch.
+	err = s.scanBatch(ctx, waddrmgr.BlockStamp{Height: 1, Hash: a1Hash}, 2)
+
+	// Assert: ApplyScanBatch received one CreateTxParams entry for sharedTx
+	// carrying both initialAddr (output 0) and newAddr (output 1).
+	require.NoError(t, err)
+	require.NoError(t, watchErr)
+	require.Len(t, capturedParams.Transactions, 1)
+
+	tx0 := capturedParams.Transactions[0]
+	require.Equal(t, sharedTx.TxHash(), tx0.Tx.TxHash())
+	require.Equal(
+		t, map[uint32][]address.Address{
+			0: {initialAddr},
+			1: {newAddr},
+		}, tx0.CreditCandidates,
+	)
+}
+
+// TestFilterUnscannedWatchAddrs verifies that filterUnscannedWatchAddrs skips
+// persisted non-lookahead entries unconditionally, retains unknown addresses
+// unconditionally, and retains lookahead entries only when a block in the
+// batch expanded address horizons mid-batch.
+func TestFilterUnscannedWatchAddrs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build three distinct addresses covering persisted, initial
+	// lookahead, and unseen persisted states in scanState.addrFilters.
+	persistedAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x31}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	lookaheadAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x32}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	unknownAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x33}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	scanState := &RecoveryState{
+		addrFilters: map[string]AddrEntry{
+			persistedAddr.EncodeAddress(): {
+				Address:     persistedAddr,
+				IsLookahead: false,
+			},
+			lookaheadAddr.EncodeAddress(): {
+				Address:     lookaheadAddr,
+				IsLookahead: true,
+			},
+		},
+	}
+	addrs := []address.Address{persistedAddr, lookaheadAddr, unknownAddr}
+
+	tests := []struct {
+		name    string
+		results []scanResult
+		want    []address.Address
+	}{
+		{
+			name: "unexpanded batch skips persisted and lookahead",
+			results: []scanResult{
+				{
+					BlockProcessResult: &BlockProcessResult{
+						Expanded: false,
+					},
+				},
+			},
+			want: []address.Address{unknownAddr},
+		},
+		{
+			name: "expanded batch retains lookahead and skips persisted",
+			results: []scanResult{
+				{
+					BlockProcessResult: &BlockProcessResult{
+						Expanded: false,
+					},
+				},
+				{
+					BlockProcessResult: &BlockProcessResult{
+						Expanded: true,
+					},
+				},
+			},
+			want: []address.Address{lookaheadAddr, unknownAddr},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Filter persisted scan addresses against
+			// scanState and the batch expansion flags.
+			got := filterUnscannedWatchAddrs(
+				scanState, tc.results, addrs,
+			)
+
+			// Assert: Only addresses not guaranteed to have
+			// covered the full batch are returned for delta scan.
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
