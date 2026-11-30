@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino"
+	"github.com/lightninglabs/neutrino/blockntfns"
 	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -240,13 +242,13 @@ func TestNeutrinoClientNotifyReceived(t *testing.T) {
 	laterBirthday := time.Unix(300, 0)
 	blockTime := time.Unix(200, 0)
 
-	nc.SetStartTime(birthday)
-	require.NoError(t, nc.NotifyReceived(nil))
-
 	service, ok := nc.CS.(*mockChainService)
 	require.True(t, ok)
 
-	service.On("BestBlock").Return(testBestBlock, nil).Times(eventCount + 1)
+	service.On("BestBlock").Return(testBestBlock, nil).Times(eventCount + 2)
+
+	nc.SetStartTime(birthday)
+	require.NoError(t, nc.NotifyReceived(nil))
 
 	start := make(chan struct{})
 	updates := make(chan error, 1)
@@ -469,7 +471,7 @@ func TestNeutrinoClientScopedWatch(t *testing.T) {
 	service.On("Start").Return(nil).Once()
 	service.On("BestBlock").Return(&headerfs.BlockStamp{
 		Height: 10,
-	}, nil).Twice()
+	}, nil).Times(3)
 	t.Cleanup(func() {
 		client.Stop()
 		client.WaitForShutdown()
@@ -771,4 +773,271 @@ func TestNeutrinoClientBlockStampAdvancesAtIntake(t *testing.T) {
 	require.Equal(t, nextHash, bs.Hash)
 
 	service.AssertExpectations(t)
+}
+
+// mockRescanChainSource implements the narrow neutrino.ChainSource methods
+// invoked when constructing and running a Neutrino rescan in unit tests.
+type mockRescanChainSource struct {
+	mock.Mock
+	neutrino.ChainSource
+}
+
+var (
+	_ neutrino.ChainSource = (*mockRescanChainSource)(nil)
+	_ rescanner            = (*mockRescan)(nil)
+)
+
+// BestBlock returns the mocked chain tip stamp used by newRescanConfig when
+// StartBlock is omitted and by StateInitializing/StateSyncing during catch-up.
+func (m *mockRescanChainSource) BestBlock() (*headerfs.BlockStamp, error) {
+	args := m.Called()
+	stamp, _ := args.Get(0).(*headerfs.BlockStamp)
+
+	return stamp, args.Error(1)
+}
+
+// GetBlockHeader resolves the initial start block hash in newRescanConfig so
+// the rescan cursor anchors on the pinned start block (or the lazily sampled
+// tip on the unfixed base).
+func (m *mockRescanChainSource) GetBlockHeader(
+	hash *chainhash.Hash) (*wire.BlockHeader, uint32, error) {
+
+	args := m.Called(hash)
+	header, _ := args.Get(0).(*wire.BlockHeader)
+	height, _ := args.Get(1).(uint32)
+
+	return header, height, args.Error(2)
+}
+
+// GetBlockHeaderByHeight supplies height-indexed headers for StateSyncing to
+// verify that the cursor remains on the active chain and to fetch successor
+// blocks past the pinned start height.
+func (m *mockRescanChainSource) GetBlockHeaderByHeight(
+	height uint32) (*wire.BlockHeader, error) {
+
+	args := m.Called(height)
+	header, _ := args.Get(0).(*wire.BlockHeader)
+
+	return header, args.Error(1)
+}
+
+// IsCurrent controls StateInitializing's chain-readiness gate so the rescan
+// transitions into StateSyncing instead of waiting on a retry timer.
+func (m *mockRescanChainSource) IsCurrent() bool {
+	args := m.Called()
+
+	return args.Bool(0)
+}
+
+// Subscribe supplies an idle block notification subscription delivering no
+// live events, ensuring block 464 can arrive only via catch-up from the pinned
+// start block.
+func (m *mockRescanChainSource) Subscribe(
+	bestHeight uint32) (*blockntfns.Subscription, error) {
+
+	args := m.Called(bestHeight)
+	sub, _ := args.Get(0).(*blockntfns.Subscription)
+
+	return sub, args.Error(1)
+}
+
+// mockRescan implements rescanner using mock.Mock so unit tests can assert
+// exact Start invocations and realistic result channels.
+type mockRescan struct {
+	mock.Mock
+	rescanner
+}
+
+// Start records the rescan launch and returns the mocked error channel.
+func (m *mockRescan) Start() <-chan error {
+	args := m.Called()
+	errChan, _ := args.Get(0).(<-chan error)
+
+	return errChan
+}
+
+// TestNeutrinoClientNotifyReceivedStartBlock verifies that NotifyReceived
+// captures the chain service's best block synchronously before returning, so
+// when a forward block connects after NotifyReceived and the caller's tip
+// check but before the async rescan goroutine initializes, the rescan still
+// catches up and delivers that block even with an idle block subscription.
+func TestNeutrinoClientNotifyReceivedStartBlock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a two-block chain (463 -> 464), start a
+	// NeutrinoClient at tip 463 with a real neutrino.NewRescan, and gate
+	// the rescan goroutine's first chain lookup until after NotifyReceived
+	// returns and the caller observes tip 463 via GetBestBlock.
+	const (
+		tipHeight  int32 = 463
+		nextHeight int32 = 464
+	)
+
+	tipHeader := &wire.BlockHeader{
+		Version:   1,
+		Timestamp: time.Unix(1700000000, 0),
+	}
+	tipHash := tipHeader.BlockHash()
+	tipStamp := &headerfs.BlockStamp{Hash: tipHash, Height: tipHeight}
+
+	nextHeader := &wire.BlockHeader{
+		Version:   1,
+		PrevBlock: tipHash,
+		Timestamp: time.Unix(1700000600, 0),
+	}
+	nextHash := nextHeader.BlockHash()
+	nextStamp := &headerfs.BlockStamp{Hash: nextHash, Height: nextHeight}
+
+	// Serve tip 463 for Start, NotifyReceived, and the caller's post-call
+	// GetBestBlock check, then tip 464 for the two dispatchRescanFinished
+	// callbacks emitted when block 464 is delivered.
+	service := &mockChainService{}
+	service.On("Start").Return(nil).Once()
+	service.On("BestBlock").Return(tipStamp, nil).Times(3)
+	service.On("BestBlock").Return(nextStamp, nil).Twice()
+
+	releaseRescan := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseRescan) })
+	waitRelease := func(mock.Arguments) { <-releaseRescan }
+
+	// Keep the block subscription idle with no live event for block 464 so
+	// delivery can succeed only if the rescan catches up from start 463.
+	ntfns := make(chan blockntfns.BlockNtfn)
+	sub := &blockntfns.Subscription{
+		Notifications: ntfns,
+		Cancel:        sync.OnceFunc(func() { close(ntfns) }),
+	}
+
+	// Gate the rescan source's first lookup on releaseRescan and permit
+	// GetBlockHeader for either 463 (fixed) or 464 (unfixed base) so an
+	// unfixed base reaches the idle subscription and fails specifically on
+	// missing delivery of 464.
+	chainSource := &mockRescanChainSource{}
+	chainSource.On("GetBlockHeader", &tipHash).Run(waitRelease).
+		Return(tipHeader, uint32(tipHeight), nil).Once()
+	chainSource.On("GetBlockHeader", &nextHash).Run(waitRelease).
+		Return(nextHeader, uint32(nextHeight), nil).Maybe()
+	chainSource.On("BestBlock").Run(waitRelease).Return(nextStamp, nil)
+	chainSource.On("Subscribe", uint32(0)).Return(sub, nil).Once()
+	chainSource.On("IsCurrent").Return(true).Once()
+	chainSource.On("GetBlockHeaderByHeight", uint32(tipHeight)).
+		Return(tipHeader, nil).Once()
+	chainSource.On("GetBlockHeaderByHeight", uint32(nextHeight)).
+		Return(nextHeader, nil)
+
+	client := &NeutrinoClient{
+		CS:          service,
+		chainParams: &chaincfg.RegressionNetParams,
+		newRescan: func(opts ...neutrino.RescanOption) rescanner {
+			return neutrino.NewRescan(chainSource, opts...)
+		},
+	}
+
+	// Register mock expectation verification first so LIFO cleanup checks
+	// expectations once, after rescan and client shutdown both complete.
+	t.Cleanup(func() {
+		service.AssertExpectations(t)
+		chainSource.AssertExpectations(t)
+	})
+
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() {
+		client.Stop()
+		client.WaitForShutdown()
+	})
+
+	// Fence notificationHandler startup so its initial GetBestBlock call
+	// completes before NotifyReceived runs.
+	_, err := client.BlockStamp()
+	require.NoError(t, err)
+
+	events := client.SubscribeChainEvents(t.Context())
+
+	// Act: Activate notifications at tip 463, register rescan teardown
+	// immediately after startup succeeds, verify the caller still observes
+	// tip 463, then advance the tip to 464 by releasing the gated lookup.
+	err = client.NotifyReceived(nil)
+	require.NoError(t, err)
+
+	rescanQuit := client.rescanQuit
+	rescan := client.rescan
+	t.Cleanup(func() {
+		release()
+		close(rescanQuit)
+		rescan.WaitForShutdown()
+	})
+
+	bestHash, bestHeight, err := client.GetBestBlock()
+	require.NoError(t, err)
+	require.Equal(t, &tipHash, bestHash)
+	require.Equal(t, tipHeight, bestHeight)
+
+	release()
+
+	// Assert: Block 464 is delivered on SubscribeChainEvents and advances
+	// BlockStamp to 464; registered LIFO cleanups then join the rescan and
+	// client before verifying all mock expectations once.
+	ev := waitChainEvent(t, events.BlockEvents())
+	require.Equal(t, EventBlockConnected, ev.Type)
+	require.Equal(t, nextHeight, ev.Block.Height)
+	require.Equal(t, nextHash, ev.Block.Hash)
+
+	require.Eventually(t, func() bool {
+		bs, bsErr := client.BlockStamp()
+
+		return bsErr == nil && bs.Height == nextHeight &&
+			bs.Hash == nextHash
+	}, defaultTestTimeout, 10*time.Millisecond)
+}
+
+// TestNeutrinoClientNotifyReceivedBestBlockError verifies that a BestBlock
+// failure during NotifyReceived returns the error without creating a rescan or
+// marking the client as scanning, allowing a subsequent call to succeed.
+func TestNeutrinoClientNotifyReceivedBestBlockError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Fail the first BestBlock lookup and succeed on the retry
+	// with a mock.Mock rescanner returning a buffered error channel that
+	// matches (*neutrino.Rescan).Start.
+	service := &mockChainService{}
+	bestBlockErr := errors.New("best block unavailable")
+	tipStamp := &headerfs.BlockStamp{
+		Hash:   chainhash.Hash{1},
+		Height: 10,
+	}
+
+	service.On("BestBlock").Return(
+		(*headerfs.BlockStamp)(nil), bestBlockErr,
+	).Once()
+	service.On("BestBlock").Return(tipStamp, nil).Once()
+
+	rescanErrCh := (<-chan error)(make(chan error, 1))
+	rescanMock := &mockRescan{}
+	rescanMock.On("Start").Return(rescanErrCh).Once()
+
+	client := &NeutrinoClient{
+		CS: service,
+		newRescan: func(...neutrino.RescanOption) rescanner {
+			return rescanMock
+		},
+	}
+
+	// Act: Call NotifyReceived while BestBlock fails, inspect the
+	// untouched state, then retry once BestBlock succeeds.
+	err := client.NotifyReceived(nil)
+
+	// Assert: The failed lookup propagates the wrapped error without
+	// creating a rescan or setting scanning, and the retry starts and
+	// stores the rescan and its error channel cleanly.
+	require.ErrorIs(t, err, bestBlockErr)
+	require.Nil(t, client.rescan)
+	require.False(t, client.scanning)
+
+	err = client.NotifyReceived(nil)
+	require.NoError(t, err)
+	require.Same(t, rescanMock, client.rescan)
+	require.Equal(t, rescanErrCh, client.rescanErr)
+	require.True(t, client.scanning)
+	service.AssertExpectations(t)
+	rescanMock.AssertExpectations(t)
 }
