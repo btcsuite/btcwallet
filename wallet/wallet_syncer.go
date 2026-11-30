@@ -303,6 +303,10 @@ type syncer struct {
 	// next initialization replays it before startup rollback or later
 	// subscription events can overtake it.
 	pendingDisconnect *wtxmgr.BlockMeta
+
+	// pendingTxNotifications retains committed block tx hashes in FIFO
+	// order (capped at TxSubscriptionQueueLimit) until ensureSyncedAtTip.
+	pendingTxNotifications []chainhash.Hash
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -1169,6 +1173,14 @@ func (s *syncer) applyStoreTxBatch(ctx context.Context,
 		return fmt.Errorf("apply tx batch: %w", err)
 	}
 
+	// Defer block-confirmed observations until ensureSyncedAtTip verifies
+	// tip readiness and synced state; unconfirmed mempool writes emit now.
+	if block != nil {
+		s.queueTxNotifications(transactions)
+
+		return nil
+	}
+
 	// Announce only successful commits; delivery cannot replace a write error
 	// or make this batch depend on subscribers consuming their queues.
 	for _, tx := range transactions {
@@ -1176,6 +1188,48 @@ func (s *syncer) applyStoreTxBatch(ctx context.Context,
 	}
 
 	return nil
+}
+
+// queueTxNotifications retains committed block tx hashes in drop-oldest FIFO
+// order capped at TxSubscriptionQueueLimit so long scans bound memory.
+func (s *syncer) queueTxNotifications(txns []db.CreateTxParams) {
+	// Only the newest TxSubscriptionQueueLimit hashes survive drop-oldest
+	// eviction; shift once in place before appending this batch.
+	if len(txns) >= TxSubscriptionQueueLimit {
+		txns = txns[len(txns)-TxSubscriptionQueueLimit:]
+		s.pendingTxNotifications = s.pendingTxNotifications[:0]
+	}
+
+	total := len(s.pendingTxNotifications) + len(txns)
+	if total > TxSubscriptionQueueLimit {
+		pending := s.pendingTxNotifications
+		n := copy(pending, pending[total-TxSubscriptionQueueLimit:])
+		s.pendingTxNotifications = pending[:n]
+	}
+
+	// Preserve commit order so flushTxNotifications delivers FIFO.
+	for _, tx := range txns {
+		s.pendingTxNotifications = append(
+			s.pendingTxNotifications, tx.Tx.TxHash(),
+		)
+	}
+}
+
+// flushTxNotifications delivers and clears queued block tx notifications after
+// ensureSyncedAtTip enters synced readiness at tip.
+func (s *syncer) flushTxNotifications(ctx context.Context) {
+	pending := s.pendingTxNotifications
+	s.pendingTxNotifications = nil
+
+	// Stop early on shutdown cancellation so remaining hashes do not
+	// trigger redundant failing tip reads inside notifyTx.
+	for _, hash := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.txManager.notifyTx(ctx, hash)
+	}
 }
 
 // putSyncBatch records recovery scan results and synced blocks through the
@@ -1226,11 +1280,9 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 		return fmt.Errorf("apply sync scan batch: %w", err)
 	}
 
-	// The existing Store commit owns persistence and tip advancement. The
-	// Wallet notifier only reads the result and offers best-effort delivery.
-	for _, tx := range params.Transactions {
-		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
-	}
+	// Retain committed catch-up tx hashes until ensureSyncedAtTip verifies
+	// the tip snapshot, live watch installation, and synced readiness.
+	s.queueTxNotifications(params.Transactions)
 
 	// A committed horizon or credit can introduce watches while a live
 	// subscription is open; finish registration before catch-up reports
@@ -1268,11 +1320,9 @@ func (s *syncer) putTargetedBatch(ctx context.Context,
 		return fmt.Errorf("apply targeted scan batch: %w", err)
 	}
 
-	// Historical observations use the same Wallet payload and queue policy,
-	// without adding notification state to scan readiness or rollback.
-	for _, tx := range params.Transactions {
-		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
-	}
+	// Retain committed targeted-rescan tx hashes until watch refresh and
+	// ensureSyncedAtTip establish synced readiness at tip.
+	s.queueTxNotifications(params.Transactions)
 
 	// Targeted scans run only while synced with an active subscription and
 	// can store new addresses and outputs; register them before restoring
@@ -2044,6 +2094,10 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 	}
 
 	s.state.Store(uint32(syncStateSynced))
+
+	// The tip and subscription checks above establish watch readiness, and
+	// storing Synced first lets callbacks pass synced-only wallet gates.
+	s.flushTxNotifications(ctx)
 	log.Infof("Wallet is synced to chain tip: height=%d", syncedTo.Height)
 
 	return true, nil
