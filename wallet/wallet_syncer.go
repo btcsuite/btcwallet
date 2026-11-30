@@ -248,8 +248,10 @@ type chainProcessor interface {
 	// eligibility decisions use committed wallet state.
 	syncedTo(ctx context.Context) (waddrmgr.BlockStamp, error)
 
-	// watchAddrs registers newly derived, imported, or published addresses
-	// on the active subscription when synced.
+	// watchAddrs must be called after addrs are persisted. For any
+	// non-empty set, it signals an in-flight catch-up scanBatch to
+	// reconcile persisted addresses before advancing SyncedTo, and
+	// forwards them to the active subscription when one is attached.
 	watchAddrs(ctx context.Context, addrs []address.Address) error
 }
 
@@ -316,6 +318,10 @@ type syncer struct {
 	// advanceChainSync and broadcastUnminedTxns calls. Owned exclusively by
 	// syncer.run.
 	inLiveMode bool
+
+	// watchGen counts non-empty watchAddrs calls so an in-flight scanBatch
+	// reconciles newly persisted addresses before advancing SyncedTo.
+	watchGen atomic.Uint64
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -378,11 +384,16 @@ func (s *syncer) openSubscription(ctx context.Context) error {
 	return nil
 }
 
-// watchAddrs registers addresses on the active subscription when synced. When
-// no subscription is active (catching up or rewinding), persisted addresses
-// are picked up by subsequent catch-up scans and tip watch installation.
+// watchAddrs increments watchGen for any non-empty watch set so an in-flight
+// scanBatch reconciles newly persisted addresses before advancing SyncedTo,
+// and forwards watches to the active subscription when one is attached.
 func (s *syncer) watchAddrs(ctx context.Context,
 	addrs []address.Address) error {
+
+	// Signal any in-flight catch-up batch, including small-gap ones.
+	if len(addrs) > 0 {
+		s.watchGen.Add(1)
+	}
 
 	sub := s.sub.Load()
 	if sub == nil {
@@ -2137,6 +2148,11 @@ func verifyScanBatchContinuity(results []scanResult,
 func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
 	bestHeight int32) error {
 
+	// Load watchGen before loadFullScanState; callers persist to Store
+	// before incrementing watchGen, so any concurrent watch is either in
+	// the snapshot or observed as a generation change below.
+	watchGen := s.watchGen.Load()
+
 	// Prepare the full recovery state for syncing.
 	scanState, err := s.loadFullScanState(ctx)
 	if err != nil {
@@ -2175,6 +2191,20 @@ func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
 		return s.checkRollback(ctx)
 	}
 
+	// This post-fetch read bounds the watches reconciled for this batch's
+	// blocks to one delta pass: every block in results was already mined
+	// and hashed before this read, so addresses freshly derived afterward
+	// receive normal txns only above SyncedTo. Pre-existing or imported
+	// addresses with historical payments require an explicit rescan, and a
+	// single pass avoids starvation under continuous address creation and
+	// avoids lock-coupling watchAddrs to batch DB commits.
+	if s.watchGen.Load() != watchGen {
+		err = s.scanInFlightWatchAddrs(ctx, scanState, results)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Process Batch (Update). We do this in a single DB transaction.
 	err = s.putSyncBatch(ctx, scanState, results)
 	if errors.Is(err, db.ErrBlockMismatch) {
@@ -2182,6 +2212,109 @@ func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
 	}
 
 	return err
+}
+
+// scanInFlightWatchAddrs reloads eligible persisted scan addresses, scans any
+// uncovered addresses across results' verified hashes, and merges matches.
+func (s *syncer) scanInFlightWatchAddrs(ctx context.Context,
+	scanState *RecoveryState, results []scanResult) error {
+
+	// Reuse storeScanAddresses so delta coverage and retries share the
+	// same scan-address eligibility rules across KVDB and SQL.
+	addrs, err := s.storeScanAddresses(ctx)
+	if err != nil {
+		return err
+	}
+
+	extraAddrs := filterUnscannedWatchAddrs(scanState, results, addrs)
+	if len(extraAddrs) == 0 {
+		return nil
+	}
+
+	// Scan uncovered addresses with zero lookahead over results' hashes.
+	extraState := NewRecoveryState(0, s.cfg.ChainParams, s.addrStore)
+
+	err = extraState.Initialize(nil, extraAddrs, nil)
+	if err != nil {
+		return fmt.Errorf("init in-flight address scan: %w", err)
+	}
+
+	hashes := make([]chainhash.Hash, len(results))
+	for i := range results {
+		hashes[i] = results[i].meta.Hash
+	}
+
+	extraResults, err := s.dispatchScanStrategy(
+		ctx, extraState, results[0].meta.Height, hashes,
+	)
+	if err != nil {
+		return fmt.Errorf("scan in-flight watched addresses: %w", err)
+	}
+
+	mergeInFlightScanResults(results, extraResults)
+
+	return nil
+}
+
+// filterUnscannedWatchAddrs omits persisted addresses already guaranteed to be
+// in scanState before block 0 of results was filtered.
+func filterUnscannedWatchAddrs(scanState *RecoveryState,
+	results []scanResult, addrs []address.Address) []address.Address {
+
+	// Mid-batch horizon expansion adds IsLookahead entries only after an
+	// earlier block matches, so they did not cover preceding blocks.
+	expanded := false
+	for i := range results {
+		if results[i].Expanded {
+			expanded = true
+			break
+		}
+	}
+
+	extra := make([]address.Address, 0, len(addrs))
+	for _, addr := range addrs {
+		entry, ok := scanState.addrFilters[addr.EncodeAddress()]
+		if ok && (!entry.IsLookahead || !expanded) {
+			continue
+		}
+
+		extra = append(extra, addr)
+	}
+
+	return extra
+}
+
+// mergeInFlightScanResults merges delta matches from extra into dst by block
+// index and tx hash so shared transactions emit one Store write entry.
+func mergeInFlightScanResults(dst, extra []scanResult) {
+	for i := range dst {
+		if len(extra[i].RelevantOutputs) == 0 {
+			continue
+		}
+
+		// Index existing block matches by tx hash so shared
+		// transactions combine their credit entries into one TxEntry.
+		out := dst[i].RelevantOutputs
+
+		existing := make(map[chainhash.Hash]int, len(out))
+		for idx, entry := range out {
+			existing[entry.Rec.Hash] = idx
+		}
+
+		for _, entry := range extra[i].RelevantOutputs {
+			if idx, ok := existing[entry.Rec.Hash]; ok {
+				out[idx].Entries = append(
+					out[idx].Entries, entry.Entries...,
+				)
+
+				continue
+			}
+
+			out = append(out, entry)
+		}
+
+		dst[i].RelevantOutputs = out
+	}
 }
 
 // purgeMismatchedBatchBlocks disconnects any stored block rows colliding with
