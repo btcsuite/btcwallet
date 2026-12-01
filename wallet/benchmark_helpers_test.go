@@ -1369,20 +1369,91 @@ func RunKVDBBenchmark(b *testing.B,
 	}
 }
 
-// KVDBBenchmarkTarget selects the same cooperative return as SQL, outside
-// measurement. Legacy and maintained list order differs, so choose canonical
-// txid/index order. Legacy supplies only JSON outpoint/address request fields.
+// runKVDBPointReads runs the matched variants with distinct keys for the
+// first untimed call and each measured call. Select the native lookup and
+// its miss predicate before entering the common timing loop.
+func runKVDBPointReads(b *testing.B, missing bool,
+	prepare func(*testing.B, *Wallet, bwtest.NodeBenchmarkWorkload,
+		int, bool, bool) (func(int) error, func(error) bool)) {
+
+	b.Helper()
+
+	native := func(legacy bool) func(*testing.B, *Wallet,
+		bwtest.NodeBenchmarkWorkload) func() error {
+
+		return func(b *testing.B, w *Wallet,
+			workload bwtest.NodeBenchmarkWorkload) func() error {
+
+			b.Helper()
+
+			lookup, isMiss := prepare(b, w, workload,
+				bwtest.BenchmarkReadCount(b)+1, legacy, missing)
+			index := 0
+
+			// Consume each prepared key once. Accept the selected
+			// native miss and propagate other lookup failures.
+			return func() error {
+				key := index
+				index++
+
+				err := lookup(key)
+				if !missing {
+					return err
+				}
+
+				if isMiss(err) {
+					return nil
+				}
+
+				return errors.Join(
+					errors.New("expected not-found response"), err,
+				)
+			}
+		}
+	}
+
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b, native(true), native(false))
+	})
+}
+
+// benchmarkReadTargets selects the prepared UTXO keys for the three kvdb
+// point reads backed by cooperative returns or missing counterparts.
+func benchmarkReadTargets(b *testing.B, w *Wallet, count int, legacy,
+	missing bool) []*Utxo {
+
+	b.Helper()
+
+	if missing {
+		return benchmarkMissingReadTargets(b, count)
+	}
+
+	return benchmarkPointReadTargets(b, w, legacy, count)
+}
+
+// KVDBBenchmarkTarget returns the first cooperative output for a repeated
+// read so it uses the same native selection as different-item reads.
 func KVDBBenchmarkTarget(tb testing.TB, w *Wallet, legacy bool) *Utxo {
+	tb.Helper()
+
+	return benchmarkPointReadTargets(tb, w, legacy, 1)[0]
+}
+
+// benchmarkPointReadTargets normalizes request keys from native kvdb listings.
+// Shared selection keeps the output order equal to the SQL suite.
+func benchmarkPointReadTargets(tb testing.TB, w *Wallet,
+	legacy bool, count int) []*Utxo {
+
 	tb.Helper()
 
 	if legacy {
 		utxos, err := w.ListUnspentDeprecated(0, math.MaxInt32, "")
 		require.NoError(tb, err)
 
-		// JSON amounts need native BTC-to-satoshi conversion; eligibility and
-		// ordering belong to the same rule used by maintained Wallet reads.
-		utxo, found := bwtest.SelectNodeBenchmarkTarget(
-			utxos,
+		// Select native JSON results by shared policy before decoding only
+		// the request fields needed by the legacy point reads.
+		selected := bwtest.SelectNodeBenchmarkTargets(
+			tb, utxos, count,
 			func(utxo *btcjson.ListUnspentResult) (btcutil.Amount,
 				string, uint32) {
 
@@ -1392,25 +1463,26 @@ func KVDBBenchmarkTarget(tb testing.TB, w *Wallet, legacy bool) *Utxo {
 				return amount, utxo.TxID, utxo.Vout
 			},
 		)
-		if !found {
-			tb.Fatal("prepare point read: no cooperative return")
+		targets := make([]*Utxo, len(selected))
+
+		for i, utxo := range selected {
+			hash, err := chainhash.NewHashFromStr(utxo.TxID)
+			require.NoError(tb, err)
+			addr, err := address.DecodeAddress(
+				utxo.Address, w.cfg.ChainParams,
+			)
+			require.NoError(tb, err)
+
+			targets[i] = &Utxo{
+				OutPoint: wire.OutPoint{
+					Hash:  *hash,
+					Index: utxo.Vout,
+				},
+				Address: addr,
+			}
 		}
 
-		hash, err := chainhash.NewHashFromStr(utxo.TxID)
-		require.NoError(tb, err)
-
-		addr, err := address.DecodeAddress(utxo.Address, w.cfg.ChainParams)
-		require.NoError(tb, err)
-
-		// Legacy consumers need only the chosen JSON outpoint and address.
-		// Decode those fields after selection, outside the measured read.
-		return &Utxo{
-			OutPoint: wire.OutPoint{
-				Hash:  *hash,
-				Index: utxo.Vout,
-			},
-			Address: addr,
-		}
+		return targets
 	}
 
 	utxos, err := w.ListUnspent(tb.Context(), UtxoQuery{
@@ -1418,16 +1490,28 @@ func KVDBBenchmarkTarget(tb testing.TB, w *Wallet, legacy bool) *Utxo {
 	})
 	require.NoError(tb, err)
 
-	// Preserve the native result while sharing the SQL point-read policy.
-	target, found := bwtest.SelectNodeBenchmarkTarget(
-		utxos, func(utxo *Utxo) (btcutil.Amount, string, uint32) {
+	// Maintained kvdb keeps its native result type through selection.
+	return bwtest.SelectNodeBenchmarkTargets(
+		tb, utxos, count, func(utxo *Utxo) (btcutil.Amount, string, uint32) {
 			return utxo.Amount, utxo.OutPoint.Hash.String(),
 				utxo.OutPoint.Index
 		},
 	)
-	if !found {
-		tb.Fatal("prepare point read: no cooperative return")
-	}
+}
 
-	return target
+// benchmarkMissingReadTargets prepares the same absent keys as the SQL suite.
+// Deterministic public keys keep address requests valid without fixture writes.
+func benchmarkMissingReadTargets(tb testing.TB, count int) []*Utxo {
+	tb.Helper()
+
+	// The shared generator owns keys and order; this adapter retains the
+	// native request shape used by the three point APIs in this suite.
+	return bwtest.NodeBenchmarkMissingReadTargets(
+		tb, count, func(point wire.OutPoint, addr address.Address) *Utxo {
+			return &Utxo{
+				OutPoint: point,
+				Address:  addr,
+			}
+		},
+	)
 }
