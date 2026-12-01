@@ -522,6 +522,84 @@ func TestWalletVaultChangePassphraseSuccessPersistsRotation(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidPassphrase)
 }
 
+// requireGuardFree fails the test if the vault guard is held. Store mocks call
+// it to prove a lifecycle operation does not hold the guard across the Store
+// call: account derivation takes the guard inside a Store transaction, so a
+// guard held while waiting for the Store would invert that lock order.
+func requireGuardFree(t *testing.T, vault *WalletVault) {
+	t.Helper()
+
+	require.True(t, vault.mtx.TryLock(), "Store called under vault guard")
+	vault.mtx.Unlock()
+}
+
+// TestWalletVaultChangePassphraseReleasesGuard verifies rotation reads and
+// writes the Store without holding the vault guard. Holding it could deadlock
+// against account creation, which holds a Store write while it waits for the
+// guard; with SQLite it instead stalled until the busy timeout failed the
+// rotation.
+func TestWalletVaultChangePassphraseReleasesGuard(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: An unlocked vault whose Store checks the guard on each call.
+	secrets, _ := makeWalletSecrets(t, correctPassphrase)
+
+	const walletID = uint32(21)
+
+	store := new(bwmock.Store)
+	vault := NewWalletVault(store, walletID, false)
+	vault.unlockedState = makeUnlockedState(t)
+	t.Cleanup(vault.Lock)
+
+	store.On("GetWalletSecrets", mock.Anything, walletID).Run(
+		func(mock.Arguments) { requireGuardFree(t, vault) },
+	).Return(secrets, nil).Once()
+	store.On("UpdateWalletSecrets", mock.Anything, mock.Anything).Run(
+		func(mock.Arguments) { requireGuardFree(t, vault) },
+	).Return(nil).Once()
+
+	// Act: Rotate the private passphrase.
+	err := vault.ChangePassphrase(t.Context(), ChangePassphraseParams{
+		PrivateOld: correctPassphrase,
+		PrivateNew: []byte("new-passphrase"),
+	})
+
+	// Assert: Rotation succeeded with every Store call outside the guard.
+	require.NoError(t, err)
+	store.AssertExpectations(t)
+}
+
+// TestWalletVaultUnlockReleasesGuard verifies Unlock reads its credentials
+// without holding the vault guard, for the same lock-order reason as rotation:
+// a vault locked during account creation can be unlocked while that creation
+// holds a Store write.
+func TestWalletVaultUnlockReleasesGuard(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A locked vault whose Store checks the guard.
+	secrets, expected := makeWalletSecrets(t, correctPassphrase)
+
+	const walletID = uint32(22)
+
+	store := new(bwmock.Store)
+	vault := NewWalletVault(store, walletID, false)
+	t.Cleanup(vault.Lock)
+
+	store.On("GetWalletSecrets", mock.Anything, walletID).Run(
+		func(mock.Arguments) { requireGuardFree(t, vault) },
+	).Return(secrets, nil).Once()
+
+	// Act: Unlock with the right passphrase.
+	err := vault.Unlock(t.Context(), correctPassphrase)
+
+	// Assert: The vault installed the decrypted runtime state.
+	require.NoError(t, err)
+	require.Equal(
+		t, expected.hdRootKey.String(), vault.unlockedState.hdRootKey.String(),
+	)
+	store.AssertExpectations(t)
+}
+
 // TestWalletVaultChangePassphrasePreservesHDRootCiphertext verifies that
 // private passphrase rotation carries the HD root key ciphertext forward
 // unchanged.
