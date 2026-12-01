@@ -22,7 +22,6 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
-	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 )
 
@@ -1246,52 +1245,6 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	if refreshWatches {
 		return s.refreshLiveWatches(ctx, *sub)
 	}
-
-	return nil
-}
-
-// putTargetedBatch records targeted recovery scan results through the store.
-func (s *syncer) putTargetedBatch(ctx context.Context,
-	scanState *RecoveryState, results []scanResult) error {
-
-	params, err := s.storeScanBatchParams(scanState, results, false)
-	if err != nil {
-		return err
-	}
-
-	// Cover the commit boundary as well as registration: Info treats an
-	// ordinary rescan as live-ready even when both tips match.
-	s.state.Store(uint32(syncStateSyncing))
-
-	err = s.store.ApplyScanBatch(ctx, params)
-	if err != nil {
-		// An unknown commit outcome may have persisted new watches. Keep
-		// readiness revoked so initialization rereads them; only definite
-		// write failures can restore readiness without registration.
-		if !errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
-			s.state.Store(uint32(syncStateRescanning))
-		}
-
-		return fmt.Errorf("apply targeted scan batch: %w", err)
-	}
-
-	// Historical observations use the same Wallet payload and queue policy,
-	// without adding notification state to scan readiness or rollback.
-	for _, tx := range params.Transactions {
-		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
-	}
-
-	// Targeted scans run only while synced with an active subscription and
-	// can store new addresses and outputs; register them before restoring
-	// Rescanning.
-	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
-		err = s.refreshLiveWatches(ctx, *s.sub.Load())
-		if err != nil {
-			return err
-		}
-	}
-
-	s.state.Store(uint32(syncStateRescanning))
 
 	return nil
 }
@@ -2538,7 +2491,14 @@ func (s *syncer) scanWithTargets(ctx context.Context,
 		// scan.
 		pending, err := s.checkForRollbackBeforeCommit(ctx)
 		if err == nil {
-			err = s.putTargetedBatch(ctx, scanState, results)
+			var params db.ScanBatchParams
+
+			params, err = s.storeScanBatchParams(
+				scanState, results, false,
+			)
+			if err == nil {
+				err = s.commitAccountRescanBatch(ctx, params)
+			}
 		}
 
 		// The selected accounts cannot prove full-wallet historical

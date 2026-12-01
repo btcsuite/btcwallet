@@ -3218,11 +3218,14 @@ func TestPutTargetedBatchStore(t *testing.T) {
 	store.On("LoadWatchSet", mock.Anything, walletID).
 		Return(db.WatchSet{}, nil).Once()
 
-	// Act: Submit targeted recovery through the existing batch boundary
-	// without converting matched addresses into explicit credits.
-	err := s.putTargetedBatch(
-		t.Context(), scanState, []scanResult{fixture.result},
+	// Act: Submit targeted recovery through the account rescan batch
+	// boundary without converting matched addresses into explicit credits.
+	params, err := s.storeScanBatchParams(
+		scanState, []scanResult{fixture.result}, false,
 	)
+	require.NoError(t, err)
+
+	err = s.commitAccountRescanBatch(t.Context(), params)
 
 	// Assert: The Store receives candidates and horizons but no synced
 	// blocks, preserving live-tip ownership and receiving policy.
@@ -8147,7 +8150,18 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 
 	w, deps := createTestWalletWithMocks(t)
 	store, client := deps.store, deps.chain
-	s := newTestSyncer(w.cfg, nil, nil, nil, store, w.id)
+
+	notifier := &mockTxNotifier{}
+	s := newSyncer(
+		w.cfg, nil, nil,
+		struct {
+			txRebroadcaster
+			txNotifier
+		}{
+			txNotifier: notifier,
+		},
+		store, w.id,
+	)
 	w.sync = s
 	w.state = newWalletState(s)
 	s.state.Store(uint32(syncStateRescanning))
@@ -8169,13 +8183,16 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 	seedScanStateAccountID(scanState, fixture)
 
 	var committing *Info
-	store.On("ApplyScanBatch", ctx, mock.Anything).
+
+	applyCall := store.On("ApplyScanBatch", ctx, mock.Anything).
 		Run(func(mock.Arguments) {
 			var err error
 			committing, err = w.Info(t.Context())
 			require.NoError(t, err)
 			cancel()
 		}).Return(nil).Once()
+	notifyCall := notifier.On("notifyTx", ctx, fixture.tx.TxHash()).
+		Return().Once().NotBefore(applyCall)
 
 	// The snapshot read may finish despite cancellation; its context must
 	// still retain the worker shutdown signal so sub.WatchAddrs cancels
@@ -8184,21 +8201,38 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 		return errors.Is(ctx.Err(), context.Canceled)
 	})
 	store.On("LoadWatchSet", canceled, uint32(0)).
-		Return(db.WatchSet{}, nil).Once()
+		Return(db.WatchSet{}, nil).Once().NotBefore(notifyCall)
 	ev.sub.On("WatchAddrs", canceled, []address.Address(nil)).
 		Return(context.Canceled).Once()
 
-	// Act: Commit the batch and attempt its watch registration
-	// using the same context that the sync worker receives.
-	err := s.putTargetedBatch(
-		ctx, scanState, []scanResult{fixture.result},
+	params, err := s.storeScanBatchParams(
+		scanState, []scanResult{fixture.result}, false,
 	)
+	require.NoError(t, err)
 
-	// Assert: Readiness is already false at the commit, cancellation reaches
-	// registration, and strict mocks reject backend watch registration.
+	// Act: Commit the batch and attempt its watch registration using the
+	// same context that the sync worker receives.
+	err = s.commitAccountRescanBatch(ctx, params)
+
+	// Assert: Readiness is already false at the commit, every committed tx
+	// is announced per ADR 0016 even when watch registration fails,
+	// cancellation reaches registration, and strict mocks reject backend
+	// watch registration.
 	require.False(t, committing.Synced)
 	require.ErrorIs(t, err, context.Canceled)
+	notifier.AssertExpectations(t)
 	ev.sub.AssertExpectations(t)
+}
+
+// mockTxNotifier is a mock.Mock-backed txNotifier used to verify syncer commit
+// notification calls and arguments.
+type mockTxNotifier struct {
+	mock.Mock
+}
+
+// notifyTx records the notification call on the embedded mock.
+func (m *mockTxNotifier) notifyTx(ctx context.Context, txHash chainhash.Hash) {
+	m.Called(ctx, txHash)
 }
 
 // TestLiveWatchTargetedCommitUncertainty keeps readiness revoked when the
@@ -8232,10 +8266,13 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 		Return(&chainhash.Hash{}, int32(0), nil).Once()
 	deps.chain.On("BackEnd").Return("mock").Once()
 
-	// Act: Attempt the targeted write without retrying an uncertain commit.
-	err := s.putTargetedBatch(
-		t.Context(), scanState, []scanResult{fixture.result},
+	params, err := s.storeScanBatchParams(
+		scanState, []scanResult{fixture.result}, false,
 	)
+	require.NoError(t, err)
+
+	// Act: Attempt the targeted write without retrying an uncertain commit.
+	err = s.commitAccountRescanBatch(t.Context(), params)
 
 	// Assert: Preserve the classified failure for the worker and keep public
 	// readiness false until initialization rereads the durable watch set.

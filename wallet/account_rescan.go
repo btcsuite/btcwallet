@@ -2,9 +2,11 @@ package wallet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 )
 
 // accountRescanResult carries one off-loop account rescan batch or terminal
@@ -162,4 +164,48 @@ func sendAccountRescanResult(ctx context.Context, scan *accountRescan,
 	case <-ctx.Done():
 		return false
 	}
+}
+
+// commitAccountRescanBatch persists one account rescan batch through the store,
+// announces committed txns per ADR 0016, and refreshes live watches before
+// restoring rescanning readiness.
+func (s *syncer) commitAccountRescanBatch(ctx context.Context,
+	params db.ScanBatchParams) error {
+
+	// Cover the commit boundary as well as registration: Info treats an
+	// ordinary rescan as live-ready even when both tips match.
+	s.state.Store(uint32(syncStateSyncing))
+
+	err := s.store.ApplyScanBatch(ctx, params)
+	if err != nil {
+		// An unknown commit outcome may have persisted new watches.
+		// Keep readiness revoked so initialization rereads them; only
+		// definite write failures can restore readiness.
+		if !errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
+			s.state.Store(uint32(syncStateRescanning))
+		}
+
+		return fmt.Errorf("apply account rescan batch: %w", err)
+	}
+
+	// Historical observations use the same Wallet payload and queue policy,
+	// announcing committed txns immediately after persistence per ADR 0016
+	// so a later watch-refresh failure never drops committed notifications.
+	for _, tx := range params.Transactions {
+		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
+	}
+
+	// Account rescans run only while synced with an active subscription and
+	// can store new addresses and outputs; register them before restoring
+	// Rescanning.
+	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
+		err = s.refreshLiveWatches(ctx, *s.sub.Load())
+		if err != nil {
+			return err
+		}
+	}
+
+	s.state.Store(uint32(syncStateRescanning))
+
+	return nil
 }
