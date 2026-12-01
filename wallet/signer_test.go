@@ -2114,8 +2114,8 @@ func testAccountDerivationFunc() db.AccountDerivationFunc {
 			return nil, fmt.Errorf("new master key: %w", err)
 		}
 
-		accountKey, err := deriveBIP44AccountKey(
-			masterKey, scope, accountNumber,
+		accountKey, err := keyvault.DeriveAccountKey(
+			masterKey, waddrmgr.KeyScope(scope), accountNumber,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("derive account key: %w", err)

@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest/keyvaultmock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -86,8 +87,8 @@ func TestNewAccountDeriveFn_Spendable(t *testing.T) {
 	require.NotNil(t, data)
 
 	// Manually walk the same BIP44 path and check the helper agrees.
-	expectAcctPriv, err := deriveBIP44AccountKey(
-		masterKey, scope, accountNumber,
+	expectAcctPriv, err := keyvault.DeriveAccountKey(
+		masterKey, waddrmgr.KeyScope(scope), accountNumber,
 	)
 	require.NoError(t, err)
 	expectAcctPub, err := expectAcctPriv.Neuter()
