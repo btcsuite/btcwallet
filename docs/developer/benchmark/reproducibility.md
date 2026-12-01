@@ -33,7 +33,7 @@ receiving, change and closing/sweep branches; they exclude channel keys.
 `NumAddresses` is that ordinary-address count. Total address/key records include
 both categories; an API's filters determine which records it returns.
 
-`AddressBatches` gives native seeders nine allocation groups: three ordinary
+`AddressBatches` defines nine allocation groups: three ordinary
 address branches and six channel key families. Families 0–4 allocate one key
 per channel; family 5 includes one extra unused index-zero allocation per Wallet
 to match [lnd's revocation producer][lnd-revocation]. This models the reference
@@ -70,7 +70,7 @@ CPUs and architectures; a speedup factor applies to its measured environment.
 
 | Component | Image and settings |
 | --- | --- |
-| Wallet client | `golang:1.25.11-bookworm`; 1 CPU, 4 GiB, no swap, GOMAXPROCS=1, CGO=0, `-buildvcs=false -trimpath -p=1`. |
+| Wallet client | `golang:1.27.3-bookworm`; 1 CPU, 4 GiB, no swap, GOMAXPROCS=1, CGO=0, `-buildvcs=false -trimpath -p=1`. |
 | PostgreSQL | `postgres:18-alpine`, version 18.4; 1 CPU, 1 GiB, same-host bridge TCP, `fsync=on`. |
 | SQLite | Embedded in the client; WAL, native `synchronous=FULL`, foreign keys, 5s busy timeout. Both SQL pools use the normal 25-connection limit. |
 
@@ -87,7 +87,7 @@ settings and measured source identity. These read results do not measure durable
 write throughput.
 
 The [runner](../../../scripts/benchmark.sh) pins the client digest to
-`sha256:b96f24a8d7d010ea0acb9c3ba99064740f02b6b984612b28bd3c9c5ab9453e38`.
+`sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0`.
 The [PostgreSQL setup](../../../wallet/bench/setup_postgres_test.go) pins the
 server digest to
 `sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15`.
@@ -130,6 +130,36 @@ Both builds use one `Benchmark<API>` entrypoint and
 `RunSQLBenchmark(b, prepare)`. Shared node data comes from
 `bwtest.NodeBenchmarkWorkload`, `NodeBenchmarkAddressBatch` and
 `NodeBenchmarkCases`; method consumers own native requests and read callbacks.
+
+On a cache miss, both SQL builds generate the shared fixture in memory
+and bulk-load it. They save the native snapshot before opening the Wallet
+used by the benchmark.
+
+### Different-item and not-found reads
+
+Use `Different` or `NotFound` for GetAddressInfo, GetTx, GetUtxo and GetAccount.
+Each measured call uses a different input. The untimed first call uses a
+separate extra input. Inputs are prepared before timing; the benchmark does
+not cycle through them or generate them during measured calls.
+
+These cases require a fixed call count. For example, `duration=10x` makes ten
+measured calls and needs eleven inputs, including warmup. Existing-item runs
+fail before timing if there are not enough items. A time target such as `3s`
+is rejected because it can request more items than the saved Wallet contains.
+Repeated-item and List benchmarks still support time targets.
+
+```sh
+# Read ten different existing transactions from the saved SQLite smoke data.
+BENCH_PACKAGE=./wallet/bench \
+  BENCH_CASE='^BenchmarkGetTxDifferent$/^smoke$' \
+  make bench method=get-tx-different db=sqlite case=smoke duration=10x
+```
+
+For a missing transaction, replace `Different` with `NotFound`. For the kvdb
+suite, use `BENCH_PACKAGE=./wallet` and the
+`^BenchmarkGetTxDifferentAPI$/^matched$/^smoke$/^0-Before$` pattern for legacy,
+or `1-After` for maintained kvdb. Use the same fixed count on every backend.
+The other Get APIs use the corresponding method name in these selectors.
 
 ### Collect timing results
 
@@ -317,9 +347,12 @@ Two uneconomical 330-sat anchors remain pending, outside the spendable count.
 
 ## Prepare and save data
 
-[SQL setup](../../../wallet/bench/setup_test.go) uses public Manager APIs to
-create/unlock the Wallet and allocate accounts/addresses/internal keys. Its
-Store applies normalized history through `ApplyTxBatch`.
+On a cache miss, [SQL setup](../../../wallet/bench/setup_test.go) generates
+the shared wallet rows in memory. SQLite inserts the rows in one transaction.
+PostgreSQL copies the rows in one transaction, aligns the sequences and runs
+`ANALYZE`. Setup starts the Wallet and uses `AssertNodeBenchmarkWallet` to
+check the fixture counts before saving the native snapshot.
+
 [Kvdb setup](../../../wallet/benchmark_helpers_test.go) uses its native Manager
 and scoped bulk allocator, then Store writes with confirmed-tip progression.
 Both use the shared case definition; SQL preparation does not call the kvdb

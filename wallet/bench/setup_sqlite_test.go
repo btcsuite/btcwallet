@@ -39,8 +39,8 @@ func newSQLBenchmarkFixture(tb testing.TB) *sqlBenchmarkFixture {
 	}
 }
 
-// openStore gives the common seeder normal database writes. Its caller closes
-// this pool before stopping Manager and publishing the closed-file snapshot.
+// openStore creates the native schema and returns the Store used to
+// check fixture counts before snapshotting.
 func (f *sqlBenchmarkFixture) openStore(tb testing.TB) (db.Store,
 	func() error) {
 
