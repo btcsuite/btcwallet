@@ -3,12 +3,16 @@ package bwtest
 import (
 	"fmt"
 	"math"
+	"sort"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -23,39 +27,143 @@ import (
 // one-input/two-output transaction requests across case sizes.
 const NodeBenchmarkPointValue = 398_070
 
-// SelectNodeBenchmarkTarget returns the retained cooperative output with the
-// smallest displayed txid/index, independent of native enumeration order.
-// project exposes native fields without coupling this package to Wallet or
-// legacy JSON result types. A missing cooperative return yields false.
-func SelectNodeBenchmarkTarget[T any](outputs []T,
-	project func(T) (btcutil.Amount, string, uint32)) (T, bool) {
+// SelectNodeBenchmarkTargets selects count cooperative returns in transaction
+// hash/output order. For different-item reads, include one extra warmup item.
+// project reads native fields without importing Wallet or legacy JSON types.
+// A request for more items than are available fails before measurement.
+func SelectNodeBenchmarkTargets[T any](tb testing.TB, outputs []T, count int,
+	project func(T) (btcutil.Amount, string, uint32)) []T {
 
-	var (
-		target      T
-		targetTxID  string
-		targetIndex uint32
-		found       bool
-	)
+	tb.Helper()
 
+	// Enumerations remain native; select requests by their common data fields.
+	var targets []T
 	for _, output := range outputs {
-		amount, txid, index := project(output)
-		if amount != NodeBenchmarkPointValue {
-			continue
-		}
-
-		// The first match initializes the minimum; later matches use the
-		// same display-order key for every backend's point-read request.
-		if !found || txid < targetTxID ||
-			(txid == targetTxID && index < targetIndex) {
-
-			target = output
-			targetTxID = txid
-			targetIndex = index
-			found = true
+		amount, _, _ := project(output)
+		if amount == NodeBenchmarkPointValue {
+			targets = append(targets, output)
 		}
 	}
 
-	return target, found
+	// Displayed txid/index order keeps every backend's request sequence equal.
+	sort.Slice(targets, func(i, j int) bool {
+		_, leftTxID, leftIndex := project(targets[i])
+		_, rightTxID, rightIndex := project(targets[j])
+
+		if leftTxID != rightTxID {
+			return leftTxID < rightTxID
+		}
+
+		return leftIndex < rightIndex
+	})
+
+	// Fail before timing if the fixture cannot supply the requested outputs.
+	if len(targets) < count {
+		tb.Fatalf("prepare point reads: need %d cooperative returns, have %d",
+			count, len(targets))
+	}
+
+	return append([]T(nil), targets[:count]...)
+}
+
+// NodeBenchmarkMissingReadTargets prepares count different missing items.
+// Include one extra for the untimed first call. build constructs the caller's
+// native request type without importing Wallet or adding fixture data.
+func NodeBenchmarkMissingReadTargets[T any](tb testing.TB, count int,
+	build func(wire.OutPoint, address.Address) T) []T {
+
+	tb.Helper()
+
+	targets := make([]T, count)
+	for i := range targets {
+		// A real curve point makes absence, rather than invalid input, the
+		// operation measured by address readers. The txid is also absent.
+		hash := chainhash.DoubleHashH([]byte(fmt.Sprintf(
+			"btcwallet/bench/not-found/%d", i,
+		)))
+		_, pubKey := btcec.PrivKeyFromBytes(hash[:])
+		addr, err := address.NewAddressTaproot(
+			schnorr.SerializePubKey(pubKey), &chaincfg.RegressionNetParams,
+		)
+		require.NoError(tb, err)
+
+		targets[i] = build(wire.OutPoint{Hash: hash, Index: 1}, addr)
+	}
+
+	return targets
+}
+
+// NodeBenchmarkAccountReadTargets prepares count different scope/name pairs
+// from the shared Wallet model. Include one extra for the untimed first call.
+// Missing names use valid scopes and do not add accounts to the fixture.
+func NodeBenchmarkAccountReadTargets(tb testing.TB,
+	workload NodeBenchmarkWorkload, count int,
+	missing bool) ([]waddrmgr.KeyScope, []string) {
+
+	tb.Helper()
+
+	// Existing reads must fit the accounts already stored by the seeders.
+	accounts := workload.Accounts()
+	if !missing && count > len(accounts) {
+		tb.Fatalf("prepare different accounts: need %d including warmup, "+
+			"have %d", count, len(accounts))
+	}
+
+	scopes := make([]waddrmgr.KeyScope, count)
+	names := make([]string, count)
+
+	for i := range names {
+		// Extra missing requests stay in the channel scope after the seeded
+		// accounts end. Existing requests use the fixture's exact order.
+		account := accounts[min(i, len(accounts)-1)]
+		scopes[i] = account.Scope
+		names[i] = account.Name
+
+		// Keep the same valid scopes while each missing name is different.
+		if missing {
+			names[i] = fmt.Sprintf("missing-bench-%d", i)
+		}
+	}
+
+	return scopes, names
+}
+
+// NodeBenchmarkAccount identifies a derived account in a shared read fixture.
+type NodeBenchmarkAccount struct {
+	Scope  waddrmgr.KeyScope
+	Number uint32
+	Name   string
+}
+
+// Accounts returns ordinary defaults followed by the channel key families.
+// SQL seeding and point reads use this order and the same scoped names.
+func (w NodeBenchmarkWorkload) Accounts() []NodeBenchmarkAccount {
+	accounts := make([]NodeBenchmarkAccount, 0, w.NumAccounts)
+	// Each ordinary scope has one default account at number zero.
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		accounts = append(accounts, NodeBenchmarkAccount{
+			Scope: scope,
+			Name:  waddrmgr.DefaultAccountName,
+		})
+	}
+
+	// Family zero is the channel scope's default. Larger numbers follow
+	// the names that kvdb's native raw account creation assigns.
+	families := w.NumAccounts - uint32(len(waddrmgr.DefaultKeyScopes))
+	for family := range families {
+		name := waddrmgr.DefaultAccountName
+		if family != 0 {
+			name = fmt.Sprintf("act:%d", family)
+		}
+
+		accounts = append(accounts, NodeBenchmarkAccount{
+			Scope:  NodeBenchmarkChannelScope(),
+			Number: family,
+			Name:   name,
+		})
+	}
+
+	return accounts
 }
 
 // NodeBenchmarkWorkload describes node data shared by native read benchmarks.

@@ -2,7 +2,6 @@ package bench
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"os"
@@ -10,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
@@ -159,36 +160,24 @@ func seedSQLBenchmarkWallet(tb testing.TB, manager *wallet.Manager,
 
 	// Match ordinary defaults and lnd's precreated internal key accounts;
 	// exact SQL account creation supports chain-excluded key families.
-	for _, scope := range waddrmgr.DefaultKeyScopes {
-		number := wallet.AccountNumber(0)
-		params := wallet.NewAccountParams{
-			Scope:         scope,
-			Name:          "default",
-			AccountNumber: &number,
-		}
-		_, err := w.NewAccount(tb.Context(), params)
-		require.NoError(tb, err)
-	}
-
 	keyScope := bwtest.NodeBenchmarkChannelScope()
 	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
 
-	families := workload.NumAccounts - uint32(len(waddrmgr.DefaultKeyScopes))
-	for account := range families {
-		number := wallet.AccountNumber(account)
-
-		name := "default"
-		if account != 0 {
-			name = fmt.Sprintf("act:%d", account)
-		}
-
+	for _, account := range workload.Accounts() {
+		number := wallet.AccountNumber(account.Number)
 		params := wallet.NewAccountParams{
-			Scope:         keyScope,
-			Name:          name,
+			Scope:         account.Scope,
+			Name:          account.Name,
 			AccountNumber: &number,
-			AddrSchema:    &schema,
-			NoChainSync:   true,
 		}
+
+		// Channel keys use the witness schema and do not register receiving
+		// addresses for chain sync. Ordinary defaults use their own scopes.
+		if account.Scope == keyScope {
+			params.AddrSchema = &schema
+			params.NoChainSync = true
+		}
+
 		_, err := w.NewAccount(tb.Context(), params)
 		require.NoError(tb, err)
 	}
@@ -268,10 +257,72 @@ func RunSQLBenchmark(b *testing.B,
 	}
 }
 
-// SQLBenchmarkTarget selects a retained cooperative return outside measurement.
-// Canonical txid/index order makes all point reads choose the same transaction
-// shape regardless of backend enumeration order. No fixture totals are checked.
+// runSQLPointReads prepares distinct keys for the first untimed call and
+// every measured call. Each native callback keeps its result type.
+func runSQLPointReads(b *testing.B, missing bool, notFound error,
+	prepare func(*testing.B, *wallet.Wallet,
+		bwtest.NodeBenchmarkWorkload, int, bool) func(int) error) {
+
+	b.Helper()
+
+	RunSQLBenchmark(b, func(b *testing.B, w *wallet.Wallet,
+		workload bwtest.NodeBenchmarkWorkload) func() error {
+
+		b.Helper()
+
+		lookup := prepare(b, w, workload,
+			bwtest.BenchmarkReadCount(b)+1, missing)
+		index := 0
+
+		// Consume one prepared key per call. Only the native not-found
+		// error counts as a completed miss.
+		return func() error {
+			key := index
+			index++
+
+			err := lookup(key)
+			if !missing {
+				return err
+			}
+
+			if errors.Is(err, notFound) {
+				return nil
+			}
+
+			return errors.Join(
+				errors.New("expected not-found response"), err,
+			)
+		}
+	})
+}
+
+// benchmarkReadTargets selects the prepared UTXO keys for the three
+// SQL point reads that use a cooperative return or its missing counterpart.
+func benchmarkReadTargets(b *testing.B, w *wallet.Wallet, count int,
+	missing bool) []*wallet.Utxo {
+
+	b.Helper()
+
+	if missing {
+		return benchmarkMissingReadTargets(b, count)
+	}
+
+	return benchmarkPointReadTargets(b, w, count)
+}
+
+// SQLBenchmarkTarget returns the first cooperative output for a repeated
+// read so it uses the same selection as different-item reads.
 func SQLBenchmarkTarget(tb testing.TB, w *wallet.Wallet) *wallet.Utxo {
+	tb.Helper()
+
+	return benchmarkPointReadTargets(tb, w, 1)[0]
+}
+
+// benchmarkPointReadTargets prepares one or more cooperative returns.
+// Shared selection keeps their order equal across the native backends.
+func benchmarkPointReadTargets(tb testing.TB, w *wallet.Wallet,
+	count int) []*wallet.Utxo {
+
 	tb.Helper()
 
 	utxos, err := w.ListUnspent(tb.Context(), wallet.UtxoQuery{
@@ -279,16 +330,30 @@ func SQLBenchmarkTarget(tb testing.TB, w *wallet.Wallet) *wallet.Utxo {
 	})
 	require.NoError(tb, err)
 
-	// Native fields feed the shared rule without adapting the Wallet result.
-	target, found := bwtest.SelectNodeBenchmarkTarget(
-		utxos, func(utxo *wallet.Utxo) (btcutil.Amount, string, uint32) {
+	// Use native fields with the shared ordering rule before timing.
+	return bwtest.SelectNodeBenchmarkTargets(
+		tb, utxos, count,
+		func(utxo *wallet.Utxo) (btcutil.Amount, string, uint32) {
 			return utxo.Amount, utxo.OutPoint.Hash.String(),
 				utxo.OutPoint.Index
 		},
 	)
-	if !found {
-		tb.Fatal("prepare point read: no cooperative return")
-	}
+}
 
-	return target
+// benchmarkMissingReadTargets prepares valid identifiers from a domain outside
+// the saved Wallet model. All suites use this sequence without inserting rows.
+func benchmarkMissingReadTargets(tb testing.TB, count int) []*wallet.Utxo {
+	tb.Helper()
+
+	// The shared generator owns keys and order; this adapter retains the
+	// native request shape used by the three point APIs in this suite.
+	return bwtest.NodeBenchmarkMissingReadTargets(
+		tb, count,
+		func(point wire.OutPoint, addr address.Address) *wallet.Utxo {
+			return &wallet.Utxo{
+				OutPoint: point,
+				Address:  addr,
+			}
+		},
+	)
 }
