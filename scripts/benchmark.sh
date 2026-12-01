@@ -134,7 +134,7 @@ case "$bench_db" in
     postgres) bench_schema=pg ;;
 esac
 bench_gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-bench_image=golang:1.25.11-bookworm@sha256:b96f24a8d7d010ea0acb9c3ba99064740f02b6b984612b28bd3c9c5ab9453e38
+bench_image=golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0
 
 # Mount source read-only and give every client the same build/resource limits.
 # The Docker socket lets the SQL fixture provision PostgreSQL independently.
