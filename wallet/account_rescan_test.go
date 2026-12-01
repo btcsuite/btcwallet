@@ -786,3 +786,265 @@ func TestAccountRescanShutdownJoinsWorker(t *testing.T) {
 		require.NoError(t, runErr)
 	})
 }
+
+// TestAccountRescanReconcilesTailReorg verifies against a real SQLite store
+// that an equal-height tail reorg drained at completion lowers safeHeight to
+// the applied disconnect fork, preserves canonical block 1 without re-fetching
+// it, re-scans only replacement block 2B with reloaded recovery state, and
+// persists the newly unlocked lookahead payment in SQLite.
+func TestAccountRescanReconcilesTailReorg(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a real SQLite wallet synced through height 2 on
+	// branch A (block 1 pays index 0, empty block 2A) alongside competing
+	// block 2B paying lookahead index 1, which sits outside the initial
+	// watch horizon until block 1 commits.
+	fx := newSQLiteAccountRescanFixture(t)
+	s, backend := fx.syncer, fx.backend
+	s.state.Store(uint32(syncStateSynced))
+
+	block2A := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: fx.hash1,
+		Timestamp: time.Unix(2, 0).UTC(),
+	})
+	hash2A := block2A.BlockHash()
+	require.NoError(t, s.store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		WalletID: fx.wallet.id,
+		SyncedBlocks: []db.Block{{
+			Height:    uint32(testRescanTipTwo),
+			Hash:      hash2A,
+			Timestamp: block2A.Header.Timestamp,
+		}},
+	}))
+
+	tx1 := newTestPaymentTx(0x22, testRescanAmountTwo, fx.script1)
+	block2B := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: fx.hash1,
+		Timestamp: time.Unix(3, 0).UTC(),
+	})
+	require.NoError(t, block2B.AddTransaction(tx1))
+	hash2B := block2B.BlockHash()
+
+	ev := attachTestSubscription(t, s, backend)
+
+	// Pass 1 fetches heights 1..2 on branch A exactly once so block 1 is
+	// never re-fetched after the height-2 tail reorg.
+	backend.On("GetBlockHashes", int64(1), int64(2)).
+		Return([]chainhash.Hash{fx.hash1, hash2A}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{fx.hash1, hash2A}).
+		Return([]*wire.MsgBlock{fx.block1, block2A}, nil).Once()
+
+	// Disconnect proof resolves fork height 1 against canonical tip 2B
+	// (consuming the first height-2 hash lookup), while the follow-up
+	// rescan consumes the second height-2 hash lookup and fetches only
+	// replacement block 2B once.
+	backend.On("IsCurrent").Return(true).Once()
+	backend.On("GetBestBlock").
+		Return(&hash2B, testRescanTipTwo, nil).Twice()
+	backend.On("GetBlockHash", int64(1)).Return(&fx.hash1, nil).Once()
+	backend.On("GetBlockHeader", &fx.hash1).
+		Return(&fx.block1.Header, nil).Once()
+	backend.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{hash2B}, nil).Twice()
+	backend.On("GetBlockHeaders", []chainhash.Hash{hash2B}).
+		Return([]*wire.BlockHeader{&block2B.Header}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{hash2B}).
+		Return([]*wire.MsgBlock{block2B}, nil).Once()
+	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Twice()
+	backend.On("NotifySpent", mock.Anything).Return(nil).Twice()
+
+	t.Cleanup(func() {
+		s.stopAccountRescan()
+		ev.sub.AssertExpectations(t)
+		backend.AssertExpectations(t)
+	})
+
+	require.NoError(t, s.requestScan(t.Context(), &scanReq{
+		typ:        scanTypeTargeted,
+		startBlock: waddrmgr.BlockStamp{Height: 1},
+		targets:    []waddrmgr.AccountScope{fx.target},
+	}))
+
+	// Act: Start the initial 1..2 pass, commit its batch (expanding the
+	// funding horizon to index 0), and wait for the worker to exit cleanly.
+	require.NoError(t, s.waitForEvent(t.Context()))
+	require.NotNil(t, s.activeAccountRescan)
+
+	res, ok := <-s.activeAccountRescan.results
+	require.True(t, ok)
+	require.NoError(t, s.handleAccountRescanResult(t.Context(), res))
+	<-s.activeAccountRescan.done
+
+	// Buffer the equal-height tail reorg (disconnect 2A followed by live
+	// connect 2B without lookahead-matched RelevantTxs) before completion
+	// so drainBlockEvents rewinds to fork 1 and advances SyncedTo to 2B at
+	// the same height as the completed pass's endHeight.
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockDisconnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   hash2A,
+				Height: testRescanTipTwo,
+			},
+			Time: block2A.Header.Timestamp,
+		},
+	}
+
+	ev.blockEvents <- newBlockConnectEvent(
+		hash2B, fx.hash1, testRescanTipTwo, block2B.Header.Timestamp,
+	)
+
+	require.NoError(t, s.completeAccountRescan(t.Context()))
+	require.NotNil(t, s.activeAccountRescan)
+
+	// Single-shot waitForEvent processes one event or worker result per
+	// call, so drive the replacement pass through both its height-2 batch
+	// commit and the final worker channel closure before querying SQLite.
+	for s.activeAccountRescan != nil {
+		require.NoError(t, s.waitForEvent(t.Context()))
+	}
+
+	// Assert: Reconciliation re-scanned height 2 on branch B without
+	// re-fetching height 1, restored syncStateSynced, and persisted both
+	// tx0 in block 1 and tx1 in replacement block 2B.
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	gotTx0, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: fx.wallet.id,
+		Txid:     fx.tx0.TxHash(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, gotTx0.Block)
+	require.EqualValues(t, 1, gotTx0.Block.Height)
+	require.Equal(t, fx.hash1, gotTx0.Block.Hash)
+
+	gotTx1, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: fx.wallet.id,
+		Txid:     tx1.TxHash(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, gotTx1.Block)
+	require.EqualValues(t, testRescanTipTwo, gotTx1.Block.Height)
+	require.Equal(t, hash2B, gotTx1.Block.Hash)
+}
+
+// TestAccountRescanNextTailStart verifies the boundary contracts of
+// recordAccountRescanReorg and nextTailStart across reorg depths and tip
+// heights not exercised by end-to-end rescan tests.
+func TestAccountRescanNextTailStart(t *testing.T) {
+	t.Parallel()
+
+	type nextTailCase struct {
+		name         string
+		reqStart     int32
+		startHeight  int32
+		endHeight    int32
+		reorgForks   []int32
+		syncedHeight int32
+		wantStart    int32
+		wantTail     bool
+	}
+
+	testCases := []nextTailCase{
+		{
+			name:         "deep reorg below tail start",
+			reqStart:     1,
+			startHeight:  101,
+			endHeight:    102,
+			reorgForks:   []int32{98},
+			syncedHeight: 102,
+			wantStart:    99,
+			wantTail:     true,
+		},
+		{
+			name:         "multiple disconnects keep lowest fork",
+			reqStart:     1,
+			startHeight:  1,
+			endHeight:    100,
+			reorgForks:   []int32{98, 95, 97},
+			syncedHeight: 100,
+			wantStart:    96,
+			wantTail:     true,
+		},
+		{
+			name:         "pre-birthday reset clamps to request start",
+			reqStart:     10,
+			startHeight:  10,
+			endHeight:    15,
+			reorgForks:   []int32{-1},
+			syncedHeight: 12,
+			wantStart:    10,
+			wantTail:     true,
+		},
+		{
+			name:         "replacement tip below request start",
+			reqStart:     10,
+			startHeight:  10,
+			endHeight:    15,
+			reorgForks:   []int32{8},
+			syncedHeight: 9,
+			wantStart:    0,
+			wantTail:     false,
+		},
+		{
+			name:         "shortened chain covered by committed prefix",
+			reqStart:     1,
+			startHeight:  1,
+			endHeight:    100,
+			reorgForks:   []int32{98},
+			syncedHeight: 98,
+			wantStart:    0,
+			wantTail:     false,
+		},
+		{
+			name:         "shorter replacement tip rescans above fork",
+			reqStart:     1,
+			startHeight:  1,
+			endHeight:    100,
+			reorgForks:   []int32{98},
+			syncedHeight: 99,
+			wantStart:    99,
+			wantTail:     true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Seed a syncer with an active accountRescan
+			// whose safeHeight starts at endHeight, matching
+			// startAccountRescan initialization.
+			scan := &accountRescan{
+				req: &scanReq{
+					startBlock: waddrmgr.BlockStamp{
+						Height: tc.reqStart,
+					},
+				},
+				startHeight: tc.startHeight,
+				endHeight:   tc.endHeight,
+				safeHeight:  tc.endHeight,
+			}
+			s := &syncer{
+				activeAccountRescan: scan,
+			}
+
+			// Act: Apply each recorded disconnect fork in arrival
+			// order and evaluate nextTailStart at syncedHeight.
+			for _, forkHeight := range tc.reorgForks {
+				s.recordAccountRescanReorg(forkHeight)
+			}
+
+			gotStart, gotTail := scan.nextTailStart(
+				tc.syncedHeight,
+			)
+
+			// Assert: Verify the computed follow-up start height
+			// and whether a tail pass is scheduled match the
+			// boundary contract exactly.
+			require.Equal(t, tc.wantStart, gotStart)
+			require.Equal(t, tc.wantTail, gotTail)
+		})
+	}
+}
