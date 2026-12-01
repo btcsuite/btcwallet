@@ -22,7 +22,6 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
-	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 )
 
@@ -303,6 +302,10 @@ type syncer struct {
 	// next initialization replays it before startup rollback or later
 	// subscription events can overtake it.
 	pendingDisconnect *wtxmgr.BlockMeta
+
+	// activeAccountRescan tracks the sole background account rescan worker,
+	// or nil when no account rescan is running.
+	activeAccountRescan *accountRescan
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -812,6 +815,9 @@ func (s *syncer) run(ctx context.Context) error {
 	// no subscription outlives the syncer run or leaks during backoff.
 	defer s.closeSubscription()
 
+	// Cancel and join any active background account rescan on exit.
+	defer s.stopAccountRescan()
+
 	// Initialize the chain sync state.
 	err := s.initChainSync(ctx)
 	if err != nil {
@@ -1239,52 +1245,6 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	if refreshWatches {
 		return s.refreshLiveWatches(ctx, *sub)
 	}
-
-	return nil
-}
-
-// putTargetedBatch records targeted recovery scan results through the store.
-func (s *syncer) putTargetedBatch(ctx context.Context,
-	scanState *RecoveryState, results []scanResult) error {
-
-	params, err := s.storeScanBatchParams(scanState, results, false)
-	if err != nil {
-		return err
-	}
-
-	// Cover the commit boundary as well as registration: Info treats an
-	// ordinary rescan as live-ready even when both tips match.
-	s.state.Store(uint32(syncStateSyncing))
-
-	err = s.store.ApplyScanBatch(ctx, params)
-	if err != nil {
-		// An unknown commit outcome may have persisted new watches. Keep
-		// readiness revoked so initialization rereads them; only definite
-		// write failures can restore readiness without registration.
-		if !errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
-			s.state.Store(uint32(syncStateRescanning))
-		}
-
-		return fmt.Errorf("apply targeted scan batch: %w", err)
-	}
-
-	// Historical observations use the same Wallet payload and queue policy,
-	// without adding notification state to scan readiness or rollback.
-	for _, tx := range params.Transactions {
-		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
-	}
-
-	// Targeted scans run only while synced with an active subscription and
-	// can store new addresses and outputs; register them before restoring
-	// Rescanning.
-	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
-		err = s.refreshLiveWatches(ctx, *s.sub.Load())
-		if err != nil {
-			return err
-		}
-	}
-
-	s.state.Store(uint32(syncStateRescanning))
 
 	return nil
 }
@@ -2043,7 +2003,15 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 	default:
 	}
 
-	s.state.Store(uint32(syncStateSynced))
+	// Keep syncStateRescanning active while an async account rescan runs
+	// so transaction and concurrent scan admission stay gated by
+	// validateSynced even after live catch-up reaches the chain tip.
+	if s.activeAccountRescan != nil {
+		s.state.Store(uint32(syncStateRescanning))
+	} else {
+		s.state.Store(uint32(syncStateSynced))
+	}
+
 	log.Infof("Wallet is synced to chain tip: height=%d", syncedTo.Height)
 
 	return true, nil
@@ -2296,7 +2264,7 @@ func (s *syncer) handleScanReq(ctx context.Context,
 	}
 
 	if req.typ == scanTypeTargeted {
-		return s.scanWithTargets(ctx, req)
+		return s.handleAccountRescan(ctx, req)
 	}
 
 	return s.scanWithRewind(ctx, req)
@@ -2348,10 +2316,25 @@ func (s *syncer) checkForRollbackBeforeCommit(ctx context.Context) (
 	}
 }
 
-// waitForEvent blocks until a block event, mempool transaction, rescan job, or
-// context cancellation occurs, processing the event accordingly.
+// waitForEvent blocks until a block event, mempool transaction, account rescan
+// result, rescan job, or context cancellation occurs, processing the event
+// accordingly.
 func (s *syncer) waitForEvent(ctx context.Context) error {
 	sub := *s.sub.Load()
+
+	var (
+		rescanResults <-chan accountRescanResult
+		scanReqs      <-chan *scanReq
+	)
+
+	// Select rescan results while a worker is active and leave scanReqs
+	// nil so any queued scan request stays buffered in scanReqChan until
+	// the active account rescan completes.
+	if s.activeAccountRescan != nil {
+		rescanResults = s.activeAccountRescan.results
+	} else {
+		scanReqs = s.scanReqChan
+	}
 
 	select {
 	case event, ok := <-sub.BlockEvents():
@@ -2368,48 +2351,24 @@ func (s *syncer) waitForEvent(ctx context.Context) error {
 
 		return s.processMempoolTx(ctx, rec)
 
-	// Handle synchronous rescan or resync requests submitted via the
-	// controller.
-	case job := <-s.scanReqChan:
-		return s.handleScanEvent(ctx, job)
+	// Commit one async account rescan batch or finalize when the worker
+	// closes its result channel.
+	case res, ok := <-rescanResults:
+		if !ok {
+			return s.completeAccountRescan(ctx)
+		}
+
+		return s.handleAccountRescanResult(ctx, res)
+
+	// Handle rescan or resync requests submitted via the controller.
+	case job := <-scanReqs:
+		return s.handleScanReq(ctx, job)
 
 	// Exit gracefully if the context is canceled or the wallet is shutting
 	// down.
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// handleScanEvent preserves asynchronous scan error policy: a failed watch
-// refresh restarts initialization, while ordinary targeted failures remain
-// local because submission already returned before worker execution.
-func (s *syncer) handleScanEvent(ctx context.Context, job *scanReq) error {
-	err := s.handleScanReq(ctx, job)
-	if err == nil {
-		return nil
-	}
-
-	if errors.Is(err, context.Canceled) ||
-		errors.Is(err, ErrWalletShuttingDown) {
-
-		return err
-	}
-
-	// A committed scan can leave live watches unregistered. Let that
-	// failure restart initialization instead of bypassing its retry.
-	if job.typ == scanTypeTargeted &&
-		s.syncState() != syncStateSyncing {
-
-		// Rescan returns once the request is queued, so this
-		// execution failure cannot reach its caller. For now,
-		// it is visible only in the logs; swallow it here to
-		// keep live notification processing running.
-		log.Errorf("Targeted rescan failed: %v", err)
-
-		return nil
-	}
-
-	return err
 }
 
 // scanWithRewind rewinds the wallet's sync status to the requested start
@@ -2446,126 +2405,6 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 
 		return err
 	}
-
-	return nil
-}
-
-// loadTargetedScanTip rebuilds the requested horizons and reads their scan
-// bound on initial entry and after rollback, using the same readiness policy.
-func (s *syncer) loadTargetedScanTip(ctx context.Context,
-	targets []waddrmgr.AccountScope) (*RecoveryState, int32, error) {
-
-	state, err := s.loadTargetedScanState(ctx, targets)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	s.state.Store(uint32(syncStateRescanning))
-
-	_, height, err := s.cfg.Chain.GetBestBlock()
-	if err != nil {
-		return nil, 0, fmt.Errorf("get best block: %w", err)
-	}
-
-	return state, height, nil
-}
-
-// scanWithTargets performs a targeted rescan for specific accounts without
-// rewinding the global sync state.
-func (s *syncer) scanWithTargets(ctx context.Context,
-	req *scanReq) (resultErr error) {
-
-	// A retained live-event failure must reach the ordinary worker retry
-	// policy, but only after this accepted account range has finished.
-	var eventErr error
-	defer func() {
-		if eventErr != nil {
-			s.state.Store(uint32(syncStateSyncing))
-
-			resultErr = errors.Join(resultErr, eventErr)
-		}
-	}()
-
-	// Failed registration keeps readiness revoked until initialization
-	// retries.
-	defer s.state.CompareAndSwap(
-		uint32(syncStateRescanning), uint32(syncStateSynced),
-	)
-
-	scanState, bestHeight, err := s.loadTargetedScanTip(ctx, req.targets)
-	if err != nil {
-		return err
-	}
-
-	startHeight := req.startBlock.Height
-
-	log.Infof("Starting targeted rescan from height %d to %d for %d "+
-		"accounts", startHeight, bestHeight, len(req.targets))
-
-	// Loop until caught up. We use an inclusive condition (<=) because
-	// startHeight represents the first block of the missing range and
-	// bestHeight is the last block (the chain tip). If we used a strict
-	// inequality (<), the tip would be skipped when the wallet is only one
-	// block behind.
-	for startHeight <= bestHeight {
-		// Cap end height.
-		endHeight := min(
-			startHeight+int32(recoveryBatchSize)-1, bestHeight,
-		)
-
-		// Use fetchAndFilterBlocks directly.
-		results, err := s.fetchAndFilterBlocks(
-			ctx, scanState, startHeight, endHeight,
-		)
-		if err != nil {
-			return err
-		}
-
-		if len(results) == 0 {
-			return fmt.Errorf("%w: fetchAndFilterBlocks returned "+
-				"0 results", ErrScanBatchEmpty)
-		}
-
-		// Keep the range's own result separate from retained live work:
-		// a failed observation must not discard the remaining account
-		// scan.
-		pending, err := s.checkForRollbackBeforeCommit(ctx)
-		if err == nil {
-			err = s.putTargetedBatch(ctx, scanState, results)
-		}
-
-		// The selected accounts cannot prove full-wallet historical
-		// coverage. Replay known matches without a checkpoint; preserve
-		// any error until this accepted range finishes. An empty poll
-		// remains a no-op.
-		pendingErr := s.processBlockEventBeforeSync(ctx, pending)
-		eventErr = errors.Join(eventErr, pendingErr)
-
-		if errors.Is(err, ErrStateChanged) {
-			// A rollback discards this attempt, not the accepted
-			// request. Reload horizons and refetch its original
-			// range on the new tip.
-			scanState, bestHeight, err = s.loadTargetedScanTip(
-				ctx, req.targets,
-			)
-			if err != nil {
-				return err
-			}
-
-			startHeight = req.startBlock.Height
-
-			continue
-		}
-
-		if err != nil {
-			return err
-		}
-
-		// Advance startHeight; batch size is bounded.
-		startHeight += int32(len(results))
-	}
-
-	log.Infof("Targeted rescan complete")
 
 	return nil
 }

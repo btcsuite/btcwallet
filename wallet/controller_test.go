@@ -2304,7 +2304,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
 		deps.store.On("GetWallet", mock.Anything, "").Return(
 			&db.WalletInfo{SyncedTo: tip}, nil,
-		).Times(6)
+		).Times(8)
 		expectMatchingRollbackBatch(deps.store, deps.chain)
 		deps.chain.On("IsCurrent").Return(true).Once()
 		deps.chain.On("SubscribeChainEvents", mock.Anything).
@@ -2315,7 +2315,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		).Times(5)
 		deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 			WalletID: w.id, UnminedOnly: true,
-		}).Return(nil, nil).Times(3)
+		}).Return(nil, nil).Times(4)
 
 		// Complete startup from one empty snapshot, then keep historical
 		// scan reads empty so the rescan reaches its failing commit.
@@ -2542,6 +2542,52 @@ func TestControllerRescan(t *testing.T) {
 		err := w.Rescan(t.Context(), 50, targets)
 		require.NoError(t, err)
 	})
+}
+
+// TestControllerRescanClonesTargets verifies that Wallet.Rescan snapshots the
+// caller's targets slice before returning asynchronously so later caller
+// mutations cannot alter the request retained by the syncer.
+func TestControllerRescanClonesTargets(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a started mock wallet that captures the scanReq
+	// transferred to the syncer.
+	w, deps := createTestWalletWithMocks(t)
+	startLoadedWalletForTest(t, w)
+
+	original := waddrmgr.AccountScope{
+		Scope:   waddrmgr.KeyScopeBIP0084,
+		Account: 1,
+	}
+	targets := []waddrmgr.AccountScope{original}
+
+	var submitted *scanReq
+
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.chain.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(100), nil,
+	).Once()
+	deps.syncer.On("requestScan", mock.Anything, mock.MatchedBy(
+		func(req *scanReq) bool {
+			submitted = req
+
+			return true
+		},
+	)).Return(nil).Once()
+
+	// Act: Submit the rescan and immediately overwrite the caller's slice.
+	err := w.Rescan(t.Context(), 50, targets)
+	targets[0] = waddrmgr.AccountScope{
+		Scope:   waddrmgr.KeyScope{Purpose: 999, Coin: 0},
+		Account: 9,
+	}
+
+	// Assert: The syncer request retains the original target snapshot.
+	require.NoError(t, err)
+	require.NotNil(t, submitted)
+	require.Equal(t, []waddrmgr.AccountScope{original}, submitted.targets)
+	deps.chain.AssertExpectations(t)
+	deps.syncer.AssertExpectations(t)
 }
 
 // TestControllerStart_VerifyBirthdayFail verifies start fails when

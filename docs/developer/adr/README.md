@@ -41,8 +41,9 @@ relationship metadata, but do not rewrite its historical decision body.
 - [ADR 0003: Optimistic CFilter Batch Scanning](./0003-optimistic-cfilter-batching.md) - Optimizes BIP 157/158 Compact Filter synchronization using optimistic batch scanning.
 - [ADR 0004: Targeted Rescan vs. Global
   Rewind](./0004-targeted-rescan-vs-rewind.md) introduces targeted rescans in
-  place of global rewinds; amended by ADR 0005 for explicit import recovery
-  and by ADR 0015 for SQL targeted-rescan ownership.
+  place of global rewinds; amended by ADR 0005 for explicit import recovery,
+  by ADR 0015 for SQL targeted-rescan ownership, and by ADR 0019 for async
+  off-loop account-rescan fetching.
 - [ADR 0005: Explicit Rescan on Import](./0005-no-auto-rescan-on-import.md)
   requires callers to initiate historical recovery after imports and amends
   ADR 0004's import trigger and target scope.
@@ -80,3 +81,8 @@ relationship metadata, but do not rewrite its historical decision body.
   Transactions](./0018-unconfirmed-transaction-candidates.md) retains competing
   history with indexed inputs and derives spend availability. SQL implementation
   is provided by PR1512/PR1516; precise unconfirmed restoration remains open.
+- [ADR 0019: Non-Blocking Async Account
+  Rescan](./0019-async-targeted-account-rescan.md) moves account-rescan
+  fetching into a single background worker owned by `syncer` with single-shot
+  event waiting so live block and mempool processing continues uninterrupted.
+  It amends ADR 0004.
