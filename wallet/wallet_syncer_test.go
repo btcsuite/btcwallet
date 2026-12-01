@@ -11555,3 +11555,267 @@ func TestSyncerFlushTxNotificationsStopsOnCancel(t *testing.T) {
 	require.Empty(t, s.pendingTxNotifications)
 	notifier.AssertExpectations(t)
 }
+
+// TestSyncerExitsLiveModeOnNonContiguousBlock verifies that a forward height
+// gap, a competing-branch next block, and a same-height competing tip each exit
+// live mode on the first runSyncStep without polling GetBestBlock and force
+// advanceChainSync re-entry on the following runSyncStep.
+func TestSyncerExitsLiveModeOnNonContiguousBlock(t *testing.T) {
+	t.Parallel()
+
+	tipOne := &db.Block{
+		Hash:   chainhash.Hash{1},
+		Height: 1,
+	}
+	errBestBlock := errors.New("forced catch-up sentinel")
+
+	tests := []struct {
+		name      string
+		height    int32
+		blockHash chainhash.Hash
+		prevBlock chainhash.Hash
+	}{
+		{
+			name:      "forward height gap",
+			height:    testRescanTipThree,
+			blockHash: chainhash.Hash{3},
+			prevBlock: chainhash.Hash{2},
+		},
+		{
+			name:      "competing branch next block",
+			height:    testRescanTipTwo,
+			blockHash: chainhash.Hash{2},
+			prevBlock: chainhash.Hash{0x99},
+		},
+		{
+			name:      "same height competing tip",
+			height:    1,
+			blockHash: chainhash.Hash{0x88},
+			prevBlock: *chainParams.GenesisHash,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Establish synced live-mode preconditions
+			// with an enrolled subscription and declare the single
+			// GetBestBlock sentinel expectation up front so any
+			// premature call during turn 1 fails immediately.
+			s, store, backend, ev := newAccountRescanMockSyncer(
+				t, SyncMethodAuto,
+			)
+			s.inLiveMode = true
+
+			store.On("GetWallet", mock.Anything, "").Return(
+				&db.WalletInfo{SyncedTo: tipOne}, nil,
+			).Once()
+			backend.On("GetBestBlock").Return(
+				(*chainhash.Hash)(nil), int32(0), errBestBlock,
+			).Once()
+
+			t.Cleanup(func() {
+				ev.sub.AssertExpectations(t)
+				store.AssertExpectations(t)
+				backend.AssertExpectations(t)
+			})
+
+			ev.blockEvents <- newBlockConnectEvent(
+				test.blockHash, test.prevBlock, test.height,
+				time.Unix(2, 0),
+			)
+
+			// Act: Process the non-contiguous block on turn 1 while
+			// in live mode.
+			firstErr := s.runSyncStep(t.Context())
+
+			// Assert: Turn 1 succeeded without invoking
+			// GetBestBlock and exited live mode before turn 2 runs,
+			// so a missing clear fails here instead of blocking on
+			// an empty subscription channel.
+			require.NoError(t, firstErr)
+			require.False(t, s.inLiveMode)
+
+			// Act: Run turn 2 to verify outer-loop catch-up
+			// re-entry.
+			secondErr := s.runSyncStep(t.Context())
+
+			// Assert: Turn 2 re-entered advanceChainSync and
+			// returned the sentinel error.
+			require.ErrorIs(t, secondErr, errBestBlock)
+		})
+	}
+}
+
+// TestWaitForEventFailsClosedOnSubOverflow verifies that an already-retired
+// subscription carrying buffered items on both BlockEvents and MempoolTxns
+// fails closed immediately in live mode without reading or writing to the
+// store.
+func TestWaitForEventFailsClosedOnSubOverflow(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a synced live-mode syncer with strict zero-call Store
+	// mocks, buffer both a block connect and a mempool tx so every blocking
+	// select case would dispatch an item without the Done pre-check, then
+	// close both channels and Done with ErrEventSubscriptionBufferFull.
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{
+			Chain:       mockChain,
+			ChainParams: &chainParams,
+		}, nil, nil, &mockTxPublisher{}, store, 0,
+	)
+	s.state.Store(uint32(syncStateSynced))
+
+	ev := attachTestSubscription(t, s, mockChain)
+	s.inLiveMode = true
+
+	ev.sub.On("Cancel").Unset()
+	ev.sub.On("Cancel").Return().Once()
+	ev.sub.On("Err").Unset()
+	ev.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull).Once()
+
+	t.Cleanup(func() {
+		ev.sub.AssertExpectations(t)
+		store.AssertExpectations(t)
+		mockChain.AssertExpectations(t)
+	})
+
+	watchedAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x77}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	watchedScript, err := txscript.PayToAddrScript(watchedAddr)
+	require.NoError(t, err)
+
+	mempoolTx := newTestPaymentTx(0x77, testRescanAmountOne, watchedScript)
+	mempoolRec, err := wtxmgr.NewTxRecordFromMsgTx(
+		mempoolTx, time.Unix(2, 0),
+	)
+	require.NoError(t, err)
+
+	ev.blockEvents <- newBlockConnectEvent(
+		chainhash.Hash{2}, chainhash.Hash{1}, 2, time.Unix(2, 0),
+	)
+
+	ev.mempoolTxns <- mempoolRec
+
+	close(ev.blockEvents)
+	close(ev.mempoolTxns)
+	close(ev.done)
+
+	// Act: Run one live-mode sync step against the overflowed subscription.
+	err = s.runSyncStep(t.Context())
+
+	// Assert: waitForEvent failed closed immediately with the overflow
+	// error, retired the subscription, cleared live mode, and performed
+	// zero store operations.
+	require.ErrorIs(t, err, ErrEventSubscriptionClosed)
+	require.ErrorIs(t, err, chain.ErrEventSubscriptionBufferFull)
+	require.False(t, s.inLiveMode)
+	require.Nil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+}
+
+// TestSyncerLiveModeFlushesDeferredTxNotifications verifies that a live-mode
+// confirmed block tx queues its notification and flushes it through
+// ensureSyncedAtTip on the following runSyncStep once tip readiness is
+// verified, while subsequent empty live blocks remain in persistent live mode
+// without polling GetBestBlock.
+func TestSyncerLiveModeFlushesDeferredTxNotifications(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Sync a real SQLite Wallet to genesis in live mode, mock a
+	// single GetBestBlock verification for tip 1, and queue live block 1
+	// carrying an owned tx followed by empty contiguous blocks 2 and 3.
+	ctx := t.Context()
+	_, _, client, s, script, events := newDeferralFixture(t)
+	ev := attachTestSubscription(t, s, client)
+
+	t.Cleanup(func() {
+		ev.sub.AssertExpectations(t)
+		client.AssertExpectations(t)
+	})
+
+	initialSynced, err := s.advanceChainSync(ctx)
+	require.NoError(t, err)
+	require.True(t, initialSynced)
+
+	s.inLiveMode = true
+
+	block1Time := time.Unix(1, 0).UTC()
+	tx := subscriptionTx(script, 16)
+	rec1, err := wtxmgr.NewTxRecordFromMsgTx(tx, block1Time)
+	require.NoError(t, err)
+
+	block1, block1Hash := newOwnedBlock(
+		t, *chainParams.GenesisHash, block1Time, tx,
+	)
+	block2, block2Hash := newOwnedBlock(
+		t, block1Hash, time.Unix(2, 0).UTC(),
+	)
+	block3, block3Hash := newOwnedBlock(
+		t, block2Hash, time.Unix(3, 0).UTC(),
+	)
+
+	client.On("GetBestBlock").Unset()
+	client.On("GetBestBlock").
+		Return(&block1Hash, int32(1), nil).Once()
+
+	ev.blockEvents <- chain.Event{
+		Type: chain.EventBlockConnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   block1Hash,
+				Height: 1,
+			},
+			Time: block1.Header.Timestamp,
+		},
+		PrevBlock:   *chainParams.GenesisHash,
+		RelevantTxs: []*wtxmgr.TxRecord{rec1},
+	}
+
+	// Act: Process live block 1 in live mode.
+	err = s.runSyncStep(ctx)
+
+	// Assert: Block 1 committed and queued the confirmed tx notification
+	// without emitting prematurely before tip confirmation.
+	require.NoError(t, err)
+	require.Len(t, s.pendingTxNotifications, 1)
+	requireNoTxEvent(t, events)
+
+	// Act: Queue empty contiguous blocks 2 and 3 and run two sync steps.
+	// Turn 2 flushes the queued block-1 notification via ensureSyncedAtTip
+	// before applying block 2; turn 3 stays in live mode for block 3.
+	ev.blockEvents <- newBlockConnectEvent(
+		block2Hash, block1Hash, testRescanTipTwo,
+		block2.Header.Timestamp,
+	)
+
+	ev.blockEvents <- newBlockConnectEvent(
+		block3Hash, block2Hash, testRescanTipThree,
+		block3.Header.Timestamp,
+	)
+
+	require.NoError(t, s.runSyncStep(ctx))
+	require.NoError(t, s.runSyncStep(ctx))
+
+	// Assert: The confirmed block-1 TxEvent flushed once tip 1 was
+	// verified, live mode stayed active for empty blocks 2 and 3 without
+	// extra GetBestBlock calls, and SyncedTo reached block 3.
+	event := receiveTxSubscription(t, events)
+	require.Equal(t, tx.TxHash(), event.Detail.Hash)
+	require.NotNil(t, event.Detail.Block)
+	require.Equal(t, block1Hash, event.Detail.Block.Hash)
+	requireNoTxEvent(t, events)
+	require.Empty(t, s.pendingTxNotifications)
+	require.True(t, s.inLiveMode)
+
+	tip, err := s.syncedTo(ctx)
+	require.NoError(t, err)
+	require.Equal(t, testRescanTipThree, tip.Height)
+	require.Equal(t, block3Hash, tip.Hash)
+}
