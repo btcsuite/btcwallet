@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/signing"
 )
 
@@ -66,6 +67,20 @@ type Vault interface {
 	// Encrypt encrypts plaintext key material with the selected crypto key
 	// type.
 	Encrypt(keyType waddrmgr.CryptoKeyType, plaintext []byte) ([]byte, error)
+
+	// DeriveAccount derives the hardened BIP44 account
+	// m/scope.Purpose'/scope.Coin'/account' from the wallet's HD root. It
+	// returns the account's extended public key, its extended private key
+	// encrypted for storage, and the root key fingerprint; no plaintext
+	// private key leaves the vault. The caller validates scope and account;
+	// an account above db.MaxAccountNumber returns
+	// db.ErrMaxAccountNumberReached.
+	//
+	// It uses only unlocked runtime state and never calls the Store, so a
+	// caller may run it inside a Store transaction. A locked vault returns
+	// ErrVaultLocked; a watch-only vault refuses before any derivation.
+	DeriveAccount(scope waddrmgr.KeyScope, account uint32) (
+		*db.DerivedAccountData, error)
 
 	// DecryptScript returns the plaintext script stored for the output with
 	// the given script pubkey, as a new copy that the caller owns. It

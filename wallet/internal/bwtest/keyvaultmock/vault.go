@@ -13,6 +13,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/btcsuite/btcwallet/wallet/internal/signing"
 	"github.com/stretchr/testify/mock"
@@ -96,6 +97,17 @@ func returnBytes(args mock.Arguments, keyType waddrmgr.CryptoKeyType,
 	}
 
 	return b
+}
+
+// DeriveAccount forwards to the configured testify expectations.
+func (m *Vault) DeriveAccount(scope waddrmgr.KeyScope,
+	account uint32) (*db.DerivedAccountData, error) {
+
+	args := m.Called(scope, account)
+
+	data, _ := args.Get(0).(*db.DerivedAccountData)
+
+	return data, args.Error(1)
 }
 
 // DecryptScript forwards to the configured testify expectations.
