@@ -142,12 +142,13 @@ type Querier interface {
 	// Deletes the leases on outputs spent by one confirmed transaction.
 	//
 	// How:
-	// - Resolves the spender by wallet and hash, and deletes only when it has a
-	//   confirming block, so an unconfirmed spend keeps its leases.
+	// - Materializes the confirmed spender row, then its wallet-owned spent UTXO
+	//   IDs before deleting leases; unconfirmed spends delete nothing.
 	// - Applies to timed leases and leases without expiry alike.
 	// Performance:
-	// - Resolves the spender through its unique hash and reaches its inputs
-	//   through the input-position and prevout indexes.
+	// - Forces `uidx_transactions_hash` even under a cached empty-table generic
+	//   plan and materializes `spent_utxos` so post-ANALYZE lease growth does not
+	//   re-execute the input/parent joins per lease.
 	DeleteUtxoLeasesSpentByConfirmedTx(ctx context.Context, arg DeleteUtxoLeasesSpentByConfirmedTxParams) (int64, error)
 	// Deletes all UTXO rows created by the provided transaction ID.
 	//
