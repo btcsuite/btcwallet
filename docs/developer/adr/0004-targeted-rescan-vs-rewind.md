@@ -12,7 +12,8 @@
 - **Amended by:** [ADR 0005](0005-no-auto-rescan-on-import.md) for explicit
   import recovery and wallet-wide targets;
   [ADR 0015](0015-sql-shared-chain-ownership.md) for SQL targeted-rescan
-  ownership.
+  ownership; [ADR 0019](0019-async-targeted-account-rescan.md) for async
+  off-loop account-rescan fetching.
 - **Superseded by:** None.
 
 > **Amended by ADR 0005:** ADR 0005 changes Section 2.2's automatic import
