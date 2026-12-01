@@ -166,6 +166,81 @@ func sendAccountRescanResult(ctx context.Context, scan *accountRescan,
 	}
 }
 
+// handleAccountRescan reads the wallet's current synced tip, marks rescanning
+// readiness, and launches the background account rescan worker.
+func (s *syncer) handleAccountRescan(ctx context.Context, req *scanReq) error {
+	synced, err := s.syncedTo(ctx)
+	if err != nil {
+		return s.finishAccountRescanErr(err)
+	}
+
+	// Mark rescanning before launching so concurrent admission closes
+	// before the background worker begins.
+	s.state.Store(uint32(syncStateRescanning))
+	s.startAccountRescan(
+		ctx, req, req.startBlock.Height,
+		max(synced.Height, req.startBlock.Height),
+	)
+
+	return nil
+}
+
+// handleAccountRescanResult commits one worker batch or applies account-rescan
+// error policy on a worker or commit failure.
+func (s *syncer) handleAccountRescanResult(ctx context.Context,
+	res accountRescanResult) error {
+
+	err := res.err
+	if err == nil {
+		err = s.commitAccountRescanBatch(ctx, res.params)
+		if err == nil {
+			return nil
+		}
+	}
+
+	return s.finishAccountRescanErr(err)
+}
+
+// completeAccountRescan finalizes a worker whose result channel closed
+// cleanly, draining buffered live block events and launching a tail scan if
+// SyncedTo advanced past endHeight while the worker ran.
+func (s *syncer) completeAccountRescan(ctx context.Context) error {
+	ctxErr := ctx.Err()
+	if ctxErr != nil {
+		return ctxErr
+	}
+
+	// Drain buffered live block events so mid-scan live connects advance
+	// SyncedTo before deciding whether a tail scan is needed.
+	err := s.drainBlockEvents(ctx)
+	if err != nil {
+		return err
+	}
+
+	synced, err := s.syncedTo(ctx)
+	if err != nil {
+		return s.finishAccountRescanErr(err)
+	}
+
+	req := s.activeAccountRescan.req
+	endHeight := s.activeAccountRescan.endHeight
+	s.stopAccountRescan()
+
+	if synced.Height > endHeight {
+		s.startAccountRescan(ctx, req, endHeight+1, synced.Height)
+
+		return nil
+	}
+
+	s.state.CompareAndSwap(
+		uint32(syncStateRescanning), uint32(syncStateSynced),
+	)
+	log.Infof("Account rescan complete from height %d to %d for %d "+
+		"accounts", req.startBlock.Height, endHeight, len(req.targets))
+
+	return nil
+}
+
 // commitAccountRescanBatch persists one account rescan batch through the store,
 // queues committed tx hashes for deferred notification until synced readiness,
 // and refreshes live watches before restoring rescanning readiness.
@@ -205,4 +280,61 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 	s.state.Store(uint32(syncStateRescanning))
 
 	return nil
+}
+
+// finishAccountRescanErr stops the worker and applies account-rescan error
+// policy: shutdown, indeterminate commits, and watch-refresh failures escape
+// to the syncer loop while ordinary errors are logged locally.
+func (s *syncer) finishAccountRescanErr(err error) error {
+	s.stopAccountRescan()
+
+	// Failed registration or an indeterminate commit leaves state in
+	// Syncing; CAS preserves that revocation until initialization retries.
+	s.state.CompareAndSwap(
+		uint32(syncStateRescanning), uint32(syncStateSynced),
+	)
+
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrWalletShuttingDown) ||
+		s.syncState() == syncStateSyncing {
+
+		return err
+	}
+
+	log.Errorf("Account rescan failed: %v", err)
+
+	return nil
+}
+
+// drainBlockEvents applies already-buffered BlockEvents in stream order before
+// an account rescan completion check so queued live connects advance SyncedTo
+// before evaluating whether a tail scan is needed.
+func (s *syncer) drainBlockEvents(ctx context.Context) error {
+	for sub := *s.sub.Load(); ; {
+		select {
+		// Fail closed before reading buffered events if sub closed.
+		case <-sub.Done():
+			return s.handleSubClosed(ctx, sub)
+
+		// Subscription is still open; check buffered block events.
+		default:
+		}
+
+		select {
+		// Apply buffered block events in order before completion check.
+		case event, ok := <-sub.BlockEvents():
+			if !ok {
+				return s.handleSubClosed(ctx, sub)
+			}
+
+			err := s.processBlockEvent(ctx, event)
+			if err != nil {
+				return err
+			}
+
+		// All buffered block events have been applied.
+		default:
+			return nil
+		}
+	}
 }
