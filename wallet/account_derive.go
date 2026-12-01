@@ -24,12 +24,14 @@ var errWatchOnlyAccountDerivation = errors.New(
 	"cannot derive new account: wallet is watch-only",
 )
 
-// newAccountDeriveFn returns a db.AccountDerivationFunc closure that the
-// shared store workflow invokes after allocating an account number. The
+// newAccountDeriveFn returns the kvdb db.AccountDerivationFunc closure that
+// the shared store workflow invokes after allocating an account number. The
 // closure derives the account-level extended keys at
 // m/purpose'/coin'/account' from the captured master HD private key,
 // encrypts the resulting private key via vault, and returns the
-// DerivedAccountData that the backend persists alongside the row.
+// DerivedAccountData that the backend persists alongside the row. SQL wallets
+// derive through keyvault.Vault.DeriveAccount instead, so the master key
+// never leaves their vault; remove this with kvdb support.
 //
 // masterPrivKey must be the wallet's decrypted master HD private key. The
 // closure does not access w.store or open any database transaction, so it
@@ -38,11 +40,6 @@ var errWatchOnlyAccountDerivation = errors.New(
 // The fingerprint argument is the BIP32 master-key fingerprint corresponding
 // to masterPrivKey (computed once by Wallet.NewAccount via
 // masterKeyFingerprint).
-//
-// TODO(yy): Replace masterPrivKey with a KeyLocator once the vault grows
-// full secret-management support; callers should hand off a locator and
-// let the vault perform the hardened derivation internally so the
-// plaintext master HD private key never leaves the vault boundary.
 func newAccountDeriveFn(masterPrivKey *hdkeychain.ExtendedKey,
 	vault keyvault.Vault, fingerprint uint32) db.AccountDerivationFunc {
 
