@@ -250,6 +250,10 @@ var allTestCases = []*testCase{
 		TestFunc: testAccountManagerEnforceAccountCreationLifecycle,
 	},
 	{
+		Name:     "account manager create account during passphrase change",
+		TestFunc: testAccountManagerCreateAccountDuringPassphraseChange,
+	},
+	{
 		Name:     "account manager reject watchonly account creation",
 		TestFunc: testAccountManagerRejectWatchOnlyAccountCreation,
 	},
