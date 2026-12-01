@@ -414,3 +414,91 @@ func TestBatchClientPoolGetBlockHashesMissingResponse(t *testing.T) {
 		require.Fail(t, "getBlockHashes hung on missing batch response")
 	}
 }
+
+// assertConcurrentBatchIsolation runs overlapping height-0 and height-1 calls,
+// verifies height 1 finishes while height 0 is held, and returns both slices.
+func assertConcurrentBatchIsolation(t *testing.T, peer *batchHashPeer,
+	client Interface) ([]chainhash.Hash, []chainhash.Hash) {
+
+	t.Helper()
+
+	type result struct {
+		hashes []chainhash.Hash
+		err    error
+	}
+
+	call := func(height int64) <-chan result {
+		done := make(chan result, 1)
+		go func() {
+			hashes, err := client.GetBlockHashes(height, height)
+			done <- result{
+				hashes: hashes,
+				err:    err,
+			}
+		}()
+
+		return done
+	}
+
+	// Start the held height-0 batch and wait until its POST reaches peer.
+	historicalDone := call(0)
+
+	select {
+	case <-peer.held:
+
+	case res := <-historicalDone:
+		require.Failf(t, "historical batch exited early", "%v", res.err)
+
+	case <-time.After(defaultTestTimeout):
+		require.Fail(t, "historical POST never reached peer")
+	}
+
+	// Issue a concurrent height-1 batch while height 0 stays held.
+	catchUpDone := call(1)
+
+	var catchUpRes result
+	select {
+	case catchUpRes = <-catchUpDone:
+
+	case <-time.After(defaultTestTimeout):
+		peer.release()
+		require.Fail(t, "concurrent batch stalled behind held POST")
+	}
+
+	require.NoError(t, catchUpRes.err)
+	peer.release()
+
+	histRes := <-historicalDone
+	require.NoError(t, histRes.err)
+
+	return histRes.hashes, catchUpRes.hashes
+}
+
+// TestRPCClientConcurrentBatchRequests verifies that NewRPCClient runs
+// concurrent GetBlockHashes POSTs without stalling or batchList corruption.
+func TestRPCClientConcurrentBatchRequests(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build RPCClient via NewRPCClient against a held-POST peer.
+	peer := newBatchHashPeer(t, -1)
+	client, err := NewRPCClient(
+		&chaincfg.RegressionNetParams, peer.host, testBatchRPCUser,
+		testBatchRPCPass, nil, true, 0,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		peer.release()
+		client.Stop()
+		client.WaitForShutdown()
+	})
+
+	// Act: Run overlapping height-0 and height-1 GetBlockHashes calls,
+	// releasing height 0 only after height 1 finishes independently.
+	histHashes, catchUpHashes := assertConcurrentBatchIsolation(
+		t, peer, client,
+	)
+
+	// Assert: Both callers received their exact expected block hashes.
+	require.Equal(t, peer.hashes[0:1], histHashes)
+	require.Equal(t, peer.hashes[1:2], catchUpHashes)
+}

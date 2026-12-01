@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 // maxIdleBatchClients caps idle batch clients retained for reuse. Although
@@ -263,4 +264,94 @@ func (p *batchClientPool) getBlockHashes(startHeight,
 	}
 
 	return hashes, nil
+}
+
+// getBlocks fetches full blocks for hashes on an isolated batch client.
+func (p *batchClientPool) getBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock,
+	error) {
+
+	var blocks []*wire.MsgBlock
+
+	err := p.withClient(func(client *rpcclient.Client) error {
+		blocks = make([]*wire.MsgBlock, 0, len(hashes))
+		futures := make([]rpcclient.FutureGetBlockResult, 0, len(hashes))
+
+		for _, hash := range hashes {
+			futures = append(futures, client.GetBlockAsync(&hash))
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = p.checkFutureReady(f.Response)
+			if err != nil {
+				return fmt.Errorf("receive block: %w", err)
+			}
+
+			block, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive block: %w", err)
+			}
+
+			blocks = append(blocks, block)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return blocks, nil
+}
+
+// getBlockHeaders fetches block headers for hashes on an isolated batch client.
+func (p *batchClientPool) getBlockHeaders(
+	hashes []chainhash.Hash) ([]*wire.BlockHeader, error) {
+
+	var headers []*wire.BlockHeader
+
+	err := p.withClient(func(client *rpcclient.Client) error {
+		headers = make([]*wire.BlockHeader, 0, len(hashes))
+		futures := make(
+			[]rpcclient.FutureGetBlockHeaderResult, 0, len(hashes),
+		)
+
+		for _, hash := range hashes {
+			futures = append(
+				futures, client.GetBlockHeaderAsync(&hash),
+			)
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = p.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive header: %w", err)
+			}
+
+			header, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive header: %w", err)
+			}
+
+			headers = append(headers, header)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return headers, nil
 }

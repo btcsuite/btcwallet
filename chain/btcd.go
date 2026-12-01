@@ -67,7 +67,10 @@ type RPCClient struct {
 	started bool
 	quitMtx sync.Mutex
 
-	batchClient *rpcclient.Client
+	// batchClients provides isolated HTTP POST batch RPC clients so
+	// concurrent callers avoid shared batchList corruption and POST
+	// serialization.
+	batchClients *batchClientPool
 }
 
 // A compile-time check to ensure that RPCClient satisfies the chain.Interface
@@ -146,12 +149,12 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 	batchConfig.HTTPPostMode = true
 	batchConfig.Endpoint = ""
 
-	batchClient, err := rpcclient.NewBatch(&batchConfig)
+	batchClients, err := newBatchClientPool(batchConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create batch client: %w", err)
 	}
 
-	client.batchClient = batchClient
+	client.batchClients = batchClients
 	client.Client = rpcClient
 
 	return client, nil
@@ -259,12 +262,12 @@ func NewRPCClientWithConfig(cfg *RPCClientConfig) (*RPCClient, error) {
 	batchConfig.HTTPPostMode = true
 	batchConfig.Endpoint = ""
 
-	batchClient, err := rpcclient.NewBatch(&batchConfig)
+	batchClients, err := newBatchClientPool(batchConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create batch client: %w", err)
 	}
 
-	client.batchClient = batchClient
+	client.batchClients = batchClients
 	client.Client = rpcClient
 
 	return client, nil
@@ -367,7 +370,7 @@ func (c *RPCClient) signalShutdown() {
 	default:
 		close(c.quit)
 		c.Client.Shutdown()
-		c.batchClient.Shutdown()
+		c.batchClients.Shutdown()
 
 		if !c.started {
 			c.eventStream.close()
@@ -381,7 +384,7 @@ func (c *RPCClient) signalShutdown() {
 func (c *RPCClient) Stop() {
 	c.signalShutdown()
 	c.Client.WaitForShutdown()
-	c.batchClient.WaitForShutdown()
+	c.batchClients.WaitForShutdown()
 }
 
 // IsCurrent returns whether the chain backend considers its view of the network
@@ -507,7 +510,7 @@ func (c *RPCClient) GetCFilter(hash *chainhash.Hash,
 // disconnecting and all handlers have exited.
 func (c *RPCClient) WaitForShutdown() {
 	c.Client.WaitForShutdown()
-	c.batchClient.WaitForShutdown()
+	c.batchClients.WaitForShutdown()
 	c.wg.Wait()
 }
 
@@ -1007,69 +1010,61 @@ func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx,
 func (c *RPCClient) GetBlockHashes(startHeight,
 	endHeight int64) ([]chainhash.Hash, error) {
 
-	if startHeight > endHeight {
-		return nil, fmt.Errorf("%w: start height %d, end height %d",
-			ErrInvalidParam, startHeight, endHeight)
-	}
-
-	count := endHeight - startHeight + 1
-	hashes := make([]chainhash.Hash, 0, count)
-	futures := make([]rpcclient.FutureGetBlockHashResult, 0, count)
-
-	for h := startHeight; h <= endHeight; h++ {
-		futures = append(futures, c.batchClient.GetBlockHashAsync(h))
-	}
-
-	err := c.batchClient.Send()
-	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		hash, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive block hash: %w", err)
-		}
-
-		hashes = append(hashes, *hash)
-	}
-
-	return hashes, nil
+	return c.batchClients.getBlockHashes(startHeight, endHeight)
 }
 
 // GetCFilters returns a slice of filters for the given block hashes.
 func (c *RPCClient) GetCFilters(hashes []chainhash.Hash,
 	filterType wire.FilterType) ([]*gcs.Filter, error) {
 
-	filters := make([]*gcs.Filter, 0, len(hashes))
-	futures := make([]rpcclient.FutureGetCFilterResult, 0, len(hashes))
+	var filters []*gcs.Filter
 
-	for _, hash := range hashes {
-		futures = append(
-			futures,
-			c.batchClient.GetCFilterAsync(&hash, filterType),
+	// Run the batch on an isolated client to avoid shared batchList races.
+	err := c.batchClients.withClient(func(client *rpcclient.Client) error {
+		filters = make([]*gcs.Filter, 0, len(hashes))
+		futures := make(
+			[]rpcclient.FutureGetCFilterResult, 0, len(hashes),
 		)
-	}
 
-	err := c.batchClient.Send()
+		for _, hash := range hashes {
+			futures = append(
+				futures,
+				client.GetCFilterAsync(&hash, filterType),
+			)
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = c.batchClients.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			msgFilter, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			filter, err := gcs.FromNBytes(
+				builder.DefaultP, builder.DefaultM,
+				msgFilter.Data,
+			)
+			if err != nil {
+				return fmt.Errorf("parse cfilter: %w", err)
+			}
+
+			filters = append(filters, filter)
+		}
+
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		msgFilter, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive cfilter: %w", err)
-		}
-
-		filter, err := gcs.FromNBytes(
-			builder.DefaultP, builder.DefaultM, msgFilter.Data,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("parse cfilter: %w", err)
-		}
-
-		filters = append(filters, filter)
+		return nil, err
 	}
 
 	return filters, nil
@@ -1079,56 +1074,12 @@ func (c *RPCClient) GetCFilters(hashes []chainhash.Hash,
 func (c *RPCClient) GetBlocks(hashes []chainhash.Hash) (
 	[]*wire.MsgBlock, error) {
 
-	blocks := make([]*wire.MsgBlock, 0, len(hashes))
-	futures := make([]rpcclient.FutureGetBlockResult, 0, len(hashes))
-
-	for _, hash := range hashes {
-		futures = append(futures, c.batchClient.GetBlockAsync(&hash))
-	}
-
-	err := c.batchClient.Send()
-	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		block, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive block: %w", err)
-		}
-
-		blocks = append(blocks, block)
-	}
-
-	return blocks, nil
+	return c.batchClients.getBlocks(hashes)
 }
 
 // GetBlockHeaders returns a slice of block headers for the given block hashes.
 func (c *RPCClient) GetBlockHeaders(hashes []chainhash.Hash) (
 	[]*wire.BlockHeader, error) {
 
-	headers := make([]*wire.BlockHeader, 0, len(hashes))
-	futures := make([]rpcclient.FutureGetBlockHeaderResult, 0, len(hashes))
-
-	for _, hash := range hashes {
-		futures = append(
-			futures, c.batchClient.GetBlockHeaderAsync(&hash),
-		)
-	}
-
-	err := c.batchClient.Send()
-	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		header, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive header: %w", err)
-		}
-
-		headers = append(headers, header)
-	}
-
-	return headers, nil
+	return c.batchClients.getBlockHeaders(hashes)
 }
