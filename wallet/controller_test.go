@@ -2342,6 +2342,8 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 			Return([]chainhash.Hash{tip.Hash}, nil).Once()
 		deps.chain.On("GetBlockHeaders", []chainhash.Hash{tip.Hash}).
 			Return([]*wire.BlockHeader{{}}, nil).Once()
+		deps.chain.On("GetBlockHash", int64(100)).
+			Return(&tip.Hash, nil).Once()
 		deps.store.On("ApplyScanBatch", mock.Anything, db.ScanBatchParams{
 			WalletID: w.id,
 			Horizons: []db.ScanHorizon{},

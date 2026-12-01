@@ -5,8 +5,23 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
+	"github.com/btcsuite/btcwallet/wtxmgr"
+)
+
+var (
+	// errAccountRescanTailInvalid signals an account rescan stopped before
+	// applying results after a reorg, discontinuity, or tip shrink.
+	errAccountRescanTailInvalid = errors.New("account rescan tail invalid")
+
+	// errAccountRescanWatchRefresh wraps a live-watch refresh failure after
+	// a committed batch so finishAccountRescanErr escalates explicitly by
+	// cause rather than inferring it from Syncing readiness.
+	errAccountRescanWatchRefresh = errors.New(
+		"refresh account rescan watches",
+	)
 )
 
 // accountRescanResult carries one off-loop account rescan batch or terminal
@@ -14,6 +29,9 @@ import (
 type accountRescanResult struct {
 	// params holds the value-only Store batch for syncer-side commit.
 	params db.ScanBatchParams
+
+	// endBlock is the endpoint block of the prepared batch.
+	endBlock wtxmgr.Block
 
 	// err reports a worker-side load, fetch, or filter failure.
 	err error
@@ -100,8 +118,9 @@ func (s *syncer) stopAccountRescan() {
 	<-scan.done
 }
 
-// runAccountRescanLoop loads account rescan state and streams value-only
-// batches across scan.startHeight..scan.endHeight until complete or canceled.
+// runAccountRescanLoop loads account rescan state and streams validated
+// value-only batches across scan.startHeight..scan.endHeight until complete or
+// canceled.
 func (s *syncer) runAccountRescanLoop(ctx context.Context,
 	scan *accountRescan) error {
 
@@ -114,46 +133,97 @@ func (s *syncer) runAccountRescanLoop(ctx context.Context,
 	log.Infof("Starting account rescan from height %d to %d for %d "+
 		"accounts", startHeight, scan.endHeight, len(scan.req.targets))
 
+	var prevHash *chainhash.Hash
+
 	for startHeight <= scan.endHeight {
 		ctxErr := ctx.Err()
 		if ctxErr != nil {
 			return ctxErr
 		}
 
-		// fetchAndFilterBlocks already caps each batch to
-		// recoveryBatchSize, so pass scan.endHeight directly.
-		results, err := s.fetchAndFilterBlocks(
-			ctx, scanState, startHeight, scan.endHeight,
+		batchRes, err := s.fetchAccountRescanBatch(
+			ctx, scanState, startHeight, scan.endHeight, prevHash,
 		)
 		if err != nil {
 			return err
 		}
 
-		if len(results) == 0 {
-			return fmt.Errorf("%w: fetchAndFilterBlocks returned "+
-				"0 results", ErrScanBatchEmpty)
-		}
-
-		// Omit synced-block rows (includeSyncedBlocks=false) so live
-		// checkpoint ownership stays exclusively with the syncer while
-		// discovered history streams back for actor-serialized commits.
-		params, err := s.storeScanBatchParams(scanState, results, false)
-		if err != nil {
-			return err
-		}
-
-		if !sendAccountRescanResult(
-			ctx, scan, accountRescanResult{params: params},
-		) {
-
+		if !sendAccountRescanResult(ctx, scan, batchRes) {
 			return nil
 		}
 
-		// Advance the worker cursor by the actual number of fetched
-		// blocks so the next batch starts immediately after results.
-		for range results {
-			startHeight++
-		}
+		prevHash = &batchRes.endBlock.Hash
+		startHeight = batchRes.endBlock.Height + 1
+	}
+
+	return nil
+}
+
+// fetchAccountRescanBatch fetches one batch, verifies PrevBlock continuity and
+// backend canonicality at the endpoint, and builds store batch params.
+func (s *syncer) fetchAccountRescanBatch(ctx context.Context,
+	scanState *RecoveryState, startHeight, chainTip int32,
+	prevHash *chainhash.Hash) (accountRescanResult, error) {
+
+	// fetchAndFilterBlocks already caps each batch to recoveryBatchSize, so
+	// pass chainTip directly.
+	results, err := s.fetchAndFilterBlocks(
+		ctx, scanState, startHeight, chainTip,
+	)
+	if err != nil {
+		return accountRescanResult{}, err
+	}
+
+	if len(results) == 0 {
+		return accountRescanResult{}, fmt.Errorf("%w: "+
+			"fetchAndFilterBlocks returned 0 results",
+			ErrScanBatchEmpty)
+	}
+
+	if badHeight, ok := verifyScanBatchContinuity(results, prevHash); !ok {
+		return accountRescanResult{}, fmt.Errorf("%w: broken "+
+			"PrevBlock link at height %d",
+			errAccountRescanTailInvalid, badHeight)
+	}
+
+	endBlock := results[len(results)-1].meta.Block
+
+	err = s.verifyAccountRescanSourceHash(ctx, endBlock)
+	if err != nil {
+		return accountRescanResult{}, err
+	}
+
+	// Omit synced-block rows (includeSyncedBlocks=false) so live
+	// checkpoint ownership stays exclusively with the syncer while
+	// discovered history streams back for actor-serialized commits.
+	params, err := s.storeScanBatchParams(scanState, results, false)
+	if err != nil {
+		return accountRescanResult{}, err
+	}
+
+	return accountRescanResult{params: params, endBlock: endBlock}, nil
+}
+
+// verifyAccountRescanSourceHash verifies off-loop that block is still the
+// backend's canonical block at block.Height.
+func (s *syncer) verifyAccountRescanSourceHash(ctx context.Context,
+	block wtxmgr.Block) error {
+
+	ctxErr := ctx.Err()
+	if ctxErr != nil {
+		return ctxErr
+	}
+
+	sourceHash, err := s.cfg.Chain.GetBlockHash(int64(block.Height))
+	if err != nil {
+		return fmt.Errorf("get account rescan block hash %d: %w",
+			block.Height, err)
+	}
+
+	if *sourceHash != block.Hash {
+		return fmt.Errorf("%w: source block %d changed from %v to %v",
+			errAccountRescanTailInvalid, block.Height, block.Hash,
+			sourceHash)
 	}
 
 	return nil
@@ -329,7 +399,8 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
 		err = s.refreshLiveWatches(ctx, *s.sub.Load())
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w",
+				errAccountRescanWatchRefresh, err)
 		}
 	}
 
@@ -340,26 +411,41 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 
 // finishAccountRescanErr stops the worker and applies account-rescan error
 // policy: shutdown, indeterminate commits, and watch-refresh failures escape
-// to the syncer loop while ordinary errors are logged locally.
+// to the syncer loop while ordinary and invalid-tail errors stop locally.
 func (s *syncer) finishAccountRescanErr(err error) error {
 	s.stopAccountRescan()
 
-	// Failed registration or an indeterminate commit leaves state in
-	// Syncing; CAS preserves that revocation until initialization retries.
+	// Failed registration, indeterminate commits, or an earlier disconnect
+	// leave state in Syncing; CAS preserves that revocation while
+	// restoring Synced from Rescanning.
 	s.state.CompareAndSwap(
 		uint32(syncStateRescanning), uint32(syncStateSynced),
 	)
 
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, ErrWalletShuttingDown) ||
-		s.syncState() == syncStateSyncing {
+		errors.Is(err, dbruntime.ErrAmbiguousTxCommit) ||
+		errors.Is(err, errAccountRescanWatchRefresh) {
 
 		return err
 	}
 
-	log.Errorf("Account rescan failed: %v", err)
+	logAccountRescanLocalErr(err)
 
 	return nil
+}
+
+// logAccountRescanLocalErr logs a locally handled account rescan failure at
+// error level so abandoned rescans remain visible without escalating.
+func logAccountRescanLocalErr(err error) {
+	if errors.Is(err, errAccountRescanTailInvalid) {
+		log.Errorf("Account rescan stopped due to invalid tail: %v",
+			err)
+
+		return
+	}
+
+	log.Errorf("Account rescan failed: %v", err)
 }
 
 // drainBlockEvents applies already-buffered BlockEvents in stream order before

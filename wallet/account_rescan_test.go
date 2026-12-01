@@ -373,6 +373,8 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 		close(fetchHeld)
 		<-releaseCh
 	}).Return([]*wire.MsgBlock{blockOne}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).
+		Return(&tipOne.Hash, nil).Once()
 
 	// Serve concurrent burst catch-up (height 3) via scanBatch while height
 	// 1 is still held.
@@ -386,6 +388,8 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 		Return(tailHashes, nil).Once()
 	backend.On("GetBlocks", tailHashes).
 		Return([]*wire.MsgBlock{blockTwo, blockThree}, nil).Once()
+	backend.On("GetBlockHash", int64(3)).
+		Return(&tipThree.Hash, nil).Once()
 
 	mempoolTx := newTestPaymentTx(0x55, testRescanAmountOne, watchedScript)
 	txRec, err := wtxmgr.NewTxRecordFromMsgTx(mempoolTx, time.Unix(4, 0))
@@ -548,11 +552,15 @@ func TestAccountRescanExtendsToLiveBlocks(t *testing.T) {
 		Return([]chainhash.Hash{fx.hash1}, nil).Once()
 	backend.On("GetBlocks", []chainhash.Hash{fx.hash1}).
 		Return([]*wire.MsgBlock{fx.block1}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).
+		Return(&fx.hash1, nil).Once()
 
 	backend.On("GetBlockHashes", int64(2), int64(2)).
 		Return([]chainhash.Hash{hash2}, nil).Once()
 	backend.On("GetBlocks", []chainhash.Hash{hash2}).
 		Return([]*wire.MsgBlock{block2}, nil).Once()
+	backend.On("GetBlockHash", int64(2)).
+		Return(&hash2, nil).Once()
 	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Twice()
 	backend.On("NotifySpent", mock.Anything).Return(nil).Twice()
@@ -639,6 +647,8 @@ func TestAccountRescanPreservesQueuedRequest(t *testing.T) {
 	}).Return([]*wire.BlockHeader{headerOne}, nil).Once()
 	backend.On("GetBlockHeaders", hashOne).
 		Return([]*wire.BlockHeader{headerOne}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).
+		Return(&tipOne.Hash, nil).Twice()
 
 	store.On("GetWallet", mock.Anything, "").Return(
 		&db.WalletInfo{SyncedTo: tipOne}, nil,
@@ -837,6 +847,8 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 		Return([]chainhash.Hash{fx.hash1, hash2A}, nil).Once()
 	backend.On("GetBlocks", []chainhash.Hash{fx.hash1, hash2A}).
 		Return([]*wire.MsgBlock{fx.block1, block2A}, nil).Once()
+	backend.On("GetBlockHash", int64(testRescanTipTwo)).
+		Return(&hash2A, nil).Once()
 
 	// Disconnect proof resolves fork height 1 against canonical tip 2B
 	// (consuming the first height-2 hash lookup), while the follow-up
@@ -854,6 +866,8 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 		Return([]*wire.BlockHeader{&block2B.Header}, nil).Once()
 	backend.On("GetBlocks", []chainhash.Hash{hash2B}).
 		Return([]*wire.MsgBlock{block2B}, nil).Once()
+	backend.On("GetBlockHash", int64(testRescanTipTwo)).
+		Return(&hash2B, nil).Once()
 	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Twice()
 	backend.On("NotifySpent", mock.Anything).Return(nil).Twice()

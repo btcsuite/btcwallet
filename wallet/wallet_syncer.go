@@ -2112,6 +2112,26 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 	return true, nil
 }
 
+// verifyScanBatchContinuity reports whether results form an unbroken parent
+// hash chain. When prevHash is non-nil, the first block must also extend
+// *prevHash. On discontinuity, it returns the offending block height and false.
+func verifyScanBatchContinuity(results []scanResult,
+	prevHash *chainhash.Hash) (int32, bool) {
+
+	expectedParent := prevHash
+	for i := range results {
+		if expectedParent != nil &&
+			results[i].parentHash != *expectedParent {
+
+			return results[i].meta.Height, false
+		}
+
+		expectedParent = &results[i].meta.Hash
+	}
+
+	return 0, true
+}
+
 // scanBatch fetches and processes a batch of blocks from the chain backend. It
 // handles fetching, CFilter matching, and DB updates.
 func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
@@ -2151,13 +2171,8 @@ func (s *syncer) scanBatch(ctx context.Context, syncedTo waddrmgr.BlockStamp,
 	// A reorg can overtake a disconnect or occur between hash lookups. Commit
 	// only a batch that extends the wallet tip block by block; otherwise let
 	// rollback find any fork and retry with freshly fetched hashes.
-	parent := syncedTo.Hash
-	for i := range results {
-		if results[i].parentHash != parent {
-			return s.checkRollback(ctx)
-		}
-
-		parent = results[i].meta.Hash
+	if _, ok := verifyScanBatchContinuity(results, &syncedTo.Hash); !ok {
+		return s.checkRollback(ctx)
 	}
 
 	// Process Batch (Update). We do this in a single DB transaction.

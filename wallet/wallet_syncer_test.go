@@ -6235,6 +6235,9 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 				[]*wire.MsgBlock{chaincfg.SimNetParams.GenesisBlock},
 				nil,
 			).Once()
+			mockChain.On("GetBlockHash", height).Return(
+				&syncedToBefore.Hash, nil,
+			).Once()
 
 			t.Cleanup(s.stopAccountRescan)
 
@@ -8319,6 +8322,8 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 		Return([]chainhash.Hash{hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{hash}).
 		Return([]*wire.MsgBlock{block}, nil).Once()
+	client.On("GetBlockHash", int64(1)).
+		Return(&hash, nil).Once()
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Once()
 
@@ -11208,6 +11213,7 @@ func TestSyncerTargetedBatchDefersTxNotificationsUntilSynced(t *testing.T) {
 		Return([]chainhash.Hash{block1Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
 		Return([]*wire.MsgBlock{block1}, nil).Once()
+	client.On("GetBlockHash", int64(1)).Return(&block1Hash, nil).Once()
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Once()
 	notifySpent := client.On("NotifySpent", []*wire.OutPoint{&point}).
@@ -11322,6 +11328,7 @@ func TestSyncerTargetedBatchWatchRefreshErrorDefersNotify(t *testing.T) {
 		Return([]chainhash.Hash{block1Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
 		Return([]*wire.MsgBlock{block1}, nil).Once()
+	client.On("GetBlockHash", int64(1)).Return(&block1Hash, nil).Once()
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Times(3)
 	client.On("NotifyBlocks").Return(nil).Twice()
