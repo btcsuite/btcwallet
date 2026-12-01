@@ -1253,7 +1253,7 @@ func TestRPCClientStartStopRace(t *testing.T) {
 	t.Cleanup(func() {
 		closeReply()
 		client.Shutdown()
-		client.batchClient.Shutdown()
+		client.batchClients.Shutdown()
 	})
 
 	started := make(chan error, 1)

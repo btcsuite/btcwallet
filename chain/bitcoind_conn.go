@@ -412,7 +412,7 @@ func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
 		HTTPPostMode:         true,
 	}
 
-	batchClient, err := rpcclient.NewBatch(clientCfg)
+	batchClients, err := newBatchClientPool(*clientCfg)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create batch client: %w", err)
 	}
@@ -422,8 +422,8 @@ func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
 
 		id: atomic.AddUint64(&c.rescanClientCounter, 1),
 
-		chainConn:   c,
-		batchClient: batchClient,
+		chainConn:    c,
+		batchClients: batchClients,
 
 		watchedAddresses: make(map[string]struct{}),
 		watchedOutPoints: make(map[wire.OutPoint]struct{}),
