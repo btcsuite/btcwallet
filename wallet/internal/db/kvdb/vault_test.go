@@ -52,6 +52,18 @@ func TestLegacyWalletVaultDecryptScriptNotImplemented(t *testing.T) {
 	require.ErrorIs(t, err, keyvault.ErrNotImplemented)
 }
 
+// TestLegacyWalletVaultDeriveAccountNotImplemented verifies that the legacy
+// vault refuses the typed account derivation, so kvdb account creation keeps
+// its Store callback and Decrypt path.
+func TestLegacyWalletVaultDeriveAccountNotImplemented(t *testing.T) {
+	t.Parallel()
+
+	vault := &LegacyWalletVault{}
+	data, err := vault.DeriveAccount(waddrmgr.KeyScopeBIP0084, 0)
+	require.Nil(t, data)
+	require.ErrorIs(t, err, keyvault.ErrNotImplemented)
+}
+
 // TestLegacyWalletVaultECDH verifies that the legacy vault computes the same
 // secret the peer derives from the wallet's public key, so kvdb ECDH no longer
 // needs a Wallet-side private key.
