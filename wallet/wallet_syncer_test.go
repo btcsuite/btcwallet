@@ -6665,43 +6665,9 @@ func TestDispatchScanStrategy_AutoFallback_Final(t *testing.T) {
 	require.Len(t, results, 1)
 }
 
-// TestScanWithTargets_Errors verifies error paths in scanWithTargets.
+// TestScanWithTargets_Errors verifies worker error paths for account rescans.
 func TestScanWithTargets_Errors(t *testing.T) {
 	t.Parallel()
-
-	t.Run("GetBestBlock_Failure", func(t *testing.T) {
-		t.Parallel()
-
-		// Arrange: a real-backend syncer where GetBestBlock fails after
-		// the targeted scan state has loaded through the Store.
-		s, _, _ := newStoreScanSyncer(t)
-		s.state.Store(uint32(syncStateSynced))
-
-		mockChain := &bwmock.Chain{}
-		s.cfg.Chain = mockChain
-		attachTestSubscription(t, s, mockChain)
-		s.cfg.RecoveryWindow = testScanRecoveryWindow
-
-		req := &scanReq{
-			startBlock: waddrmgr.BlockStamp{Height: 100},
-			targets: []waddrmgr.AccountScope{{
-				Scope:   waddrmgr.KeyScopeBIP0084,
-				Account: waddrmgr.DefaultAccountNum,
-			}},
-		}
-
-		mockChain.On("GetBestBlock").Return(nil, int32(0),
-			errBestBlock).Run(func(_ mock.Arguments) {
-			require.Equal(t, syncStateRescanning, s.syncState())
-		}).Once()
-
-		// Act: Attempt targeted scan.
-		err := s.scanWithTargets(t.Context(), req)
-
-		// Assert: Verify failure.
-		require.ErrorContains(t, err, "best block fail")
-		require.Equal(t, syncStateSynced, s.syncState())
-	})
 
 	t.Run("GetBlockHashes_Failure", func(t *testing.T) {
 		t.Parallel()
@@ -6723,17 +6689,19 @@ func TestScanWithTargets_Errors(t *testing.T) {
 			}},
 		}
 
-		mockChain.On("GetBestBlock").Return(&chainhash.Hash{},
-			int32(200), nil).Once()
 		mockChain.On("GetBlockHashes", mock.Anything,
 			mock.Anything).Return([]chainhash.Hash(nil),
 			errHashes).Once()
 
-		// Act: Attempt targeted scan.
-		err := s.scanWithTargets(t.Context(), req)
+		// Act: Start the account rescan worker and receive its
+		// batch-hash error from the worker result channel.
+		s.startAccountRescan(t.Context(), req, 100, 200)
+		t.Cleanup(s.stopAccountRescan)
 
-		// Assert: Verify failure.
-		require.ErrorContains(t, err, "hashes fail")
+		res := <-s.activeAccountRescan.results
+
+		// Assert: The worker surfaces the GetBlockHashes error cleanly.
+		require.ErrorContains(t, res.err, "hashes fail")
 	})
 
 	t.Run("unknown scope not found", func(t *testing.T) {
@@ -6750,17 +6718,18 @@ func TestScanWithTargets_Errors(t *testing.T) {
 			Account: waddrmgr.DefaultAccountNum,
 		}}
 
-		// Act: Attempt a targeted scan.
-		err := s.scanWithTargets(
-			t.Context(), &scanReq{
-				targets:    targets,
-				startBlock: waddrmgr.BlockStamp{Height: 100},
-			},
-		)
+		// Act: Start the account rescan worker and receive its
+		// target-lookup error from the worker result channel.
+		s.startAccountRescan(t.Context(), &scanReq{
+			targets:    targets,
+			startBlock: waddrmgr.BlockStamp{Height: 100},
+		}, 100, 100)
+		t.Cleanup(s.stopAccountRescan)
 
-		// Assert: the failure surfaces as a clear not-found from
-		// resolving the scan target, not from a later Store lookup.
-		require.ErrorIs(t, err, db.ErrAccountNotFound)
+		res := <-s.activeAccountRescan.results
+
+		// Assert: The failure surfaces as not-found from target lookup.
+		require.ErrorIs(t, res.err, db.ErrAccountNotFound)
 	})
 }
 
