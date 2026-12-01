@@ -131,6 +131,16 @@ func (v *LegacyWalletVault) ExportPrivateKey(context.Context,
 	return nil, keyvault.ErrNotImplemented
 }
 
+// DeriveAccount returns keyvault.ErrNotImplemented. kvdb account creation
+// derives through the legacy Store callback and Decrypt.
+//
+// Deprecated: remove this method with kvdb support.
+func (v *LegacyWalletVault) DeriveAccount(waddrmgr.KeyScope, uint32) (
+	*db.DerivedAccountData, error) {
+
+	return nil, keyvault.ErrNotImplemented
+}
+
 // ECDH implements keyvault.Vault.ECDH for kvdb wallets. It reads the account
 // secret through the kvdb Store and decrypts it with the legacy manager, so the
 // private key never reaches Wallet. Unlike the SQL vault, the manager's Lock
