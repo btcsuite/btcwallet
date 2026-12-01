@@ -2,9 +2,11 @@
 package chain
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
@@ -13,6 +15,10 @@ import (
 // idle clients avoids per-call NewBatch INFO logs, TLS/URL parsing, cookie
 // resets, and goroutine churn while bounding parked goroutines after bursts.
 const maxIdleBatchClients = 8
+
+// errMissingBatchResponse indicates that a batch Send returned without
+// populating a future while the pool was still open.
+var errMissingBatchResponse = errors.New("missing batch response")
 
 // batchClientPool hands each batch caller an exclusive HTTP POST client because
 // rpcclient batch mode shares one batchList and serializes POSTs on one worker.
@@ -186,4 +192,75 @@ func (p *batchClientPool) WaitForShutdown() {
 	for _, client := range p.idle {
 		client.WaitForShutdown()
 	}
+}
+
+// checkFutureReady verifies that Send populated resp before the caller blocks
+// on Receive. In pinned rpcclient, Send delivers every resolved batch future
+// synchronously before returning, so an empty channel means either Shutdown
+// cleared requestMap during reply dispatch or the peer omitted an ID.
+func (p *batchClientPool) checkFutureReady(
+	resp <-chan *rpcclient.Response) error {
+
+	if len(resp) > 0 {
+		return nil
+	}
+
+	// Map unresolved futures to ErrClientShutdown once shutdown closes
+	// quit; otherwise report an incomplete peer reply so Receive never
+	// deadlocks.
+	if p.isClosed() {
+		return rpcclient.ErrClientShutdown
+	}
+
+	return errMissingBatchResponse
+}
+
+// getBlockHashes fetches the block hashes for [startHeight, endHeight] on an
+// isolated batch client.
+func (p *batchClientPool) getBlockHashes(startHeight,
+	endHeight int64) ([]chainhash.Hash, error) {
+
+	if startHeight > endHeight {
+		return nil, fmt.Errorf("%w: start height %d, end height %d",
+			ErrInvalidParam, startHeight, endHeight)
+	}
+
+	var hashes []chainhash.Hash
+
+	err := p.withClient(func(client *rpcclient.Client) error {
+		count := endHeight - startHeight + 1
+		hashes = make([]chainhash.Hash, 0, count)
+		futures := make([]rpcclient.FutureGetBlockHashResult, 0, count)
+
+		for h := startHeight; h <= endHeight; h++ {
+			futures = append(futures, client.GetBlockHashAsync(h))
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = p.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive block hash: %w", err)
+			}
+
+			hash, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive block hash: %w", err)
+			}
+
+			hashes = append(hashes, *hash)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return hashes, nil
 }
