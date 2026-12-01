@@ -4889,17 +4889,22 @@ func TestWaitForEvent(t *testing.T) {
 	err := s.waitForEvent(t.Context())
 	require.NoError(t, err)
 
-	// Case 2: Test event handling when a scan request arrives. The
-	// requested rewind start is at or beyond the current synced tip, so the
-	// rewind is a no-op.
+	// Case 2: Test event handling when a scan request arrives while synced
+	// in live mode. The requested rewind start is at or beyond the current
+	// synced tip, so the rewind is a no-op and live mode stays active.
+	s.state.Store(uint32(syncStateSynced))
+
+	s.inLiveMode = true
 	s.scanReqChan <- &scanReq{typ: scanTypeRewind}
 
 	expectSyncedTip(store, waddrmgr.BlockStamp{})
 
-	// Act & Assert: Call waitForEvent and verify it correctly processes
-	// the arriving scan request.
+	// Act: Process the no-op rewind scan request through waitForEvent.
 	err = s.waitForEvent(t.Context())
+
+	// Assert: The no-op rewind succeeds without exiting live mode.
 	require.NoError(t, err)
+	require.True(t, s.inLiveMode)
 }
 
 // TestWaitForEventTargetedScanErrors verifies propagation of wrapped shutdown
@@ -8106,6 +8111,11 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	})
 	require.NoError(t, block.AddTransaction(funding))
 	hash := block.BlockHash()
+	block2 := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: hash,
+		Timestamp: block.Header.Timestamp.Add(time.Second),
+	})
+	hash2 := block2.BlockHash()
 	point := wire.OutPoint{Hash: funding.TxHash()}
 	external, err := address.NewAddressWitnessPubKeyHash(
 		bytes.Repeat([]byte{9}, 20), &chainParams,
@@ -8144,12 +8154,16 @@ func TestLiveWatchScanRetry(t *testing.T) {
 		}).Return(nil).Once()
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(chainParams.GenesisHash, int32(0), nil)
-	client.On("GetBlockHashes", int64(1), int64(1)).
-		Return([]chainhash.Hash{hash}, nil).Once()
-	client.On("GetBlocks", []chainhash.Hash{hash}).
-		Return([]*wire.MsgBlock{block}, nil).Once()
-	client.On("GetBlockHashes", int64(0), int64(1)).
-		Return([]chainhash.Hash{*chainParams.GenesisHash, hash}, nil).Once()
+	client.On("GetBlockHashes", int64(1), int64(2)).
+		Return([]chainhash.Hash{hash, hash2}, nil).Once()
+	client.On("GetBlocks", []chainhash.Hash{hash, hash2}).
+		Return([]*wire.MsgBlock{block, block2}, nil).Once()
+	client.On("GetBlockHashes", int64(0), int64(2)).
+		Return(
+			[]chainhash.Hash{
+				*chainParams.GenesisHash, hash, hash2,
+			}, nil,
+		).Once()
 
 	// Delivery can race Stop before its normal rebroadcast. Keep that
 	// optional call local to the existing publisher mock, without writing
@@ -8200,12 +8214,23 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 
 	client.On("GetBestBlock").Unset()
-	client.On("GetBestBlock").Return(&hash, int32(1), nil)
+	client.On("GetBestBlock").Return(&hash2, int32(2), nil)
 
-	// Act: Wake the idle loop so advanceChainSync scans height 1 and holds
-	// registration after its commit. The small-gap path must revoke
-	// readiness despite reaching the new tip.
-	evOne.blockEvents <- chain.Event{}
+	// Act: Deliver a 2-block forward-gap connect event matching the new
+	// chain tip so live mode exits back to advanceChainSync, which scans
+	// heights 1..2 and holds registration after its commit. The small-gap
+	// path must revoke readiness despite reaching the new tip.
+	evOne.blockEvents <- chain.Event{
+		Type: chain.EventBlockConnected,
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   hash2,
+				Height: 2,
+			},
+			Time: block2.Header.Timestamp,
+		},
+		PrevBlock: hash,
+	}
 
 	<-registering
 
@@ -8213,7 +8238,7 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	// is pending. Release the failed registration to exercise normal retry.
 	info, err := w.Info(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, hash, info.SyncedTo.Hash)
+	require.Equal(t, hash2, info.SyncedTo.Hash)
 	require.False(t, info.Synced)
 
 	release <- struct{}{}
@@ -9831,6 +9856,7 @@ func TestSyncerDisconnectBlockRevokesSyncedState(t *testing.T) {
 		}, nil, nil, nil, store, id,
 	)
 	s.state.Store(uint32(syncStateSynced))
+	s.inLiveMode = true
 
 	forkHeader := &wire.BlockHeader{
 		PrevBlock: genesis.Hash,
@@ -9858,12 +9884,13 @@ func TestSyncerDisconnectBlockRevokesSyncedState(t *testing.T) {
 	})
 	tip, tipErr := s.syncedTo(ctx)
 
-	// Assert: The real Store rewinds to fork height 1 and readiness is
-	// revoked back to Syncing.
+	// Assert: The real Store rewinds to fork height 1, clears live mode,
+	// and revokes readiness back to Syncing.
 	require.NoError(t, err)
 	require.NoError(t, tipErr)
 	require.Equal(t, int32(1), tip.Height)
 	require.Equal(t, fork.Hash, tip.Hash)
+	require.False(t, s.inLiveMode)
 	require.Equal(t, syncStateSyncing, s.syncState())
 }
 
@@ -10146,6 +10173,10 @@ func TestSyncerSubscriptionOpensAtTipAndClosesOnRewind(t *testing.T) {
 	require.True(t, finished)
 	require.Equal(t, syncStateSynced, s.syncState())
 
+	// Mark live mode active once synced with an enrolled subscription so
+	// rewind verifies live-mode exit alongside subscription teardown.
+	s.inLiveMode = true
+
 	rewindErr := s.scanWithRewind(t.Context(), &scanReq{
 		typ: scanTypeRewind,
 		startBlock: waddrmgr.BlockStamp{
@@ -10155,10 +10186,11 @@ func TestSyncerSubscriptionOpensAtTipAndClosesOnRewind(t *testing.T) {
 		},
 	})
 
-	// Assert: Rewind closed the live subscription, invoked Cancel once,
-	// and switched the syncer back to Syncing.
+	// Assert: Rewind closed the live subscription, cleared live mode,
+	// invoked Cancel once, and switched the syncer back to Syncing.
 	require.NoError(t, rewindErr)
 	require.Nil(t, s.sub.Load())
+	require.False(t, s.inLiveMode)
 	require.Equal(t, syncStateSyncing, s.syncState())
 	enrolled.sub.AssertExpectations(t)
 

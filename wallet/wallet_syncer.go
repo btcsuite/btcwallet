@@ -310,6 +310,12 @@ type syncer struct {
 	// activeAccountRescan tracks the sole background account rescan worker,
 	// or nil when no account rescan is running.
 	activeAccountRescan *accountRescan
+
+	// inLiveMode tracks whether the syncer is currently serving
+	// steady-state live events so runSyncStep skips redundant
+	// advanceChainSync and broadcastUnminedTxns calls. Owned exclusively by
+	// syncer.run.
+	inLiveMode bool
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -318,6 +324,11 @@ var _ chainProcessor = (*syncer)(nil)
 // closeSubscription retires any active chain event subscription so live
 // notifications stop arriving while the syncer catches up, rewinds, or exits.
 func (s *syncer) closeSubscription() {
+	// Retiring the subscription always exits live mode so the next sync
+	// step runs advanceChainSync before reading live events, even when sub
+	// was already nil on worker exit.
+	s.inLiveMode = false
+
 	sub := s.sub.Swap(nil)
 	if sub == nil {
 		return
@@ -864,33 +875,46 @@ func isShutdownErr(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
-// runSyncStep performs a single iteration of the synchronization loop. It
-// advances the chain sync state, broadcasts unmined transactions, and then
-// waits for the next event (notification or job).
+// runSyncStep performs a single iteration of the synchronization loop. When not
+// already in live mode, or when committed block tx notifications are ready to
+// flush outside an active async account rescan, it advances chain sync to the
+// tip, rebroadcasts unmined transactions once, and enters persistent live mode
+// before waiting for the next event. Steady-state events remain in live mode
+// across iterations until a catch-up trigger, pending notification flush,
+// subscription retirement, or error clears inLiveMode.
 func (s *syncer) runSyncStep(ctx context.Context) error {
-	// Attempt to advance the wallet's sync state.
-	syncFinished, err := s.advanceChainSync(ctx)
-	if err != nil {
-		return fmt.Errorf("advance chain sync: %w", err)
+	// Run catch-up and unmined-tx rebroadcast when entering live mode from
+	// startup, catch-up, disconnect, or rewind, or when committed block tx
+	// notifications are waiting for ensureSyncedAtTip to verify tip
+	// readiness and flush once no async account rescan is active.
+	needsNotificationFlush := len(s.pendingTxNotifications) > 0 &&
+		s.activeAccountRescan == nil
+	if !s.inLiveMode || needsNotificationFlush {
+		s.inLiveMode = false
+
+		// Attempt to advance the wallet's sync state.
+		syncFinished, err := s.advanceChainSync(ctx)
+		if err != nil {
+			return fmt.Errorf("advance chain sync: %w", err)
+		}
+
+		if !syncFinished {
+			return nil
+		}
+
+		// Rebroadcast unmined transactions once upon entering live
+		// mode.
+		err = s.broadcastUnminedTxns(ctx)
+		if err != nil {
+			return fmt.Errorf("broadcast unmined txns: %w", err)
+		}
+
+		s.inLiveMode = true
 	}
 
-	if !syncFinished {
-		return nil
-	}
-
-	// Rebroadcast unmined transactions.
-	err = s.broadcastUnminedTxns(ctx)
-	if err != nil {
-		return fmt.Errorf("broadcast unmined txns: %w", err)
-	}
-
-	// Proceed to idle mode, waiting for notifications or jobs.
-	err = s.waitForEvent(ctx)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	// Process one live event. Any returned error exits syncer.run, whose
+	// deferred closeSubscription unconditionally clears inLiveMode.
+	return s.waitForEvent(ctx)
 }
 
 // requestScan submits a rescan job to the syncer.
@@ -1043,9 +1067,12 @@ func (s *syncer) putBlockNotifications(ctx context.Context,
 		return err
 	}
 
-	// Only the exact next block may advance the checkpoint. Catch-up handles
-	// gaps, while later representations may supplement committed payloads.
+	// Only the exact next block may advance the checkpoint. Exit live mode
+	// on a forward height gap so advanceChainSync fills missing blocks,
+	// while later representations may supplement committed payloads.
 	if blockMeta.Height > current.Height+1 {
+		s.inLiveMode = false
+
 		return nil
 	}
 
@@ -1057,13 +1084,24 @@ func (s *syncer) putBlockNotifications(ctx context.Context,
 	if blockMeta.Height == current.Height+1 {
 		// Advance SyncedTo only when the live block directly extends
 		// the committed tip. A competing-branch block leaves SyncedTo
-		// unchanged so advanceChainSync or a later disconnect
-		// reconciles the fork.
+		// unchanged and exits live mode so advanceChainSync or a later
+		// disconnect reconciles the fork.
 		if parentHash != current.Hash {
+			s.inLiveMode = false
+
 			return nil
 		}
 
 		return s.applyStoreTxBatch(ctx, matches, block, block)
+	}
+
+	// A different hash at the exact committed tip height indicates tip
+	// divergence; exit live mode so advanceChainSync reconciles the fork
+	// instead of waiting for a later height.
+	if blockMeta.Height == current.Height && blockMeta.Hash != current.Hash {
+		s.inLiveMode = false
+
+		return nil
 	}
 
 	return s.putSupplementalBlockMatches(ctx, matches, block, current)
@@ -2373,11 +2411,30 @@ func (s *syncer) checkForRollbackBeforeCommit(ctx context.Context) (
 	}
 }
 
-// waitForEvent blocks until a block event, mempool transaction, account rescan
-// result, rescan job, or context cancellation occurs, processing the event
-// accordingly.
+// waitForEvent fails closed if the active subscription has already retired,
+// then blocks until one block event, mempool transaction, account rescan
+// result, rescan job, or context cancellation occurs.
 func (s *syncer) waitForEvent(ctx context.Context) error {
 	sub := *s.sub.Load()
+
+	// Fail closed before reading buffered events if the subscription has
+	// already retired or overflowed, restoring the per-event retirement
+	// check previously performed in ensureSyncedAtTip.
+	select {
+	case <-sub.Done():
+		return s.handleSubClosed(ctx, sub)
+
+	default:
+	}
+
+	return s.waitForNextEvent(ctx, sub)
+}
+
+// waitForNextEvent blocks on the active subscription and scan channels to
+// process a single live event, account rescan result, rescan request, or
+// context cancellation.
+func (s *syncer) waitForNextEvent(ctx context.Context,
+	sub chain.EventSubscription) error {
 
 	var (
 		rescanResults <-chan accountRescanResult
@@ -3305,6 +3362,11 @@ func (s *syncer) readDisconnectWindow(ctx context.Context, low, high uint32,
 // Wallet. Its single worker orders this operation with live and scanned writes.
 func (s *syncer) disconnectBlock(ctx context.Context,
 	event wtxmgr.BlockMeta) error {
+
+	// Any block disconnect exits live mode so the next sync step catches up
+	// replacement blocks, restores sync readiness, and rebroadcasts txns
+	// unmined by the detach.
+	s.inLiveMode = false
 
 	source, err := s.reconcileDisconnect(ctx, event)
 	if err != nil {
