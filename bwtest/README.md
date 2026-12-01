@@ -64,6 +64,9 @@ use different seeds to avoid sharing funded addresses on the same chain.
 watch-only even when `WatchOnly` is false, and nil and empty slices are
 equivalent. A case that selects funded coins derives its key scope from the
 same `AddrType` with `KeyScope()`, so the funded scope has one authority.
+`MaxConnections` bounds the SQL connection pool so a case can make operations
+wait for each other through the pool; zero keeps the store default, kvdb
+ignores it, and `ReloadWallet` reopens with the default pool.
 
 `NewWallet` privately records the configuration needed to reload its wallet.
 Pass that wallet to `(*HarnessTest).ReloadWallet(w)` when a component test needs
