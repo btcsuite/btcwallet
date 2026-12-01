@@ -117,8 +117,8 @@ func newSQLBenchmarkFixture(tb testing.TB) *sqlBenchmarkFixture {
 	}
 }
 
-// openStore gives the common seeder normal database writes. Its caller closes
-// this pool before stopping Manager and taking the database archive.
+// openStore creates the native schema and returns the Store used to
+// check fixture counts before snapshotting.
 func (f *sqlBenchmarkFixture) openStore(tb testing.TB) (db.Store,
 	func() error) {
 
@@ -177,12 +177,30 @@ func (f *sqlBenchmarkFixture) restore(tb testing.TB, fixture string) {
 
 	// Archives omit planner statistics. Analyze the private restore so timed
 	// reads use data-aware plans without rebuilding saved data.
-	code, output, err = f.container.Exec(tb.Context(), []string{
+	require.NoError(tb, analyzeBenchmarkPostgres(tb.Context(), f.container))
+}
+
+// analyzeBenchmarkPostgres gives the fixture census and restored reads
+// planner statistics based on their loaded wallet data.
+func analyzeBenchmarkPostgres(ctx context.Context,
+	container *postgres.PostgresContainer) error {
+
+	code, output, err := container.Exec(ctx, []string{
 		"psql", "-X", "-U", "postgres", "-d", "postgres",
 		"-v", "ON_ERROR_STOP=1", "-c", "ANALYZE",
 	})
-	require.NoError(tb, err)
-	diagnostic, err = io.ReadAll(output)
-	require.NoError(tb, err)
-	require.Zero(tb, code, "ANALYZE: %s", diagnostic)
+	if err != nil {
+		return fmt.Errorf("run ANALYZE: %w", err)
+	}
+
+	diagnostic, err := io.ReadAll(output)
+	if err != nil {
+		return fmt.Errorf("read ANALYZE output: %w", err)
+	}
+
+	if code != 0 {
+		return fmt.Errorf("ANALYZE exited with %d: %s", code, diagnostic)
+	}
+
+	return nil
 }

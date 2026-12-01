@@ -11,12 +11,9 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
-	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
-	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,19 +36,26 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 		fixtureDir, string(config.Backend), workload.ID+".db",
 	)
 
-	// Build missing data through normal APIs. Close the seeding Store and
-	// stop Manager to release every SQL connection before snapshotting.
+	// Build and check a missing fixture before restoring the private database
+	// used for measurement.
 	_, err := os.Stat(filepath.Clean(fixture))
 	if errors.Is(err, os.ErrNotExist) {
 		preparationStarted := time.Now()
-		manager, _ := startSQLBenchmarkManager(tb, config)
+		tables := generateBenchmarkFixtureTables(tb, workload)
+
+		// Close the native Store and Manager before taking the snapshot.
 		func() {
 			store, closeStore := native.openStore(tb)
 			defer func() { require.NoError(tb, closeStore()) }()
 
-			seedSQLBenchmarkWallet(tb, manager, store, workload)
+			native.loadBenchmarkFixtureRows(tb, tables)
+			manager, wallets := startSQLBenchmarkManager(tb, config)
+			bwtest.AssertNodeBenchmarkWallet(
+				tb, store, wallets[0].ID(), workload,
+			)
+			require.NoError(tb, manager.Stop())
 		}()
-		require.NoError(tb, manager.Stop())
+
 		saveSQLBenchmarkFixture(tb, native, fixture)
 		tb.Logf("fixture preparation: %s", time.Since(preparationStarted))
 	} else {
@@ -134,107 +138,6 @@ func saveSQLBenchmarkFixture(tb testing.TB,
 		require.NoError(tb, err)
 	}()
 	require.NoError(tb, os.Rename(pending, fixture))
-}
-
-// seedSQLBenchmarkWallet uses normal Manager account/key allocation followed by
-// Store history writes. The standalone seeding Store has no key deriver.
-func seedSQLBenchmarkWallet(tb testing.TB, manager *wallet.Manager,
-	store db.Store, workload bwtest.NodeBenchmarkWorkload) {
-
-	tb.Helper()
-
-	phaseStarted := time.Now()
-	params := wallet.CreateWalletParams{
-		Name:              "list-unspent-benchmark",
-		Mode:              wallet.ModeImportSeed,
-		Seed:              workload.Seed,
-		Birthday:          workload.Birthday,
-		PrivatePassphrase: []byte("private"),
-	}
-	w, err := manager.Create(params)
-	require.NoError(tb, err)
-	require.NoError(tb, w.Unlock(tb.Context(), wallet.UnlockRequest{
-		Passphrase: []byte("private"),
-		Timeout:    -1,
-	}))
-
-	// Match ordinary defaults and lnd's precreated internal key accounts;
-	// exact SQL account creation supports chain-excluded key families.
-	keyScope := bwtest.NodeBenchmarkChannelScope()
-	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
-
-	for _, account := range workload.Accounts() {
-		number := wallet.AccountNumber(account.Number)
-		params := wallet.NewAccountParams{
-			Scope:         account.Scope,
-			Name:          account.Name,
-			AccountNumber: &number,
-		}
-
-		// Channel keys use the witness schema and do not register receiving
-		// addresses for chain sync. Ordinary defaults use their own scopes.
-		if account.Scope == keyScope {
-			params.AddrSchema = &schema
-			params.NoChainSync = true
-		}
-
-		_, err := w.NewAccount(tb.Context(), params)
-		require.NoError(tb, err)
-	}
-
-	tb.Logf("fixture accounts: %s", time.Since(phaseStarted))
-	phaseStarted = time.Now()
-
-	// Bulk allocation registers ordinary chain-synced address batches. The
-	// public key allocator derives internal NoChainSync keys, so neither
-	// path needs a benchmark-only cryptographic callback.
-	var scripts [][]byte
-	for _, batch := range workload.AddressBatches() {
-		selector := wallet.NewAccountSelectorByNumber(
-			batch.Scope, wallet.AccountNumber(batch.Account),
-		)
-		if batch.Scope == keyScope {
-			for range batch.Count {
-				_, err := w.AllocateNextKey(tb.Context(), selector, false)
-				require.NoError(tb, err)
-			}
-
-			// Channel keys fill internal families, not payment addresses.
-			// Keep them out of Batch's receiving/change/closing script order.
-			continue
-		}
-
-		for remaining := batch.Count; remaining > 0; {
-			count := min(remaining, wallet.MaxBulkAddressCount)
-			addresses, err := w.NewBulkAddresses(
-				tb.Context(), selector, batch.Internal, count,
-			)
-			require.NoError(tb, err)
-
-			for _, addr := range addresses {
-				script, err := txscript.PayToAddrScript(addr.Addr)
-				require.NoError(tb, err)
-
-				scripts = append(scripts, script)
-			}
-
-			remaining -= count
-		}
-	}
-
-	tb.Logf("fixture allocation: %s", time.Since(phaseStarted))
-	phaseStarted = time.Now()
-
-	// SQL can persist the complete normalized graph and final tip through
-	// its existing batch transaction; no legacy sync-tip progression is
-	// needed.
-	require.NoError(tb, store.ApplyTxBatch(
-		tb.Context(), workload.Batch(w.ID(), scripts),
-	))
-	tb.Logf("fixture history: %s", time.Since(phaseStarted))
-
-	// Validate committed data before a newly prepared snapshot can be saved.
-	bwtest.AssertNodeBenchmarkWallet(tb, store, w.ID(), workload)
 }
 
 // RunSQLBenchmark restores each shared case using the build-selected backend:
