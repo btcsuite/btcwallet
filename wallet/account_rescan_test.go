@@ -149,9 +149,9 @@ func newAccountRescanMockSyncer(t *testing.T, method SyncMethod) (*syncer,
 }
 
 // newBlockConnectEvent builds a live EventBlockConnected at height with hash,
-// parent hash, timestamp, and optional matched tx records.
+// parent hash, and timestamp.
 func newBlockConnectEvent(hash, prevBlock chainhash.Hash, height int32,
-	ts time.Time, txs ...*wtxmgr.TxRecord) chain.Event {
+	ts time.Time) chain.Event {
 
 	return chain.Event{
 		Type: chain.EventBlockConnected,
@@ -159,8 +159,7 @@ func newBlockConnectEvent(hash, prevBlock chainhash.Hash, height int32,
 			Block: wtxmgr.Block{Hash: hash, Height: height},
 			Time:  ts,
 		},
-		PrevBlock:   prevBlock,
-		RelevantTxs: txs,
+		PrevBlock: prevBlock,
 	}
 }
 
@@ -193,14 +192,14 @@ func expectSyncerRunAtTip(store *walletmock.Store, mockChain *bwmock.Chain,
 	mockChain.On("IsCurrent").Return(true).Once()
 	store.On("GetWallet", mock.Anything, "").Return(
 		&db.WalletInfo{SyncedTo: tip}, nil,
-	).Times(5)
+	).Times(4)
 	store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
 		WalletID:    testRescanWalletID,
 		StartHeight: start,
 		EndHeight:   tip.Height,
 	}).Return(localBlocks, nil).Once()
 	mockChain.On("GetBestBlock").
-		Return(&tip.Hash, int32(tip.Height), nil).Times(4)
+		Return(&tip.Hash, int32(tip.Height), nil).Times(3)
 	mockChain.On(
 		"GetBlockHashes", int64(start), int64(tip.Height),
 	).Return(remoteHashes, nil).Once()
@@ -392,11 +391,13 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	txRec, err := wtxmgr.NewTxRecordFromMsgTx(mempoolTx, time.Unix(4, 0))
 	require.NoError(t, err)
 
-	// Step 1 (start rescan) and Step 2 (commit live block 2) see tip 1;
-	// Step 3 (catch-up height 3) and Step 4 (ensureSyncedAtTip check) see
+	// Step 1 (start rescan) polls tip 1 once upon entering live mode;
+	// contiguous live block 2, mempool txns, and rescan completion stay in
+	// live mode without polling GetBestBlock or ListTxns. The two explicit
+	// advanceChainSync calls (height 3 catch-up and ensureSyncedAtTip) see
 	// tip 3.
 	backend.On("GetBestBlock").
-		Return(&tipOne.Hash, int32(tipOne.Height), nil).Twice()
+		Return(&tipOne.Hash, int32(tipOne.Height), nil).Once()
 	backend.On("GetBestBlock").
 		Return(&tipThree.Hash, int32(tipThree.Height), nil).Twice()
 
@@ -404,10 +405,10 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	// block-2 write and catch-up block-3 write persist their checkpoints.
 	currentWallet := &db.WalletInfo{SyncedTo: tipOne}
 	store.On("GetWallet", mock.Anything, "").
-		Return(currentWallet, nil).Times(8)
+		Return(currentWallet, nil).Times(7)
 	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 		WalletID: testRescanWalletID, UnminedOnly: true,
-	}).Return(nil, nil).Twice()
+	}).Return(nil, nil).Once()
 
 	matchLiveBlockTwo := mock.MatchedBy(func(params db.TxBatchParams) bool {
 		return params.SyncedTo != nil &&
@@ -472,20 +473,21 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	require.NoError(t, s.runSyncStep(t.Context()))
 	<-fetchHeld
 
-	// Deliver a 2-block burst: block 2 arrives on BlockEvents while the
-	// source tip advances to height 3 ahead of the next runSyncStep turn.
+	// Deliver contiguous live block 2 while in live mode.
 	ev.blockEvents <- newBlockConnectEvent(
 		tipTwo.Hash, tipOne.Hash, testRescanTipTwo, time.Unix(2, 0),
 	)
 
 	require.NoError(t, s.runSyncStep(t.Context()))
+	require.True(t, s.inLiveMode)
 
-	// Next runSyncStep enters advanceChainSync -> scanBatch to catch up
-	// height 3 concurrently while height 1's historical RPC is still held,
-	// and the following advanceChainSync invokes ensureSyncedAtTip at tip.
-	require.NoError(t, s.runSyncStep(t.Context()))
-
+	// Catch up height 3 via advanceChainSync -> scanBatch while height 1's
+	// historical RPC is still held, then verify ensureSyncedAtTip at tip 3.
 	caughtUp, err := s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+
+	caughtUp, err = s.advanceChainSync(t.Context())
 
 	// Assert: Catch-up advanced SyncedTo to height 3 while the historical
 	// rescan worker stayed active, and ensureSyncedAtTip preserved
@@ -499,20 +501,22 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	require.NotNil(t, s.activeAccountRescan)
 
 	// Act: Deliver a mempool tx while the historical RPC is still held,
-	// then release the historical RPC and drive the remaining single-shot
-	// waitForEvent turns through tail-scan completion.
+	// then release the historical RPC and drive the remaining runSyncStep
+	// turns through tail-scan completion without leaving live mode.
 	ev.mempoolTxns <- txRec
 
-	require.NoError(t, s.waitForEvent(t.Context()))
+	require.NoError(t, s.runSyncStep(t.Context()))
+	require.True(t, s.inLiveMode)
 
 	release()
 
 	for s.activeAccountRescan != nil {
-		require.NoError(t, s.waitForEvent(t.Context()))
+		require.NoError(t, s.runSyncStep(t.Context()))
 	}
 
-	// Assert: The rescan and its 2..3 tail scan completed cleanly and
-	// restored syncStateSynced.
+	// Assert: The rescan and its 2..3 tail scan completed cleanly in live
+	// mode and restored syncStateSynced.
+	require.True(t, s.inLiveMode)
 	require.Equal(t, syncStateSynced, s.syncState())
 }
 
@@ -705,7 +709,7 @@ func TestAccountRescanShutdownJoinsWorker(t *testing.T) {
 		expectSyncerRunAtTip(store, backend, ev, tip)
 		store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 			WalletID: testRescanWalletID, UnminedOnly: true,
-		}).Return(nil, nil).Times(2)
+		}).Return(nil, nil).Once()
 
 		expectEmptyAccountRescanState(store, 1)
 
