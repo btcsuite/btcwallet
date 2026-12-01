@@ -220,8 +220,8 @@ func TestAccountInfoFromStoreRejectsInvalidSchema(t *testing.T) {
 	require.Nil(t, got)
 }
 
-// stubAccountDeriveFn holds the master-key material the test wallet's
-// buildAccountDeriveFn path consumes.
+// stubAccountDeriveFn holds the master-key material the kvdb
+// buildKVDBAccountDeriveFn path consumes.
 type stubAccountDeriveFn struct {
 	encryptedSeed        []byte
 	plaintextMasterKey   []byte
@@ -251,8 +251,8 @@ func newStubAccountDeriveFn(t *testing.T) stubAccountDeriveFn {
 	}
 }
 
-// expectAccountDeriveSetup supplies the encrypted bytes required before the
-// Store transaction, without expecting key decryption.
+// expectAccountDeriveSetup supplies the encrypted bytes the kvdb path reads
+// before the Store transaction, without expecting key decryption.
 func expectAccountDeriveSetup(t *testing.T, deps *mockWalletDeps,
 	stub stubAccountDeriveFn) {
 
@@ -2315,7 +2315,6 @@ func TestNewAccountCancellationPreservesCommitError(t *testing.T) {
 	result := make(chan error, 1)
 
 	expectAccountNameAvailable(deps, scope, testAccountName)
-	expectAccountDeriveSetup(t, deps, newStubAccountDeriveFn(t))
 	deps.store.On("CreateDerivedAccount", ctx,
 		db.CreateDerivedAccountParams{
 			WalletID:      w.id,
@@ -2669,7 +2668,6 @@ func TestNewAccountExistingScopeSchema(t *testing.T) {
 			deps.store.On("GetKeyScopeSchema", mock.Anything, w.id,
 				db.KeyScope(scope)).Return(*persisted, nil).Once()
 			expectAccountNameAvailable(deps, scope, testAccountName)
-			expectAccountDeriveSetup(t, deps, newStubAccountDeriveFn(t))
 			deps.store.On("CreateDerivedAccount", mock.Anything,
 				db.CreateDerivedAccountParams{
 					WalletID:      w.id,

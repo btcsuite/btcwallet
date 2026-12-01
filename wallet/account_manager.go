@@ -221,11 +221,35 @@ func validateAccountName(name string) error {
 	return publicAccountErr(waddrmgr.ValidateAccountName(name), ErrInvalidParam)
 }
 
-// buildAccountDeriveFn preloads encrypted root bytes without reentering the
+// buildAccountDeriveFn returns the callback the Store runs inside its
+// account-creation write. A SQL wallet derives in the key vault from its
+// unlocked HD root, which needs no Store read, so Wallet never holds root or
+// account private keys. kvdb wallets keep their legacy derivation.
+func (w *Wallet) buildAccountDeriveFn(
+	ctx context.Context) (db.AccountDerivationFunc, error) {
+
+	if w.addrStore != nil {
+		return w.buildKVDBAccountDeriveFn(ctx)
+	}
+
+	// handleNewAccount refuses watch-only wallets before building this
+	// callback, and a SQL wallet's watch-only mode cannot change, so the
+	// mode the Store transaction reports needs no second check.
+	return func(_ context.Context, scope db.KeyScope, accountNumber uint32,
+		_ bool) (*db.DerivedAccountData, error) {
+
+		return w.keyVault.DeriveAccount(
+			waddrmgr.KeyScope(scope), accountNumber,
+		)
+	}, nil
+}
+
+// buildKVDBAccountDeriveFn preloads encrypted root bytes without reentering the
 // Store's write transaction. Its callback decrypts only after transactional
 // scope checks pass. A missing root stays deferred so neutered-root kvdb
-// wallets can derive from their scoped coin-type key inside walletdb.
-func (w *Wallet) buildAccountDeriveFn(
+// wallets can derive from their scoped coin-type key inside walletdb. Remove
+// it with kvdb support.
+func (w *Wallet) buildKVDBAccountDeriveFn(
 	ctx context.Context) (db.AccountDerivationFunc, error) {
 
 	if w.IsWatchOnly() {
