@@ -1,15 +1,57 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
+
+// legacyBenchmarkChain supplies the prepared tip without recording each read.
+// Unused chain methods retain the shared mock's unexpected-call checks.
+type legacyBenchmarkChain struct {
+	*bwmock.Chain
+
+	tip waddrmgr.BlockStamp
+}
+
+// Keep the benchmark dependency aligned with the Wallet's existing contract.
+var _ chain.Interface = (*legacyBenchmarkChain)(nil)
+
+// GetBestBlock excludes RPC transport and mock bookkeeping from Wallet work.
+func (c *legacyBenchmarkChain) GetBestBlock() (*chainhash.Hash, int32, error) {
+	return &c.tip.Hash, c.tip.Height, nil
+}
+
+// attachLegacyBenchmarkChain lets successful legacy lookups use the saved
+// block tip. Detach the worker-free client before Loader stops the wallet.
+func attachLegacyBenchmarkChain(b *testing.B, w *Wallet) {
+	b.Helper()
+
+	client := &legacyBenchmarkChain{
+		Chain: &bwmock.Chain{},
+		tip:   w.addrStore.SyncedTo(),
+	}
+	w.cfg.DB = w.db
+	w.chainClientLock.Lock()
+	w.chainClient = client
+	w.chainClientLock.Unlock()
+	b.Cleanup(func() {
+		w.chainClientLock.Lock()
+		w.chainClient = nil
+		w.chainClientLock.Unlock()
+	})
+}
 
 // BenchmarkGetUtxoAPI benchmarks GetUtxo API and its deprecated variant
 // FetchOutpointInfo using same key scope and identical test data across
@@ -111,6 +153,49 @@ func BenchmarkGetUtxoAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	// Retain the legacy caller workflow and its confirmation semantics.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve the shared point and fixed tip before timing.
+				// The original wrapper needs DB and chain dependencies.
+				point := KVDBBenchmarkTarget(b, w, true).OutPoint
+				attachLegacyBenchmarkChain(b, w)
+
+				// Include all existing ownership and lock lookups.
+				return func() error {
+					result, err := getUtxoDeprecated(w, point)
+
+					// Retain the result without inspecting its contents.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				point := KVDBBenchmarkTarget(b, w, false).OutPoint
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.GetUtxo(ctx, point)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkListUnspentAPI benchmarks ListUnspent API and its deprecated
@@ -218,6 +303,46 @@ func BenchmarkListUnspentAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				return func() error {
+					_, err := w.ListUnspentDeprecated(
+						workload.MinConfs, workload.MaxConfs, workload.Account,
+					)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				query := UtxoQuery{
+					Account: workload.Account, MinConfs: workload.MinConfs,
+					MaxConfs: workload.MaxConfs,
+				}
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.ListUnspent(ctx, query)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkLeaseOutputAPI benchmarks LeaseOutput API and its deprecated
@@ -550,4 +675,55 @@ func BenchmarkListLeasedOutputsAPI(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkGetUtxoDifferentAPI reads a different existing item on
+// each call.
+func BenchmarkGetUtxoDifferentAPI(b *testing.B) {
+	runKVDBPointReads(b, false, prepareGetUtxo)
+}
+
+// BenchmarkGetUtxoNotFoundAPI reads a different missing item on each call.
+func BenchmarkGetUtxoNotFoundAPI(b *testing.B) {
+	runKVDBPointReads(b, true, prepareGetUtxo)
+}
+
+// prepareGetUtxo chooses the native lookup and prepares its input keys
+// before timing. Each callback retains the concrete result type.
+func prepareGetUtxo(b *testing.B, w *Wallet,
+	_ bwtest.NodeBenchmarkWorkload, count int, legacy,
+	missing bool) (func(int) error, func(error) bool) {
+
+	b.Helper()
+
+	targets := benchmarkReadTargets(b, w, count, legacy, missing)
+
+	if legacy {
+		// Successful legacy reads need the saved tip. The missing
+		// transaction exits before consulting the chain.
+		if !missing {
+			attachLegacyBenchmarkChain(b, w)
+		}
+
+		return func(i int) error {
+				result, err := getUtxoDeprecated(w, targets[i].OutPoint)
+				runtime.KeepAlive(result)
+
+				return err
+			}, func(err error) bool {
+				return errors.Is(err, ErrNotMine)
+			}
+	}
+
+	ctx := b.Context()
+
+	// Use the maintained API with its native context and miss sentinel.
+	return func(i int) error {
+			result, err := w.GetUtxo(ctx, targets[i].OutPoint)
+			runtime.KeepAlive(result)
+
+			return err
+		}, func(err error) bool {
+			return errors.Is(err, ErrUnknownOutput)
+		}
 }
