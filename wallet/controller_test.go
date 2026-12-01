@@ -2304,7 +2304,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
 		deps.store.On("GetWallet", mock.Anything, "").Return(
 			&db.WalletInfo{SyncedTo: tip}, nil,
-		).Times(6)
+		).Times(8)
 		expectMatchingRollbackBatch(deps.store, deps.chain)
 		deps.chain.On("IsCurrent").Return(true).Once()
 		deps.chain.On("SubscribeChainEvents", mock.Anything).
@@ -2315,7 +2315,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		).Times(5)
 		deps.store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 			WalletID: w.id, UnminedOnly: true,
-		}).Return(nil, nil).Times(3)
+		}).Return(nil, nil).Times(4)
 
 		// Complete startup from one empty snapshot, then keep historical
 		// scan reads empty so the rescan reaches its failing commit.

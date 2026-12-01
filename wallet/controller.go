@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -609,8 +610,10 @@ func (w *Wallet) Rescan(ctx context.Context, startHeight uint32,
 		return ErrNoScanTargets
 	}
 
+	// Clone targets before returning asynchronously so caller slice reuse
+	// cannot race with or corrupt the initial scan or follow-up tail scans.
 	return w.submitRescanRequest(
-		ctx, scanTypeTargeted, startHeight, targets,
+		ctx, scanTypeTargeted, startHeight, slices.Clone(targets),
 	)
 }
 
