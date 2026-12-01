@@ -58,8 +58,8 @@ func newAccountDeriveFn(masterPrivKey *hdkeychain.ExtendedKey,
 				hdkeychain.ErrNotPrivExtKey)
 		}
 
-		acctPriv, err := deriveBIP44AccountKey(
-			masterPrivKey, scope, accountNumber,
+		acctPriv, err := keyvault.DeriveAccountKey(
+			masterPrivKey, waddrmgr.KeyScope(scope), accountNumber,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("derive account: %w", err)
@@ -84,46 +84,6 @@ func newAccountDeriveFn(masterPrivKey *hdkeychain.ExtendedKey,
 			MasterKeyFingerprint: fingerprint,
 		}, nil
 	}
-}
-
-// deriveBIP44AccountKey returns the extended account key derived along
-// the BIP44 path m/purpose'/coin'/account' from the given master key.
-// All steps are hardened, so masterKey must be a private extended key.
-// Each level goes through keyvault.DeriveChild so legacy waddrmgr-derived
-// accounts round-trip exactly; see its doc for the BIP-32 issue #172
-// details.
-func deriveBIP44AccountKey(masterKey *hdkeychain.ExtendedKey,
-	scope db.KeyScope, account uint32) (*hdkeychain.ExtendedKey, error) {
-
-	if account > db.MaxAccountNumber {
-		return nil, fmt.Errorf("%w: account number %d exceeds max %d",
-			db.ErrMaxAccountNumberReached, account, db.MaxAccountNumber)
-	}
-
-	purposeKey, err := keyvault.DeriveChild(
-		masterKey, scope.Purpose+hdkeychain.HardenedKeyStart,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("purpose: %w", err)
-	}
-	defer purposeKey.Zero()
-
-	coinKey, err := keyvault.DeriveChild(
-		purposeKey, scope.Coin+hdkeychain.HardenedKeyStart,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("coin type: %w", err)
-	}
-	defer coinKey.Zero()
-
-	acctKey, err := keyvault.DeriveChild(
-		coinKey, account+hdkeychain.HardenedKeyStart,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("account: %w", err)
-	}
-
-	return acctKey, nil
 }
 
 // masterKeyFingerprint returns the BIP32 master-key fingerprint (the first

@@ -6,7 +6,55 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 )
+
+// DeriveAccountKey derives the extended account key along the BIP44 path
+// m/purpose'/coin'/account' from root. Every step is hardened, so root must be
+// a private extended key. Each level goes through DeriveChild so accounts that
+// waddrmgr derived round-trip exactly; see DeriveChild for BIP-32 issue #172.
+//
+// The caller keeps ownership of root and must zero the returned key. The
+// purpose and coin-type keys are zeroed here. An account above
+// db.MaxAccountNumber returns db.ErrMaxAccountNumberReached.
+//
+// It is exported only for account derivation that still happens outside the
+// SQL vault, and for tests that check derived keys.
+//
+// TODO(gus): unexport once kvdb support is removed.
+func DeriveAccountKey(root *hdkeychain.ExtendedKey, scope waddrmgr.KeyScope,
+	account uint32) (*hdkeychain.ExtendedKey, error) {
+
+	if account > db.MaxAccountNumber {
+		return nil, fmt.Errorf("%w: account number %d exceeds max %d",
+			db.ErrMaxAccountNumberReached, account, db.MaxAccountNumber)
+	}
+
+	purposeKey, err := DeriveChild(
+		root, scope.Purpose+hdkeychain.HardenedKeyStart,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("purpose: %w", err)
+	}
+	defer purposeKey.Zero()
+
+	coinKey, err := DeriveChild(
+		purposeKey, scope.Coin+hdkeychain.HardenedKeyStart,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("coin type: %w", err)
+	}
+	defer coinKey.Zero()
+
+	accountKey, err := DeriveChild(
+		coinKey, account+hdkeychain.HardenedKeyStart,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("account: %w", err)
+	}
+
+	return accountKey, nil
+}
 
 // DeriveAccountChildKey parses a serialized account-level extended private key
 // and derives the private key at path.Branch and path.Index below it.
