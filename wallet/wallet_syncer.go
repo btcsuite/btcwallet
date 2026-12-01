@@ -303,6 +303,10 @@ type syncer struct {
 	// next initialization replays it before startup rollback or later
 	// subscription events can overtake it.
 	pendingDisconnect *wtxmgr.BlockMeta
+
+	// activeAccountRescan tracks the sole background account rescan worker,
+	// or nil when no account rescan is running.
+	activeAccountRescan *accountRescan
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -811,6 +815,9 @@ func (s *syncer) run(ctx context.Context) error {
 	// Always retire any active live subscription when this worker exits so
 	// no subscription outlives the syncer run or leaks during backoff.
 	defer s.closeSubscription()
+
+	// Cancel and join any active background account rescan on exit.
+	defer s.stopAccountRescan()
 
 	// Initialize the chain sync state.
 	err := s.initChainSync(ctx)
