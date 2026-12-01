@@ -1,0 +1,88 @@
+package bench
+
+import (
+	"runtime"
+	"testing"
+
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
+)
+
+// BenchmarkGetAddressInfo selects one native SQL backend on shared
+// node data.
+func BenchmarkGetAddressInfo(b *testing.B) {
+	RunSQLBenchmark(
+		b,
+		func(b *testing.B, w *wallet.Wallet,
+			workload bwtest.NodeBenchmarkWorkload) func() error {
+
+			b.Helper()
+
+			// Resolve request inputs before timing;
+			// repeat only the native API operation.
+			addr := SQLBenchmarkTarget(b, w).Address
+			ctx := b.Context()
+
+			return func() error {
+				_, err := w.GetAddressInfo(ctx, addr)
+
+				return err
+			}
+		},
+	)
+}
+
+// BenchmarkGetAddressInfoDifferent reads a different existing item
+// on each call.
+func BenchmarkGetAddressInfoDifferent(b *testing.B) {
+	runSQLPointReads(b, false, wallet.ErrAddressNotFound, prepareGetAddressInfo)
+}
+
+// BenchmarkGetAddressInfoNotFound reads a different missing item on each call.
+func BenchmarkGetAddressInfoNotFound(b *testing.B) {
+	runSQLPointReads(b, true, wallet.ErrAddressNotFound, prepareGetAddressInfo)
+}
+
+// prepareGetAddressInfo resolves all lookup inputs before timing.
+func prepareGetAddressInfo(b *testing.B, w *wallet.Wallet,
+	_ bwtest.NodeBenchmarkWorkload, count int, missing bool) func(int) error {
+
+	b.Helper()
+
+	targets := benchmarkReadTargets(b, w, count, missing)
+	ctx := b.Context()
+
+	// Retain the native result so its construction is part of the read.
+	return func(i int) error {
+		result, err := w.GetAddressInfo(ctx, targets[i].Address)
+		runtime.KeepAlive(result)
+
+		return err
+	}
+}
+
+// BenchmarkListAddresses selects one native SQL backend on shared node
+// data.
+func BenchmarkListAddresses(b *testing.B) {
+	RunSQLBenchmark(
+		b,
+		func(b *testing.B, w *wallet.Wallet,
+			workload bwtest.NodeBenchmarkWorkload) func() error {
+
+			b.Helper()
+
+			// Resolve request inputs before timing;
+			// repeat only the native API operation.
+			ctx := b.Context()
+
+			return func() error {
+				_, err := w.ListAddresses(
+					ctx, "default", waddrmgr.TaprootPubKey,
+				)
+
+				return err
+			}
+		},
+	)
+}

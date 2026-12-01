@@ -1,10 +1,13 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,6 +111,47 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	// Preserve native workflows; the report states scope/balance differences.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Include the original caller's address and receipt reads.
+				return func() error {
+					result, err := listAddressesDeprecated(
+						w, waddrmgr.DefaultAccountNum,
+					)
+
+					// Retain the result without inspecting its contents.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.ListAddresses(
+						ctx, "default", waddrmgr.TaprootPubKey,
+					)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkGetAddressInfoAPI benchmarks GetAddressInfo API and its deprecated
@@ -203,6 +247,43 @@ func BenchmarkGetAddressInfoAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				addr := KVDBBenchmarkTarget(b, w, true).Address
+
+				return func() error {
+					_, err := w.AddressInfoDeprecated(addr)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				addr := KVDBBenchmarkTarget(b, w, false).Address
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.GetAddressInfo(ctx, addr)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkNewAddressUsedRotationAPI benchmarks NewAddress, marking each
@@ -766,4 +847,50 @@ func BenchmarkScriptForOutputAPI(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkGetAddressInfoDifferentAPI reads a different existing item on
+// each call.
+func BenchmarkGetAddressInfoDifferentAPI(b *testing.B) {
+	runKVDBPointReads(b, false, prepareGetAddressInfo)
+}
+
+// BenchmarkGetAddressInfoNotFoundAPI reads a different missing item
+// on each call.
+func BenchmarkGetAddressInfoNotFoundAPI(b *testing.B) {
+	runKVDBPointReads(b, true, prepareGetAddressInfo)
+}
+
+// prepareGetAddressInfo chooses the native lookup and prepares its input keys
+// before timing. Each callback retains the concrete result type.
+func prepareGetAddressInfo(b *testing.B, w *Wallet,
+	_ bwtest.NodeBenchmarkWorkload, count int, legacy,
+	missing bool) (func(int) error, func(error) bool) {
+
+	b.Helper()
+
+	targets := benchmarkReadTargets(b, w, count, legacy, missing)
+
+	if legacy {
+		return func(i int) error {
+				result, err := w.AddressInfoDeprecated(targets[i].Address)
+				runtime.KeepAlive(result)
+
+				return err
+			}, func(err error) bool {
+				return isAddrMgrErr(err, waddrmgr.ErrAddressNotFound)
+			}
+	}
+
+	ctx := b.Context()
+
+	// Use the maintained API with its native context and miss sentinel.
+	return func(i int) error {
+			result, err := w.GetAddressInfo(ctx, targets[i].Address)
+			runtime.KeepAlive(result)
+
+			return err
+		}, func(err error) bool {
+			return errors.Is(err, ErrAddressNotFound)
+		}
 }
