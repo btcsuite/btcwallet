@@ -49,6 +49,11 @@ type Vault interface {
 	// must remain locked. If Unlock is called while the vault is already
 	// unlocked, it must return ErrVaultUnlocked without validating the provided
 	// passphrase.
+	//
+	// Callers must not run Unlock concurrently with another Unlock or with
+	// ChangePassphrase; Wallet serializes them on its main loop. That
+	// exclusion lets the vault read credentials from the Store without
+	// holding the guard that operations inside a Store transaction wait for.
 	Unlock(ctx context.Context, passphrase []byte) error
 
 	// Lock locks the vault and erases secret material from memory. Lock is
@@ -90,6 +95,9 @@ type Vault interface {
 	// required even while locked, because a locked vault holds no decrypted
 	// keys and must re-derive the old master key from the persisted
 	// parameters before re-wrapping under the new one.
+	//
+	// Callers must not run ChangePassphrase concurrently with Unlock or
+	// another ChangePassphrase; see Unlock.
 	ChangePassphrase(ctx context.Context,
 		params ChangePassphraseParams) error
 

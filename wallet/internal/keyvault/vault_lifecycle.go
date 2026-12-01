@@ -43,11 +43,18 @@ func (v *WalletVault) IsLocked() bool {
 // state using the provided private passphrase. If the vault is already
 // unlocked, Unlock returns ErrVaultUnlocked and does not validate the
 // passphrase.
+//
+// The guard is released while Unlock reads the Store and derives keys. An
+// operation inside a Store transaction may wait for the guard, so holding it
+// across the read could deadlock a single-connection pool. The caller's
+// Unlock/ChangePassphrase exclusion keeps the credentials stable meanwhile,
+// and only Unlock installs runtime state, so none appears before it does.
 func (v *WalletVault) Unlock(ctx context.Context, passphrase []byte) error {
 	v.mtx.Lock()
-	defer v.mtx.Unlock()
+	unlocked := v.unlockedState != nil
+	v.mtx.Unlock()
 
-	if v.unlockedState != nil {
+	if unlocked {
 		return fmt.Errorf("wallet %d vault Unlock: %w", v.walletID,
 			ErrVaultUnlocked)
 	}
@@ -64,7 +71,9 @@ func (v *WalletVault) Unlock(ctx context.Context, passphrase []byte) error {
 			v.walletID, err)
 	}
 
+	v.mtx.Lock()
 	v.unlockedState = state
+	v.mtx.Unlock()
 
 	return nil
 }
@@ -220,6 +229,12 @@ func decryptCryptoKey(masterPrivateKey *snacl.SecretKey,
 // runtime keys held while unlocked are never touched, and a locked vault leaves
 // no decrypted state behind because the rotation reads and re-encrypts only the
 // persisted ciphertext.
+//
+// Rotation never reads or writes runtime state, so it does not take the guard.
+// Holding the guard across its Store calls would invert the Store-then-guard
+// lock order of operations that run inside a Store transaction, such as
+// account derivation. Rotation re-wraps the crypto keys without changing them,
+// so ciphertext such operations produce stays valid across it.
 func (v *WalletVault) ChangePassphrase(ctx context.Context,
 	params ChangePassphraseParams) error {
 
@@ -239,13 +254,6 @@ func (v *WalletVault) ChangePassphrase(ctx context.Context,
 	}
 
 	oldPassphrase, newPassphrase := params.PrivateOld, params.PrivateNew
-
-	// Hold the lock for the whole rotation so it serializes against
-	// Lock/Unlock/Encrypt/Decrypt. The rotation itself never reads or
-	// writes v.unlockedState, so the vault's locked/unlocked state is
-	// preserved regardless of the outcome.
-	v.mtx.Lock()
-	defer v.mtx.Unlock()
 
 	secrets, err := v.store.GetWalletSecrets(ctx, v.walletID)
 	if err != nil {
