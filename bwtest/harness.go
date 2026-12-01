@@ -199,6 +199,15 @@ func (h *HarnessTest) Subtest(t *testing.T) *HarnessTest {
 func (h *HarnessTest) NewWalletManager() *wallet.Manager {
 	h.Helper()
 
+	return h.newWalletManager(0)
+}
+
+// newWalletManager builds and registers a Manager like NewWalletManager. A
+// positive maxConnections bounds the SQL connection pool; zero keeps the store
+// default, and kvdb ignores it.
+func (h *HarnessTest) newWalletManager(maxConnections int) *wallet.Manager {
+	h.Helper()
+
 	// Switch explicitly so every -db value exercises the selected Manager.
 	var backend wallet.DBBackend
 
@@ -228,6 +237,7 @@ func (h *HarnessTest) NewWalletManager() *wallet.Manager {
 		RecoveryWindow:          defaultWalletRecoveryWindow,
 		WalletSyncRetryInterval: defaultWalletSyncRetryInterval,
 		KVDBPubPassphrase:       []byte(defaultPubPass),
+		MaxConnections:          maxConnections,
 	}
 
 	manager, err := wallet.NewManager(h.Context(), managerCfg)

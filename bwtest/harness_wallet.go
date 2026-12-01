@@ -99,6 +99,12 @@ type WalletFixture struct {
 
 	// Unlocked unlocks the wallet once it has started.
 	Unlocked bool
+
+	// MaxConnections bounds the SQL connection pool of the wallet's Manager,
+	// so a case can make operations wait for each other through the pool.
+	// Zero keeps the store default; kvdb ignores it. ReloadWallet reopens
+	// with the default pool.
+	MaxConnections int
 }
 
 // NewWallet creates, registers and prepares a wallet as the fixture describes,
@@ -127,7 +133,7 @@ func (h *HarnessTest) NewWallet(fixture WalletFixture) (*wallet.Wallet,
 		params.InitialAccounts = fixture.InitialAccounts
 	}
 
-	manager := h.NewWalletManager()
+	manager := h.newWalletManager(fixture.MaxConnections)
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start wallet manager")
 
