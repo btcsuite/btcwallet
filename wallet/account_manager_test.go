@@ -1266,6 +1266,65 @@ func TestNewAccountMissingHDSeedDefersToStore(t *testing.T) {
 	require.Equal(t, AccountNumber(1), *account.AccountNumber)
 }
 
+// TestNewAccountSQLDerivesInVault verifies SQL account creation gets its
+// account material from the key vault. Wallet must not read the encrypted HD
+// root or decrypt it: the strict mocks expect neither call.
+func TestNewAccountSQLDerivesInVault(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The vault serves exactly one derivation for account 1.
+	w, deps := createUnlockedSQLWalletWithMocks(t)
+	scope := waddrmgr.KeyScopeBIP0084
+	dbScope := db.KeyScope(scope)
+	accountNumber := uint32(1)
+	derived := &db.DerivedAccountData{
+		PublicKey:            []byte("account xpub"),
+		EncryptedPrivateKey:  []byte("sealed account xprv"),
+		MasterKeyFingerprint: 0x01020304,
+	}
+
+	expectAccountNameAvailable(deps, scope, testAccountName)
+	deps.vault.On("DeriveAccount", scope, accountNumber).Return(
+		derived, nil,
+	).Once()
+
+	// The Store runs the callback inside its write transaction.
+	var (
+		got       *db.DerivedAccountData
+		deriveErr error
+	)
+
+	deps.store.On("CreateDerivedAccount", mock.Anything,
+		db.CreateDerivedAccountParams{
+			WalletID: w.id,
+			Scope:    dbScope,
+			Name:     testAccountName,
+		}, mock.Anything).Return(&db.AccountInfo{
+		AccountNumber: &accountNumber,
+		AccountName:   testAccountName,
+		KeyScope:      dbScope,
+	}, nil).Once().Run(func(args mock.Arguments) {
+		deriveFn, ok := args.Get(2).(db.AccountDerivationFunc)
+		if !ok {
+			return
+		}
+
+		got, deriveErr = deriveFn(t.Context(), dbScope, accountNumber, false)
+	})
+
+	// Act: Create the next account through the public request path.
+	account, err := w.NewAccount(t.Context(), NewAccountParams{
+		Scope: scope,
+		Name:  testAccountName,
+	})
+
+	// Assert: The Store received the vault's material unchanged.
+	require.NoError(t, err)
+	require.Equal(t, AccountNumber(1), *account.AccountNumber)
+	require.NoError(t, deriveErr)
+	require.Same(t, derived, got)
+}
+
 // TestRenameAccount verifies RenameAccount routes through the Store and
 // translates account-name validation failures.
 func TestRenameAccount(t *testing.T) {
