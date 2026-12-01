@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
@@ -213,4 +214,111 @@ func TestUpdateTxUnconfirmedSpendKeepsLeases(t *testing.T) {
 	require.Equal(t, map[wire.OutPoint]db.LockID{
 		outPoints[0]: {1}, outPoints[1]: {1},
 	}, leasedByID(t, store, walletID))
+}
+
+// TestConfirmedSpendKeepsUnrelatedAndOtherWalletLeases verifies that confirming
+// a spend deletes only the spending wallet's leases on spent inputs, keeping
+// unrelated same-wallet leases and other-wallet leases intact even when both
+// wallets record the same funding outpoint and spending transaction.
+func TestConfirmedSpendKeepsUnrelatedAndOtherWalletLeases(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record one shared funding tx whose output 0 is credited and
+	// leased in both wallets (same outpoint) and whose output 1 is an
+	// unrelated leased output in wallet A.
+	store := NewTestStore(t)
+	scope := db.KeyScopeBIP0084
+	wA := newWallet(t, store, "wallet-lease-isolation-a")
+	wB := newWallet(t, store, "wallet-lease-isolation-b")
+	createDerivedAccount(t, store, wA, scope, "default")
+	createDerivedAccount(t, store, wB, scope, "default")
+	addrA := newDerivedAddress(t, store, wA, scope, "default", false)
+	addrB := newDerivedAddress(t, store, wB, scope, "default", false)
+	require.Equal(t, addrA.ScriptPubKey, addrB.ScriptPubKey)
+
+	received := time.Unix(1710001900, 0)
+	funding := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 10_000, PkScript: addrA.ScriptPubKey},
+			{Value: 10_001, PkScript: addrA.ScriptPubKey},
+		},
+	)
+	sharedOut := wire.OutPoint{Hash: funding.TxHash(), Index: 0}
+	unrelatedOut := wire.OutPoint{Hash: funding.TxHash(), Index: 1}
+
+	for _, p := range []db.CreateTxParams{
+		{
+			WalletID: wA, Tx: funding, Received: received,
+			Status:  db.TxStatusPublished,
+			Credits: map[uint32]address.Address{0: nil, 1: nil},
+		},
+		{
+			WalletID: wB, Tx: funding, Received: received,
+			Status:  db.TxStatusPublished,
+			Credits: map[uint32]address.Address{0: nil},
+		},
+	} {
+		require.NoError(t, store.CreateTx(t.Context(), p))
+	}
+
+	for _, p := range []db.LeaseOutputParams{
+		{
+			WalletID: wA, ID: db.LockID{1},
+			OutPoint: sharedOut, Duration: time.Hour,
+		},
+		{
+			WalletID: wA, ID: db.LockID{2},
+			OutPoint: unrelatedOut, NoExpiry: true,
+		},
+		{
+			WalletID: wB, ID: db.LockID{3},
+			OutPoint: sharedOut, NoExpiry: true,
+		},
+	} {
+		_, err := store.LeaseOutput(t.Context(), p)
+		require.NoError(t, err)
+	}
+
+	// Record the same spend unconfirmed in wallet B so wallet B shares the
+	// exact spender hash, input row, and leased outpoint before wallet A
+	// confirms the spend.
+	spend := newRegularTx(
+		[]wire.OutPoint{sharedOut},
+		[]*wire.TxOut{{Value: 9_000, PkScript: []byte{0x51}}},
+	)
+	unconfirmedB := db.CreateTxParams{
+		WalletID: wB, Tx: spend, Received: received,
+		Status: db.TxStatusPublished,
+	}
+	require.NoError(t, store.CreateTx(t.Context(), unconfirmedB))
+
+	blockA := CreateBlockFixture(t, store.Queries(), wA, 500)
+
+	// Act: Confirm the spend in wallet A, disconnect and remove it from wallet
+	// A, and remove wallet B's unconfirmed copy so surviving leases are active.
+	confirmedA := db.CreateTxParams{
+		WalletID: wA, Tx: spend, Block: &blockA, Received: received,
+		Status: db.TxStatusPublished,
+	}
+	require.NoError(t, store.CreateTx(t.Context(), confirmedA))
+
+	err := store.DisconnectBlock(
+		t.Context(), wA, blockA, nil,
+		map[uint32]*chainhash.Hash{blockA.Height: nil},
+	)
+	require.NoError(t, err)
+
+	for _, walletID := range []uint32{wA, wB} {
+		del := db.DeleteTxParams{WalletID: walletID, Txid: spend.TxHash()}
+		require.NoError(t, store.DeleteTx(t.Context(), del))
+	}
+
+	// Assert: Wallet A removed only the spent outpoint's lease while keeping
+	// its unrelated lease, and wallet B kept its lease on the shared outpoint.
+	wantA := map[wire.OutPoint]db.LockID{unrelatedOut: {2}}
+	require.Equal(t, wantA, leasedByID(t, store, wA))
+
+	wantB := map[wire.OutPoint]db.LockID{sharedOut: {3}}
+	require.Equal(t, wantB, leasedByID(t, store, wB))
 }
