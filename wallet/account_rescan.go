@@ -33,8 +33,15 @@ type accountRescan struct {
 	// startHeight is the inclusive lower block height this run scans.
 	startHeight int32
 
-	// endHeight is the inclusive upper block height this run scans.
+	// endHeight is the inclusive upper block height this run scans. It
+	// remains immutable after launch so the background worker reads it
+	// without synchronization.
 	endHeight int32
+
+	// safeHeight is the highest block height still canonically covered by
+	// this pass. It is initialized to endHeight and lowered exclusively on
+	// the syncer goroutine whenever applyDisconnect rewinds below it.
+	safeHeight int32
 
 	// cancel stops the worker context on completion, error, or shutdown.
 	cancel context.CancelFunc
@@ -57,6 +64,7 @@ func (s *syncer) startAccountRescan(ctx context.Context, req *scanReq,
 		req:         req,
 		startHeight: startHeight,
 		endHeight:   endHeight,
+		safeHeight:  endHeight,
 		cancel:      cancel,
 		results:     make(chan accountRescanResult),
 		done:        make(chan struct{}),
@@ -201,9 +209,50 @@ func (s *syncer) handleAccountRescanResult(ctx context.Context,
 	return s.finishAccountRescanErr(err)
 }
 
+// recordAccountRescanReorg lowers the active account rescan's safe height to
+// forkHeight after applyDisconnect commits a rollback. Keeping the minimum
+// across multiple disconnects during one pass ensures completion re-scans all
+// replacement blocks above the deepest invalidated fork.
+func (s *syncer) recordAccountRescanReorg(forkHeight int32) {
+	// applyDisconnect also runs for ordinary live disconnects, catch-up
+	// rollbacks, and startup rollbacks when no account rescan is active,
+	// so there is no active pass to update.
+	if s.activeAccountRescan == nil {
+		return
+	}
+
+	// Lower safeHeight monotonically so a shallower subsequent disconnect
+	// never masks an earlier deeper fork within the same pass.
+	s.activeAccountRescan.safeHeight = min(
+		s.activeAccountRescan.safeHeight, forkHeight,
+	)
+}
+
+// nextTailStart computes the inclusive start height for a follow-up tail pass
+// given the wallet's current syncedHeight, assuming the current pass finished
+// cleanly through endHeight and safeHeight reflects the lowest applied
+// disconnect fork. It returns (0, false) when no requested blocks remain above
+// safeHeight up to syncedHeight.
+func (scan *accountRescan) nextTailStart(syncedHeight int32) (int32, bool) {
+	// Clamp safeHeight+1 to the original requested start height so a deep
+	// or pre-birthday fork (-1) never scans earlier than requested.
+	nextStart := max(scan.req.startBlock.Height, scan.safeHeight+1)
+
+	// Return no follow-up work whenever nextStart exceeds syncedHeight,
+	// which uniformly handles canonical tip completion, shortened chains
+	// already covered by the committed prefix, pending catch-up after a
+	// disconnect, and replacement tips below req.startBlock.Height.
+	if nextStart > syncedHeight {
+		return 0, false
+	}
+
+	return nextStart, true
+}
+
 // completeAccountRescan finalizes a worker whose result channel closed
-// cleanly, draining buffered live block events and launching a tail scan if
-// SyncedTo advanced past endHeight while the worker ran.
+// cleanly, draining buffered live block events and launching a follow-up tail
+// scan if SyncedTo advanced past safeHeight or a disconnect invalidated blocks
+// at or below endHeight while the worker ran.
 func (s *syncer) completeAccountRescan(ctx context.Context) error {
 	ctxErr := ctx.Err()
 	if ctxErr != nil {
@@ -211,7 +260,8 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 	}
 
 	// Drain buffered live block events so mid-scan live connects advance
-	// SyncedTo before deciding whether a tail scan is needed.
+	// SyncedTo and queued disconnects record their applied fork height on
+	// activeAccountRescan before computing the follow-up range.
 	err := s.drainBlockEvents(ctx)
 	if err != nil {
 		return err
@@ -222,12 +272,17 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 		return s.finishAccountRescanErr(err)
 	}
 
+	// Compute the follow-up start height before stopAccountRescan clears
+	// activeAccountRescan so any launched replacement pass starts with a
+	// fresh safeHeight initialized to synced.Height while preserving req.
 	req := s.activeAccountRescan.req
-	endHeight := s.activeAccountRescan.endHeight
+	nextStart, needsTail := s.activeAccountRescan.nextTailStart(
+		synced.Height,
+	)
 	s.stopAccountRescan()
 
-	if synced.Height > endHeight {
-		s.startAccountRescan(ctx, req, endHeight+1, synced.Height)
+	if needsTail {
+		s.startAccountRescan(ctx, req, nextStart, synced.Height)
 
 		return nil
 	}
@@ -236,7 +291,8 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 		uint32(syncStateRescanning), uint32(syncStateSynced),
 	)
 	log.Infof("Account rescan complete from height %d to %d for %d "+
-		"accounts", req.startBlock.Height, endHeight, len(req.targets))
+		"accounts", req.startBlock.Height, synced.Height,
+		len(req.targets))
 
 	return nil
 }

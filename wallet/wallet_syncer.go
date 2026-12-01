@@ -3470,5 +3470,10 @@ func (s *syncer) applyDisconnect(ctx context.Context, block db.Block,
 		return fmt.Errorf("disconnect Wallet history: %w", err)
 	}
 
+	// Record the applied fork height on any active account rescan so its
+	// completion check re-scans replacement blocks above fork without
+	// re-scanning earlier canonical batches.
+	s.recordAccountRescanReorg(fork.Height)
+
 	return nil
 }
