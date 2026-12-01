@@ -1,10 +1,13 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -182,6 +185,43 @@ func BenchmarkListAccountsAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	// Preserve native workflows; the report states scope/balance differences.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Include every scoped Accounts call and its existing mapping.
+				return func() error {
+					result, err := listAccountsDeprecated(w)
+
+					// Retain the result without inspecting its contents.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.ListAccounts(ctx)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkListAccountsByNameAPI benchmarks ListAccountsByName API and a
@@ -472,6 +512,54 @@ func BenchmarkGetAccountAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Keep full legacy account result construction
+				// inside each measured call.
+				return func() error {
+					result, err := getAccountDeprecated(
+						w, waddrmgr.KeyScopeBIP0086,
+						"default",
+					)
+
+					// Retain the complete result so the
+					// call includes its construction.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				ctx := b.Context()
+
+				return func() error {
+					result, err := w.GetAccount(
+						ctx, waddrmgr.KeyScopeBIP0086,
+						"default",
+					)
+
+					// Retain the complete result so the
+					// call includes its construction.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkRenameAccountAPI benchmarks RenameAccount API and
@@ -711,4 +799,51 @@ func BenchmarkImportAccountAPI(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkGetAccountDifferentAPI reads a different existing item on
+// each call.
+func BenchmarkGetAccountDifferentAPI(b *testing.B) {
+	runKVDBPointReads(b, false, prepareGetAccount)
+}
+
+// BenchmarkGetAccountNotFoundAPI reads a different missing item on each call.
+func BenchmarkGetAccountNotFoundAPI(b *testing.B) {
+	runKVDBPointReads(b, true, prepareGetAccount)
+}
+
+// prepareGetAccount chooses the native lookup and prepares its input keys
+// before timing. Each callback retains the concrete result type.
+func prepareGetAccount(b *testing.B, w *Wallet,
+	workload bwtest.NodeBenchmarkWorkload, count int, legacy,
+	missing bool) (func(int) error, func(error) bool) {
+
+	b.Helper()
+
+	scopes, names := bwtest.NodeBenchmarkAccountReadTargets(
+		b, workload, count, missing,
+	)
+
+	if legacy {
+		return func(i int) error {
+				result, err := getAccountDeprecated(w, scopes[i], names[i])
+				runtime.KeepAlive(result)
+
+				return err
+			}, func(err error) bool {
+				return errors.Is(err, errAccountNotFound)
+			}
+	}
+
+	ctx := b.Context()
+
+	// Use the maintained API with its native context and miss sentinel.
+	return func(i int) error {
+			result, err := w.GetAccount(ctx, scopes[i], names[i])
+			runtime.KeepAlive(result)
+
+			return err
+		}, func(err error) bool {
+			return errors.Is(err, ErrAccountNotFound)
+		}
 }
