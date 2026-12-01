@@ -140,21 +140,39 @@ func (q *Queries) DeleteExpiredUtxoLeases(ctx context.Context, arg DeleteExpired
 }
 
 const DeleteUtxoLeasesSpentByConfirmedTx = `-- name: DeleteUtxoLeasesSpentByConfirmedTx :execrows
+WITH spender AS MATERIALIZED (
+    -- A closed hash range with matching ORDER BY and LIMIT 1 keeps the
+    -- (wallet_id, tx_hash) sort pathkey so uidx_transactions_hash wins even
+    -- on empty tables and keeps post-ANALYZE estimates at one spender row.
+    SELECT s.id
+    FROM transactions AS s
+    WHERE
+        s.wallet_id = $1
+        AND s.tx_hash >= $2
+        AND s.tx_hash <= $2
+        AND s.block_height IS NOT NULL
+    ORDER BY s.wallet_id, s.tx_hash
+    LIMIT 1
+),
+
+spent_utxos AS MATERIALIZED (
+    -- Materialization evaluates these joins once across active leases, while
+    -- explicit wallet_id predicates keep parent lookups on
+    -- uidx_transactions_hash.
+    SELECT u.id
+    FROM spender AS t
+    INNER JOIN tx_inputs AS claim
+        ON claim.wallet_id = $1 AND t.id = claim.tx_id
+    INNER JOIN transactions AS parent
+        ON parent.wallet_id = $1 AND claim.prev_tx_hash = parent.tx_hash
+    INNER JOIN utxos AS u
+        ON parent.id = u.tx_id AND claim.prev_output_index = u.output_index
+)
+
 DELETE FROM utxo_leases
 WHERE
     utxo_leases.wallet_id = $1
-    AND utxo_leases.utxo_id IN (
-        SELECT u.id
-        FROM transactions AS t
-        INNER JOIN tx_inputs AS claim ON t.wallet_id = claim.wallet_id AND t.id = claim.tx_id
-        INNER JOIN transactions AS parent
-            ON claim.wallet_id = parent.wallet_id AND claim.prev_tx_hash = parent.tx_hash
-        INNER JOIN utxos AS u ON parent.id = u.tx_id AND claim.prev_output_index = u.output_index
-        WHERE
-            t.wallet_id = $1
-            AND t.tx_hash = $2
-            AND t.block_height IS NOT NULL
-    )
+    AND utxo_leases.utxo_id IN (SELECT id FROM spent_utxos)
 `
 
 type DeleteUtxoLeasesSpentByConfirmedTxParams struct {
@@ -165,13 +183,14 @@ type DeleteUtxoLeasesSpentByConfirmedTxParams struct {
 // Deletes the leases on outputs spent by one confirmed transaction.
 //
 // How:
-//   - Resolves the spender by wallet and hash, and deletes only when it has a
-//     confirming block, so an unconfirmed spend keeps its leases.
+//   - Materializes the confirmed spender row, then its wallet-owned spent UTXO
+//     IDs before deleting leases; unconfirmed spends delete nothing.
 //   - Applies to timed leases and leases without expiry alike.
 //
 // Performance:
-//   - Resolves the spender through its unique hash and reaches its inputs
-//     through the input-position and prevout indexes.
+//   - Forces `uidx_transactions_hash` even under a cached empty-table generic
+//     plan and materializes `spent_utxos` so post-ANALYZE lease growth does not
+//     re-execute the input/parent joins per lease.
 func (q *Queries) DeleteUtxoLeasesSpentByConfirmedTx(ctx context.Context, arg DeleteUtxoLeasesSpentByConfirmedTxParams) (int64, error) {
 	result, err := q.db.Exec(ctx, DeleteUtxoLeasesSpentByConfirmedTx, arg.WalletID, arg.TxHash)
 	if err != nil {
