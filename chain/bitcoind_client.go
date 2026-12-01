@@ -57,14 +57,10 @@ type BitcoindClient struct {
 	// the RPC and ZMQ connections to a bitcoind node.
 	chainConn *BitcoindConn
 
-	// batchClient is a secondary RPC client dedicated for batch requests.
-	// This client is created specifically for batch operations because the
-	// rpcclient.Client in batch mode is stateful, accumulating requests
-	// until `Send()` is called. Using a dedicated instance avoids race
-	// conditions and ensures isolation from other concurrent RPC calls
-	// made by the main `chainConn.client` or other `BitcoindClient`
-	// instances.
-	batchClient *rpcclient.Client
+	// batchClients provides isolated HTTP POST batch RPC clients so
+	// concurrent callers avoid shared batchList corruption and POST
+	// serialization.
+	batchClients *batchClientPool
 
 	// bestBlock keeps track of the tip of the current best chain.
 	// bestBlockMtx also orders notification queue startup with retirement.
@@ -706,8 +702,8 @@ func (c *BitcoindClient) Stop() {
 	// prevent sending notifications to it after it's been stopped.
 	c.chainConn.RemoveClient(c.id)
 
-	c.batchClient.Shutdown()
-	c.batchClient.WaitForShutdown()
+	c.batchClients.Shutdown()
+	c.batchClients.WaitForShutdown()
 }
 
 // WaitForShutdown blocks until the client has finished disconnecting and all
@@ -1558,35 +1554,35 @@ func (c *BitcoindClient) updateWatchedFilters(update any) {
 func (c *BitcoindClient) GetBlockHashes(startHeight,
 	endHeight int64) ([]chainhash.Hash, error) {
 
-	if startHeight > endHeight {
-		return nil, fmt.Errorf("%w: start height %d, end height %d",
-			ErrInvalidParam, startHeight, endHeight)
+	return c.batchClients.getBlockHashes(startHeight, endHeight)
+}
+
+// decodeBitcoindCFilter decodes a raw getblockfilter JSON response into a GCS
+// filter.
+func decodeBitcoindCFilter(resp json.RawMessage) (*gcs.Filter, error) {
+	var res struct {
+		Filter string `json:"filter"`
+		Header string `json:"header"`
 	}
 
-	client := c.batchClient
-	count := endHeight - startHeight + 1
-	hashes := make([]chainhash.Hash, 0, count)
-	futures := make([]rpcclient.FutureGetBlockHashResult, 0, count)
-
-	for h := startHeight; h <= endHeight; h++ {
-		futures = append(futures, client.GetBlockHashAsync(h))
-	}
-
-	err := client.Send()
+	err := json.Unmarshal(resp, &res)
 	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
+		return nil, fmt.Errorf("unmarshal cfilter: %w", err)
 	}
 
-	for _, f := range futures {
-		hash, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive block hash: %w", err)
-		}
-
-		hashes = append(hashes, *hash)
+	filterBytes, err := hex.DecodeString(res.Filter)
+	if err != nil {
+		return nil, fmt.Errorf("decode cfilter: %w", err)
 	}
 
-	return hashes, nil
+	filter, err := gcs.FromNBytes(
+		builder.DefaultP, builder.DefaultM, filterBytes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("parse cfilter: %w", err)
+	}
+
+	return filter, nil
 }
 
 // GetCFilters returns a slice of filters for the given block hashes.
@@ -1597,54 +1593,54 @@ func (c *BitcoindClient) GetCFilters(hashes []chainhash.Hash,
 		return nil, ErrOnlyBasicFilters
 	}
 
-	client := c.batchClient
-	filters := make([]*gcs.Filter, 0, len(hashes))
-	futures := make([]rpcclient.FutureRawResult, 0, len(hashes))
+	var filters []*gcs.Filter
 
-	for _, hash := range hashes {
-		params := []json.RawMessage{
-			json.RawMessage(fmt.Sprintf("%q", hash.String())),
-			json.RawMessage(fmt.Sprintf("%q", "basic")),
+	// Run the batch on an isolated client to avoid shared batchList races.
+	err := c.batchClients.withClient(func(client *rpcclient.Client) error {
+		filters = make([]*gcs.Filter, 0, len(hashes))
+		futures := make([]rpcclient.FutureRawResult, 0, len(hashes))
+
+		for _, hash := range hashes {
+			params := []json.RawMessage{
+				json.RawMessage(
+					fmt.Sprintf("%q", hash.String()),
+				),
+				json.RawMessage(fmt.Sprintf("%q", "basic")),
+			}
+			futures = append(futures, client.RawRequestAsync(
+				"getblockfilter", params,
+			))
 		}
-		futures = append(futures, client.RawRequestAsync(
-			"getblockfilter", params,
-		))
-	}
 
-	err := client.Send()
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = c.batchClients.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			resp, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			filter, err := decodeBitcoindCFilter(resp)
+			if err != nil {
+				return err
+			}
+
+			filters = append(filters, filter)
+		}
+
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		resp, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive cfilter: %w", err)
-		}
-
-		var res struct {
-			Filter string `json:"filter"`
-			Header string `json:"header"`
-		}
-
-		err = json.Unmarshal(resp, &res)
-		if err != nil {
-			return nil, fmt.Errorf("unmarshal cfilter: %w", err)
-		}
-
-		filterBytes, err := hex.DecodeString(res.Filter)
-		if err != nil {
-			return nil, fmt.Errorf("decode cfilter: %w", err)
-		}
-
-		filter, err := gcs.FromNBytes(
-			builder.DefaultP, builder.DefaultM, filterBytes,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("parse cfilter: %w", err)
-		}
-
-		filters = append(filters, filter)
+		return nil, err
 	}
 
 	return filters, nil
@@ -1654,56 +1650,12 @@ func (c *BitcoindClient) GetCFilters(hashes []chainhash.Hash,
 func (c *BitcoindClient) GetBlocks(hashes []chainhash.Hash) (
 	[]*wire.MsgBlock, error) {
 
-	client := c.batchClient
-	blocks := make([]*wire.MsgBlock, 0, len(hashes))
-	futures := make([]rpcclient.FutureGetBlockResult, 0, len(hashes))
-
-	for _, hash := range hashes {
-		futures = append(futures, client.GetBlockAsync(&hash))
-	}
-
-	err := client.Send()
-	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		block, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive block: %w", err)
-		}
-
-		blocks = append(blocks, block)
-	}
-
-	return blocks, nil
+	return c.batchClients.getBlocks(hashes)
 }
 
 // GetBlockHeaders returns a slice of block headers for the given block hashes.
 func (c *BitcoindClient) GetBlockHeaders(hashes []chainhash.Hash) (
 	[]*wire.BlockHeader, error) {
 
-	client := c.batchClient
-	headers := make([]*wire.BlockHeader, 0, len(hashes))
-	futures := make([]rpcclient.FutureGetBlockHeaderResult, 0, len(hashes))
-
-	for _, hash := range hashes {
-		futures = append(futures, client.GetBlockHeaderAsync(&hash))
-	}
-
-	err := client.Send()
-	if err != nil {
-		return nil, fmt.Errorf("batch send: %w", err)
-	}
-
-	for _, f := range futures {
-		header, err := f.Receive()
-		if err != nil {
-			return nil, fmt.Errorf("receive header: %w", err)
-		}
-
-		headers = append(headers, header)
-	}
-
-	return headers, nil
+	return c.batchClients.getBlockHeaders(hashes)
 }

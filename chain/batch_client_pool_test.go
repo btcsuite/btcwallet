@@ -502,3 +502,37 @@ func TestRPCClientConcurrentBatchRequests(t *testing.T) {
 	require.Equal(t, peer.hashes[0:1], histHashes)
 	require.Equal(t, peer.hashes[1:2], catchUpHashes)
 }
+
+// TestBitcoindClientConcurrentBatchRequests verifies that NewBitcoindClient
+// runs concurrent GetBlockHashes POSTs without stalling or batch corruption.
+func TestBitcoindClientConcurrentBatchRequests(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build BitcoindClient via NewBitcoindClient against peer.
+	peer := newBatchHashPeer(t, -1)
+	conn := &BitcoindConn{
+		cfg: BitcoindConfig{
+			Host: peer.host,
+			User: testBatchRPCUser,
+			Pass: testBatchRPCPass,
+		},
+		rescanClients: make(map[uint64]*BitcoindClient),
+	}
+
+	client, err := conn.NewBitcoindClient()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		peer.release()
+		client.Stop()
+	})
+
+	// Act: Run overlapping height-0 and height-1 GetBlockHashes calls,
+	// releasing height 0 only after height 1 finishes independently.
+	histHashes, catchUpHashes := assertConcurrentBatchIsolation(
+		t, peer, client,
+	)
+
+	// Assert: Both callers received their exact expected block hashes.
+	require.Equal(t, peer.hashes[0:1], histHashes)
+	require.Equal(t, peer.hashes[1:2], catchUpHashes)
+}
