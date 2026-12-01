@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/pg/sqlc"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -840,5 +844,291 @@ func TestLeaseAcquisitionConcurrentConfirmationPostgres(t *testing.T) {
 				require.Empty(t, leasedByID(t, store, walletID))
 			},
 		)
+	}
+}
+
+// pgPlanNode holds table-scan metrics extracted from a PostgreSQL JSON plan.
+type pgPlanNode struct {
+	relation     string
+	index        string
+	rowsFiltered int64
+	loops        int64
+}
+
+// acquireLeasePlanConn holds one dedicated pool connection for the test,
+// optionally enables force_generic_plan, and prepares
+// DeleteUtxoLeasesSpentByConfirmedTx under a session-local statement name.
+func acquireLeasePlanConn(t *testing.T, store *pgTestStore,
+	forceGeneric bool) *pgxpool.Conn {
+
+	t.Helper()
+
+	conn, err := store.Pool().Acquire(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(conn.Release)
+
+	if forceGeneric {
+		_, err = conn.Exec(
+			t.Context(), "SET plan_cache_mode = force_generic_plan",
+		)
+		require.NoError(t, err)
+	}
+
+	stmt := "PREPARE del_spent(bigint, bytea) AS\n" +
+		sqlc.DeleteUtxoLeasesSpentByConfirmedTx
+	_, err = conn.Exec(t.Context(), stmt, pgx.QueryExecModeSimpleProtocol)
+	require.NoError(t, err)
+
+	return conn
+}
+
+// execLeasePlanStmt runs EXECUTE del_spent on conn.
+func execLeasePlanStmt(t *testing.T, conn *pgxpool.Conn, walletID uint32,
+	txHash chainhash.Hash) {
+
+	t.Helper()
+
+	stmt := fmt.Sprintf(
+		"EXECUTE del_spent(%d, decode('%x', 'hex'))", walletID, txHash[:],
+	)
+	_, err := conn.Exec(t.Context(), stmt, pgx.QueryExecModeSimpleProtocol)
+	require.NoError(t, err)
+}
+
+// requireGenericPlanUsed asserts that del_spent on conn has executed using a
+// cached generic plan at least once.
+func requireGenericPlanUsed(t *testing.T, conn *pgxpool.Conn) {
+	t.Helper()
+
+	var genericPlans int64
+
+	const query = "SELECT generic_plans FROM pg_prepared_statements " +
+		"WHERE name = 'del_spent'"
+	require.NoError(t, conn.QueryRow(t.Context(), query).Scan(&genericPlans))
+	require.GreaterOrEqual(t, genericPlans, int64(1))
+}
+
+// explainLeasePlan runs EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE del_spent on
+// conn and returns every table-scan node in the plan tree.
+func explainLeasePlan(t *testing.T, conn *pgxpool.Conn, walletID uint32,
+	txHash chainhash.Hash) []pgPlanNode {
+
+	t.Helper()
+
+	stmt := fmt.Sprintf(
+		"EXPLAIN (ANALYZE, FORMAT JSON) "+
+			"EXECUTE del_spent(%d, decode('%x', 'hex'))",
+		walletID, txHash[:],
+	)
+
+	var (
+		rawJSON []byte
+		entries []map[string]any
+		nodes   []pgPlanNode
+		walk    func(map[string]any)
+	)
+
+	err := conn.QueryRow(
+		t.Context(), stmt, pgx.QueryExecModeSimpleProtocol,
+	).Scan(&rawJSON)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawJSON, &entries))
+	require.Len(t, entries, 1)
+
+	root, ok := entries[0]["Plan"].(map[string]any)
+	require.True(t, ok)
+
+	walk = func(raw map[string]any) {
+		// Only table-scan nodes carry Relation Name, but every child must
+		// still be visited so scans nested beneath joins, CTEs, or InitPlans
+		// are checked.
+		if rel, _ := raw["Relation Name"].(string); rel != "" {
+			idx, _ := raw["Index Name"].(string)
+			filtered, _ := raw["Rows Removed by Filter"].(float64)
+			loops, _ := raw["Actual Loops"].(float64)
+			nodes = append(
+				nodes, pgPlanNode{rel, idx, int64(filtered), int64(loops)},
+			)
+		}
+
+		children, _ := raw["Plans"].([]any)
+		for _, child := range children {
+			if childMap, ok := child.(map[string]any); ok {
+				walk(childMap)
+			}
+		}
+	}
+	walk(root)
+
+	return nodes
+}
+
+// insertConfirmedSpendPair inserts one confirmed 1-input funding/spending pair
+// in block for walletID and returns the confirmed spender hash.
+func insertConfirmedSpendPair(t *testing.T, store *pgTestStore,
+	walletID uint32, block db.Block, pkScript []byte,
+	idx int) chainhash.Hash {
+
+	t.Helper()
+
+	funding := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 10_000, PkScript: pkScript}},
+	)
+	fundParams := db.CreateTxParams{
+		WalletID: walletID, Tx: funding, Block: &block,
+		Received: time.Unix(int64(1710007000+idx*2), 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	}
+	require.NoError(t, store.CreateTx(t.Context(), fundParams))
+
+	spend := newRegularTx(
+		[]wire.OutPoint{{Hash: funding.TxHash()}},
+		[]*wire.TxOut{{Value: 9_000, PkScript: []byte{0x51}}},
+	)
+	spendParams := db.CreateTxParams{
+		WalletID: walletID, Tx: spend, Block: &block,
+		Received: time.Unix(int64(1710007001+idx*2), 0),
+		Status:   db.TxStatusPublished,
+	}
+	require.NoError(t, store.CreateTx(t.Context(), spendParams))
+
+	return spend.TxHash()
+}
+
+// TestDeleteSpentLeasesColdPlanUsesSpenderIndexPostgres verifies that caching
+// DeleteUtxoLeasesSpentByConfirmedTx on an empty unanalyzed schema uses
+// uidx_transactions_hash with zero filtered rows for every transactions scan
+// under both force_generic_plan and default plan_cache_mode = auto switchover.
+func TestDeleteSpentLeasesColdPlanUsesSpenderIndexPostgres(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Disable autovacuum on the four history/lease tables so
+	// background autoanalyze cannot invalidate the empty-table plan mid-test.
+	store := NewTestStore(t)
+	scope := db.KeyScopeBIP0084
+	wID := newWallet(t, store, "wallet-lease-cold-plan-pg")
+	createDerivedAccount(t, store, wID, scope, "default")
+	addr := newDerivedAddress(t, store, wID, scope, "default", false)
+	block := CreateBlockFixture(t, store.Queries(), wID, 1)
+
+	for _, tbl := range []string{
+		"transactions", "tx_inputs", "utxos", "utxo_leases",
+	} {
+		_, err := store.Pool().Exec(
+			t.Context(), "ALTER TABLE "+tbl+" SET (autovacuum_enabled = false)",
+		)
+		require.NoError(t, err)
+	}
+
+	// Cache the forced-generic plan on the empty schema before loading history,
+	// and prepare an auto-mode session to switch over during growth.
+	forced := acquireLeasePlanConn(t, store, true)
+	execLeasePlanStmt(t, forced, wID, chainhash.Hash{})
+	requireGenericPlanUsed(t, forced)
+
+	auto := acquireLeasePlanConn(t, store, false)
+
+	var lastSpender chainhash.Hash
+
+	for idx := range 20 {
+		lastSpender = insertConfirmedSpendPair(
+			t, store, wID, block, addr.ScriptPubKey, idx,
+		)
+		execLeasePlanStmt(t, auto, wID, lastSpender)
+	}
+
+	requireGenericPlanUsed(t, auto)
+
+	// Act: Explain both cached generic plans for the final confirmed spender.
+	forcedNodes := explainLeasePlan(t, forced, wID, lastSpender)
+	autoNodes := explainLeasePlan(t, auto, wID, lastSpender)
+
+	// Assert: Both cached plans scan transactions at least twice (spender and
+	// parent) and every scan uses uidx_transactions_hash with zero filtering.
+	for _, nodes := range [][]pgPlanNode{forcedNodes, autoNodes} {
+		txScans := 0
+		for _, node := range nodes {
+			if node.relation != "transactions" {
+				continue
+			}
+
+			txScans++
+
+			require.Equal(t, "uidx_transactions_hash", node.index)
+			require.Zero(t, node.rowsFiltered)
+		}
+
+		require.GreaterOrEqual(t, txScans, 2)
+	}
+}
+
+// TestDeleteSpentLeasesAnalyzedPlanMaterializesSpentUtxosPostgres verifies that
+// after ANALYZE runs with utxo_leases empty and unrelated leases are later
+// added without re-analyzing, the cached generic plan materializes spent_utxos
+// once rather than re-executing inner joins once per lease row.
+func TestDeleteSpentLeasesAnalyzedPlanMaterializesSpentUtxosPostgres(
+	t *testing.T) {
+
+	t.Parallel()
+
+	// Arrange: Populate history and unspent UTXOs with utxo_leases empty, run
+	// ANALYZE, warm the auto-mode generic plan, then lease unrelated UTXOs.
+	store := NewTestStore(t)
+	scope := db.KeyScopeBIP0084
+	wID, extraOutPoints := newLeaseSetFixture(
+		t, store, "wallet-lease-analyzed-plan-pg", 5,
+	)
+	addr := newDerivedAddress(t, store, wID, scope, "default", false)
+	block := CreateBlockFixture(t, store.Queries(), wID, 1)
+
+	var lastSpender chainhash.Hash
+
+	for idx := range 20 {
+		lastSpender = insertConfirmedSpendPair(
+			t, store, wID, block, addr.ScriptPubKey, idx,
+		)
+	}
+
+	_, err := store.Pool().Exec(t.Context(), "ANALYZE")
+	require.NoError(t, err)
+
+	conn := acquireLeasePlanConn(t, store, false)
+	for range 6 {
+		execLeasePlanStmt(t, conn, wID, lastSpender)
+	}
+
+	requireGenericPlanUsed(t, conn)
+
+	// Insert unrelated leases without re-analyzing so the outer utxo_leases
+	// scan drives multiple rows under the cached empty-lease generic plan.
+	for idx, outPoint := range extraOutPoints {
+		leaseParams := db.LeaseOutputParams{
+			WalletID: wID, ID: db.LockID{byte(idx + 1)},
+			OutPoint: outPoint, NoExpiry: true,
+		}
+		_, err = store.LeaseOutput(t.Context(), leaseParams)
+		require.NoError(t, err)
+	}
+
+	// Act: Explain the cached generic plan for a 1-input confirmed spender.
+	nodes := explainLeasePlan(t, conn, wID, lastSpender)
+
+	// Assert: Every scan of transactions, tx_inputs, and utxos executes at
+	// most once instead of once per outer lease row.
+	scans := map[string]int{"transactions": 0, "tx_inputs": 0, "utxos": 0}
+	for _, node := range nodes {
+		if _, ok := scans[node.relation]; !ok {
+			continue
+		}
+
+		scans[node.relation]++
+
+		require.LessOrEqual(t, node.loops, int64(1))
+	}
+
+	for rel, count := range scans {
+		require.GreaterOrEqual(t, count, 1, rel)
 	}
 }
