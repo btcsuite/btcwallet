@@ -1,10 +1,13 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,6 +175,43 @@ func BenchmarkGetTxAPI(b *testing.B) {
 			)
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				hash := KVDBBenchmarkTarget(b, w, true).OutPoint.Hash
+
+				return func() error {
+					_, err := w.GetTransaction(hash)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				hash := KVDBBenchmarkTarget(b, w, false).OutPoint.Hash
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.GetTx(ctx, hash)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkGetTxAPIConcurrently benchmarks GetTx API and its deprecated
@@ -476,6 +516,40 @@ func BenchmarkListTxnsAPI(b *testing.B) {
 			)
 		})
 	}
+
+	// Use shared node data alongside the original growth matrix.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				return func() error {
+					_, err := w.GetTransactions(nil, nil, "", nil)
+
+					return err
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing;
+				// repeat only the native API operation.
+				ctx := b.Context()
+
+				return func() error {
+					_, err := w.ListTxns(ctx, 0, -1)
+
+					return err
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkListTxnsAPIConcurrently benchmarks ListTxns API and its deprecated
@@ -788,4 +862,49 @@ func expectedSummaryValue(summary TransactionSummary) int64 {
 	}
 
 	return value
+}
+
+// BenchmarkGetTxDifferentAPI reads a different existing item on
+// each call.
+func BenchmarkGetTxDifferentAPI(b *testing.B) {
+	runKVDBPointReads(b, false, prepareGetTx)
+}
+
+// BenchmarkGetTxNotFoundAPI reads a different missing item on each call.
+func BenchmarkGetTxNotFoundAPI(b *testing.B) {
+	runKVDBPointReads(b, true, prepareGetTx)
+}
+
+// prepareGetTx chooses the native lookup and prepares its input keys
+// before timing. Each callback retains the concrete result type.
+func prepareGetTx(b *testing.B, w *Wallet,
+	_ bwtest.NodeBenchmarkWorkload, count int, legacy,
+	missing bool) (func(int) error, func(error) bool) {
+
+	b.Helper()
+
+	targets := benchmarkReadTargets(b, w, count, legacy, missing)
+
+	if legacy {
+		return func(i int) error {
+				result, err := w.GetTransaction(targets[i].OutPoint.Hash)
+				runtime.KeepAlive(result)
+
+				return err
+			}, func(err error) bool {
+				return errors.Is(err, ErrNoTx)
+			}
+	}
+
+	ctx := b.Context()
+
+	// Use the maintained API with its native context and miss sentinel.
+	return func(i int) error {
+			result, err := w.GetTx(ctx, targets[i].OutPoint.Hash)
+			runtime.KeepAlive(result)
+
+			return err
+		}, func(err error) bool {
+			return errors.Is(err, ErrTxNotFound)
+		}
 }
