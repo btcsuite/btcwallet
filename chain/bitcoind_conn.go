@@ -402,7 +402,7 @@ func getCurrentNet(client *rpcclient.Client) (wire.BitcoinNet, error) {
 // connection. This allows us to share the same connection using multiple
 // clients.
 func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
-	clientCfg := &rpcclient.ConnConfig{
+	clientCfg := rpcclient.ConnConfig{
 		Host:                 c.cfg.Host,
 		User:                 c.cfg.User,
 		Pass:                 c.cfg.Pass,
@@ -412,7 +412,7 @@ func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
 		HTTPPostMode:         true,
 	}
 
-	batchClient, err := rpcclient.NewBatch(clientCfg)
+	batchClients, err := newBatchClientPool(clientCfg)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create batch client: %w", err)
 	}
@@ -422,8 +422,8 @@ func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
 
 		id: atomic.AddUint64(&c.rescanClientCounter, 1),
 
-		chainConn:   c,
-		batchClient: batchClient,
+		chainConn:    c,
+		batchClients: batchClients,
 
 		watchedAddresses: make(map[string]struct{}),
 		watchedOutPoints: make(map[wire.OutPoint]struct{}),
