@@ -28,8 +28,8 @@ func mapDerivedSignErr(err error) error {
 	return mapAccountSecretErr(err)
 }
 
-// mapImportedKeyErr maps vault signing errors for a raw imported key to the
-// errors the legacy Store path returns. A key-less import returns
+// mapImportedKeyErr maps vault signing and export errors for a raw imported
+// key to the errors the legacy Store path returns. A key-less import returns
 // keyvault.ErrNoPrivateKey (covering watch-only SQL/kvdb imports and missing
 // kvdb secrets), which becomes ErrNoAssocPrivateKey. Other errors are returned
 // unchanged.
@@ -365,45 +365,58 @@ func (w *Wallet) computeRawSigInVault(ctx context.Context,
 }
 
 // outputSigner returns the vault signer for the single key that spends a
-// wallet output paying pkScript, as GetPrivKeyForAddress resolves it for
-// export. It maps the vault's errors to the signer errors for that kind of key
-// and checks every signature under the output's public key.
+// wallet output paying pkScript. It checks every signature under the output's
+// public key.
 func (w *Wallet) outputSigner(scriptInfo *OutputScriptInfo,
 	pkScript []byte) (*vaultInputSigner, error) {
 
+	key, mapErr, err := addressKey(scriptInfo.AddressInfo, pkScript)
+	if err != nil {
+		return nil, err
+	}
+
 	// Single-key outputs always carry their public key; see
 	// buildScriptsForAddressInfo.
-	signer := &vaultInputSigner{
+	return &vaultInputSigner{
 		vault:  w.keyVault,
+		key:    key,
 		pubKey: scriptInfo.PubKey,
-	}
+		mapErr: mapErr,
+	}, nil
+}
+
+// addressKey selects the vault key that spends a wallet output paying
+// pkScript at the address info describes, for both signing and
+// UnsafeSigner export. It also returns the mapper from the vault's errors to
+// the public signer errors for that kind of key.
+//
+// Raw imports and numberless imported-XPub children have no derivation. Only
+// a raw import holds its own key; an imported-XPub child returns
+// ErrNoAssocPrivateKey rather than falling back to account zero.
+func addressKey(info AddressInfo, pkScript []byte) (signing.KeySelector,
+	func(error) error, error) {
 
 	switch {
-	case canUseAddressInfoDerivation(scriptInfo.AddressInfo):
-		derivation := scriptInfo.Derivation
-		signer.key = signing.DerivedKey{
-			KeyScope: derivation.KeyScope,
+	case canUseAddressInfoDerivation(info):
+		key := signing.DerivedKey{
+			KeyScope: info.Derivation.KeyScope,
 			DerivationPath: waddrmgr.DerivationPath{
-				InternalAccount: derivation.Account,
-				Branch:          derivation.Branch,
-				Index:           derivation.Index,
+				InternalAccount: info.Derivation.Account,
+				Branch:          info.Derivation.Branch,
+				Index:           info.Derivation.Index,
 			},
 		}
-		signer.mapErr = mapDerivedSignErr
 
-	// Raw imports and numberless imported-XPub children have no
-	// derivation. Only a raw import holds its own key.
-	case scriptInfo.Imported:
-		signer.key = signing.ImportedKey{
-			ScriptPubKey: pkScript,
-		}
-		signer.mapErr = mapImportedKeyErr
+		return key, mapDerivedSignErr, nil
+
+	case info.Imported:
+		key := signing.ImportedKey{ScriptPubKey: pkScript}
+
+		return key, mapImportedKeyErr, nil
 
 	default:
-		return nil, ErrNoAssocPrivateKey
+		return nil, nil, ErrNoAssocPrivateKey
 	}
-
-	return signer, nil
 }
 
 // unlockingScriptInVault signs a single-key output through the wallet's vault

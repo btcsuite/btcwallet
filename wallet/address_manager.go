@@ -1156,6 +1156,21 @@ func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
 		return AddressInfo{}, fmt.Errorf("pay to addr script: %w", err)
 	}
 
+	info, err := w.getAddressInfoByScript(ctx, scriptPubKey)
+	if errors.Is(err, ErrAddressNotFound) {
+		return AddressInfo{}, fmt.Errorf("%w: addr=%v",
+			ErrAddressNotFound, a)
+	}
+
+	return info, err
+}
+
+// getAddressInfoByScript resolves the metadata of the wallet address paid by
+// scriptPubKey while its outer request owns Store access. A Store miss returns
+// ErrAddressNotFound.
+func (w *Wallet) getAddressInfoByScript(ctx context.Context,
+	scriptPubKey []byte) (AddressInfo, error) {
+
 	storeAddr, err := w.store.GetAddress(
 		ctx, db.GetAddressQuery{
 			WalletID:     w.id,
@@ -1167,8 +1182,7 @@ func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
 		// this boundary. Translate only that normalized form so raw legacy
 		// manager errors remain unexpected errors.
 		if errors.Is(err, db.ErrAddressNotFound) {
-			return AddressInfo{}, fmt.Errorf("%w: addr=%v",
-				ErrAddressNotFound, a)
+			return AddressInfo{}, ErrAddressNotFound
 		}
 
 		return AddressInfo{}, err

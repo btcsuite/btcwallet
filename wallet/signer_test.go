@@ -28,7 +28,6 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
-	"github.com/btcsuite/btcwallet/wallet/internal/bwtest/keyvaultmock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	sqlitedb "github.com/btcsuite/btcwallet/wallet/internal/db/sqlite"
 	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
@@ -85,16 +84,14 @@ func expectStorePubKey(t *testing.T, mocks *mockWalletDeps,
 func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Hold the existing deterministic key resolver inside the vault
-	// so cancellation and Stop happen before the accepted key can be returned.
-	w, deps := createTestWalletWithMocks(t)
+	// Arrange: Hold the SQL vault export so cancellation and Stop happen
+	// before the accepted key can be returned.
+	w, deps := createSQLWalletWithMocks(t)
 	startLoadedWalletForTest(t, w)
 	w.state.toUnlocked()
 
 	path := BIP32Path{KeyScope: waddrmgr.KeyScopeBIP0084}
-	key, _ := expectStoreSignerPrivKey(
-		t, deps, w.id, path.KeyScope, path.DerivationPath,
-	)
+	key, pub := deterministicPrivKey(t)
 	t.Cleanup(key.Zero)
 
 	enteredChan := make(chan struct{})
@@ -102,13 +99,15 @@ func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(releaseChan) })
 	t.Cleanup(unblock)
 
-	for _, call := range deps.vault.ExpectedCalls {
-		call.Run(func(mock.Arguments) {
+	deps.vault.On(
+		"ExportPrivateKey", mock.Anything, signing.DerivedKey(path),
+	).Return(key, nil).Once().Run(
+		func(mock.Arguments) {
 			close(enteredChan)
 
 			<-releaseChan
-		})
-	}
+		},
+	)
 
 	deps.vault.On("Lock").Return().Once()
 
@@ -150,7 +149,7 @@ func TestUnsafeSignerDeliversCanceledKey(t *testing.T) {
 	require.NotNil(t, response.key)
 	defer response.key.Zero()
 
-	require.Equal(t, key.Serialize(), response.key.Serialize())
+	require.True(t, pub.IsEqual(response.key.PubKey()))
 	response.key.Zero()
 	require.True(t, response.key.Key.IsZero())
 	require.NoError(t, <-stoppedChan)
@@ -1090,97 +1089,51 @@ func TestResolveDerivedPrivKeyFromStoreDerivedSuccess(t *testing.T) {
 	gotPriv.Zero()
 }
 
-// TestGetPrivKeyForAddressSQLDerivedAddress verifies that GetPrivKeyForAddress
-// recovers the private key for an address owned by a SQL-only account, driving
-// the store-secret + vault-decrypt fallback rather than any waddrmgr-mirrored
-// material.
-//
-// The "default" account (number 0) is mirrored between the SQL store and the
-// legacy waddrmgr manager (both seeded identically), so signing it does not
-// distinguish the store path from a legacy lookup. This test instead signs from
-// a secondary account that exists ONLY in the SQL store (a non-zero account
-// number), so the recovered key can only come from the store's encrypted
-// account secret decrypted through the vault.
-func TestGetPrivKeyForAddressSQLDerivedAddress(t *testing.T) {
+// TestSQLUnsafeSignerExportsImportedKey verifies that an accountless import
+// exports its own key using the output script, without a derivation path.
+func TestSQLUnsafeSignerExportsImportedKey(t *testing.T) {
 	t.Parallel()
 
-	w, vault := newSQLAddressSigningWallet(t)
-
-	// Create a second derived account that lives only in the SQL store; it
-	// has no counterpart in the legacy waddrmgr manager.
-	secondary, err := w.store.CreateDerivedAccount(
-		t.Context(), db.CreateDerivedAccountParams{
-			WalletID: w.id,
-			Scope:    db.KeyScope(waddrmgr.KeyScopeBIP0084),
-			Name:     "secondary",
-		}, testAccountDerivationFunc(),
-	)
-	require.NoError(t, err)
-	require.NotNil(t, secondary.AccountNumber)
-	require.NotNil(t, secondary.AccountID)
-
-	// The secondary account must not be the wallet's default account 0,
-	// which is the one mirrored through waddrmgr.
-	require.NotZero(t, *secondary.AccountNumber)
-
-	info, err := w.NewAddress(
-		t.Context(), NewAccountSelectorByName(
-			waddrmgr.KeyScopeBIP0084, "secondary",
-		), false,
+	// Arrange: Insert through the Store because SQL has no public raw
+	// private-key import method.
+	w := createSQLiteWallet(t, createTestChain(t))
+	imported, pub := deterministicPrivKey(t)
+	ciphertext, err := w.keyVault.Encrypt(
+		waddrmgr.CKTPrivate, imported.Serialize(),
 	)
 	require.NoError(t, err)
 
-	addr := info.Addr
-
-	// Read back the store's view of the address so the expected leaf key is
-	// derived at exactly the branch and index the store assigned.
-	info, err = w.GetAddressInfo(t.Context(), addr)
-	require.NoError(t, err)
-	require.NotNil(t, info.Derivation, "SQL-derived address must carry "+
-		"derivation metadata")
-	require.Equal(
-		t, *secondary.AccountNumber, info.Derivation.Account,
-	)
-
-	// Independently derive the expected leaf key from the same seed the
-	// SQL account derivation used, at the secondary account number and the
-	// store-assigned branch and index.
-	seed := bytes.Repeat([]byte{0x5A}, hdkeychain.RecommendedSeedLen)
-	master, err := hdkeychain.NewMaster(seed, &chainParams)
-	require.NoError(t, err)
-	acctKey, err := deriveBIP44AccountKey(
-		master, db.KeyScope(waddrmgr.KeyScopeBIP0084),
-		*secondary.AccountNumber,
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pub.SerializeCompressed()), w.cfg.ChainParams,
 	)
 	require.NoError(t, err)
-	wantPriv, _ := deriveLeafKeys(
-		t, acctKey, info.Derivation.Branch, info.Derivation.Index,
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	_, err = w.store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			WalletID:            w.id,
+			AddressType:         db.WitnessPubKey,
+			ScriptPubKey:        pkScript,
+			PubKey:              pub.SerializeCompressed(),
+			EncryptedPrivateKey: ciphertext,
+		},
 	)
+	require.NoError(t, err)
 
-	// Act: resolve the private key. This drives GetAccountSecret keyed by
-	// the durable account id and decrypts the account xprv through the
-	// vault.
+	// Act: Request the accountless key through the maintained public API.
 	priv, err := w.GetPrivKeyForAddress(t.Context(), addr)
-	require.NoError(t, err, "GetPrivKeyForAddress must succeed for "+
-		"SQL-only derived addresses")
-	require.NotNil(t, priv)
 
-	// Assert: the recovered key matches the independently derived leaf key,
-	// and the vault's private decrypt path actually ran.
-	require.Equal(t, wantPriv.Serialize(), priv.Serialize())
-	vault.AssertCalled(t, "Decrypt", waddrmgr.CKTPrivate, mock.Anything)
-	priv.Zero()
+	// Assert: Only the public point enters assertion diagnostics.
+	require.NoError(t, err)
+	require.True(t, pub.IsEqual(priv.PubKey()))
 }
 
 // TestNewAddressOnSQLOnlyAccount verifies that SQL-owned accounts can derive
 // receive addresses without a mirrored legacy waddrmgr account.
-//
-// The test exercises the public-key path; signer coverage for SQL-only
-// accounts is provided by TestGetPrivKeyForAddressSQLDerivedAddress.
 func TestNewAddressOnSQLOnlyAccount(t *testing.T) {
 	t.Parallel()
 
-	w, _ := newSQLAddressSigningWallet(t)
+	w := newSQLAddressWallet(t)
 
 	_, err := w.store.CreateDerivedAccount(
 		t.Context(), db.CreateDerivedAccountParams{
@@ -1906,9 +1859,8 @@ func createDummyTestTx(pkScript []byte) (*wire.TxOut, *wire.MsgTx) {
 	return prevOut, tx
 }
 
-// newSQLAddressSigningWallet returns a started, unlocked wallet whose address
-// records are stored in SQLite and signing uses a mock vault.
-func newSQLAddressSigningWallet(t *testing.T) (*Wallet, *keyvaultmock.Vault) {
+// newSQLAddressWallet starts a SQLite wallet for public address derivation.
+func newSQLAddressWallet(t *testing.T) *Wallet {
 	t.Helper()
 
 	legacyDB, cleanup := setupTestDB(t)
@@ -1962,16 +1914,6 @@ func newSQLAddressSigningWallet(t *testing.T) (*Wallet, *keyvaultmock.Vault) {
 	require.NoError(t, err)
 
 	chain := &bwmock.Chain{}
-	vault := &keyvaultmock.Vault{}
-
-	// The signer decrypts account and address secrets through the vault.
-	// The SQL store persists the account xprv (and any imported priv key)
-	// as the stored ciphertext, so an identity decrypt returns exactly that
-	// material. Kept optional so pure address-derivation tests that never
-	// sign do not trip the expectation assertions.
-	vault.On("Decrypt", waddrmgr.CKTPrivate, mock.Anything).Return(
-		identityDecrypt, nil,
-	).Maybe()
 
 	// This fixture assembles its own runtime; the shared start helper
 	// only starts the request loop and joins it before storage cleanup.
@@ -1983,8 +1925,6 @@ func newSQLAddressSigningWallet(t *testing.T) (*Wallet, *keyvaultmock.Vault) {
 		requestChan: make(chan any),
 		lockTimer:   time.NewTimer(time.Hour),
 		store:       store,
-		keyVault:    vault,
-		unsafeVault: vault,
 		cache:       newStoreRuntimeCache(store),
 		state:       newWalletState(nil),
 		cfg: Config{
@@ -2007,10 +1947,9 @@ func newSQLAddressSigningWallet(t *testing.T) (*Wallet, *keyvaultmock.Vault) {
 
 	t.Cleanup(func() {
 		chain.AssertExpectations(t)
-		vault.AssertExpectations(t)
 	})
 
-	return w, vault
+	return w
 }
 
 // TestSQLImportedXPubDerivation verifies locked public derivation selects a
@@ -2023,7 +1962,7 @@ func TestSQLImportedXPubDerivation(t *testing.T) {
 	// row projection collides with another account's BIP44 number. Distinct
 	// expected children make any selector mix-up observable, and locking the
 	// wallet proves public derivation does not require private-key access.
-	w, _ := newSQLAddressSigningWallet(t)
+	w := newSQLAddressWallet(t)
 	scope := waddrmgr.KeyScopeBIP0084
 	dbScope := db.KeyScope(scope)
 	importedKey := testAccountXPrv(t)
