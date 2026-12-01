@@ -5,6 +5,9 @@ package itest
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -1738,6 +1741,105 @@ func testAccountManagerRejectDerivedAccountIdentity(h *bwtest.HarnessTest) {
 		h, err, wallet.ErrAccountIdentityCollision,
 		"reopened retry consumed an account number",
 	)
+}
+
+// testAccountManagerCreateAccountDuringPassphraseChange verifies sequential
+// account creation and private passphrase rotation both complete when they run
+// together over a one-connection SQL pool. A creation holds its Store write
+// while the vault derives the account; rotation used to hold the vault guard
+// while waiting for the Store, which deadlocked that pool until rotation's
+// timeout failed it. Every creation must still get its own account.
+func testAccountManagerCreateAccountDuringPassphraseChange(
+	h *bwtest.HarnessTest) {
+
+	const (
+		accounts   = 32
+		rotations  = 4
+		namePrefix = "account manager rotation "
+	)
+
+	// Arrange: an unlocked wallet whose Store has a single connection, so a
+	// lock-order inversion between Store and vault cannot be absorbed by
+	// spare connections. kvdb has no pool and ignores the bound.
+	ctx := h.Context()
+	scope := waddrmgr.KeyScopeBIP0084
+	w, _ := h.NewWallet(bwtest.WalletFixture{
+		Unlocked:       true,
+		MaxConnections: 1,
+	})
+
+	// Each caller owns one result slot, so no assertion runs in a child
+	// goroutine. Rotation runs in order in its own goroutine.
+	created := make([]error, accounts)
+	rotated := make([]error, rotations)
+	passphrases := make([][]byte, rotations+1)
+	passphrases[0] = []byte(bwtest.TestWalletPrivatePassphrase)
+
+	for i := 1; i <= rotations; i++ {
+		passphrases[i] = []byte(fmt.Sprintf("rotation passphrase %d", i))
+	}
+
+	callers := &sync.WaitGroup{}
+
+	// Act: create accounts while the private passphrase rotates.
+	for i := range created {
+		callers.Add(1)
+
+		go func() {
+			defer callers.Done()
+
+			_, created[i] = w.NewAccount(ctx, wallet.NewAccountParams{
+				Scope: scope,
+				Name:  fmt.Sprintf("%s%d", namePrefix, i),
+			})
+		}()
+	}
+
+	callers.Add(1)
+
+	go func() {
+		defer callers.Done()
+
+		for i := range rotated {
+			rotated[i] = w.ChangePassphrase(
+				ctx, wallet.ChangePassphraseRequest{
+					ChangePrivate: true,
+					PrivateOld:    passphrases[i],
+					PrivateNew:    passphrases[i+1],
+				},
+			)
+		}
+	}()
+
+	callers.Wait()
+
+	// Assert: every call succeeded and the created accounts have distinct
+	// numbers and keys. Filtering by name ignores backend default accounts.
+	for i, err := range rotated {
+		require.NoError(h, err, "rotation %d failed", i)
+	}
+
+	for i, err := range created {
+		require.NoError(h, err, "account %d creation failed", i)
+	}
+
+	listed, err := w.ListAccountsByScope(ctx, scope)
+	require.NoError(h, err)
+
+	numbers := make(map[wallet.AccountNumber]bool)
+	keys := make(map[string]bool)
+
+	for _, account := range listed {
+		if !strings.HasPrefix(account.AccountName, namePrefix) {
+			continue
+		}
+
+		numbers[*account.AccountNumber] = true
+		keys[string(account.PublicKey)] = true
+	}
+
+	require.Len(h, numbers, accounts, "account numbers were reused")
+	require.Len(h, keys, accounts, "account keys were reused")
 }
 
 // testAccountManagerEnforceAccountCreationLifecycle verifies NewAccount admits
