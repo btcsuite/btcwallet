@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -2968,6 +2969,57 @@ func (s *ScopedKeyManager) IsImportedAccount(ns walletdb.ReadBucket,
 	return acctInfo.acctType == accountWatchOnly, nil
 }
 
+// ScopeHDVersion returns the canonical SLIP-0132 HD extended public key
+// version for a derived non-watch-only account in scope on the network
+// described by params.
+func ScopeHDVersion(scope KeyScope,
+	params *chaincfg.Params) (HDVersion, error) {
+
+	if params == nil {
+		return 0, errors.New("chain params are required")
+	}
+
+	var bip44, bip49, bip84 HDVersion
+	switch params.Net {
+	case wire.MainNet:
+		bip44 = HDVersionMainNetBIP0044
+		bip49 = HDVersionMainNetBIP0049
+		bip84 = HDVersionMainNetBIP0084
+
+	case wire.TestNet, wire.TestNet3, wire.TestNet4, wire.SigNet,
+		netparams.SigNetWire(params):
+
+		bip44 = HDVersionTestNetBIP0044
+		bip49 = HDVersionTestNetBIP0049
+		bip84 = HDVersionTestNetBIP0084
+
+	case wire.SimNet:
+		// Simnet reuses the mainnet SLIP-0132 versions for BIP-0049
+		// and BIP-0084 because simnet has no dedicated versions for
+		// them.
+		bip44 = HDVersionSimNetBIP0044
+		bip49 = HDVersionMainNetBIP0049
+		bip84 = HDVersionMainNetBIP0084
+
+	default:
+		return 0, fmt.Errorf("unsupported net %v", params.Net)
+	}
+
+	switch scope {
+	case KeyScopeBIP0044, KeyScopeBIP0086:
+		return bip44, nil
+
+	case KeyScopeBIP0049Plus:
+		return bip49, nil
+
+	case KeyScopeBIP0084:
+		return bip84, nil
+
+	default:
+		return 0, fmt.Errorf("unsupported scope %v", scope)
+	}
+}
+
 // cloneKeyWithVersion clones an extended key to use the version corresponding
 // to the manager's key scope. This should only be used for non-watch-only
 // accounts as they are stored within the database using the legacy BIP-0044
@@ -2975,54 +3027,9 @@ func (s *ScopedKeyManager) IsImportedAccount(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) cloneKeyWithVersion(key *hdkeychain.ExtendedKey) (
 	*hdkeychain.ExtendedKey, error) {
 
-	// Determine the appropriate version based on the current network and
-	// key scope.
-	var version HDVersion
-	net := s.rootManager.ChainParams().Net
-	switch net {
-	case wire.MainNet:
-		switch s.scope {
-		case KeyScopeBIP0044, KeyScopeBIP0086:
-			version = HDVersionMainNetBIP0044
-		case KeyScopeBIP0049Plus:
-			version = HDVersionMainNetBIP0049
-		case KeyScopeBIP0084:
-			version = HDVersionMainNetBIP0084
-		default:
-			return nil, fmt.Errorf("unsupported scope %v", s.scope)
-		}
-
-	case wire.TestNet, wire.TestNet3, wire.TestNet4,
-		netparams.SigNetWire(s.rootManager.ChainParams()):
-
-		switch s.scope {
-		case KeyScopeBIP0044, KeyScopeBIP0086:
-			version = HDVersionTestNetBIP0044
-		case KeyScopeBIP0049Plus:
-			version = HDVersionTestNetBIP0049
-		case KeyScopeBIP0084:
-			version = HDVersionTestNetBIP0084
-		default:
-			return nil, fmt.Errorf("unsupported scope %v", s.scope)
-		}
-
-	case wire.SimNet:
-		switch s.scope {
-		case KeyScopeBIP0044, KeyScopeBIP0086:
-			version = HDVersionSimNetBIP0044
-		// We use the mainnet versions for simnet keys when the keys
-		// belong to a key scope which simnet doesn't have a defined
-		// version for.
-		case KeyScopeBIP0049Plus:
-			version = HDVersionMainNetBIP0049
-		case KeyScopeBIP0084:
-			version = HDVersionMainNetBIP0084
-		default:
-			return nil, fmt.Errorf("unsupported scope %v", s.scope)
-		}
-
-	default:
-		return nil, fmt.Errorf("unsupported net %v", net)
+	version, err := ScopeHDVersion(s.scope, s.rootManager.ChainParams())
+	if err != nil {
+		return nil, err
 	}
 
 	var versionBytes [4]byte
