@@ -5575,3 +5575,98 @@ func TestCreateTxConfirmsRetainedFailed(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, db.TxStatusReplaced, ancestor.Status)
 }
+
+// TestListTxDetailsOwnedEdgeAccountNames verifies that ListTxDetails populates
+// AccountName on OwnedOutputs and OwnedInputs for derived accounts, raw
+// imported addresses, and spend-only inputs.
+func TestListTxDetailsOwnedEdgeAccountNames(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create one derived "savings" address and one raw imported
+	// address, then store a funding tx paying both and a spend-only tx.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-list-tx-details-edge-accounts")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "savings")
+
+	derivedAddr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "savings", false,
+	)
+
+	importedScript := RandomBytes(22)
+	_, err := store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			WalletID:            walletID,
+			AddressType:         db.WitnessPubKey,
+			PubKey:              RandomBytes(33),
+			ScriptPubKey:        importedScript,
+			EncryptedPrivateKey: RandomBytes(32),
+		},
+	)
+	require.NoError(t, err)
+
+	// Record a funding tx paying both addresses and a spend-only tx.
+	fundingTx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 10000, PkScript: derivedAddr.ScriptPubKey},
+			{Value: 20000, PkScript: importedScript},
+		},
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       fundingTx,
+		Received: time.Unix(1710002000, 0),
+		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil, 1: nil},
+	}))
+
+	spendTx := newRegularTx(
+		[]wire.OutPoint{
+			{Hash: fundingTx.TxHash(), Index: 0},
+			{Hash: fundingTx.TxHash(), Index: 1},
+		},
+		[]*wire.TxOut{{Value: 29000, PkScript: []byte{0x51}}},
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       spendTx,
+		Received: time.Unix(1710002010, 0),
+		Status:   db.TxStatusPending,
+	}))
+
+	// Act: List unmined tx details through ListTxDetails.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		WalletID:    walletID,
+		StartHeight: -1,
+		EndHeight:   -1,
+	})
+
+	// Assert: Verify both rows return, index them by hash, and confirm
+	// owned output and spend-only input edges carry expected account names.
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+
+	byHash := map[chainhash.Hash]db.TxDetailInfo{
+		details[0].Hash: details[0],
+		details[1].Hash: details[1],
+	}
+
+	require.Equal(t, []db.TxOwnedOutput{
+		{Index: 0, Amount: 10000, AccountName: "savings"},
+		{
+			Index:       1,
+			Amount:      20000,
+			AccountName: db.DefaultImportedAccountName,
+		},
+	}, byHash[fundingTx.TxHash()].OwnedOutputs)
+	require.Empty(t, byHash[fundingTx.TxHash()].OwnedInputs)
+	require.Empty(t, byHash[spendTx.TxHash()].OwnedOutputs)
+	require.Equal(t, []db.TxOwnedInput{
+		{Index: 0, Amount: 10000, AccountName: "savings"},
+		{
+			Index:       1,
+			Amount:      20000,
+			AccountName: db.DefaultImportedAccountName,
+		},
+	}, byHash[spendTx.TxHash()].OwnedInputs)
+}
