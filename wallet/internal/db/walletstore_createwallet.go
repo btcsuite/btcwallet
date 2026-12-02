@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/btcsuite/btcwallet/waddrmgr"
 )
 
 // Validate checks wallet creation parameters for store-level invariants.
@@ -36,9 +38,17 @@ func (p *CreateWalletParams) Validate() error {
 	}
 
 	if len(p.EncryptedCryptoPrivKey) == 0 &&
-		len(p.EncryptedMasterPrivKey) == 0 {
+		len(p.EncryptedMasterPrivKey) == 0 &&
+		len(p.InitialAccounts) == 0 {
 
 		return nil
+	}
+
+	if len(p.InitialAccounts) > 0 {
+		return fmt.Errorf(
+			"watch-only wallet %q initial derived accounts: %w",
+			p.Name, ErrWatchOnlyViolation,
+		)
 	}
 
 	return fmt.Errorf("watch-only wallet %q private secrets: %w", p.Name,
@@ -52,6 +62,7 @@ func (p *CreateWalletParams) Validate() error {
 //   - insert the wallet row first to allocate the stable wallet ID
 //   - insert wallet secrets second using that allocated ID
 //   - insert wallet sync state third using the same ID
+//   - insert any pre-derived initial accounts fourth using that ID
 //   - fetch the created wallet info last using backend-local row conversion
 //
 // The adapter methods map directly to those transactional stages so the shared
@@ -70,6 +81,13 @@ type CreateWalletOps interface {
 	// allocated wallet ID.
 	InsertWalletSyncState(ctx context.Context, walletID int64,
 		birthday time.Time) error
+
+	// InsertInitialAccount inserts one pre-derived account-zero row and
+	// its scope and secret rows for the allocated wallet ID inside the
+	// same genesis transaction.
+	InsertInitialAccount(ctx context.Context,
+		params CreateDerivedAccountParams,
+		derive AccountDerivationFunc) error
 
 	// GetWalletByID fetches and normalizes the created wallet row using
 	// backend-local query and conversion logic.
@@ -101,10 +119,64 @@ func CreateWalletWithOps(ctx context.Context, params CreateWalletParams,
 		return nil, fmt.Errorf("insert wallet sync state: %w", err)
 	}
 
+	err = insertInitialAccounts(ctx, walletID, params.InitialAccounts, ops)
+	if err != nil {
+		return nil, err
+	}
+
 	info, err := ops.GetWalletByID(ctx, walletID)
 	if err != nil {
 		return nil, fmt.Errorf("fetch created wallet: %w", err)
 	}
 
 	return info, nil
+}
+
+// insertInitialAccounts converts the allocated wallet ID once and persists
+// every pre-derived default account-zero entry in order inside the active
+// genesis transaction.
+func insertInitialAccounts(ctx context.Context, walletID int64,
+	accounts []InitialDerivedAccount, ops CreateWalletOps) error {
+
+	if len(accounts) == 0 {
+		return nil
+	}
+
+	uid, err := Int64ToUint32(walletID)
+	if err != nil {
+		return fmt.Errorf(
+			"convert wallet ID for initial accounts: %w", err,
+		)
+	}
+
+	accountZero := uint32(waddrmgr.DefaultAccountNum)
+
+	// Persist all pre-derived initial accounts inside the same genesis
+	// transaction before reading the wallet back so account rows commit
+	// atomically with wallet secrets and any account refusal rolls back
+	// wallet creation.
+	for _, acct := range accounts {
+		derived := acct.Derived
+		acctParams := CreateDerivedAccountParams{
+			WalletID:      uid,
+			Scope:         acct.Scope,
+			Name:          waddrmgr.DefaultAccountName,
+			AccountNumber: &accountZero,
+		}
+		derive := func(_ context.Context, _ KeyScope, _ uint32,
+			_ bool) (*DerivedAccountData, error) {
+
+			return derived, nil
+		}
+
+		err = ops.InsertInitialAccount(ctx, acctParams, derive)
+		if err != nil {
+			return fmt.Errorf(
+				"insert initial account %v: %w",
+				acct.Scope, err,
+			)
+		}
+	}
+
+	return nil
 }

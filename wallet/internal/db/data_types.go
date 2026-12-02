@@ -281,6 +281,17 @@ type ListSyncedBlocksQuery struct {
 	EndHeight uint32
 }
 
+// InitialDerivedAccount carries pre-derived account-zero material for one
+// scope to be inserted atomically inside CreateWallet.
+type InitialDerivedAccount struct {
+	// Scope identifies the BIP-44/49/84/86 key scope for account zero.
+	Scope KeyScope
+
+	// Derived holds the account's public key, encrypted private key, and
+	// master key fingerprint prepared by keyvault.
+	Derived *DerivedAccountData
+}
+
 // CreateWalletParams contains the parameters required to create a new wallet.
 type CreateWalletParams struct {
 	// Name is the name of the new wallet.
@@ -320,6 +331,12 @@ type CreateWalletParams struct {
 	// EncryptedCryptoScriptKey is the encrypted script crypto key, used to
 	// protect scripts in the database.
 	EncryptedCryptoScriptKey []byte
+
+	// InitialAccounts carries pre-derived, encrypted default accounts from
+	// keyvault into the atomic CreateWallet transaction because the db
+	// package never handles plaintext keys or HD derivation. Valid only
+	// for spendable wallets.
+	InitialAccounts []InitialDerivedAccount
 }
 
 // UpdateWalletParams contains the parameters for updating a wallet's

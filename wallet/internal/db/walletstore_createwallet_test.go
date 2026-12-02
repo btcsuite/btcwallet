@@ -55,6 +55,15 @@ func (m *mockCreateWalletOps) InsertWalletSyncState(ctx context.Context,
 	return args.Error(0)
 }
 
+// InsertInitialAccount implements CreateWalletOps.
+func (m *mockCreateWalletOps) InsertInitialAccount(ctx context.Context,
+	params CreateDerivedAccountParams,
+	derive AccountDerivationFunc) error {
+
+	args := m.Called(ctx, params, derive)
+	return args.Error(0)
+}
+
 // GetWalletByID implements CreateWalletOps.
 func (m *mockCreateWalletOps) GetWalletByID(ctx context.Context,
 	walletID int64) (*WalletInfo, error) {
