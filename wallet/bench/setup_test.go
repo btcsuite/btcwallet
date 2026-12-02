@@ -157,19 +157,8 @@ func seedSQLBenchmarkWallet(tb testing.TB, manager *wallet.Manager,
 		Timeout:    -1,
 	}))
 
-	// Match ordinary defaults and lnd's precreated internal key accounts;
-	// exact SQL account creation supports chain-excluded key families.
-	for _, scope := range waddrmgr.DefaultKeyScopes {
-		number := wallet.AccountNumber(0)
-		params := wallet.NewAccountParams{
-			Scope:         scope,
-			Name:          "default",
-			AccountNumber: &number,
-		}
-		_, err := w.NewAccount(tb.Context(), params)
-		require.NoError(tb, err)
-	}
-
+	// Spendable SQL creation already persists the four canonical defaults;
+	// create only lnd's chain-excluded internal key families here.
 	keyScope := bwtest.NodeBenchmarkChannelScope()
 	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
 

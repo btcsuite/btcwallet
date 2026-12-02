@@ -127,7 +127,7 @@ func sqlCreateWalletParams(params CreateWalletParams,
 		createParams.MasterPubKey = []byte(masterPubKey.String())
 	}
 
-	secrets, err := vault.CreateWalletSecrets(
+	secrets, initialAccounts, err := vault.CreateWalletSecrets(
 		params.PrivatePassphrase, rootKey, createParams.IsWatchOnly)
 	if err != nil {
 		return db.CreateWalletParams{}, fmt.Errorf(
@@ -138,6 +138,7 @@ func sqlCreateWalletParams(params CreateWalletParams,
 	createParams.EncryptedCryptoPrivKey = secrets.EncryptedCryptoPrivKey
 	createParams.EncryptedCryptoScriptKey = secrets.EncryptedCryptoScriptKey
 	createParams.EncryptedMasterPrivKey = secrets.EncryptedMasterHdPrivKey
+	createParams.InitialAccounts = initialAccounts
 
 	return createParams, nil
 }

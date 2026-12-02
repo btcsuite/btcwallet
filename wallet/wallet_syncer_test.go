@@ -3290,41 +3290,32 @@ func newSQLRecoverySyncer(t *testing.T) (*syncer, []db.AccountInfo, [][]byte) {
 	// Admit signing requests while background synchronization stays disabled.
 	w.state.toUnlocked()
 
-	// Both accounts have identical setup except for the persisted policy;
-	// materializing an address also tests the non-lookahead watch source.
-	configs := []struct {
-		name        string
-		noChainSync bool
-	}{
-		{
-			name:        "ordinary",
-			noChainSync: false,
-		},
-		{
-			name:        "recovery-key-only",
-			noChainSync: true,
-		},
-	}
+	// Reuse the seeded BIP-84 "default" account (account 0) as the
+	// ordinary synced account and create a chain-excluded peer at vacant
+	// account 1; materializing an address on each also tests the
+	// non-lookahead watch source.
+	excludedNum := AccountNumber(1)
 
-	accounts := make([]db.AccountInfo, 0, len(configs))
-	scripts := make([][]byte, 0, len(configs))
+	const excludedName = "recovery-key-only"
 
-	for i, config := range configs {
-		// Exact creation carries the policy without deriving child addresses;
-		// the existing address fixture below is a separate deliberate write.
-		number := AccountNumber(i)
-		_, err := w.NewAccount(t.Context(), NewAccountParams{
-			Scope:         waddrmgr.KeyScopeBIP0084,
-			Name:          config.name,
-			AccountNumber: &number,
-			NoChainSync:   config.noChainSync,
-		})
-		require.NoError(t, err)
+	_, err = w.NewAccount(t.Context(), NewAccountParams{
+		Scope:         waddrmgr.KeyScopeBIP0084,
+		Name:          excludedName,
+		AccountNumber: &excludedNum,
+		NoChainSync:   true,
+	})
+	require.NoError(t, err)
+
+	names := []string{waddrmgr.DefaultAccountName, excludedName}
+	accounts := make([]db.AccountInfo, 0, len(names))
+	scripts := make([][]byte, 0, len(names))
+
+	for _, name := range names {
 		addr, err := w.store.NewDerivedAddress(
 			t.Context(), db.NewDerivedAddressParams{
 				WalletID:    w.id,
 				Scope:       db.KeyScopeBIP0084,
-				AccountName: config.name,
+				AccountName: name,
 			},
 		)
 		require.NoError(t, err)
@@ -3334,7 +3325,7 @@ func newSQLRecoverySyncer(t *testing.T) (*syncer, []db.AccountInfo, [][]byte) {
 		account, err := w.store.GetAccount(t.Context(), db.GetAccountQuery{
 			WalletID:    w.id,
 			Scope:       db.KeyScopeBIP0084,
-			Name:        &config.name,
+			Name:        &name,
 			SkipBalance: true,
 		})
 		require.NoError(t, err)
@@ -3377,32 +3368,66 @@ func TestSyncerRecoveryExcludesNoChainSyncAccounts(t *testing.T) {
 				},
 			}
 
-			// Act: Initialize full recovery and the ordinary target
-			// separately from the same persisted snapshot, then
-			// obtain their observable filter scripts.
+			allDefaultTargets := make(
+				[]waddrmgr.AccountScope, 0,
+				len(waddrmgr.DefaultKeyScopes),
+			)
+			for _, scope := range waddrmgr.DefaultKeyScopes {
+				allDefaultTargets = append(
+					allDefaultTargets,
+					waddrmgr.AccountScope{
+						Scope:   scope,
+						Account: waddrmgr.DefaultAccountNum,
+					},
+				)
+			}
+
+			// Act: Initialize full recovery, single-account
+			// ordinary targeting, and all-defaults targeting from
+			// the same persisted snapshot.
 			full, err := s.loadFullScanState(t.Context())
 			require.NoError(t, err)
 			targeted, err := s.loadTargetedScanState(
 				t.Context(), targets,
 			)
 			require.NoError(t, err)
+			allDefaults, err := s.loadTargetedScanState(
+				t.Context(), allDefaultTargets,
+			)
+			require.NoError(t, err)
 			fullScripts, err := full.BuildCFilterData()
 			require.NoError(t, err)
 			targetedScripts, err := targeted.BuildCFilterData()
 			require.NoError(t, err)
+			allDefaultScripts, err := allDefaults.BuildCFilterData()
+			require.NoError(t, err)
 
-			// Assert: Each ordinary branch retains its complete
-			// lookahead beyond its stored count, while the
-			// forbidden account contributes no watched script.
-			wantCount := int(
+			// Assert: Single-account targeting watches only the
+			// ordinary BIP-84 account, while full recovery watches
+			// all four seeded default accounts and excludes the
+			// NoChainSync account completely.
+			wantTargetedCount := int(
 				2*window + accounts[0].ExternalKeyCount +
 					accounts[0].InternalKeyCount,
 			)
-			require.Equal(t, wantCount, full.WatchListSize())
-			require.Equal(t, wantCount, targeted.WatchListSize())
+			wantFullCount := int(
+				uint32(len(waddrmgr.DefaultKeyScopes))*2*window +
+					accounts[0].ExternalKeyCount +
+					accounts[0].InternalKeyCount,
+			)
+			require.Equal(t, wantFullCount, full.WatchListSize())
+			require.Equal(
+				t, wantTargetedCount, targeted.WatchListSize(),
+			)
 			require.Contains(t, fullScripts, scripts[0])
 			require.NotContains(t, fullScripts, scripts[1])
-			require.ElementsMatch(t, fullScripts, targetedScripts)
+			require.ElementsMatch(
+				t, fullScripts, allDefaultScripts,
+			)
+
+			for _, script := range targetedScripts {
+				require.Contains(t, fullScripts, script)
+			}
 		})
 	}
 }
@@ -8052,17 +8077,6 @@ func newLiveWatchManager(t *testing.T) (*Manager, *bwmock.Chain, *Wallet) {
 
 	params := sqliteCreateParams(t)
 	w, err := manager.Create(params)
-	require.NoError(t, err)
-
-	// SQL creation persists the root but no receiving account. Prepare one
-	// through the maintained API before exercising address commits.
-	require.NoError(t, w.Unlock(t.Context(), UnlockRequest{
-		Passphrase: params.PrivatePassphrase,
-	}))
-	_, err = w.NewAccount(t.Context(), NewAccountParams{
-		Scope: waddrmgr.KeyScopeBIP0084,
-		Name:  waddrmgr.DefaultAccountName,
-	})
 	require.NoError(t, err)
 
 	return manager, client, w
