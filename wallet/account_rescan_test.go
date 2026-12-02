@@ -18,6 +18,7 @@ import (
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
+	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1680,6 +1681,630 @@ func TestAccountRescanRejectsCanonicalHashMismatch(t *testing.T) {
 				Txid:     competingTx.TxHash(),
 			})
 			require.ErrorIs(t, err, db.ErrTxNotFound)
+		})
+	}
+}
+
+// TestAccountRescanPreBirthdayBatchSuccess verifies that a below-tip height
+// absent from ListSyncedBlocks (db.ErrBlockNotFound) is accepted and commits.
+func TestAccountRescanPreBirthdayBatchSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: SyncedTo is at height 10 while height 1 is absent from
+	// ListSyncedBlocks (pre-birthday).
+	s, store, backend, ev := newAccountRescanMockSyncer(t, SyncMethodAuto)
+	expectEmptyAccountRescanState(store, 1)
+
+	h1 := &wire.BlockHeader{
+		PrevBlock: *chainParams.GenesisHash,
+		Timestamp: time.Unix(1, 0),
+	}
+	hash1 := h1.BlockHash()
+	tipTen := &db.Block{
+		Hash:   chainhash.Hash{0x10},
+		Height: uint32(testRescanTipTen),
+	}
+
+	store.On("GetWallet", mock.Anything, "").Return(
+		&db.WalletInfo{SyncedTo: tipTen}, nil,
+	).Once()
+	store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
+		WalletID:    testRescanWalletID,
+		StartHeight: 1,
+		EndHeight:   1,
+	}).Return(([]db.Block)(nil), db.ErrBlockNotFound).Once()
+	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
+		Return(nil).Once()
+
+	backend.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{hash1}, nil).Once()
+	backend.On("GetBlockHeaders", []chainhash.Hash{hash1}).
+		Return([]*wire.BlockHeader{h1}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).Return(&hash1, nil).Once()
+
+	cleanupAccountRescan(t, s, ev.sub, store, backend)
+
+	// Act: Run a 1..1 worker and commit its pre-birthday batch.
+	s.state.Store(uint32(syncStateRescanning))
+	s.startAccountRescan(
+		t.Context(), newAccountRescanImportedReq(), 1, 1, nil,
+	)
+
+	res, ok := <-s.activeAccountRescan.results
+	require.True(t, ok)
+
+	err := s.handleAccountRescanResult(t.Context(), res)
+
+	// Assert: Pre-birthday batch commits cleanly and records lastCommitted.
+	require.NoError(t, err)
+	require.Equal(t, hash1, s.activeAccountRescan.lastCommitted.Hash)
+}
+
+// TestAccountRescanDetectsCompletionTailMismatch verifies against real SQLite
+// that completeAccountRescan validates lastCommitted canonically when no
+// recorded disconnect lowered safeHeight, stopping without launching an
+// anchored tail scan if SyncedTo advanced on a divergent branch above
+// endHeight.
+func TestAccountRescanDetectsCompletionTailMismatch(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed real SQLite to orphan block 2, commit a 2..2 pass, and
+	// replace height 2 with a competing branch through height 3 directly in
+	// SQLite while safeHeight remains at endHeight (unrecorded divergence).
+	ob := newOrphanBlock2SQLiteFixture(t, false)
+	s, backend := ob.fx.syncer, ob.fx.backend
+
+	backend.On("GetBlockHashes", int64(testRescanTipTwo),
+		int64(testRescanTipTwo)).
+		Return([]chainhash.Hash{ob.orphanHash}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{ob.orphanHash}).
+		Return([]*wire.MsgBlock{ob.orphanBlock}, nil).Once()
+	backend.On("GetBlockHash", int64(testRescanTipTwo)).
+		Return(&ob.orphanHash, nil).Once()
+
+	cleanupAccountRescan(t, s, ob.ev.sub, backend)
+
+	require.NoError(t, s.requestScan(
+		t.Context(), newTargetScanReq(testRescanTipTwo, ob.fx.target),
+	))
+
+	// Act: Commit the 2..2 batch, wait for clean worker exit, replace the
+	// stored branch from height 1 through replacement blocks 2' and 3
+	// without lowering safeHeight, then run completeAccountRescan.
+	require.NoError(t, s.waitForEvent(t.Context()))
+	res, ok := <-s.activeAccountRescan.results
+	require.True(t, ok)
+	require.NoError(t, s.handleAccountRescanResult(t.Context(), res))
+	<-s.activeAccountRescan.done
+
+	replHeader := &wire.BlockHeader{
+		PrevBlock: ob.fx.hash1,
+		Nonce:     1,
+		Timestamp: time.Unix(int64(testRescanTipThree), 0).UTC(),
+	}
+	replHash := replHeader.BlockHash()
+	block3Header := &wire.BlockHeader{
+		PrevBlock: replHash,
+		Timestamp: replHeader.Timestamp.Add(time.Second),
+	}
+	block3Hash := block3Header.BlockHash()
+
+	require.NoError(t, s.store.DisconnectBlock(
+		t.Context(), ob.fx.wallet.id,
+		db.Block{
+			Height:    uint32(testRescanTipTwo),
+			Hash:      ob.orphanHash,
+			Timestamp: ob.orphanBlock.Header.Timestamp,
+		},
+		db.OptionalBlockFromBlockStamp(waddrmgr.BlockStamp{
+			Height:    1,
+			Hash:      ob.fx.hash1,
+			Timestamp: ob.fx.block1.Header.Timestamp,
+		}),
+		map[uint32]*chainhash.Hash{
+			uint32(testRescanTipTwo): &replHash,
+		},
+	))
+	require.NoError(t, s.store.ApplyScanBatch(
+		t.Context(), db.ScanBatchParams{
+			WalletID: ob.fx.wallet.id,
+			SyncedBlocks: []db.Block{
+				{
+					Height:    uint32(testRescanTipTwo),
+					Hash:      replHash,
+					Timestamp: replHeader.Timestamp,
+				},
+				{
+					Height:    uint32(testRescanTipThree),
+					Hash:      block3Hash,
+					Timestamp: block3Header.Timestamp,
+				},
+			},
+		},
+	))
+
+	err := s.completeAccountRescan(t.Context())
+
+	// Assert: Completion rejects the unrecorded height-2 replacement
+	// beneath height-3 SyncedTo without launching a tail scan.
+	require.NoError(t, err)
+	require.Nil(t, s.activeAccountRescan)
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	tip, err := s.syncedTo(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, testRescanTipThree, tip.Height)
+	require.Equal(t, block3Hash, tip.Hash)
+}
+
+// TestAccountRescanPreservesSyncingOnCanonicalCommitAfterDisconnect verifies
+// against real SQLite that committing a still-canonical batch after draining a
+// height-2 disconnect preserves syncStateSyncing instead of restoring
+// syncStateRescanning.
+func TestAccountRescanPreservesSyncingOnCanonicalCommitAfterDisconnect(
+	t *testing.T) {
+
+	t.Parallel()
+
+	// Arrange: Seed real SQLite to orphan block 2, run a 1..1 worker over
+	// canonical block 1, and queue disconnect(2) before batch commit.
+	ob := newOrphanBlock2SQLiteFixture(t, false)
+	s, backend := ob.fx.syncer, ob.fx.backend
+	s.state.Store(uint32(syncStateRescanning))
+
+	backend.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{ob.fx.hash1}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{ob.fx.hash1}).
+		Return([]*wire.MsgBlock{ob.fx.block1}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).
+		Return(&ob.fx.hash1, nil).Once()
+	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+	backend.On("NotifySpent", mock.Anything).Return(nil).Once()
+	expectBlock2DisconnectToFork1(
+		backend, ob.fx.hash1, ob.fx.block1.Header.Timestamp,
+		time.Unix(int64(testRescanTipThree), 0).UTC(),
+	)
+
+	cleanupAccountRescan(t, s, ob.ev.sub, backend)
+
+	// Act: Fetch block 1, queue disconnect(2) to fork 1, and commit via
+	// handleAccountRescanResult.
+	s.startAccountRescan(
+		t.Context(), newTargetScanReq(1, ob.fx.target), 1, 1, nil,
+	)
+
+	res, ok := <-s.activeAccountRescan.results
+	require.True(t, ok)
+
+	ob.ev.blockEvents <- newTestBlockEvent(
+		chain.EventBlockDisconnected, testRescanTipTwo, ob.orphanHash,
+		chainhash.Hash{}, ob.orphanBlock.Header.Timestamp,
+	)
+
+	err := s.handleAccountRescanResult(t.Context(), res)
+
+	// Assert: Canonical block 1 commits tx0 while preserving Syncing.
+	require.NoError(t, err)
+	require.Equal(t, syncStateSyncing, s.syncState())
+
+	gotTx0, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: ob.fx.wallet.id, Txid: ob.fx.tx0.TxHash(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, gotTx0.Block)
+	require.EqualValues(t, 1, gotTx0.Block.Height)
+}
+
+// TestAccountRescanStartAboveSyncedToDefersToCatchUp verifies against real
+// SQLite that admitting an account rescan starting above SyncedTo keeps the
+// live subscription open, transitions to syncStateSyncing without launching a
+// worker, catches up via advanceChainSync, and delivers buffered mempool txns.
+func TestAccountRescanStartAboveSyncedToDefersToCatchUp(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed real SQLite with tx0 confirmed in block 1 so tx0's
+	// outpoint is watched on the live subscription and script1 sits in the
+	// unpersisted lookahead window; build block 2 paying script1 and an
+	// unconfirmed mempool tx spending tx0.
+	fx := newSQLiteAccountRescanFixture(t)
+	s, backend := fx.syncer, fx.backend
+	s.state.Store(uint32(syncStateSynced))
+
+	ev := attachTestSubscription(t, s, backend)
+
+	backend.On("GetBlockHashes", int64(1), int64(1)).
+		Return([]chainhash.Hash{fx.hash1}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{fx.hash1}).
+		Return([]*wire.MsgBlock{fx.block1}, nil).Once()
+	backend.On("GetBlockHash", int64(1)).
+		Return(&fx.hash1, nil).Once()
+	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Twice()
+	backend.On("NotifySpent", mock.Anything).Return(nil).Twice()
+
+	require.NoError(t, s.requestScan(
+		t.Context(), newTargetScanReq(1, fx.target),
+	))
+	require.NoError(t, waitForAccountRescan(t.Context(), s))
+
+	payTx1 := newTestPaymentTx(0x41, testRescanAmountTwo, fx.script1)
+	block2 := wire.NewMsgBlock(&wire.BlockHeader{
+		PrevBlock: fx.hash1,
+		Timestamp: time.Unix(int64(testRescanTipTwo), 0).UTC(),
+	})
+	require.NoError(t, block2.AddTransaction(payTx1))
+	hash2 := block2.BlockHash()
+
+	extAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x99}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	extScript, err := txscript.PayToAddrScript(extAddr)
+	require.NoError(t, err)
+
+	spendTx := wire.NewMsgTx(wire.TxVersion)
+	spendTx.AddTxIn(wire.NewTxIn(
+		&wire.OutPoint{Hash: fx.tx0.TxHash()}, nil, nil,
+	))
+	spendTx.AddTxOut(wire.NewTxOut(testRescanAmountOne/2, extScript))
+	spendRec, err := wtxmgr.NewTxRecordFromMsgTx(
+		spendTx, time.Unix(int64(testRescanTipThree), 0).UTC(),
+	)
+	require.NoError(t, err)
+
+	backend.On("GetBestBlock").
+		Return(&hash2, testRescanTipTwo, nil).Twice()
+	backend.On(
+		"GetBlockHashes", int64(testRescanTipTwo),
+		int64(testRescanTipTwo),
+	).Return([]chainhash.Hash{hash2}, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{hash2}).
+		Return([]*wire.MsgBlock{block2}, nil).Once()
+
+	cleanupAccountRescan(t, s, ev.sub, backend)
+
+	// Act: Enter persistent live mode and admit a height-2 targeted rescan
+	// while SyncedTo is still 1.
+	s.inLiveMode = true
+	require.NoError(t, s.requestScan(
+		t.Context(), newTargetScanReq(testRescanTipTwo, fx.target),
+	))
+	require.NoError(t, s.waitForEvent(t.Context()))
+
+	// Assert: Admission exits live mode and hands off via syncStateSyncing
+	// with the live subscription still open and no worker launched.
+	require.False(t, s.inLiveMode)
+	require.NotNil(t, s.sub.Load())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	require.Nil(t, s.activeAccountRescan)
+
+	// Act: Buffer a filtered live connect for block 2 and publish the
+	// watched unconfirmed spend during catch-up, then run advanceChainSync
+	// and deliver the buffered mempool spend via waitForEvent.
+	ev.blockEvents <- newTestBlockEvent(
+		chain.EventBlockConnected, testRescanTipTwo, hash2, fx.hash1,
+		block2.Header.Timestamp,
+	)
+
+	ev.mempoolTxns <- spendRec
+
+	caughtUp, err := s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.False(t, caughtUp)
+
+	caughtUp, err = s.advanceChainSync(t.Context())
+	require.NoError(t, err)
+	require.True(t, caughtUp)
+	require.Equal(t, syncStateSynced, s.syncState())
+
+	require.NoError(t, s.waitForEvent(t.Context()))
+
+	// Assert: Catch-up recorded block 2's lookahead payment and the live
+	// subscription delivered the unconfirmed spend without loss.
+	gotPay, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: fx.wallet.id, Txid: payTx1.TxHash(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, gotPay.Block)
+	require.EqualValues(t, testRescanTipTwo, gotPay.Block.Height)
+
+	gotSpend, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: fx.wallet.id, Txid: spendTx.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Nil(t, gotSpend.Block)
+}
+
+// TestAccountRescanRejectsNonFinalBatchWithoutBlockingLiveEvents verifies that
+// rejecting batch 1 or failing its canonical store read (including after a
+// disconnect revoked readiness to Syncing) cancels the worker asynchronously
+// so live events keep draining during a held batch-2 RPC.
+func TestAccountRescanRejectsNonFinalBatchWithoutBlockingLiveEvents(
+	t *testing.T) {
+
+	t.Parallel()
+
+	batch1End := int32(recoveryBatchSize)
+	batch2Height := batch1End + 1
+	canonHashes, _ := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, int(batch2Height), 0,
+	)
+	forkHashes, forkHeaders := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, int(batch2Height), 1,
+	)
+	tipCanon := &db.Block{
+		Hash:   canonHashes[len(canonHashes)-1],
+		Height: uint32(batch2Height),
+	}
+
+	tests := []struct {
+		name           string
+		preResultState syncState
+		wantFinalState syncState
+		listBlocks     []db.Block
+		listErr        error
+	}{
+		{
+			name:           "invalid tail mismatch",
+			preResultState: syncStateRescanning,
+			wantFinalState: syncStateSynced,
+			listBlocks: []db.Block{{
+				Hash:   canonHashes[batch1End-1],
+				Height: uint32(batch1End),
+			}},
+		},
+		{
+			name:           "canonical read error",
+			preResultState: syncStateRescanning,
+			wantFinalState: syncStateSynced,
+			listErr:        errDBMock,
+		},
+		{
+			name:           "canonical read error while syncing",
+			preResultState: syncStateSyncing,
+			wantFinalState: syncStateSyncing,
+			listErr:        errDBMock,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				t.Helper()
+
+				// Arrange: Serve competing batch 1 while batch
+				// 2 blocks in GetBlockHashes; store triggers
+				// the configured validation failure.
+				liveHeader := &wire.BlockHeader{
+					PrevBlock: tipCanon.Hash,
+					Timestamp: time.Unix(
+						int64(batch2Height+1), 0,
+					),
+				}
+				liveHash := liveHeader.BlockHash()
+
+				s, store, backend, ev :=
+					newAccountRescanMockSyncer(
+						t, SyncMethodAuto,
+					)
+				expectEmptyAccountRescanState(store, 1)
+
+				store.On("GetWallet", mock.Anything, "").Return(
+					&db.WalletInfo{SyncedTo: tipCanon}, nil,
+				).Times(3)
+				store.On("ListSyncedBlocks",
+					mock.Anything,
+					db.ListSyncedBlocksQuery{
+						WalletID: testRescanWalletID,
+						StartHeight: uint32(
+							batch1End,
+						),
+						EndHeight: uint32(batch1End),
+					},
+				).Return(tc.listBlocks, tc.listErr).Once()
+				store.On("ApplyTxBatch",
+					mock.Anything, mock.Anything,
+				).Return(nil).Once()
+
+				batch2Held := make(chan struct{})
+				releaseBatch2 := make(chan struct{})
+				release := sync.OnceFunc(func() {
+					close(releaseBatch2)
+				})
+
+				backend.On("GetBlockHashes",
+					int64(1), int64(batch1End),
+				).Return(forkHashes[:batch1End], nil).Once()
+				backend.On("GetBlockHeaders",
+					forkHashes[:batch1End],
+				).Return(forkHeaders[:batch1End], nil).Once()
+				backend.On("GetBlockHash",
+					int64(batch1End),
+				).Return(&forkHashes[batch1End-1], nil).Once()
+				backend.On("GetBlockHashes",
+					int64(batch2Height),
+					int64(batch2Height),
+				).Run(func(mock.Arguments) {
+					close(batch2Held)
+					<-releaseBatch2
+				}).Return(forkHashes[batch1End:], nil).Once()
+				backend.On("GetBlockHeaders",
+					forkHashes[batch1End:],
+				).Return(forkHeaders[batch1End:], nil).Once()
+
+				cleanupAccountRescan(
+					t, s, ev.sub, store, backend,
+				)
+				t.Cleanup(release)
+
+				require.NoError(t, s.requestScan(
+					t.Context(),
+					newAccountRescanImportedReq(),
+				))
+
+				// Act: Pull batch 1 so batch 2 blocks in
+				// GetBlockHashes, set pre-result readiness,
+				// handle batch 1's failure, and deliver a live
+				// connect while batch 2 is still held.
+				require.NoError(t, s.waitForEvent(t.Context()))
+				res, ok := <-s.activeAccountRescan.results
+				require.True(t, ok)
+				<-batch2Held
+
+				s.state.Store(uint32(tc.preResultState))
+				require.NoError(
+					t, s.handleAccountRescanResult(
+						t.Context(), res,
+					),
+				)
+
+				ev.blockEvents <- newTestBlockEvent(
+					chain.EventBlockConnected,
+					batch2Height+1, liveHash,
+					tipCanon.Hash, liveHeader.Timestamp,
+				)
+
+				require.NoError(t, s.waitForEvent(t.Context()))
+
+				// Assert: Live connect drained while batch 2
+				// remained blocked; releasing batch 2 finishes
+				// asynchronous teardown into wantFinalState.
+				require.Empty(t, ev.blockEvents)
+				require.NotNil(t, s.activeAccountRescan)
+
+				release()
+				require.NoError(
+					t, waitForAccountRescan(t.Context(), s),
+				)
+				require.Nil(t, s.activeAccountRescan)
+				require.Equal(
+					t, tc.wantFinalState, s.syncState(),
+				)
+			})
+		})
+	}
+}
+
+// TestAccountRescanApplyBatchErrAfterDisconnect verifies that after a drained
+// disconnect revokes readiness to Syncing, a definite ApplyScanBatch error
+// stops the account rescan locally while an indeterminate commit error
+// escalates explicitly by cause, both preserving syncStateSyncing.
+func TestAccountRescanApplyBatchErrAfterDisconnect(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		applyErr error
+		wantErr  error
+	}{
+		{
+			name:     "definite write error stops locally",
+			applyErr: errDBMock,
+			wantErr:  nil,
+		},
+		{
+			name: "ambiguous commit escalates",
+			applyErr: &dbruntime.AmbiguousTxCommitError{
+				Err: errDBMock,
+			},
+			wantErr: dbruntime.ErrAmbiguousTxCommit,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Run a 1..1 worker while synced to height 2,
+			// queue disconnect(2) so drainBlockEvents rewinds to
+			// height 1 and revokes readiness to Syncing, and fail
+			// ApplyScanBatch with tc.applyErr.
+			s, store, backend, ev := newAccountRescanMockSyncer(
+				t, SyncMethodAuto,
+			)
+			expectEmptyAccountRescanState(store, 1)
+			s.state.Store(uint32(syncStateRescanning))
+
+			hashes, headers := linkedDisconnectHeaders(
+				*chainParams.GenesisHash,
+				int(testRescanTipTwo), 0,
+			)
+			tipOne := &db.Block{
+				Hash:      hashes[0],
+				Height:    1,
+				Timestamp: headers[0].Timestamp,
+			}
+			tipTwo := &db.Block{
+				Hash:      hashes[1],
+				Height:    uint32(testRescanTipTwo),
+				Timestamp: headers[1].Timestamp,
+			}
+
+			currentWallet := &db.WalletInfo{SyncedTo: tipTwo}
+			store.On("GetWallet", mock.Anything, "").
+				Return(currentWallet, nil).Twice()
+			store.On("ListSyncedBlocks",
+				mock.Anything, db.ListSyncedBlocksQuery{
+					WalletID:    testRescanWalletID,
+					StartHeight: 0,
+					EndHeight:   1,
+				},
+			).Return([]db.Block{
+				{Hash: *chainParams.GenesisHash, Height: 0},
+				*tipOne,
+			}, nil).Once()
+			store.On("ListTxns", mock.Anything, mock.Anything).
+				Return([]db.TxInfo(nil), nil).Once()
+			store.On("DisconnectBlock",
+				mock.Anything, testRescanWalletID,
+				mock.Anything, mock.Anything, mock.Anything,
+			).Run(func(mock.Arguments) {
+				currentWallet.SyncedTo = tipOne
+			}).Return(nil).Once()
+			store.On("ApplyScanBatch",
+				mock.Anything, mock.Anything,
+			).Return(tc.applyErr).Once()
+
+			backend.On("GetBlockHashes", int64(1), int64(1)).
+				Return(hashes[:1], nil).Once()
+			backend.On("GetBlockHeaders", hashes[:1]).
+				Return(headers[:1], nil).Once()
+			backend.On("GetBlockHash", int64(1)).
+				Return(&hashes[0], nil).Once()
+			expectBlock2DisconnectToFork1(
+				backend, hashes[0], headers[0].Timestamp,
+				time.Unix(int64(testRescanTipThree), 0).UTC(),
+			)
+
+			cleanupAccountRescan(t, s, ev.sub, store, backend)
+
+			// Act: Start the height-1 worker, pull its batch,
+			// queue disconnect(2), and handle the batch result.
+			s.startAccountRescan(
+				t.Context(), newAccountRescanImportedReq(),
+				1, 1, nil,
+			)
+
+			res, ok := <-s.activeAccountRescan.results
+			require.True(t, ok)
+
+			ev.blockEvents <- newTestBlockEvent(
+				chain.EventBlockDisconnected,
+				testRescanTipTwo, hashes[1],
+				chainhash.Hash{}, headers[1].Timestamp,
+			)
+
+			err := s.handleAccountRescanResult(t.Context(), res)
+
+			// Assert: Escalation matches tc.wantErr, worker clears,
+			// subscription stays open, and Syncing is preserved.
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Nil(t, s.activeAccountRescan)
+			require.NotNil(t, s.sub.Load())
+			require.Equal(t, syncStateSyncing, s.syncState())
 		})
 	}
 }

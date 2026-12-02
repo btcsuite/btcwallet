@@ -8356,6 +8356,7 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 
 	// Assert: The registration error escapes for retry, and neither pending
 	// registration nor cleanup can report readiness or admit transactions.
+	require.ErrorIs(t, err, errAccountRescanWatchRefresh)
 	require.ErrorIs(t, err, errChainMock)
 	require.False(t, pending.Synced)
 	info, err := w.Info(t.Context())
