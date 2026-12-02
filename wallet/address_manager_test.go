@@ -1162,15 +1162,18 @@ func TestGetAddressInfo(t *testing.T) {
 	require.False(t, extInfo.Internal)
 	require.True(t, extInfo.Compressed)
 	require.False(t, extInfo.Imported)
+	require.False(t, extInfo.Used)
 	require.Equal(t, waddrmgr.WitnessPubKey, extInfo.AddrType)
 
 	intAddr, _ := address.NewAddressWitnessPubKeyHash(
 		make([]byte, 20), w.cfg.ChainParams,
 	)
-	expectStoreAddressInfo(t, w, deps, intAddr, derivedAddressInfoFromAddr(
+	intStoreAddr := derivedAddressInfoFromAddr(
 		t, intAddr, db.WitnessPubKey, waddrmgr.KeyScopeBIP0084,
 		true, 0, 0, pubKey,
-	))
+	)
+	intStoreAddr.IsUsed = true
+	expectStoreAddressInfo(t, w, deps, intAddr, intStoreAddr)
 
 	intInfo, err := w.GetAddressInfo(t.Context(), intAddr)
 	require.NoError(t, err)
@@ -1179,6 +1182,7 @@ func TestGetAddressInfo(t *testing.T) {
 	require.True(t, intInfo.Internal)
 	require.True(t, intInfo.Compressed)
 	require.False(t, intInfo.Imported)
+	require.True(t, intInfo.Used)
 	require.Equal(t, waddrmgr.WitnessPubKey, intInfo.AddrType)
 }
 
