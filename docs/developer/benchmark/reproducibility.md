@@ -94,6 +94,20 @@ server digest to
 Source is read-only. Database storage is inside the Docker VM; build/module
 caches use `/tmp/go-build-cache/benchmark` on the host.
 
+## Full read collection
+
+The read reports use the pinned Docker environment above. Both kvdb
+implementations use fixture version 2. Each sample restores a private copy of
+its saved snapshot.
+
+Each result is the median of eight serial samples per backend except for the
+large-node ListAddresses diagnostic. Repeated-item and List methods use a
+three-second target by default. Different-item and not-found groups use 50
+measured calls and a separate untimed first call. The ListAddresses diagnostic
+uses one measured call per backend and one untimed first call.
+
+Medium-node `ListAddresses` uses five measured calls per sample.
+
 ## Run and repeat
 
 Run from the repository root with Docker available, including its socket for

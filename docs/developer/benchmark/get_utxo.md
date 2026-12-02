@@ -2,10 +2,8 @@
 
 Read one retained cooperative-close output. Select the lowest transaction
 hash, then output index, among cooperative returns of 398,070 sat.
-Measured sources for repeated-item results:
-legacy `a9ddf8d24babbe64e64446878ff93a8cc1e1d756`;
-retained maintained kvdb and SQL `be0334cc543a74a954fe29c8fce8829c03f572ef`.
-[Methodology](methodology.md) and [reproducibility](reproducibility.md).
+Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
+[Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
 ### Benchmark Results
 
@@ -13,46 +11,97 @@ Baseline: Legacy kvdb.
 
 🟢 below baseline · 🔴 above baseline · ⚪ baseline/equal.
 
-The different-item and not-found tables are pending a completed matched
-collection.
-
 #### Repeated existing item
 
 ##### small-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 8,518 | ⚪ 1.00 | 6,402 | ⚪ 1.00 | 155 | ⚪ 1.00 |
-| Maintained kvdb | 172,230 | 🔴 20.22 | 213,265 | 🔴 33.31 | 3,190 | 🔴 20.58 |
-| PostgreSQL | 309,456 | 🔴 36.33 | 7,957 | 🔴 1.24 | 152 | 🟢 1.02 |
-| SQLite | 139,175 | 🔴 16.34 | 6,974 | 🔴 1.09 | 168 | 🔴 1.08 |
+| Legacy kvdb | 10,723 | ⚪ 1.00 | 6,403 | ⚪ 1.00 | 155 | ⚪ 1.00 |
+| Maintained kvdb | 207,137 | 🔴 19.32 | 213,313 | 🔴 33.31 | 3,191 | 🔴 20.59 |
+| PostgreSQL | 1,210,960 | 🔴 112.93 | 6,084 | 🟢 1.05 | 80 | 🟢 1.94 |
+| SQLite | 1,013,701 | 🔴 94.54 | 7,089 | 🔴 1.11 | 170 | 🔴 1.10 |
 
 ##### medium-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 11,247 | ⚪ 1.00 | 8,946 | ⚪ 1.00 | 284 | ⚪ 1.00 |
-| Maintained kvdb | 2,250,294 | 🔴 200.08 | 2,356,120 | 🔴 263.39 | 61,257 | 🔴 216.07 |
-| PostgreSQL | 284,444 | 🔴 25.29 | 7,972 | 🟢 1.12 | 154 | 🟢 1.84 |
-| SQLite | 155,890 | 🔴 13.86 | 6,969 | 🟢 1.28 | 170 | 🟢 1.67 |
+| Legacy kvdb | 14,736 | ⚪ 1.00 | 8,827 | ⚪ 1.00 | 269 | ⚪ 1.00 |
+| Maintained kvdb | 2,966,367 | 🔴 201.31 | 2,325,284 | 🔴 263.44 | 57,394 | 🔴 213.76 |
+| PostgreSQL | 1,268,237 | 🔴 86.07 | 6,101 | 🟢 1.45 | 82 | 🟢 3.27 |
+| SQLite | 1,157,203 | 🔴 78.53 | 7,096 | 🟢 1.24 | 172 | 🟢 1.56 |
 
 ##### large-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 13,059 | ⚪ 1.00 | 7,849 | ⚪ 1.00 | 303 | ⚪ 1.00 |
-| Maintained kvdb | 32,105,953 | 🔴 2458.53 | 28,305,622 | 🔴 3606.50 | 721,284 | 🔴 2380.48 |
-| PostgreSQL | 297,760 | 🔴 22.80 | 7,981 | 🔴 1.02 | 155 | 🟢 1.95 |
-| SQLite | 160,676 | 🔴 12.30 | 6,986 | 🟢 1.12 | 171 | 🟢 1.77 |
+| Legacy kvdb | 18,559 | ⚪ 1.00 | 7,849 | ⚪ 1.00 | 303 | ⚪ 1.00 |
+| Maintained kvdb | 54,049,679 | 🔴 2912.32 | 28,363,981 | 🔴 3613.71 | 728,469 | 🔴 2404.19 |
+| PostgreSQL | 1,558,885 | 🔴 84.00 | 6,115 | 🟢 1.28 | 83 | 🟢 3.65 |
+| SQLite | 1,457,530 | 🔴 78.53 | 7,121 | 🟢 1.10 | 173 | 🟢 1.75 |
 
-#### Different existing items (pending)
+#### Different existing items
 
 Read different cooperative-close outpoints once each.
 
-#### Not found (pending)
+##### small-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 17,267 | ⚪ 1.00 | 6,391 | ⚪ 1.00 | 155 | ⚪ 1.00 |
+| Maintained kvdb | 269,667 | 🔴 15.62 | 213,274 | 🔴 33.37 | 3,190 | 🔴 20.65 |
+| PostgreSQL | 2,521,069 | 🔴 146.01 | 6,077 | 🟢 1.05 | 80 | 🟢 1.93 |
+| SQLite | 1,191,577 | 🔴 69.01 | 7,485 | 🔴 1.17 | 170 | 🔴 1.10 |
+
+##### medium-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 30,732 | ⚪ 1.00 | 8,843 | ⚪ 1.00 | 274 | ⚪ 1.00 |
+| Maintained kvdb | 3,367,154 | 🔴 109.57 | 2,325,107 | 🔴 262.93 | 57,393 | 🔴 209.84 |
+| PostgreSQL | 2,035,138 | 🔴 66.22 | 6,109 | 🟢 1.45 | 83 | 🟢 3.30 |
+| SQLite | 1,272,632 | 🔴 41.41 | 7,251 | 🟢 1.22 | 173 | 🟢 1.58 |
+
+##### large-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 222,151 | ⚪ 1.00 | 7,768 | ⚪ 1.00 | 301 | ⚪ 1.00 |
+| Maintained kvdb | 58,488,813 | 🔴 263.28 | 28,363,904 | 🔴 3651.61 | 728,470 | 🔴 2424.19 |
+| PostgreSQL | 2,510,241 | 🔴 11.30 | 6,100 | 🟢 1.27 | 83 | 🟢 3.62 |
+| SQLite | 1,731,367 | 🔴 7.79 | 7,289 | 🟢 1.07 | 173 | 🟢 1.74 |
+
+#### Not found
 
 Read a different outpoint from a transaction absent from the wallet on each
 call.
+
+##### small-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 1,952 | ⚪ 1.00 | 840 | ⚪ 1.00 | 20 | ⚪ 1.00 |
+| Maintained kvdb | 5,114 | 🔴 2.62 | 1,168 | 🔴 1.39 | 25 | 🔴 1.25 |
+| PostgreSQL | 1,868,184 | 🔴 957.31 | 5,237 | 🔴 6.23 | 69 | 🔴 3.45 |
+| SQLite | 1,123,209 | 🔴 575.56 | 7,063 | 🔴 8.41 | 165 | 🔴 8.25 |
+
+##### medium-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 3,213 | ⚪ 1.00 | 1,164 | ⚪ 1.00 | 44 | ⚪ 1.00 |
+| Maintained kvdb | 6,148 | 🔴 1.91 | 1,286 | 🔴 1.10 | 39 | 🟢 1.13 |
+| PostgreSQL | 1,628,296 | 🔴 506.86 | 5,247 | 🔴 4.51 | 70 | 🔴 1.59 |
+| SQLite | 1,032,985 | 🔴 321.55 | 7,308 | 🔴 6.28 | 166 | 🔴 3.77 |
+
+##### large-node
+
+| Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb | 7,351 | ⚪ 1.00 | 1,201 | ⚪ 1.00 | 49 | ⚪ 1.00 |
+| Maintained kvdb | 8,105 | 🔴 1.10 | 1,408 | 🔴 1.17 | 44 | 🟢 1.11 |
+| PostgreSQL | 1,586,836 | 🔴 215.87 | 5,248 | 🔴 4.37 | 70 | 🔴 1.43 |
+| SQLite | 1,371,627 | 🔴 186.59 | 7,192 | 🔴 5.99 | 166 | 🔴 3.39 |
 
 ### Note
 
