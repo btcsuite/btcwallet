@@ -1,8 +1,8 @@
 # ListUnspent
 
 List all unspent outputs across all accounts with confirmations 0..2147483647.
-Wallet commit: `be0334cc543a74a954fe29c8fce8829c03f572ef`.
-[Methodology](methodology.md) and [reproducibility](reproducibility.md).
+Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
+[Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
 ### Benchmark Results
 
@@ -14,28 +14,28 @@ Baseline: Legacy kvdb.
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 907,965 | ⚪ 1.00 | 474,162 | ⚪ 1.00 | 9,589 | ⚪ 1.00 |
-| Maintained kvdb | 623,397 | 🟢 1.46 | 581,598 | 🔴 1.23 | 11,196 | 🔴 1.17 |
-| PostgreSQL | 6,169,258 | 🔴 6.79 | 177,564 | 🟢 2.67 | 1,773 | 🟢 5.41 |
-| SQLite | 854,716 | 🟢 1.06 | 207,435 | 🟢 2.29 | 2,191 | 🟢 4.38 |
+| Legacy kvdb | 1,037,192 | ⚪ 1.00 | 474,193 | ⚪ 1.00 | 9,590 | ⚪ 1.00 |
+| Maintained kvdb | 635,484 | 🟢 1.63 | 581,605 | 🔴 1.23 | 11,197 | 🔴 1.17 |
+| PostgreSQL | 8,367,983 | 🔴 8.07 | 197,142 | 🟢 2.41 | 1,901 | 🟢 5.04 |
+| SQLite | 2,251,443 | 🔴 2.17 | 207,372 | 🟢 2.29 | 2,193 | 🟢 4.37 |
 
 #### medium-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 10,644,085 | ⚪ 1.00 | 5,992,844 | ⚪ 1.00 | 166,307 | ⚪ 1.00 |
-| Maintained kvdb | 8,106,385 | 🟢 1.31 | 7,783,124 | 🔴 1.30 | 189,089 | 🔴 1.14 |
-| PostgreSQL | 5,853,691 | 🟢 1.82 | 1,848,111 | 🟢 3.24 | 18,244 | 🟢 9.12 |
-| SQLite | 5,759,285 | 🟢 1.85 | 2,160,896 | 🟢 2.77 | 22,298 | 🟢 7.46 |
+| Legacy kvdb | 12,082,737 | ⚪ 1.00 | 5,915,424 | ⚪ 1.00 | 156,676 | ⚪ 1.00 |
+| Maintained kvdb | 8,253,020 | 🟢 1.46 | 7,705,449 | 🔴 1.30 | 179,462 | 🔴 1.15 |
+| PostgreSQL | 1,309,011,147 | 🔴 108.34 | 2,067,306 | 🟢 2.86 | 20,238 | 🟢 7.74 |
+| SQLite | 14,585,629 | 🔴 1.21 | 2,161,389 | 🟢 2.74 | 22,300 | 🟢 7.03 |
 
 #### large-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 126,363,496 | ⚪ 1.00 | 58,812,389 | ⚪ 1.00 | 1,825,882 | ⚪ 1.00 |
-| Maintained kvdb | 101,414,476 | 🟢 1.25 | 72,161,406 | 🔴 1.23 | 2,062,009 | 🔴 1.13 |
-| PostgreSQL | 57,567,241 | 🟢 2.20 | 22,209,699 | 🟢 2.65 | 181,907 | 🟢 10.04 |
-| SQLite | 61,611,780 | 🟢 2.05 | 25,654,775 | 🟢 2.29 | 222,322 | 🟢 8.21 |
+| Legacy kvdb | 144,686,333 | ⚪ 1.00 | 58,861,683 | ⚪ 1.00 | 1,832,782 | ⚪ 1.00 |
+| Maintained kvdb | 115,977,120 | 🟢 1.25 | 72,211,173 | 🔴 1.23 | 2,068,873 | 🔴 1.13 |
+| PostgreSQL | 1,777,782,293 | 🔴 12.29 | 24,427,964 | 🟢 2.41 | 202,089 | 🟢 9.07 |
+| SQLite | 172,524,367 | 🔴 1.19 | 25,659,640 | 🟢 2.29 | 222,329 | 🟢 8.24 |
 
 ### Note
 

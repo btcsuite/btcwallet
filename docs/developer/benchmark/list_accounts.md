@@ -2,9 +2,8 @@
 
 List Wallet accounts with their normal balance reads. The modern request
 returns all regular scoped accounts.
-Wallet sources: legacy `a9ddf8d24babbe64e64446878ff93a8cc1e1d756`;
-retained maintained kvdb and SQL `be0334cc543a74a954fe29c8fce8829c03f572ef`.
-[Methodology](methodology.md) and [reproducibility](reproducibility.md).
+Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
+[Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
 ### Benchmark Results
 
@@ -16,35 +15,30 @@ Baseline: Legacy kvdb.
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 2,540,979 | ⚪ 1.00 | 2,139,508 | ⚪ 1.00 | 39,372 | ⚪ 1.00 |
-| Maintained kvdb | 876,646 | 🟢 2.90 | 875,421 | 🟢 2.44 | 11,992 | 🟢 3.28 |
-| PostgreSQL | 890,159 | 🟢 2.85 | 490,596 | 🟢 4.36 | 5,883 | 🟢 6.69 |
-| SQLite | 1,900,063 | 🟢 1.34 | 497,400 | 🟢 4.30 | 5,844 | 🟢 6.74 |
+| Legacy kvdb | 3,274,590 | ⚪ 1.00 | 2,140,190 | ⚪ 1.00 | 39,381 | ⚪ 1.00 |
+| Maintained kvdb | 1,043,866 | 🟢 3.14 | 876,510 | 🟢 2.44 | 12,010 | 🟢 3.28 |
+| PostgreSQL | 10,700,795 | 🔴 3.27 | 461,526 | 🟢 4.64 | 4,222 | 🟢 9.33 |
+| SQLite | 3,500,499 | 🔴 1.07 | 497,591 | 🟢 4.30 | 5,843 | 🟢 6.74 |
 
 #### medium-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 28,309,768 | ⚪ 1.00 | 24,207,227 | ⚪ 1.00 | 677,636 | ⚪ 1.00 |
-| Maintained kvdb | 6,010,021 | 🟢 4.71 | 5,333,016 | 🟢 4.54 | 142,137 | 🟢 4.77 |
-| PostgreSQL | 2,004,946 | 🟢 14.12 | 490,712 | 🟢 49.33 | 5,891 | 🟢 115.03 |
-| SQLite | 5,776,391 | 🟢 4.90 | 497,072 | 🟢 48.70 | 5,851 | 🟢 115.82 |
+| Legacy kvdb | 35,052,709 | ⚪ 1.00 | 23,815,668 | ⚪ 1.00 | 629,361 | ⚪ 1.00 |
+| Maintained kvdb | 6,922,007 | 🟢 5.06 | 5,257,182 | 🟢 4.53 | 132,528 | 🟢 4.75 |
+| PostgreSQL | 330,415,732 | 🔴 9.43 | 465,852 | 🟢 51.12 | 4,237 | 🟢 148.54 |
+| SQLite | 11,885,388 | 🟢 2.95 | 498,018 | 🟢 47.82 | 5,851 | 🟢 107.56 |
 
 #### large-node
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 357,905,621 | ⚪ 1.00 | 233,387,843 | ⚪ 1.00 | 7,566,212 | ⚪ 1.00 |
-| Maintained kvdb | 70,141,480 | 🟢 5.10 | 47,460,949 | 🟢 4.92 | 1,528,875 | 🟢 4.95 |
-| PostgreSQL | 12,915,960 | 🟢 27.71 | 491,080 | 🟢 475.25 | 5,892 | 🟢 1284.15 |
-| SQLite | 48,811,577 | 🟢 7.33 | 499,024 | 🟢 467.69 | 5,853 | 🟢 1292.71 |
+| Legacy kvdb | 402,605,451 | ⚪ 1.00 | 233,677,595 | ⚪ 1.00 | 7,602,424 | ⚪ 1.00 |
+| Maintained kvdb | 77,237,577 | 🟢 5.21 | 47,513,503 | 🟢 4.92 | 1,535,867 | 🟢 4.95 |
+| PostgreSQL | 939,073,522 | 🔴 2.33 | 463,596 | 🟢 504.05 | 4,255 | 🟢 1786.70 |
+| SQLite | 126,774,209 | 🟢 3.18 | 499,173 | 🟢 468.13 | 5,856 | 🟢 1298.23 |
 
 ### Note
-
-Both kvdb measurements used
-[fixture version 1](reproducibility.md#persisted-fixture-reuse). That fixture
-could overwrite channel account 0 and omit account 255. The 260-account
-guarantee applies to version 2.
 
 Both kvdb implementations reuse waddrmgr's cache for regular account keys
 and metadata. Each call still reads unspent outputs and calculates balances.
