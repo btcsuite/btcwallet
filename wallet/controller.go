@@ -57,6 +57,10 @@ var (
 	// ErrEmptyPassphrase is returned when wallet creation or a passphrase
 	// change omits a required passphrase.
 	ErrEmptyPassphrase = keyvault.ErrEmptyPassphrase
+
+	// ErrVaultUnlocked is returned when Unlock is called while the wallet
+	// vault is already unlocked.
+	ErrVaultUnlocked = keyvault.ErrVaultUnlocked
 )
 
 // UnlockRequest contains the parameters for unlocking the wallet.
@@ -401,10 +405,10 @@ func (w *Wallet) stop() error {
 
 // Unlock unlocks the wallet with a passphrase.
 //
-// While already unlocked, it returns an already-unlocked error without
-// validating the supplied passphrase. Rejection preserves the original
-// auto-lock deadline or disabled schedule regardless of req.Timeout; only a
-// successful Unlock applies the requested auto-lock policy.
+// While already unlocked, it returns ErrVaultUnlocked without validating the
+// supplied passphrase. Rejection preserves the original auto-lock deadline or
+// disabled schedule regardless of req.Timeout; only a successful Unlock applies
+// the requested auto-lock policy.
 //
 // This is part of the Controller interface.
 func (w *Wallet) Unlock(ctx context.Context, req UnlockRequest) error {
