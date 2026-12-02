@@ -262,6 +262,10 @@ type TxIntent struct {
 	// can be used to associate a memo with the transaction for later
 	// reference.
 	Label string
+
+	// DryRun derives change in memory without persisting or watching it.
+	// Dry-run results must not be signed or broadcast.
+	DryRun bool
 }
 
 // Inputs is a sealed interface that defines the source of inputs for a
@@ -623,6 +627,50 @@ func (w *Wallet) allocateChangeAddress(ctx context.Context,
 	return w.store.NewDerivedAddress(ctx, params)
 }
 
+// deriveDryRunChangeScript derives the next internal change script for account
+// without persisting an address row or advancing stored key counters.
+func (w *Wallet) deriveDryRunChangeScript(ctx context.Context,
+	scope waddrmgr.KeyScope, account *db.AccountInfo) ([]byte, error) {
+
+	// Only SQL wallets skip already-owned scripts during derived address
+	// allocation; KVDB's waddrmgr allocator does not, so keep checkOwned
+	// nil on KVDB to match its allocation order.
+	var checkOwned func(context.Context, []byte) (bool, error)
+	if w.addrStore == nil {
+		checkOwned = func(ctx context.Context, script []byte) (bool, error) {
+			_, err := w.store.GetAddress(ctx, db.GetAddressQuery{
+				WalletID:     w.id,
+				ScriptPubKey: script,
+			})
+			if errors.Is(err, db.ErrAddressNotFound) {
+				return false, nil
+			}
+
+			return err == nil, err
+		}
+	}
+
+	params := db.NewDerivedAddressParams{
+		WalletID: w.id,
+		Scope:    db.KeyScope(scope),
+		Change:   true,
+	}
+	acct := db.DerivedAddressAccount{
+		AddrSchema: account.AddrSchema,
+		PubKey:     account.PublicKey,
+	}
+
+	cand, err := db.PreviewDerivedAddress(
+		ctx, params, acct, account.AccountNumber,
+		account.InternalKeyCount, checkOwned, w.deriveAddressData,
+	)
+	if err != nil {
+		return nil, bulkAddressErr(err)
+	}
+
+	return cand.ScriptPubKey, nil
+}
+
 // normalizeAndValidateTxIntent applies the default input policy and validates
 // a transaction intent before source preparation.
 func normalizeAndValidateTxIntent(intent *TxIntent) error {
@@ -659,20 +707,22 @@ type authoredTxResp struct {
 // CreateTransaction creates a new unsigned transaction spending unspent outputs
 // to the given outputs. It is the direct-transaction wrapper around the neutral
 // authoring boundary and the main implementation of the TxCreator interface.
-// A change address is committed only once input selection keeps a positive,
-// non-dust change output. Authoring that fails before that point, and results
-// without change, leave the change branch untouched. A failure after the
-// commit, such as a committed script that does not match the ChangeScriptInfo
-// the fee was sized for, returns no transaction and leaves the committed
-// address unused. An ambiguous allocation commit returns ErrIndeterminateCommit
-// and no transaction, without retrying.
-// Direct-transaction watch delivery belongs to this wrapper: on SQL wallets,
-// change kept by the returned transaction is registered from the live tip
-// before return, and a registration failure returns no transaction while the
-// committed change address stays in the wallet. Kvdb change and change for
-// NoChainSync accounts are not registered. PSBT funding calls the neutral
-// boundary independently so its lease, cleanup, and publication obligations
-// remain in FundPsbt.
+// For ordinary (non-dry-run) authoring, a change address is committed only once
+// input selection keeps a positive, non-dust change output. Authoring that
+// fails before that point, and results without change, leave the change branch
+// untouched. A failure after the commit, such as a committed script that does
+// not match the ChangeScriptInfo the fee was sized for, returns no transaction
+// and leaves the committed address unused. An ambiguous allocation commit
+// returns ErrIndeterminateCommit and no transaction, without retrying.
+// Direct-transaction watch delivery belongs to this wrapper: for ordinary
+// authoring on SQL wallets, change kept by the returned transaction is
+// registered from the live tip before return, and a registration failure
+// returns no transaction while the committed change address stays in the
+// wallet. Kvdb change and change for NoChainSync accounts are not registered.
+// With intent.DryRun set, change is derived in memory without persistence,
+// counter advances, or chain watches, and the returned transaction must not be
+// signed or broadcast. PSBT funding calls the neutral boundary independently so
+// its lease, cleanup, and publication obligations remain in FundPsbt.
 // Accepted authoring and any supplied coin selector finish before return,
 // even if the caller cancels after admission.
 func (w *Wallet) CreateTransaction(ctx context.Context, intent *TxIntent) (
@@ -719,6 +769,13 @@ func (w *Wallet) handleCreateTransaction(r createTransactionReq) {
 		return
 	}
 
+	// Dry-run authoring never persists change, so skip watch registration.
+	if r.intent.DryRun {
+		r.respChan <- authoredTxResp{tx: tx}
+
+		return
+	}
+
 	// Register kept change before the caller can sign or publish it.
 	err = w.watchAuthoredChange(r.ctx, tx.ChangeIndex, changeAccount, change)
 	if err != nil {
@@ -734,10 +791,13 @@ func (w *Wallet) handleCreateTransaction(r createTransactionReq) {
 // the neutral authoring boundary shared by both public wrappers. It resolves
 // the change account and the ChangeScriptInfo of its change scripts, selects
 // inputs for that info, and allocates one fresh change address only when the
-// selection keeps change. The change account and address, nil without change,
-// are returned so the wrapper can register kept change once its own result is
-// final. witnessSizes carries explicit PSBT witness bounds into the same fee
-// loop; ordinary transaction creation passes nil for its standard inputs.
+// selection keeps change and intent.DryRun is false. When intent.DryRun is
+// true, kept change is previewed in memory instead and the returned
+// *db.AddressInfo is nil. Otherwise the change account and address (nil without
+// change) are returned so the wrapper can register kept change once its own
+// result is final. witnessSizes carries explicit PSBT witness bounds into the
+// same fee loop; ordinary transaction creation passes nil for its standard
+// inputs.
 func (w *Wallet) authorTxIntent(ctx context.Context, intent *TxIntent,
 	witnessSizes map[wire.OutPoint]uint32) (*txauthor.AuthoredTx,
 	*db.AccountInfo, *db.AddressInfo, error) {
@@ -770,6 +830,22 @@ func (w *Wallet) authorTxIntent(ctx context.Context, intent *TxIntent,
 		}
 
 		return tx, changeAccount, nil, nil
+	}
+
+	// Dry-run authoring substitutes an in-memory preview script after coin
+	// selection and returns a nil AddressInfo so no address row, counter
+	// advance, or watch registration occurs.
+	if intent.DryRun {
+		script, err := w.deriveDryRunChangeScript(
+			ctx, changeScope.KeyScope, changeAccount,
+		)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+
+		tx, err := completeTransaction(selection, script)
+
+		return tx, changeAccount, nil, err
 	}
 
 	change, err := w.allocateChangeAddress(
