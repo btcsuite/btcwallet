@@ -129,37 +129,42 @@ func TestECDHSQLAccountErrors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
-		secret   *db.AccountSecret
-		storeErr error
-		wantErr  error
+		name        string
+		secret      *db.AccountSecret
+		storeErr    error
+		wantErrs    []error
+		notWantErrs []error
 	}{
 		{
 			name:     "missing account",
 			storeErr: db.ErrAccountNotFound,
-			wantErr:  ErrAccountNotInStore,
+			wantErrs: []error{
+				ErrAccountNotInStore,
+				ErrAccountNotFound,
+			},
 		},
 		{
-			name:     "unavailable account",
-			storeErr: db.ErrAccountSecretUnavailable,
-			wantErr:  ErrAccountNotInStore,
+			name:        "unavailable account",
+			storeErr:    db.ErrAccountSecretUnavailable,
+			wantErrs:    []error{ErrAccountNotInStore},
+			notWantErrs: []error{ErrAccountNotFound},
 		},
 		{
-			name:    "watch-only account",
-			secret:  &db.AccountSecret{},
-			wantErr: ErrWatchOnlyAccount,
+			name:     "watch-only account",
+			secret:   &db.AccountSecret{},
+			wantErrs: []error{ErrWatchOnlyAccount},
 		},
 		{
 			name: "locked account",
 			secret: &db.AccountSecret{
 				EncryptedPrivateKey: []byte("ciphertext"),
 			},
-			wantErr: keyvault.ErrVaultLocked,
+			wantErrs: []error{keyvault.ErrVaultLocked},
 		},
 		{
 			name:     "store failure",
 			storeErr: errPrivKeyMock,
-			wantErr:  errPrivKeyMock,
+			wantErrs: []error{errPrivKeyMock},
 		},
 	}
 
@@ -180,7 +185,14 @@ func TestECDHSQLAccountErrors(t *testing.T) {
 			got, err := f.wallet.ECDH(t.Context(), f.path, peer.PubKey())
 
 			// Assert: Missing/watch-only/Store errors precede vault lock.
-			require.ErrorIs(t, err, test.wantErr)
+			for _, wantErr := range test.wantErrs {
+				require.ErrorIs(t, err, wantErr)
+			}
+
+			for _, notWantErr := range test.notWantErrs {
+				require.NotErrorIs(t, err, notWantErr)
+			}
+
 			require.Equal(t, [32]byte{}, got)
 		})
 	}
