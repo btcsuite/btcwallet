@@ -93,6 +93,9 @@ type Utxo struct {
 
 	// Locked indicates whether the output is locked.
 	Locked bool
+
+	// IsCoinbase indicates whether the output was created by a coinbase tx.
+	IsCoinbase bool
 }
 
 // LeasedOutput describes one currently leased wallet output.
@@ -391,6 +394,7 @@ func (w *Wallet) buildWalletUtxoFromStore(info *db.UtxoInfo,
 		AddressType:      walletAddrType,
 		Locked:           info.IsLocked,
 		HasConflictingTx: info.HasConflictingTx,
+		IsCoinbase:       info.FromCoinBase,
 	}, nil
 }
 
