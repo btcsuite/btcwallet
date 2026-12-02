@@ -2304,7 +2304,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		tip := &db.Block{Hash: chainhash.Hash{100}, Height: 100}
 		deps.store.On("GetWallet", mock.Anything, "").Return(
 			&db.WalletInfo{SyncedTo: tip}, nil,
-		).Times(5)
+		).Times(6)
 		expectMatchingRollbackBatch(deps.store, deps.chain)
 		deps.chain.On("IsCurrent").Return(true).Once()
 		deps.chain.On("SubscribeChainEvents", mock.Anything).

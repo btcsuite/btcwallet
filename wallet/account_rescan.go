@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -61,6 +62,14 @@ type accountRescan struct {
 	// the syncer goroutine whenever applyDisconnect rewinds below it.
 	safeHeight int32
 
+	// lastCommitted records the height and hash of the last batch
+	// committed by syncer for completion checks and tail-pass anchoring.
+	lastCommitted wtxmgr.Block
+
+	// stopping marks a canceled worker whose in-flight RPC is draining
+	// asynchronously so the live event loop never blocks on teardown.
+	stopping bool
+
 	// cancel stops the worker context on completion, error, or shutdown.
 	cancel context.CancelFunc
 
@@ -73,9 +82,10 @@ type accountRescan struct {
 }
 
 // startAccountRescan launches one background worker scanning
-// startHeight..endHeight and streaming value-only batches back to syncer.
+// startHeight..endHeight and streaming value-only batches back to syncer. When
+// prevHash is non-nil, the first fetched block must extend *prevHash.
 func (s *syncer) startAccountRescan(ctx context.Context, req *scanReq,
-	startHeight, endHeight int32) {
+	startHeight, endHeight int32, prevHash *chainhash.Hash) {
 
 	scanCtx, cancel := context.WithCancel(ctx)
 	scan := &accountRescan{
@@ -96,7 +106,7 @@ func (s *syncer) startAccountRescan(ctx context.Context, req *scanReq,
 		defer close(scan.done)
 		defer close(scan.results)
 
-		err := s.runAccountRescanLoop(scanCtx, scan)
+		err := s.runAccountRescanLoop(scanCtx, scan, prevHash)
 		if err != nil {
 			sendAccountRescanResult(
 				scanCtx, scan, accountRescanResult{err: err},
@@ -118,11 +128,31 @@ func (s *syncer) stopAccountRescan() {
 	<-scan.done
 }
 
+// cancelAccountRescan applies account-rescan error policy for a pre-commit
+// validation failure while a next-batch RPC may be in flight: shutdown errors
+// delegate to finishAccountRescanErr to join and escalate, while invalid-tail
+// and ordinary pre-commit read errors cancel the worker asynchronously so live
+// events keep draining until scan.results closes.
+func (s *syncer) cancelAccountRescan(err error) error {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrWalletShuttingDown) {
+
+		return s.finishAccountRescanErr(err)
+	}
+
+	logAccountRescanLocalErr(err)
+
+	s.activeAccountRescan.stopping = true
+	s.activeAccountRescan.cancel()
+
+	return nil
+}
+
 // runAccountRescanLoop loads account rescan state and streams validated
 // value-only batches across scan.startHeight..scan.endHeight until complete or
 // canceled.
 func (s *syncer) runAccountRescanLoop(ctx context.Context,
-	scan *accountRescan) error {
+	scan *accountRescan, prevHash *chainhash.Hash) error {
 
 	scanState, err := s.loadTargetedScanState(ctx, scan.req.targets)
 	if err != nil {
@@ -132,8 +162,6 @@ func (s *syncer) runAccountRescanLoop(ctx context.Context,
 	startHeight := scan.startHeight
 	log.Infof("Starting account rescan from height %d to %d for %d "+
 		"accounts", startHeight, scan.endHeight, len(scan.req.targets))
-
-	var prevHash *chainhash.Hash
 
 	for startHeight <= scan.endHeight {
 		ctxErr := ctx.Err()
@@ -245,38 +273,127 @@ func sendAccountRescanResult(ctx context.Context, scan *accountRescan,
 }
 
 // handleAccountRescan reads the wallet's current synced tip, marks rescanning
-// readiness, and launches the background account rescan worker.
+// readiness, and launches the background account rescan worker. If the
+// requested start height is ahead of SyncedTo, it hands off to chain catch-up
+// by marking Syncing while keeping the live subscription open for mempool txns.
 func (s *syncer) handleAccountRescan(ctx context.Context, req *scanReq) error {
 	synced, err := s.syncedTo(ctx)
 	if err != nil {
 		return s.finishAccountRescanErr(err)
 	}
 
+	// Keep the live subscription open so unconfirmed mempool spends buffer
+	// during catch-up, while exiting live mode and marking Syncing hands
+	// off to advanceChainSync before a filtered live connect can advance
+	// SyncedTo past req.startBlock.
+	if req.startBlock.Height > synced.Height {
+		s.inLiveMode = false
+		s.state.Store(uint32(syncStateSyncing))
+		log.Warnf("Account rescan start height %d is above synced "+
+			"tip %d; deferring to chain catch-up",
+			req.startBlock.Height, synced.Height)
+
+		return nil
+	}
+
 	// Mark rescanning before launching so concurrent admission closes
 	// before the background worker begins.
 	s.state.Store(uint32(syncStateRescanning))
 	s.startAccountRescan(
-		ctx, req, req.startBlock.Height,
-		max(synced.Height, req.startBlock.Height),
+		ctx, req, req.startBlock.Height, synced.Height, nil,
 	)
 
 	return nil
 }
 
-// handleAccountRescanResult commits one worker batch or applies account-rescan
-// error policy on a worker or commit failure.
+// handleAccountRescanResult validates and commits one worker batch or applies
+// account-rescan error policy on a worker or commit failure.
 func (s *syncer) handleAccountRescanResult(ctx context.Context,
 	res accountRescanResult) error {
 
-	err := res.err
-	if err == nil {
-		err = s.commitAccountRescanBatch(ctx, res.params)
-		if err == nil {
-			return nil
-		}
+	if s.activeAccountRescan.stopping {
+		return nil
 	}
 
-	return s.finishAccountRescanErr(err)
+	if res.err != nil {
+		return s.finishAccountRescanErr(res.err)
+	}
+
+	// Drain buffered live block events so queued disconnects rewind
+	// SyncedTo before canonical validation and store persistence.
+	err := s.drainBlockEvents(ctx)
+	if err != nil {
+		return err
+	}
+
+	synced, err := s.syncedTo(ctx)
+	if err != nil {
+		return s.cancelAccountRescan(err)
+	}
+
+	err = s.verifyAccountRescanBlockCanonical(ctx, synced, res.endBlock)
+	if err != nil {
+		return s.cancelAccountRescan(err)
+	}
+
+	err = s.commitAccountRescanBatch(ctx, res.params)
+	if err != nil {
+		return s.finishAccountRescanErr(err)
+	}
+
+	s.activeAccountRescan.lastCommitted = res.endBlock
+
+	return nil
+}
+
+// verifyAccountRescanBlockCanonical validates block against the local synced
+// tip and stored synced blocks without issuing chain RPCs on the live loop.
+// Pre-birthday heights absent from ListSyncedBlocks are accepted as already
+// source-verified off-loop by the worker.
+func (s *syncer) verifyAccountRescanBlockCanonical(ctx context.Context,
+	synced waddrmgr.BlockStamp, block wtxmgr.Block) error {
+
+	if block.Height > synced.Height {
+		return fmt.Errorf("%w: rescan block %d exceeds synced tip %d",
+			errAccountRescanTailInvalid, block.Height,
+			synced.Height)
+	}
+
+	if block.Height == synced.Height {
+		if block.Hash != synced.Hash {
+			return fmt.Errorf("%w: rescan tip %d hash %v != "+
+				"synced tip %v", errAccountRescanTailInvalid,
+				block.Height, block.Hash, synced.Hash)
+		}
+
+		return nil
+	}
+
+	height, err := db.Int64ToUint32(int64(block.Height))
+	if err != nil {
+		return err
+	}
+
+	blocks, err := s.store.ListSyncedBlocks(ctx, db.ListSyncedBlocksQuery{
+		WalletID:    s.walletID,
+		StartHeight: height,
+		EndHeight:   height,
+	})
+	if errors.Is(err, db.ErrBlockNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("list synced block %d: %w", block.Height, err)
+	}
+
+	if blocks[0].Hash != block.Hash {
+		return fmt.Errorf("%w: rescan block %d hash %v != stored %v",
+			errAccountRescanTailInvalid, block.Height, block.Hash,
+			blocks[0].Hash)
+	}
+
+	return nil
 }
 
 // recordAccountRescanReorg lowers the active account rescan's safe height to
@@ -320,13 +437,23 @@ func (scan *accountRescan) nextTailStart(syncedHeight int32) (int32, bool) {
 }
 
 // completeAccountRescan finalizes a worker whose result channel closed
-// cleanly, draining buffered live block events and launching a follow-up tail
-// scan if SyncedTo advanced past safeHeight or a disconnect invalidated blocks
-// at or below endHeight while the worker ran.
+// cleanly, draining buffered live block events, verifying lastCommitted
+// canonically when no recorded disconnect lowered safeHeight, and launching a
+// follow-up tail scan if SyncedTo advanced past safeHeight or a disconnect
+// invalidated blocks at or below endHeight while the worker ran.
 func (s *syncer) completeAccountRescan(ctx context.Context) error {
 	ctxErr := ctx.Err()
 	if ctxErr != nil {
 		return ctxErr
+	}
+
+	if s.activeAccountRescan.stopping {
+		s.stopAccountRescan()
+		s.state.CompareAndSwap(
+			uint32(syncStateRescanning), uint32(syncStateSynced),
+		)
+
+		return nil
 	}
 
 	// Drain buffered live block events so mid-scan live connects advance
@@ -346,13 +473,33 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 	// activeAccountRescan so any launched replacement pass starts with a
 	// fresh safeHeight initialized to synced.Height while preserving req.
 	req := s.activeAccountRescan.req
+	endHeight := s.activeAccountRescan.endHeight
+	safeHeight := s.activeAccountRescan.safeHeight
+	lastCommitted := s.activeAccountRescan.lastCommitted
 	nextStart, needsTail := s.activeAccountRescan.nextTailStart(
 		synced.Height,
 	)
+
+	// Validate lastCommitted when no disconnect lowered safeHeight; when
+	// safeHeight < endHeight, nextTailStart reconciles from safeHeight+1.
+	var prevHash *chainhash.Hash
+	if safeHeight == endHeight {
+		err = s.verifyAccountRescanBlockCanonical(
+			ctx, synced, lastCommitted,
+		)
+		if err != nil {
+			return s.finishAccountRescanErr(err)
+		}
+
+		prevHash = &lastCommitted.Hash
+	}
+
 	s.stopAccountRescan()
 
 	if needsTail {
-		s.startAccountRescan(ctx, req, nextStart, synced.Height)
+		s.startAccountRescan(
+			ctx, req, nextStart, synced.Height, prevHash,
+		)
 
 		return nil
 	}
@@ -369,9 +516,13 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 
 // commitAccountRescanBatch persists one account rescan batch through the store,
 // queues committed tx hashes for deferred notification until synced readiness,
-// and refreshes live watches before restoring rescanning readiness.
+// and refreshes live watches before restoring entry readiness.
 func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 	params db.ScanBatchParams) error {
+
+	// Preserve entry readiness so a drained disconnect's Syncing revocation
+	// is never overwritten by a still-canonical historical batch commit.
+	prevState := s.syncState()
 
 	// Cover the commit boundary as well as registration: Info treats an
 	// ordinary rescan as live-ready even when both tips match.
@@ -381,9 +532,9 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 	if err != nil {
 		// An unknown commit outcome may have persisted new watches.
 		// Keep readiness revoked so initialization rereads them; only
-		// definite write failures can restore readiness.
+		// definite write failures can restore entry readiness.
 		if !errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
-			s.state.Store(uint32(syncStateRescanning))
+			s.state.Store(uint32(prevState))
 		}
 
 		return fmt.Errorf("apply account rescan batch: %w", err)
@@ -395,7 +546,7 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 
 	// Account rescans run only while synced with an active subscription and
 	// can store new addresses and outputs; register them before restoring
-	// Rescanning.
+	// entry readiness.
 	if len(params.Horizons) > 0 || len(params.Transactions) > 0 {
 		err = s.refreshLiveWatches(ctx, *s.sub.Load())
 		if err != nil {
@@ -404,7 +555,7 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 		}
 	}
 
-	s.state.Store(uint32(syncStateRescanning))
+	s.state.Store(uint32(prevState))
 
 	return nil
 }
@@ -449,8 +600,11 @@ func logAccountRescanLocalErr(err error) {
 }
 
 // drainBlockEvents applies already-buffered BlockEvents in stream order before
-// an account rescan completion check so queued live connects advance SyncedTo
-// before evaluating whether a tail scan is needed.
+// an account rescan validation or completion check. Once a disconnect revokes
+// readiness to Syncing, remaining buffered events route through
+// processBlockEventBeforeSync so queued disconnects still process while
+// replacement connects above the rewound tip never advance SyncedTo past
+// catch-up.
 func (s *syncer) drainBlockEvents(ctx context.Context) error {
 	for sub := *s.sub.Load(); ; {
 		select {
@@ -463,13 +617,20 @@ func (s *syncer) drainBlockEvents(ctx context.Context) error {
 		}
 
 		select {
-		// Apply buffered block events in order before completion check.
+		// Apply buffered block events in order before validation or
+		// completion checks.
 		case event, ok := <-sub.BlockEvents():
 			if !ok {
 				return s.handleSubClosed(ctx, sub)
 			}
 
-			err := s.processBlockEvent(ctx, event)
+			var err error
+			if s.syncState() == syncStateSyncing {
+				err = s.processBlockEventBeforeSync(ctx, event)
+			} else {
+				err = s.processBlockEvent(ctx, event)
+			}
+
 			if err != nil {
 				return err
 			}

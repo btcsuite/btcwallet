@@ -6465,7 +6465,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 
 		// Act: Start the account rescan worker and receive its
 		// batch-hash error from the worker result channel.
-		s.startAccountRescan(t.Context(), req, 100, 200)
+		s.startAccountRescan(t.Context(), req, 100, 200, nil)
 		t.Cleanup(s.stopAccountRescan)
 
 		res := <-s.activeAccountRescan.results
@@ -6493,7 +6493,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 		s.startAccountRescan(t.Context(), &scanReq{
 			targets:    targets,
 			startBlock: waddrmgr.BlockStamp{Height: 100},
-		}, 100, 100)
+		}, 100, 100, nil)
 		t.Cleanup(s.stopAccountRescan)
 
 		res := <-s.activeAccountRescan.results

@@ -63,10 +63,10 @@ events unread during slow historical block and compact-filter fetches.
   per-account tx admission is deferred as future work.
 - Subscription buffer overflow preserves the parent branch's no-replay discard
   policy.
-- The syncer's disconnect and rollback path stays untouched with zero
-  pre-commit disconnect checks in this change; orphan/reorged tail detection
-  (#1556) and end-of-rescan reorg reconciliation (#1557) are deferred to
-  dedicated stacked follow-up PRs.
+- Pre-commit buffered disconnect draining and orphan/reorged tail detection
+  (#1556) and end-of-rescan reorg reconciliation (#1557) are implemented
+  without modifying disconnect rollback semantics beyond recording the applied
+  fork height on any active account rescan.
 
 ## 3. Decision
 
@@ -188,9 +188,9 @@ admission define a real independent boundary.
 
 ### Negative and Risks
 
-- Pre-commit disconnect checks, orphan/reorged tail block detection (#1556),
-  and end-of-rescan reorg reconciliation (#1557) are deferred to stacked
-  follow-up PRs.
+- Pre-commit invalid-tail aborts (#1556) stop the active rescan locally without
+  auto-replaying the rejected batch, while post-commit disconnects (#1557)
+  lower `safeHeight` and reconcile replacement blocks at clean completion.
 - Unexpected transient `syncer.run` exits stop an in-flight account rescan
   without auto-replaying it on restart.
 - Wallet-wide rescanning admission remains in place until per-account admission
@@ -205,15 +205,25 @@ admission define a real independent boundary.
 - **Components and seam:** A single nullable `activeAccountRescan` field on
   `syncer` and a dedicated `wallet/account_rescan.go` file hold the background
   worker launch, loop, single teardown method, batch commit, completion/tail-
-  scan logic, and pre-completion buffered block-event drain. Existing read-only
-  scan helpers, subscription close/overflow paths, and block notification
-  persistence remain unchanged.
-- **Data flow:** Accepted targeted requests launch one off-loop worker scanning
-  `startHeight..SyncedTo` that streams value-only store batch payloads back on
-  a single unbuffered result channel and closes it on completion. Single-shot
+  scan logic, and buffered block-event drain. Shared `verifyScanBatchContinuity`
+  in `wallet/wallet_syncer.go` enforces `PrevBlock` continuity across regular
+  and account rescans.
+- **Data flow:** Accepted targeted requests whose start height is at or below
+  `SyncedTo` launch one off-loop worker scanning `startHeight..SyncedTo` that
+  validates `PrevBlock` continuity and backend endpoint hashes via
+  `GetBlockHash`, streams value-only store batch payloads back on a single
+  unbuffered result channel, and closes it on completion. Persistent live-mode
   `waitForEvent` handles live events, mempool txns, and worker results through
-  the normal syncer loop, drains buffered block events on worker completion,
-  and launches a follow-up tail scan if `SyncedTo` advanced past `endHeight`.
+  the normal syncer loop, drains buffered block events (routing remaining
+  buffered events through `processBlockEventBeforeSync` once a disconnect
+  revokes readiness to `Syncing`), validates each batch canonically against
+  local `SyncedTo` and `ListSyncedBlocks` (zero chain RPCs on the live loop),
+  preserves disconnect-revoked `Syncing` readiness across commits, hands off
+  requests starting above `SyncedTo` to catch-up by exiting live mode and
+  marking `Syncing` while keeping the live subscription open, reconciles
+  recorded post-commit disconnects via `safeHeight` / `nextTailStart` (#1557),
+  and otherwise validates `lastCommitted` canonically before anchoring any
+  forward tail pass to `lastCommitted`.
 - **Compatibility and validation:** No public RPC or storage schema changes are
   introduced. Final verification runs on the composed base including
   prerequisite PR #1561 and covers race-enabled unit tests alongside repeated,

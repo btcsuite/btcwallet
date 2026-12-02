@@ -40,6 +40,18 @@ func expectEmptyAccountRescanState(store *walletmock.Store, count int) {
 	)
 }
 
+// expectSyncedBlockLookup registers a single-height ListSyncedBlocks mock
+// expectation returning block repeated times.
+func expectSyncedBlockLookup(store *walletmock.Store, block *db.Block,
+	times int) {
+
+	store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
+		WalletID:    testRescanWalletID,
+		StartHeight: block.Height,
+		EndHeight:   block.Height,
+	}).Return([]db.Block{*block}, nil).Times(times)
+}
+
 // expectAccountRescanStatePage configures mock store expectations for count
 // imported-bucket account rescan state loads returning addressPage.
 func expectAccountRescanStatePage(store *walletmock.Store, count int,
@@ -409,7 +421,8 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	// block-2 write and catch-up block-3 write persist their checkpoints.
 	currentWallet := &db.WalletInfo{SyncedTo: tipOne}
 	store.On("GetWallet", mock.Anything, "").
-		Return(currentWallet, nil).Times(7)
+		Return(currentWallet, nil).Times(9)
+	expectSyncedBlockLookup(store, tipOne, 2)
 	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 		WalletID: testRescanWalletID, UnminedOnly: true,
 	}).Return(nil, nil).Once()
@@ -652,7 +665,7 @@ func TestAccountRescanPreservesQueuedRequest(t *testing.T) {
 
 	store.On("GetWallet", mock.Anything, "").Return(
 		&db.WalletInfo{SyncedTo: tipOne}, nil,
-	).Times(4)
+	).Times(6)
 	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
 		Return(nil).Twice()
 
@@ -802,10 +815,10 @@ func TestAccountRescanShutdownJoinsWorker(t *testing.T) {
 }
 
 // TestAccountRescanReconcilesTailReorg verifies against a real SQLite store
-// that an equal-height tail reorg drained at completion lowers safeHeight to
-// the applied disconnect fork, preserves canonical block 1 without re-fetching
-// it, re-scans only replacement block 2B with reloaded recovery state, and
-// persists the newly unlocked lookahead payment in SQLite.
+// that an equal-height tail reorg applied before completion lowers safeHeight
+// to the applied disconnect fork, preserves canonical block 1 without
+// re-fetching it, re-scans only replacement block 2B with reloaded recovery
+// state, and persists the newly unlocked lookahead payment in SQLite.
 func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 	t.Parallel()
 
@@ -894,11 +907,11 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 	require.NoError(t, s.handleAccountRescanResult(t.Context(), res))
 	<-s.activeAccountRescan.done
 
-	// Buffer the equal-height tail reorg (disconnect 2A followed by live
-	// connect 2B without lookahead-matched RelevantTxs) before completion
-	// so drainBlockEvents rewinds to fork 1 and advances SyncedTo to 2B at
-	// the same height as the completed pass's endHeight.
-	ev.blockEvents <- chain.Event{
+	// Apply the height-2 disconnect so applyDisconnect rewinds to fork 1
+	// and lowers safeHeight, then advance SQLite onto replacement block 2B
+	// and restore Rescanning readiness (matching advanceChainSync ->
+	// ensureSyncedAtTip after a disconnect) before running completion.
+	require.NoError(t, s.processBlockEvent(t.Context(), chain.Event{
 		Type: chain.EventBlockDisconnected,
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{
@@ -907,11 +920,18 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 			},
 			Time: block2A.Header.Timestamp,
 		},
-	}
-
-	ev.blockEvents <- newBlockConnectEvent(
-		hash2B, fx.hash1, testRescanTipTwo, block2B.Header.Timestamp,
-	)
+	}))
+	require.NoError(t, s.store.ApplyScanBatch(
+		t.Context(), db.ScanBatchParams{
+			WalletID: fx.wallet.id,
+			SyncedBlocks: []db.Block{{
+				Height:    uint32(testRescanTipTwo),
+				Hash:      hash2B,
+				Timestamp: block2B.Header.Timestamp,
+			}},
+		},
+	))
+	s.state.Store(uint32(syncStateRescanning))
 
 	require.NoError(t, s.completeAccountRescan(t.Context()))
 	require.NotNil(t, s.activeAccountRescan)
