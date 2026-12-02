@@ -264,10 +264,13 @@ const ListOwnedInputPrevOutputsByTxHashes = `-- name: ListOwnedInputPrevOutputsB
 SELECT
     t.tx_hash,
     u.output_index,
-    u.amount
+    u.amount,
+    acc.account_name
 FROM transactions AS t
 INNER JOIN utxos AS u ON t.id = u.tx_id
 INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = ?1
     AND a.wallet_id = ?1
@@ -284,6 +287,7 @@ type ListOwnedInputPrevOutputsByTxHashesRow struct {
 	TxHash      []byte
 	OutputIndex int64
 	Amount      int64
+	AccountName sql.NullString
 }
 
 // ListOwnedInputPrevOutputsByTxHashes lists wallet-owned previous outputs that
@@ -295,6 +299,8 @@ type ListOwnedInputPrevOutputsByTxHashesRow struct {
 //     transaction wallet scope.
 //   - Reconstructs debit ownership from recorded credits, including credits
 //     whose spenders or creating transactions are no longer eligible.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
 //
 // Performance:
 //   - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
@@ -319,7 +325,12 @@ func (q *Queries) ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg L
 	var items []ListOwnedInputPrevOutputsByTxHashesRow
 	for rows.Next() {
 		var i ListOwnedInputPrevOutputsByTxHashesRow
-		if err := rows.Scan(&i.TxHash, &i.OutputIndex, &i.Amount); err != nil {
+		if err := rows.Scan(
+			&i.TxHash,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -337,10 +348,13 @@ const ListOwnedOutputsByTxIDs = `-- name: ListOwnedOutputsByTxIDs :many
 SELECT
     u.tx_id,
     u.output_index,
-    u.amount
+    u.amount,
+    acc.account_name
 FROM utxos AS u
 INNER JOIN transactions AS t ON u.tx_id = t.id
 INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = ?1
     AND a.wallet_id = ?1
@@ -357,6 +371,7 @@ type ListOwnedOutputsByTxIDsRow struct {
 	TxID        int64
 	OutputIndex int64
 	Amount      int64
+	AccountName sql.NullString
 }
 
 // ListOwnedOutputsByTxIDs lists wallet-owned outputs created by the selected
@@ -365,8 +380,10 @@ type ListOwnedOutputsByTxIDsRow struct {
 // How:
 //   - Reads directly from utxos by `tx_id` after the caller has already selected
 //     the wallet-scoped transaction rows.
-//   - Returns only the output indexes and amounts needed by the tx detail read
-//     model.
+//   - Returns the output indexes, amounts, and owning account names needed by
+//     the tx detail read model.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
 //
 // Performance:
 // - Uses the provided tx-id slice to bound the scan to the selected rows.
@@ -390,7 +407,12 @@ func (q *Queries) ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutp
 	var items []ListOwnedOutputsByTxIDsRow
 	for rows.Next() {
 		var i ListOwnedOutputsByTxIDsRow
-		if err := rows.Scan(&i.TxID, &i.OutputIndex, &i.Amount); err != nil {
+		if err := rows.Scan(
+			&i.TxID,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

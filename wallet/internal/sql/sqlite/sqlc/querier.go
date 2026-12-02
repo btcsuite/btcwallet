@@ -398,6 +398,8 @@ type Querier interface {
 	//   transaction wallet scope.
 	// - Reconstructs debit ownership from recorded credits, including credits
 	//   whose spenders or creating transactions are no longer eligible.
+	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+	//   NULL for account_name instead of being dropped.
 	// Performance:
 	// - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 	//   previous transactions' wallet-owned outputs.
@@ -408,8 +410,10 @@ type Querier interface {
 	// How:
 	// - Reads directly from utxos by `tx_id` after the caller has already selected
 	//   the wallet-scoped transaction rows.
-	// - Returns only the output indexes and amounts needed by the tx detail read
-	//   model.
+	// - Returns the output indexes, amounts, and owning account names needed by
+	//   the tx detail read model.
+	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+	//   NULL for account_name instead of being dropped.
 	// Performance:
 	// - Uses the provided tx-id slice to bound the scan to the selected rows.
 	ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error)
