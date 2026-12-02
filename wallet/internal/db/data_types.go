@@ -1084,6 +1084,10 @@ type TxOwnedInput struct {
 
 	// Amount is the value of the wallet-owned input being spent.
 	Amount btcutil.Amount
+
+	// AccountName is the owning account for ListTxDetails filtering, or
+	// DefaultImportedAccountName for raw imports.
+	AccountName string
 }
 
 // TxOwnedOutput records one wallet-owned output created by a transaction.
@@ -1093,6 +1097,10 @@ type TxOwnedOutput struct {
 
 	// Amount is the value of the wallet-owned output.
 	Amount btcutil.Amount
+
+	// AccountName is the owning account for ListTxDetails filtering, or
+	// DefaultImportedAccountName for raw imports.
+	AccountName string
 }
 
 // TxDetailInfo is a db-native transaction detail model tailored for wallet tx

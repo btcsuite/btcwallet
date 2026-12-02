@@ -14,6 +14,18 @@ import (
 // addresses.
 const DefaultImportedAccountName = "imported"
 
+// AccountNameOrImported returns name when non-empty and
+// DefaultImportedAccountName otherwise. SQL owned-edge queries and wallet UTXO
+// mapping share this rule so raw imported addresses always surface under the
+// same account alias.
+func AccountNameOrImported(name string) string {
+	if name != "" {
+		return name
+	}
+
+	return DefaultImportedAccountName
+}
+
 // requireUnreservedAccountName rejects caller-initiated account operations
 // that target the reserved imported alias. Raw imported addresses use this
 // alias for compatibility, but SQL must not materialize it as an account row.
