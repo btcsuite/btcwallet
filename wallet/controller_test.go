@@ -2497,9 +2497,15 @@ func TestControllerResync(t *testing.T) {
 		deps.syncer.On("requestScan", mock.Anything, mock.MatchedBy(
 			func(req *scanReq) bool {
 				return req.typ == scanTypeRewind &&
-					req.startBlock.Height == 50
+					req.startBlock.Height == 50 &&
+					req.done != nil
 			},
-		)).Return(nil).Once()
+		)).Run(func(args mock.Arguments) {
+			req, ok := args.Get(1).(*scanReq)
+			require.True(t, ok)
+
+			req.finish(nil)
+		}).Return(nil).Once()
 
 		err := w.Resync(t.Context(), 50)
 		require.NoError(t, err)

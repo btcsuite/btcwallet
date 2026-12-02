@@ -105,8 +105,8 @@ func testControllerResyncHistory(h *bwtest.HarnessTest) {
 	err := w.Resync(h.Context(), uint32(funding.BlockHeight-1))
 	require.NoError(h, err)
 
-	// Resync returns once the request is accepted, so wait for the scan to
-	// recover the payment.
+	// Resync returns once the rewind commits, so wait for forward catch-up
+	// scanning to recover the payment.
 	err = wait.NoError(func() error {
 		_, err := w.GetTx(h.Context(), payment.Hash)
 
