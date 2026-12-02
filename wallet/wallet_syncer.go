@@ -167,6 +167,19 @@ type scanReq struct {
 	// targets specifies the accounts to scan for. This is only used for
 	// targeted rescans.
 	targets []waddrmgr.AccountScope
+
+	// done, when non-nil, is a 1-buffered channel resolved once by
+	// handleScanReq after a rewind commits or fails. Targeted rescans
+	// leave done nil.
+	done chan error
+}
+
+// finish reports the terminal rewind commit outcome to a waiting caller when
+// the request carries a completion channel.
+func (r *scanReq) finish(err error) {
+	if r.done != nil {
+		r.done <- err
+	}
 }
 
 // scanTarget is the internal, identity-aware form of a targeted-rescan
@@ -920,6 +933,13 @@ func (s *syncer) runSyncStep(ctx context.Context) error {
 
 // requestScan submits a rescan job to the syncer.
 func (s *syncer) requestScan(ctx context.Context, req *scanReq) error {
+	// Reject an already-canceled context before selecting so a ready
+	// scanReqChan cannot admit work for a canceled caller.
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
 	select {
 	case s.scanReqChan <- req:
 		return nil
@@ -2492,15 +2512,22 @@ func (s *syncer) handleScanReq(ctx context.Context,
 	// Existing sync or scan work must finish before another scan can run.
 	state := s.syncState()
 	if state == syncStateSyncing || state == syncStateRescanning {
-		return fmt.Errorf("%w: wallet is currently %s",
-			ErrStateForbidden, state)
+		err := fmt.Errorf(
+			"%w: wallet is currently %s", ErrStateForbidden, state,
+		)
+		req.finish(err)
+
+		return err
 	}
 
 	if req.typ == scanTypeTargeted {
 		return s.handleAccountRescan(ctx, req)
 	}
 
-	return s.scanWithRewind(ctx, req)
+	err := s.scanWithRewind(ctx, req)
+	req.finish(err)
+
+	return err
 }
 
 // checkForRollbackBeforeCommit handles a queued disconnect before a scan
