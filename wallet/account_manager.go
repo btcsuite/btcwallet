@@ -478,6 +478,20 @@ func (w *Wallet) accountInfoFromStore(
 		masterFingerprint = &fingerprint
 	}
 
+	keyScope := waddrmgr.KeyScope(storeInfo.KeyScope)
+
+	// Format derived non-watch-only BIP-49 and BIP-84 account xpubs with
+	// canonical SLIP-0132 version bytes so SQL matches waddrmgr output.
+	publicKey := bytes.Clone(storeInfo.PublicKey)
+	if !storeInfo.IsImported && !storeInfo.IsWatchOnly {
+		publicKey, err = formatDerivedAccountPubKey(
+			storeInfo.PublicKey, keyScope, w.cfg.ChainParams,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("format account public key: %w", err)
+		}
+	}
+
 	// Report the stored sync policy independently of signing custody.
 	return &AccountInfo{
 		AccountNumber:      accountNumber,
@@ -491,14 +505,51 @@ func (w *Wallet) accountInfoFromStore(
 		IsWatchOnly:        storeInfo.IsWatchOnly,
 		NoChainSync:        storeInfo.NoChainSync,
 		CreatedAt:          storeInfo.CreatedAt,
-		KeyScope:           waddrmgr.KeyScope(storeInfo.KeyScope),
+		KeyScope:           keyScope,
 		AddrSchema: waddrmgr.ScopeAddrSchema{
 			ExternalAddrType: externalAddrType,
 			InternalAddrType: internalAddrType,
 		},
-		PublicKey:            bytes.Clone(storeInfo.PublicKey),
+		PublicKey:            publicKey,
 		MasterKeyFingerprint: masterFingerprint,
 	}, nil
+}
+
+// formatDerivedAccountPubKey converts a derived non-watch-only BIP-49 or
+// BIP-84 extended public key to its canonical SLIP-0132 version prefix using
+// waddrmgr.ScopeHDVersion. All other scopes return a plain cloned copy without
+// parsing.
+func formatDerivedAccountPubKey(pubKey []byte, scope waddrmgr.KeyScope,
+	chainParams *chaincfg.Params) ([]byte, error) {
+
+	// Only BIP-49 and BIP-84 diverge from the default xpub/tpub version;
+	// leaving BIP-44, BIP-86, and custom scopes untouched avoids
+	// unnecessary parsing.
+	if scope != waddrmgr.KeyScopeBIP0049Plus &&
+		scope != waddrmgr.KeyScopeBIP0084 {
+
+		return bytes.Clone(pubKey), nil
+	}
+
+	version, err := waddrmgr.ScopeHDVersion(scope, chainParams)
+	if err != nil {
+		return nil, err
+	}
+
+	extKey, err := hdkeychain.NewKeyFromString(string(pubKey))
+	if err != nil {
+		return nil, fmt.Errorf("parse extended public key: %w", err)
+	}
+
+	var versionBytes [4]byte
+	binary.BigEndian.PutUint32(versionBytes[:], uint32(version))
+
+	cloned, err := extKey.CloneWithVersion(versionBytes[:])
+	if err != nil {
+		return nil, fmt.Errorf("clone key with version: %w", err)
+	}
+
+	return []byte(cloned.String()), nil
 }
 
 // newAccountReq carries derived-account inputs and a buffered result across

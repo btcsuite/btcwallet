@@ -191,6 +191,145 @@ func TestAccountInfoFromStoreCopiesMutableFields(t *testing.T) {
 	require.Equal(t, []byte{4, 5, 6}, second.PublicKey)
 }
 
+// testRawXPub returns a deterministic serialized extended public key for the
+// given network so mock derived-account fixtures carry a valid xpub/tpub.
+func testRawXPub(t *testing.T, params *chaincfg.Params) []byte {
+	t.Helper()
+
+	root, err := hdkeychain.NewMaster(fixedTestSeed(), params)
+	require.NoError(t, err)
+
+	defer root.Zero()
+
+	pub, err := root.Neuter()
+	require.NoError(t, err)
+
+	return []byte(pub.String())
+}
+
+// TestFormatDerivedAccountPubKey verifies that accountInfoFromStore applies
+// SLIP-0132 version bytes to derived non-watch-only BIP-49 and BIP-84 accounts
+// across networks while passing through BIP-44, BIP-86, custom, imported, and
+// watch-only accounts untouched.
+func TestFormatDerivedAccountPubKey(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Define canonical and custom scopes across networks so every
+	// test case starts from a real serialized extended public key.
+	customScope := waddrmgr.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+
+	tests := []struct {
+		name        string
+		params      *chaincfg.Params
+		scope       waddrmgr.KeyScope
+		isImported  bool
+		isWatchOnly bool
+		wantPrefix  string
+	}{
+		{
+			name:       "mainnet bip49 formats ypub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0049Plus,
+			wantPrefix: "ypub",
+		},
+		{
+			name:       "mainnet bip84 formats zpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "zpub",
+		},
+		{
+			name:       "mainnet bip44 stays xpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0044,
+			wantPrefix: "xpub",
+		},
+		{
+			name:       "mainnet custom scope stays xpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      customScope,
+			wantPrefix: "xpub",
+		},
+		{
+			name:       "testnet3 bip49 formats upub",
+			params:     &chaincfg.TestNet3Params,
+			scope:      waddrmgr.KeyScopeBIP0049Plus,
+			wantPrefix: "upub",
+		},
+		{
+			name:       "signet bip84 formats vpub",
+			params:     &chaincfg.SigNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "vpub",
+		},
+		{
+			name:       "simnet bip84 formats zpub",
+			params:     &chaincfg.SimNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "zpub",
+		},
+		{
+			name:       "imported bip84 passes through",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			isImported: true,
+			wantPrefix: "xpub",
+		},
+		{
+			name:        "watch-only bip84 passes through",
+			params:      &chaincfg.MainNetParams,
+			scope:       waddrmgr.KeyScopeBIP0084,
+			isWatchOnly: true,
+			wantPrefix:  "xpub",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure a wallet with the target network
+			// and a store account snapshot carrying a raw xpub.
+			w := &Wallet{
+				cfg: Config{
+					ChainParams: tc.params,
+				},
+			}
+			storeInfo := db.AccountInfo{
+				IsImported:  tc.isImported,
+				IsWatchOnly: tc.isWatchOnly,
+				KeyScope:    db.KeyScope(tc.scope),
+				AddrSchema: db.ScopeAddrSchema{
+					ExternalAddrType: db.WitnessPubKey,
+					InternalAddrType: db.WitnessPubKey,
+				},
+				PublicKey: testRawXPub(t, tc.params),
+			}
+
+			// Act: Convert the store snapshot into public AccountInfo.
+			got, err := w.accountInfoFromStore(&storeInfo)
+
+			// Assert: Prefix matches the expected SLIP-0132 or raw
+			// network version and remains a valid extended key.
+			require.NoError(t, err)
+			require.True(
+				t, strings.HasPrefix(
+					string(got.PublicKey), tc.wantPrefix,
+				),
+				"got %q, want prefix %q",
+				string(got.PublicKey), tc.wantPrefix,
+			)
+			_, err = hdkeychain.NewKeyFromString(
+				string(got.PublicKey),
+			)
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestAccountInfoFromStoreRejectsInvalidSchema verifies a malformed Store
 // schema fails conversion instead of producing a partial public result.
 func TestAccountInfoFromStoreRejectsInvalidSchema(t *testing.T) {
@@ -413,6 +552,7 @@ func TestListAccounts(t *testing.T) {
 			AccountNumber: &accountNumber,
 			AccountName:   "default",
 			KeyScope:      bip84,
+			PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 		},
 	}, nil).Once()
 
@@ -458,6 +598,7 @@ func TestListAccountsByScope(t *testing.T) {
 			AccountNumber: &accountNumber,
 			AccountName:   "default",
 			KeyScope:      dbScope,
+			PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 		},
 	}, nil).Once()
 
@@ -526,6 +667,7 @@ func TestListAccountsByName(t *testing.T) {
 			AccountNumber: &accountNumber,
 			AccountName:   testAccountName,
 			KeyScope:      dbScope,
+			PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 		},
 	}, nil).Once()
 
@@ -635,6 +777,7 @@ func TestGetAccount(t *testing.T) {
 		AccountNumber:      &accountNumber,
 		AccountName:        name,
 		KeyScope:           dbScope,
+		PublicKey:          testRawXPub(t, w.cfg.ChainParams),
 		ConfirmedBalance:   100,
 		UnconfirmedBalance: 23,
 		NoChainSync:        true,
@@ -822,6 +965,7 @@ func TestGetAccountConcurrentDrain(t *testing.T) {
 		AccountNumber: &accountNumber,
 		AccountName:   name,
 		KeyScope:      db.KeyScope(scope),
+		PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 	}, nil).Twice()
 
 	results := make(chan accountResp, 2)
@@ -893,6 +1037,7 @@ func TestGetAccountCanceledCallerDrains(t *testing.T) {
 	}).Return(&db.AccountInfo{
 		AccountName: name,
 		KeyScope:    db.KeyScope(scope),
+		PublicKey:   testRawXPub(t, w.cfg.ChainParams),
 	}, nil).Once()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -967,6 +1112,7 @@ func TestNewAccount(t *testing.T) {
 			AccountNumber: &accountNumber,
 			AccountName:   testAccountName,
 			KeyScope:      dbScope,
+			PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 		}, nil,
 	).Once().Run(func(args mock.Arguments) {
 		// Model the Store invoking derivation only after admission succeeds.
@@ -1253,6 +1399,7 @@ func TestNewAccountMissingHDSeedDefersToStore(t *testing.T) {
 		AccountNumber: &accountNumber,
 		AccountName:   testAccountName,
 		KeyScope:      dbScope,
+		PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 	}, nil).Once()
 
 	// Act: Create the account through the fallback-capable Store call.
@@ -1303,6 +1450,7 @@ func TestNewAccountSQLDerivesInVault(t *testing.T) {
 		AccountNumber: &accountNumber,
 		AccountName:   testAccountName,
 		KeyScope:      dbScope,
+		PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 	}, nil).Once().Run(func(args mock.Arguments) {
 		deriveFn, ok := args.Get(2).(db.AccountDerivationFunc)
 		if !ok {
