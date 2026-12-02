@@ -1047,11 +1047,36 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	info.HasScript = storeType.HasScript
 	info.KeyScope = binding.scope
 
-	addrWatchOnly, err := managedAddressIsWatchOnly(
-		s.addrStore.WatchOnly(), managedAddr,
+	spendable, err := ownerIsSpendable(
+		addrmgrNs, s.addrStore.WatchOnly(), binding.acctStore,
+		binding.acctNum, managedAddr,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	info.Spendable = &spendable
+
+	if _, ok := leaseSet[credit.OutPoint]; ok {
+		info.IsLocked = true
+	}
+
+	return info, nil
+}
+
+// ownerCustody reports whether an address owner is watch-only at the address
+// level and whether it holds local signing custody under the wallet's
+// spendability rules (neither address-level watch-only nor an account-level
+// imported xpub).
+func ownerCustody(ns walletdb.ReadBucket, walletWatchOnly bool,
+	acctStore waddrmgr.AccountStore, acctNum uint32,
+	managedAddr waddrmgr.ManagedAddress) (bool, bool, error) {
+
+	addrWatchOnly, err := managedAddressIsWatchOnly(
+		walletWatchOnly, managedAddr,
+	)
+	if err != nil {
+		return false, false, err
 	}
 
 	// The raw-imported pseudo-account can hold imported private-key rows,
@@ -1062,23 +1087,28 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	// Custody comes from the stored account type rather than
 	// props.IsWatchOnly, which also reports a derived account as watch-only
 	// while the manager is locked.
-	accountImported, err := accountIsImported(
-		addrmgrNs, binding.acctStore, binding.acctNum,
-	)
+	accountImported, err := accountIsImported(ns, acctStore, acctNum)
 	if err != nil {
-		return nil, err
+		return false, false, err
 	}
 
 	accountWatchOnly := accountImported &&
-		binding.acctNum != waddrmgr.ImportedAddrAccount
-	spendable := !addrWatchOnly && !accountWatchOnly
-	info.Spendable = &spendable
+		acctNum != waddrmgr.ImportedAddrAccount
 
-	if _, ok := leaseSet[credit.OutPoint]; ok {
-		info.IsLocked = true
-	}
+	return addrWatchOnly, !addrWatchOnly && !accountWatchOnly, nil
+}
 
-	return info, nil
+// ownerIsSpendable reports whether an address owner has local signing custody
+// under the wallet's spendability rules.
+func ownerIsSpendable(ns walletdb.ReadBucket, walletWatchOnly bool,
+	acctStore waddrmgr.AccountStore, acctNum uint32,
+	managedAddr waddrmgr.ManagedAddress) (bool, error) {
+
+	_, spendable, err := ownerCustody(
+		ns, walletWatchOnly, acctStore, acctNum, managedAddr,
+	)
+
+	return spendable, err
 }
 
 // listUTXOsInView performs the legacy UTXO scan using one walletdb view

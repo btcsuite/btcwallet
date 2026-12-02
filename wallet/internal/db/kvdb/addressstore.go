@@ -1215,6 +1215,25 @@ func managedAddressInfo(
 	walletIsWatchOnly bool, accountImported bool,
 	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
 
+	addrWatchOnly, err := managedAddressIsWatchOnly(
+		walletIsWatchOnly, managedAddr,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return managedAddressInfoWithWatchOnly(
+		ns, manager, accountImported, addrWatchOnly, managedAddr,
+	)
+}
+
+// managedAddressInfoWithWatchOnly adapts one legacy managed address using a
+// pre-captured address-level watch-only flag.
+func managedAddressInfoWithWatchOnly(
+	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
+	accountImported bool, addrWatchOnly bool,
+	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
+
 	scriptPubKey, err := txscript.PayToAddrScript(managedAddr.Address())
 	if err != nil {
 		return nil, fmt.Errorf("pay to address script: %w", err)
@@ -1258,13 +1277,6 @@ func managedAddressInfo(
 		return nil, err
 	}
 
-	isWatchOnly, err := managedAddressIsWatchOnly(
-		walletIsWatchOnly, managedAddr,
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	var (
 		accountNumberPtr  *uint32
 		masterFingerprint *uint32
@@ -1289,7 +1301,7 @@ func managedAddressInfo(
 		ScriptPubKey:         scriptPubKey,
 		PubKey:               derivation.pubKey,
 		HasScript:            addrType.HasScript,
-		IsWatchOnly:          isWatchOnly || accountWatchOnly,
+		IsWatchOnly:          addrWatchOnly || accountWatchOnly,
 		IsUsed:               managedAddr.Used(ns),
 	}, nil
 }
