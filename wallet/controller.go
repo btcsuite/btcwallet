@@ -164,7 +164,8 @@ type Controller interface {
 	Info(ctx context.Context) (*Info, error)
 
 	// Resync rewinds the wallet's synchronization state to a specific
-	// block height.
+	// block height and waits until the rewind commits to storage before
+	// returning. Forward catch-up scanning then continues asynchronously.
 	Resync(ctx context.Context, startHeight uint32) error
 
 	// Rescan initiates a targeted rescan for specific accounts or addresses
@@ -519,10 +520,19 @@ type infoResp struct {
 
 // rescanReq transfers the target list to the existing joined syncer.
 type rescanReq struct {
+	reqCtx
+
 	typ         scanType
 	startHeight uint32
 	targets     []waddrmgr.AccountScope
-	respErrChan chan error
+	respChan    chan rescanResp
+}
+
+// rescanResp reports the outcome of transferring a scan request to the syncer
+// and, for rewind requests, carries the channel resolved once rewind commits.
+type rescanResp struct {
+	done <-chan error
+	err  error
 }
 
 // Info returns a comprehensive snapshot of the wallet's static configuration
@@ -610,7 +620,9 @@ func (w *Wallet) handleInfo(r infoReq) {
 }
 
 // Resync rewinds the wallet's synchronization state to a specific block
-// height.
+// height and waits until the syncer commits the rewound sync state (or fails,
+// cancels, or stops) before returning. Forward catch-up then runs
+// asynchronously.
 //
 // This is part of the Controller interface.
 func (w *Wallet) Resync(ctx context.Context, startHeight uint32) error {
@@ -656,10 +668,11 @@ func (w *Wallet) submitRescanRequest(ctx context.Context, typ scanType,
 
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := rescanReq{
+		reqCtx:      reqCtx{ctx: ctx},
 		typ:         typ,
 		startHeight: startHeight,
 		targets:     targets,
-		respErrChan: make(chan error, 1),
+		respChan:    make(chan rescanResp, 1),
 	}
 
 	err = w.sendReq(ctx, r)
@@ -667,21 +680,72 @@ func (w *Wallet) submitRescanRequest(ctx context.Context, typ scanType,
 		return err
 	}
 
-	// Once admitted, wait for the result even if cancellation arrives.
-	return <-r.respErrChan
+	// Targeted scans preserve settled admission semantics: once accepted by
+	// mainLoop, wait for the transfer outcome even if caller cancellation
+	// arrives so an accepted scan cannot be hidden from the caller.
+	if typ == scanTypeTargeted {
+		resp := <-r.respChan
+
+		return resp.err
+	}
+
+	// Rewind scans observe caller cancellation both during mailbox handoff
+	// and while waiting outside mainLoop for the syncer to commit rewind.
+	resp, err := waitForReq(ctx, r.respChan)
+	if err != nil {
+		return err
+	}
+
+	if resp.err != nil {
+		return resp.err
+	}
+
+	return w.waitForRewindCommit(ctx, resp.done)
+}
+
+// waitForRewindCommit blocks outside mainLoop until a rewind request commits
+// in the syncer, the caller cancels, or the wallet stops.
+func (w *Wallet) waitForRewindCommit(ctx context.Context,
+	done <-chan error) error {
+
+	select {
+	case err := <-done:
+		return err
+
+	case <-ctx.Done():
+		return ctx.Err()
+
+	case <-w.lifetimeCtx.Done():
+		// Check done non-blockingly first so a rewind that already
+		// signaled before shutdown reports its true outcome. If
+		// shutdown races in the narrow window after the database
+		// commits the rewind and before handleScanReq writes done,
+		// returning ErrWalletStopped is acceptable because the wallet
+		// is actively shutting down and the committed height will be
+		// resynced cleanly on the next startup.
+		select {
+		case err := <-done:
+			return err
+		default:
+			return ErrWalletStopped
+		}
+	}
 }
 
 // handleRescanReq validates an accepted scan and transfers it to the syncer.
-// The response acknowledges transfer, preserving asynchronous scan semantics.
+// Targeted scans acknowledge transfer immediately; rewind scans also return
+// the completion channel resolved when the rewind commits.
 func (w *Wallet) handleRescanReq(r rescanReq) {
 	startHeight := r.startHeight
 
 	// BlockStamp.Height is int32, so we need to ensure the requested
 	// startHeight does not exceed math.MaxInt32.
 	if startHeight > math.MaxInt32 {
-		r.respErrChan <- fmt.Errorf(
-			"%w: %d", ErrStartHeightTooLarge, startHeight,
-		)
+		r.respChan <- rescanResp{
+			err: fmt.Errorf(
+				"%w: %d", ErrStartHeightTooLarge, startHeight,
+			),
+		}
 
 		return
 	}
@@ -691,15 +755,19 @@ func (w *Wallet) handleRescanReq(r rescanReq) {
 	// Fetch the current best block to ensure we don't resync past the tip.
 	_, bestHeightInt32, err := w.cfg.Chain.GetBestBlock()
 	if err != nil {
-		r.respErrChan <- fmt.Errorf("unable to get chain tip: %w", err)
+		r.respChan <- rescanResp{
+			err: fmt.Errorf("unable to get chain tip: %w", err),
+		}
 
 		return
 	}
 
 	if startHeightInt32 > bestHeightInt32 {
-		r.respErrChan <- fmt.Errorf("%w: start height %d is greater than "+
-			"current chain tip %d", ErrStartHeightTooHigh,
-			startHeight, bestHeightInt32)
+		r.respChan <- rescanResp{
+			err: fmt.Errorf("%w: start height %d is greater than "+
+				"current chain tip %d", ErrStartHeightTooHigh,
+				startHeight, bestHeightInt32),
+		}
 
 		return
 	}
@@ -713,9 +781,33 @@ func (w *Wallet) handleRescanReq(r rescanReq) {
 		targets: r.targets,
 	}
 
-	// The existing joined worker owns scans after transfer. Its lifetime must
-	// also cancel a full mailbox send when shutdown stops consuming scans.
-	r.respErrChan <- w.sync.requestScan(w.lifetimeCtx, req)
+	// Targeted scans stay bound strictly to Wallet lifetime once admitted
+	// (ADR 0015 §3.2). Rewind scans additionally observe caller
+	// cancellation during mailbox handoff and carry a 1-buffered done
+	// channel resolved when the syncer commits the rewind.
+	scanCtx := w.lifetimeCtx
+	if r.typ == scanTypeRewind {
+		req.done = make(chan error, 1)
+
+		var cancel context.CancelFunc
+
+		scanCtx, cancel = context.WithCancel(r.ctx)
+
+		stopAfter := context.AfterFunc(w.lifetimeCtx, cancel)
+		defer func() {
+			stopAfter()
+			cancel()
+		}()
+	}
+
+	err = w.sync.requestScan(scanCtx, req)
+	if err != nil {
+		r.respChan <- rescanResp{err: err}
+
+		return
+	}
+
+	r.respChan <- rescanResp{done: req.done}
 }
 
 // mainLoop is the central event loop for the wallet, responsible for
