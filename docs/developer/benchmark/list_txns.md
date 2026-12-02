@@ -1,17 +1,29 @@
 # ListTxns
 
-List the complete confirmed and unmined Wallet transaction history. Query
-heights 0 and -1 with no account filter.
+List the full confirmed and unmined wallet tx history (heights `0` to `-1`, no
+account filter).
 Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
 [Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
-### Benchmark Results
+## Summary
 
-Baseline: Legacy kvdb.
+Speed comparison against the **Legacy kvdb** baseline:
 
-🟢 below baseline · 🔴 above baseline · ⚪ baseline/equal.
+- **small-node:** maintained kvdb is 2.00× faster, PostgreSQL is 1.35× slower,
+  and SQLite is 1.46× slower.
+- **medium-node:** maintained kvdb is 2.25× faster, PostgreSQL is 1.60× faster,
+  and SQLite is 1.77× slower.
+- **large-node:** maintained kvdb is 1.99× faster, PostgreSQL is 2.09× faster,
+  and SQLite is 6.17× slower.
 
-#### small-node
+## Benchmark Results
+
+- **Baseline:** Legacy kvdb (`⚪ 1.00`)
+- `🟢 N` — N× faster or smaller than baseline
+- `🔴 N` — N× slower or larger than baseline
+- `⚪ 1.00` — equal to baseline
+
+### small-node (204 txns)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -20,7 +32,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 2,324,941 | 🔴 1.35 | 877,685 | 🟢 1.32 | 9,153 | 🟢 2.91 |
 | SQLite | 2,524,689 | 🔴 1.46 | 946,583 | 🟢 1.23 | 11,645 | 🟢 2.29 |
 
-#### medium-node
+### medium-node (2,040 txns)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -29,7 +41,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 16,810,159 | 🟢 1.60 | 9,183,364 | 🟢 1.77 | 94,318 | 🟢 5.34 |
 | SQLite | 47,578,931 | 🔴 1.77 | 10,325,360 | 🟢 1.57 | 120,557 | 🟢 4.18 |
 
-#### large-node
+### large-node (20,400 txns)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -38,11 +50,12 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 177,493,021 | 🟢 2.09 | 101,899,209 | 🟢 1.48 | 946,499 | 🟢 5.88 |
 | SQLite | 2,284,506,158 | 🔴 6.17 | 109,760,316 | 🟢 1.37 | 1,211,333 | 🟢 4.59 |
 
-### Note
+## Notes
 
-Legacy returns transaction summaries grouped by block and a separate unmined
-list, with account numbers for owned inputs and outputs. The modern API returns
-a flat list of `TxDetail` values with decoded output and ownership details, but
-omits those account numbers. Legacy ratios include these differences. For future
-optimization, use maintained kvdb with the same history and full modern results.
-Inspect SQLite's large `IN` parameter lists, row decoding and result conversion.
+- **API contract differences:** Legacy returns tx summaries grouped by block
+  plus a separate unmined list, with account numbers for owned inputs and
+  outputs. The modern API returns a flat list of decoded `TxDetail` values
+  without account numbers, so legacy ratios include these differences.
+- **Optimization focus:** Compare SQL against maintained kvdb under the modern
+  payload; inspect SQLite's large `IN` parameter lists, row decoding, and
+  result conversion.

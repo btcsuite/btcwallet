@@ -1,19 +1,33 @@
 # GetAddressInfo
 
-Read metadata for the P2TR address of the cooperative return selected by
-GetUtxo.
+Look up metadata for a wallet P2TR address (address type, public key, and
+derivation path).
 Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
 [Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
-### Benchmark Results
+## Summary
 
-Baseline: Legacy kvdb.
+Large-node speed comparison against the **Legacy kvdb** baseline:
 
-🟢 below baseline · 🔴 above baseline · ⚪ baseline/equal.
+- **Repeated lookup (same address):** maintained kvdb is 10.2× slower, SQLite
+  is 36.5× slower, and PostgreSQL is 77.8× slower.
+- **Distinct lookups (50 unique addresses):** maintained kvdb is 6.79× slower,
+  SQLite is 28.4× slower, and PostgreSQL is 66.4× slower.
+- **Missing keys (50 not-found lookups):** maintained kvdb is 1.44× slower,
+  SQLite is 8.34× slower, and PostgreSQL is 16.6× slower.
 
-#### Repeated existing item
+## Benchmark Results
 
-##### small-node
+- **Baseline:** Legacy kvdb (`⚪ 1.00`)
+- `🟢 N` — N× faster or smaller than baseline
+- `🔴 N` — N× slower or larger than baseline
+- `⚪ 1.00` — equal to baseline
+
+### Repeated lookup (same address)
+
+Look up the same confirmed P2TR address repeatedly.
+
+#### small-node (203 ordinary addresses, 804 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -22,7 +36,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 194,084 | 🔴 84.61 | 4,556 | 🔴 2.95 | 56 | 🔴 1.56 |
 | SQLite | 106,288 | 🔴 46.33 | 4,488 | 🔴 2.91 | 96 | 🔴 2.67 |
 
-##### medium-node
+#### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -31,7 +45,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 243,411 | 🔴 81.92 | 4,566 | 🔴 1.91 | 57 | 🔴 1.04 |
 | SQLite | 122,744 | 🔴 41.31 | 4,503 | 🔴 1.88 | 98 | 🔴 1.78 |
 
-##### large-node
+#### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -40,11 +54,11 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 256,858 | 🔴 77.84 | 4,575 | 🔴 2.75 | 58 | 🔴 1.04 |
 | SQLite | 120,441 | 🔴 36.50 | 4,519 | 🔴 2.71 | 99 | 🔴 1.77 |
 
-#### Different existing items
+### Distinct lookups (50 unique addresses)
 
-Read different P2TR addresses of existing cooperative returns once each.
+Look up 50 distinct confirmed P2TR addresses (one call per address).
 
-##### small-node
+#### small-node (203 ordinary addresses, 804 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -53,7 +67,7 @@ Read different P2TR addresses of existing cooperative returns once each.
 | PostgreSQL | 272,792 | 🔴 67.61 | 4,489 | 🔴 2.97 | 56 | 🔴 1.60 |
 | SQLite | 116,172 | 🔴 28.79 | 5,266 | 🔴 3.48 | 96 | 🔴 2.74 |
 
-##### medium-node
+#### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -62,7 +76,7 @@ Read different P2TR addresses of existing cooperative returns once each.
 | PostgreSQL | 308,884 | 🔴 80.33 | 4,513 | 🔴 1.93 | 57 | 🔴 1.08 |
 | SQLite | 128,682 | 🔴 33.47 | 5,367 | 🔴 2.29 | 99 | 🔴 1.87 |
 
-##### large-node
+#### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -71,11 +85,12 @@ Read different P2TR addresses of existing cooperative returns once each.
 | PostgreSQL | 332,574 | 🔴 66.40 | 4,506 | 🔴 2.77 | 58 | 🔴 1.07 |
 | SQLite | 142,151 | 🔴 28.38 | 5,356 | 🔴 3.29 | 99 | 🔴 1.83 |
 
-#### Not found
+### Missing keys (50 not-found lookups)
 
-Read a different valid P2TR address absent from the wallet on each call.
+Look up 50 distinct valid P2TR addresses absent from the wallet (one call per
+address).
 
-##### small-node
+#### small-node (203 ordinary addresses, 804 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,7 +99,7 @@ Read a different valid P2TR address absent from the wallet on each call.
 | PostgreSQL | 330,496 | 🔴 35.28 | 3,498 | 🔴 1.08 | 36 | 🟢 2.17 |
 | SQLite | 126,270 | 🔴 13.48 | 4,793 | 🔴 1.49 | 84 | 🔴 1.08 |
 
-##### medium-node
+#### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -93,7 +108,7 @@ Read a different valid P2TR address absent from the wallet on each call.
 | PostgreSQL | 268,593 | 🔴 24.02 | 3,498 | 🟢 1.29 | 36 | 🟢 3.64 |
 | SQLite | 110,764 | 🔴 9.91 | 4,837 | 🔴 1.07 | 84 | 🟢 1.56 |
 
-##### large-node
+#### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -102,11 +117,11 @@ Read a different valid P2TR address absent from the wallet on each call.
 | PostgreSQL | 272,361 | 🔴 16.55 | 3,498 | 🟢 1.09 | 36 | 🟢 3.83 |
 | SQLite | 137,240 | 🔴 8.34 | 4,861 | 🔴 1.27 | 84 | 🟢 1.64 |
 
-### Note
+## Notes
 
-Legacy returns a managed-address object without reading all its metadata methods
-in the benchmark. The modern API builds an `AddressInfo` value with address
-type, public key and available derivation metadata. The legacy ratios include
-this difference in work. Future SQL optimization should retain the modern
-snapshot and use maintained kvdb as the reference. Inspect point query cost and
-metadata mapping.
+- **API contract differences:** The legacy path returns a managed-address
+  object without invoking all metadata methods. The modern API populates an
+  `AddressInfo` value with address type, public key, and available derivation
+  metadata, so legacy ratios reflect this difference in work.
+- **Optimization focus:** Compare SQL against maintained kvdb under the modern
+  `AddressInfo` snapshot; inspect point-query overhead and metadata mapping.
