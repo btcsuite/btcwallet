@@ -982,3 +982,169 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 }
+
+// testManagerMultiWalletRescanIsolation verifies a historical Rescan in one
+// Wallet leaves another Wallet under the same Manager live and isolated. While
+// the scan is held, a live block reaches both Wallets; the scan itself never
+// moves either Wallet's synced tip, and its recovered history stays with the
+// Wallet that scanned it.
+func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
+	//nolint:staticcheck // SA1019: kvdb remains a maintained test backend.
+	if *dbBackend == string(wallet.DBBackendKVDB) {
+		h.Skip("kvdb supports one Wallet per Manager")
+	}
+
+	// Arrange: The hold wraps the chain client before the Manager hands it
+	// to both Wallets. The scanner is a watch-only shell whose funded
+	// account is imported only after its paying block, so only the Rescan
+	// can credit it. The bystander owns an ordinary funded coin.
+	ctx := h.Context()
+	scanHold := h.HoldChainScan()
+	manager := h.NewWalletManager()
+	_, err := manager.Start(ctx)
+	require.NoError(h, err)
+	scannerParams := h.TestWalletParams()
+	scannerParams.Name += "-scanner"
+	scannerParams.Mode, scannerParams.WatchOnly = wallet.ModeShell, true
+	scanner, err := manager.Create(scannerParams)
+	require.NoError(h, err)
+	h.RegisterWallet(manager, scanner)
+	bystanderParams := h.TestWalletParams()
+	bystanderParams.Name += "-bystander"
+	bystander, err := manager.Create(bystanderParams)
+	require.NoError(h, err)
+	h.RegisterWallet(manager, bystander)
+
+	addrType := waddrmgr.WitnessPubKey
+	bystanderFunding := h.FundWalletOfType(bystander, addrType, oneBTC)
+	target, history := h.FundUnimportedAccount(scanner, oneBTC)
+	payment := history.WalletOutpoints[0]
+	startHeight := uint32(history.BlockHeight - 1)
+
+	scannerBefore, err := scanner.Info(ctx)
+	require.NoError(h, err)
+	bystanderBefore, err := bystander.Info(ctx)
+	require.NoError(h, err)
+
+	scannerEvents, cancelEvents, err := scanner.SubscribeTxns(ctx)
+	require.NoError(h, err)
+
+	defer cancelEvents()
+
+	// Act: Start the scanner's Rescan and wait until its worker is held on
+	// its first historical fetch, so the scan is provably in flight.
+	scanHold.HoldAt(startHeight)
+	err = scanner.Rescan(ctx, startHeight, []waddrmgr.AccountScope{target})
+	require.NoError(h, err)
+	scanHold.AssertEntered()
+
+	// Assert: Entering historical work moves neither Wallet's public
+	// synchronization state.
+	scannerHeld, err := scanner.Info(ctx)
+	require.NoError(h, err)
+	require.Equal(h, scannerBefore, scannerHeld)
+
+	bystanderHeld, err := bystander.Info(ctx)
+	require.NoError(h, err)
+	require.Equal(h, bystanderBefore, bystanderHeld)
+
+	// Act: Mine a real live block paying the bystander while the scan is
+	// still held. Mining returns once every registered Wallet, the held
+	// scanner included, reports itself synced to that block.
+	liveFunding := h.FundWalletOfType(bystander, addrType, twoBTC)
+
+	// Assert: Both Wallets moved to the live block, and the bystander
+	// recorded its payment there.
+	bystanderLive, err := bystander.Info(ctx)
+	require.NoError(h, err)
+	require.True(h, bystanderLive.Synced)
+	require.Equal(h, liveFunding.BlockHeight, bystanderLive.SyncedTo.Height)
+	require.Equal(
+		h, liveFunding.Block.BlockHash(), bystanderLive.SyncedTo.Hash,
+	)
+
+	scannerLive, err := scanner.Info(ctx)
+	require.NoError(h, err)
+	require.True(h, scannerLive.Synced)
+	require.Equal(h, bystanderLive.SyncedTo, scannerLive.SyncedTo)
+
+	received, err := bystander.GetTx(ctx, liveFunding.Tx.TxHash())
+	require.NoError(h, err)
+	require.Equal(h, liveFunding.BlockHeight, received.Block.Height)
+	require.Equal(h, liveFunding.Block.BlockHash(), received.Block.Hash)
+
+	// The held scan has committed nothing, and the bystander holds only
+	// its own history and coins.
+	_, err = scanner.GetTx(ctx, payment.Hash)
+	require.ErrorIs(h, err, wallet.ErrTxNotFound)
+
+	bystanderHistory, err := bystander.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Len(h, bystanderHistory, 2)
+	require.ElementsMatch(h, []chainhash.Hash{
+		bystanderFunding.Tx.TxHash(),
+		liveFunding.Tx.TxHash(),
+	}, []chainhash.Hash{
+		bystanderHistory[0].Hash,
+		bystanderHistory[1].Hash,
+	})
+
+	query := wallet.UtxoQuery{
+		MinConfs: 1,
+		MaxConfs: maxConfsLimit,
+	}
+	bystanderCoins, err := bystander.ListUnspent(ctx, query)
+	require.NoError(h, err)
+	require.Len(h, bystanderCoins, 2)
+	require.ElementsMatch(h, []wire.OutPoint{
+		bystanderFunding.WalletOutpoints[0],
+		liveFunding.WalletOutpoints[0],
+	}, []wire.OutPoint{
+		bystanderCoins[0].OutPoint,
+		bystanderCoins[1].OutPoint,
+	})
+
+	// Act: Release the scan. The scanner reports live readiness while it
+	// rescans and its batches are readable before the scan ends, so wait
+	// for the payment's confirmed event, which the Wallet sends only after
+	// the whole scan, including its pass over the live block, completes.
+	scanHold.Release()
+
+	confirmed := h.ReceiveTxEvent(scannerEvents, payment.Hash, true)
+
+	// Assert: The scanner recovered its payment in the historical block
+	// and holds nothing else.
+	require.Equal(h, history.BlockHeight, confirmed.Detail.Block.Height)
+	require.Equal(h, history.Block.BlockHash(), confirmed.Detail.Block.Hash)
+
+	scannerHistory, err := scanner.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Len(h, scannerHistory, 1)
+	require.Equal(h, payment.Hash, scannerHistory[0].Hash)
+
+	scannerCoins, err := scanner.ListUnspent(ctx, query)
+	require.NoError(h, err)
+	require.Len(h, scannerCoins, 1)
+	require.Equal(h, payment, scannerCoins[0].OutPoint)
+	require.Equal(h, btcutil.Amount(oneBTC), scannerCoins[0].Amount)
+
+	// Finishing the scan moved neither Wallet past the live block, and the
+	// bystander still holds exactly what it held before the release.
+	scannerAfter, err := scanner.Info(ctx)
+	require.NoError(h, err)
+	require.Equal(h, bystanderLive.SyncedTo, scannerAfter.SyncedTo)
+
+	bystanderAfter, err := bystander.Info(ctx)
+	require.NoError(h, err)
+	require.Equal(h, bystanderLive, bystanderAfter)
+
+	_, err = bystander.GetTx(ctx, payment.Hash)
+	require.ErrorIs(h, err, wallet.ErrTxNotFound)
+	historyAfter, err := bystander.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Equal(h, bystanderHistory, historyAfter)
+
+	coinsAfter, err := bystander.ListUnspent(ctx, query)
+	require.NoError(h, err)
+	require.Equal(h, bystanderCoins, coinsAfter)
+}
