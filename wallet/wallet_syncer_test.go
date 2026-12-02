@@ -424,34 +424,61 @@ func TestSyncerRequestScan(t *testing.T) {
 	}
 }
 
-// TestSyncerRequestScanBlocked verifies behavior when the channel is full.
+// TestSyncerRequestScanBlocked verifies that requestScan unblocks with
+// context.Canceled when the context cancels while blocked on a full channel.
 func TestSyncerRequestScanBlocked(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Initialize a syncer and fill its scan request buffer.
-	mockAddrStore := &bwmock.AddrStore{}
-	mockTxStore := &bwmock.TxStore{}
-	mockPublisher := &mockTxPublisher{}
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
 
-	s := newTestSyncer(
-		Config{}, mockAddrStore, mockTxStore, mockPublisher,
-		&walletmock.Store{}, 0,
-	)
+		// Arrange: Initialize a syncer, fill its scan request buffer,
+		// and start requestScan with a live context so it enters the
+		// blocked select.
+		s := newTestSyncer(
+			Config{}, nil, nil, nil, &walletmock.Store{}, 0,
+		)
+		s.scanReqChan <- &scanReq{}
 
-	// Fill the buffer (size 1).
-	s.scanReqChan <- &scanReq{}
+		ctx, cancel := context.WithCancel(t.Context())
 
-	// Act: Attempt to submit another request with a context that is
-	// already canceled.
+		resultChan := make(chan error, 1)
+		go func() {
+			resultChan <- s.requestScan(ctx, &scanReq{})
+		}()
+
+		synctest.Wait()
+
+		// Act: Cancel the context only after requestScan is durably
+		// blocked on the full scanReqChan.
+		cancel()
+
+		err := <-resultChan
+
+		// Assert: Verify requestScan returns context.Canceled and
+		// leaves the originally buffered request intact.
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, s.scanReqChan, 1)
+	})
+}
+
+// TestSyncerRequestScanCanceledWithOpenBuffer verifies that an already-canceled
+// context is rejected even when scanReqChan has free buffer capacity.
+func TestSyncerRequestScanCanceledWithOpenBuffer(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a syncer with an empty scanReqChan and cancel ctx up
+	// front.
+	s := newTestSyncer(Config{}, nil, nil, nil, &walletmock.Store{}, 0)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	err := s.requestScan(ctx, &scanReq{})
+	// Act: Attempt to enqueue a rewind scan with the canceled context.
+	err := s.requestScan(ctx, &scanReq{typ: scanTypeRewind})
 
-	// Assert: Verify that the request fails as expected due to the
-	// context cancellation.
-	require.Error(t, err)
+	// Assert: requestScan returns context.Canceled without enqueuing work.
 	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, s.scanReqChan)
 }
 
 // TestSyncerRun verifies the run implementation.
@@ -4836,6 +4863,7 @@ func TestHandleScanReq(t *testing.T) {
 	req := &scanReq{
 		typ:        scanTypeRewind,
 		startBlock: start,
+		done:       make(chan error, 1),
 	}
 
 	rewindHash := chainhash.Hash{50}
@@ -4865,8 +4893,11 @@ func TestHandleScanReq(t *testing.T) {
 	// syncer rewinds the wallet's synced tip via the Store.
 	err := s.handleScanReq(t.Context(), req)
 
-	// Assert: Rewind handling succeeds and satisfies the Store rewind mock.
+	// Assert: Rewind handling succeeds, transitions to syncing, resolves
+	// req.done, and satisfies the Store rewind mock.
 	require.NoError(t, err)
+	require.Equal(t, syncStateSyncing, s.syncState())
+	require.NoError(t, <-req.done)
 	store.AssertExpectations(t)
 	mockChain.AssertExpectations(t)
 }
@@ -5473,11 +5504,52 @@ func TestHandleScanReq_Errors(t *testing.T) {
 	s := newTestSyncer(Config{}, nil, nil, nil, &walletmock.Store{}, 0)
 	s.state.Store(uint32(syncStateSyncing))
 
-	// Act: Attempt to handle a scan request.
-	err := s.handleScanReq(t.Context(), &scanReq{})
+	// Act: Attempt to handle a rewind scan request with a done channel.
+	req := &scanReq{
+		typ:  scanTypeRewind,
+		done: make(chan error, 1),
+	}
+	err := s.handleScanReq(t.Context(), req)
 
-	// Assert: Verify state forbidden error.
+	// Assert: Both return value and done channel report ErrStateForbidden.
 	require.ErrorIs(t, err, ErrStateForbidden)
+	require.ErrorIs(t, <-req.done, ErrStateForbidden)
+}
+
+// TestHandleScanReqRewindErrorDone verifies that handleScanReq resolves
+// req.done with the terminal rewind error when scanWithRewind fails.
+func TestHandleScanReqRewindErrorDone(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Fail chain hash lookup during scanWithRewind.
+	mockChain := &bwmock.Chain{}
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{Chain: mockChain}, nil, nil, nil, store, 0,
+	)
+	s.state.Store(uint32(syncStateSynced))
+
+	hashErr := errors.New("block hash unavailable")
+
+	expectSyncedTip(store, waddrmgr.BlockStamp{Height: 100})
+	mockChain.On("GetBlockHash", int64(50)).Return(
+		(*chainhash.Hash)(nil), hashErr,
+	).Once()
+
+	req := &scanReq{
+		typ:        scanTypeRewind,
+		startBlock: waddrmgr.BlockStamp{Height: 50},
+		done:       make(chan error, 1),
+	}
+
+	// Act: Handle the failing rewind request.
+	err := s.handleScanReq(t.Context(), req)
+
+	// Assert: Both return value and done channel carry the rewind error.
+	require.ErrorIs(t, err, hashErr)
+	require.ErrorIs(t, <-req.done, hashErr)
+	store.AssertExpectations(t)
+	mockChain.AssertExpectations(t)
 }
 
 // TestSyncerRun_InitError verifies run failure when initChainSync fails.
