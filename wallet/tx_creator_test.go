@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -19,6 +20,7 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wallet/txrules"
 	"github.com/btcsuite/btcwallet/wallet/txsizes"
@@ -3242,4 +3244,126 @@ func TestCreateTransactionManualInputCompatibility(t *testing.T) {
 			require.Equal(t, outpoints[1], authored.Tx.TxIn[1].PreviousOutPoint)
 		})
 	}
+}
+
+// setupDryRunAuthoringWallet configures a synced SQL wallet mock with one
+// spendable BIP86 P2TR UTXO, a derived default BIP86 account xpub, and the
+// requested internal key counter.
+func setupDryRunAuthoringWallet(t *testing.T,
+	internalKeyCount uint32) (*Wallet, *mockWalletDeps, []byte) {
+
+	t.Helper()
+
+	seed := bytes.Repeat([]byte{0x42}, hdkeychain.RecommendedSeedLen)
+	rootKey, err := hdkeychain.NewMaster(seed, &chainParams)
+	require.NoError(t, err)
+	t.Cleanup(rootKey.Zero)
+
+	acctPrivKey, err := keyvault.DeriveAccountKey(
+		rootKey, waddrmgr.KeyScopeBIP0086, waddrmgr.DefaultAccountNum,
+	)
+	require.NoError(t, err)
+	t.Cleanup(acctPrivKey.Zero)
+
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	w, deps := createStartedSQLWalletWithMocks(t)
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.syncer.On("syncedTo", mock.Anything).
+		Return(waddrmgr.BlockStamp{Height: 100}, nil).Once()
+
+	scope := db.KeyScope(waddrmgr.KeyScopeBIP0086)
+	acctNum := uint32(waddrmgr.DefaultAccountNum)
+	acctInfo := &db.AccountInfo{
+		AccountNumber:    &acctNum,
+		AccountName:      defaultAccountName,
+		AddrSchema:       db.ScopeAddrMap[scope],
+		PublicKey:        []byte(acctPubKey.String()),
+		ExternalKeyCount: 1,
+		InternalKeyCount: internalKeyCount,
+	}
+	deps.store.On("GetAccount", mock.Anything, mock.Anything).
+		Return(acctInfo, nil).Twice()
+
+	// Derive external child 0 from the account xpub so the funded BIP86
+	// P2TR input matches ExternalKeyCount == 1.
+	extBranch, err := acctPubKey.Derive(0)
+	require.NoError(t, err)
+
+	extChild, err := extBranch.Derive(0)
+	require.NoError(t, err)
+
+	extPubKey, err := extChild.ECPubKey()
+	require.NoError(t, err)
+
+	tapKey := txscript.ComputeTaprootKeyNoScript(extPubKey)
+	script, err := txscript.PayToTaprootScript(tapKey)
+	require.NoError(t, err)
+
+	deps.store.On("ListUTXOs", mock.Anything, db.ListUtxosQuery{
+		WalletID:    w.id,
+		Scope:       &scope,
+		AccountName: &defaultAccountName,
+	}).Return([]db.UtxoInfo{{
+		OutPoint: validUTXO,
+		Amount:   100_000,
+		PkScript: script,
+		Height:   100,
+	}}, nil).Once()
+
+	return w, deps, script
+}
+
+// TestCreateTransactionDryRun verifies that DryRun derives change in memory
+// without persisting an address or registering a chain watch.
+func TestCreateTransactionDryRun(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a valid BIP86 default account at index 0 with strict
+	// store and syncer mocks that forbid writes and watch registrations.
+	w, deps, script := setupDryRunAuthoringWallet(t, 0)
+	deps.store.On("GetAddress", mock.Anything, mock.Anything).
+		Return(nil, db.ErrAddressNotFound).Once()
+
+	// Act: Author a dry-run tx that keeps change under the BIP86 account.
+	authored, err := w.CreateTransaction(t.Context(), &TxIntent{
+		Outputs: []wire.TxOut{{
+			Value:    50_000,
+			PkScript: script,
+		}},
+		FeeRate: defaultFeeRate,
+		DryRun:  true,
+	})
+
+	// Assert: Authoring succeeds with a non-negative change index while the
+	// strict store and syncer mocks confirm no persistence or watch occurred.
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, authored.ChangeIndex, 0)
+}
+
+// TestCreateTransactionDryRunDerivationError verifies that dry-run propagates
+// derivation exhaustion through bulkAddressErr.
+func TestCreateTransactionDryRunDerivationError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use the same valid BIP86 default account with its internal
+	// key counter exhausted at the normal-child boundary.
+	w, _, script := setupDryRunAuthoringWallet(t, hdkeychain.HardenedKeyStart)
+
+	// Act: Author a dry-run intent that requires change against the
+	// exhausted internal counter.
+	authored, err := w.CreateTransaction(t.Context(), &TxIntent{
+		Outputs: []wire.TxOut{{
+			Value:    50_000,
+			PkScript: script,
+		}},
+		FeeRate: defaultFeeRate,
+		DryRun:  true,
+	})
+
+	// Assert: Exhaustion surfaces as ErrAddressDerivationExhausted through
+	// bulkAddressErr and no transaction is returned.
+	require.ErrorIs(t, err, ErrAddressDerivationExhausted)
+	require.Nil(t, authored)
 }
