@@ -63,7 +63,7 @@ type accountRescan struct {
 	safeHeight int32
 
 	// lastCommitted records the height and hash of the last batch
-	// committed by syncer for completion checks and tail-pass anchoring.
+	// committed by syncer for tail-pass anchoring.
 	lastCommitted wtxmgr.Block
 
 	// stopping marks a canceled worker whose in-flight RPC is draining
@@ -437,10 +437,9 @@ func (scan *accountRescan) nextTailStart(syncedHeight int32) (int32, bool) {
 }
 
 // completeAccountRescan finalizes a worker whose result channel closed
-// cleanly, draining buffered live block events, verifying lastCommitted
-// canonically when no recorded disconnect lowered safeHeight, and launching a
-// follow-up tail scan if SyncedTo advanced past safeHeight or a disconnect
-// invalidated blocks at or below endHeight while the worker ran.
+// cleanly, draining buffered live block events and launching a follow-up tail
+// scan if SyncedTo advanced past safeHeight or a disconnect invalidated blocks
+// at or below endHeight while the worker ran.
 func (s *syncer) completeAccountRescan(ctx context.Context) error {
 	ctxErr := ctx.Err()
 	if ctxErr != nil {
@@ -480,17 +479,11 @@ func (s *syncer) completeAccountRescan(ctx context.Context) error {
 		synced.Height,
 	)
 
-	// Validate lastCommitted when no disconnect lowered safeHeight; when
-	// safeHeight < endHeight, nextTailStart reconciles from safeHeight+1.
+	// Anchor any forward tail pass to lastCommitted when no disconnect
+	// lowered safeHeight; when safeHeight < endHeight, nextTailStart
+	// reconciles from safeHeight+1.
 	var prevHash *chainhash.Hash
 	if safeHeight == endHeight {
-		err = s.verifyAccountRescanBlockCanonical(
-			ctx, synced, lastCommitted,
-		)
-		if err != nil {
-			return s.finishAccountRescanErr(err)
-		}
-
 		prevHash = &lastCommitted.Hash
 	}
 
