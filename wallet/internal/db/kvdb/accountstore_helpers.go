@@ -126,7 +126,7 @@ func (s *Store) walkAccountUTXOs(addrmgrNs,
 			continue
 		}
 
-		binding, _, err := s.resolveAccountForCredit(
+		binding, err := s.resolveAccountForCredit(
 			addrmgrNs, output, chainParams,
 		)
 		if err != nil {

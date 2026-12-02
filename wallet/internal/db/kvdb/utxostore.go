@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -161,7 +160,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 
 	chainParams := s.addrStore.ChainParams()
 
-	binding, addr, err := s.resolveAccountForCredit(
+	binding, err := s.resolveAccountForCredit(
 		addrmgrNs, credit, chainParams,
 	)
 	if err != nil {
@@ -172,7 +171,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 		return nil, err
 	}
 
-	return s.enrichCredit(addrmgrNs, credit, addr, binding, leaseSet)
+	return s.enrichCredit(addrmgrNs, credit, binding, leaseSet)
 }
 
 // ListUTXOs lists current wallet-owned UTXOs through the legacy wtxmgr query
@@ -737,7 +736,7 @@ func (s *Store) classifyBalanceUTXO(addrmgrNs walletdb.ReadBucket,
 	output *wtxmgr.Credit,
 	chainParams *chaincfg.Params) (waddrmgr.AccountStore, uint32, bool) {
 
-	binding, _, err := s.resolveAccountForCredit(
+	binding, err := s.resolveAccountForCredit(
 		addrmgrNs, output, chainParams,
 	)
 	if err != nil {
@@ -966,52 +965,72 @@ func (s *Store) activeLeaseSet(txmgrNs walletdb.ReadBucket,
 }
 
 // utxoAccountBinding captures the per-row account resolution shared
-// between filter checks and enrichment population. The owning account
-// store and number are computed once and reused so callers do not
-// re-resolve the same address twice per UTXO row.
+// between filter checks, enrichment population, and tx-history attribution
+// so callers do not re-resolve the same script twice per row.
+// spendableKnown is true when multiple persisted owners competed and
+// resolveOwnedAddress already evaluated custody under the read lock; a lone
+// owner leaves it false so enrichCredit evaluates that owner directly.
 type utxoAccountBinding struct {
-	acctStore waddrmgr.AccountStore
-	acctNum   uint32
-	scope     db.KeyScope
+	acctStore              waddrmgr.AccountStore
+	acctNum                uint32
+	scope                  db.KeyScope
+	managedAddr            waddrmgr.ManagedAddress
+	spendableKnown         bool
+	anyCompatibleSpendable bool
 }
 
 // resolveAccountForCredit maps one legacy credit's pkScript to its
-// owning account store and number. Outputs whose script cannot be
-// resolved to a wallet-owned account surface as errUnownedScript so
-// callers can skip them defensively.
+// owning account store, number, and managed address.
 func (s *Store) resolveAccountForCredit(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit, chainParams *chaincfg.Params) (
-	*utxoAccountBinding, address.Address, error) {
+	*utxoAccountBinding, error) {
 
-	addrs, err := addressesFromPkScript(credit.PkScript, chainParams)
+	return s.resolveAccountForScript(
+		addrmgrNs, credit.PkScript, chainParams,
+	)
+}
+
+// resolveAccountForScript maps a scriptPubKey to its exact-script-preferred
+// owning account store, number, and managed address. Unowned scripts surface
+// as errUnownedScript so callers can skip or leave them unattributed.
+func (s *Store) resolveAccountForScript(addrmgrNs walletdb.ReadBucket,
+	pkScript []byte, chainParams *chaincfg.Params) (
+	*utxoAccountBinding, error) {
+
+	addrs, err := addressesFromPkScript(pkScript, chainParams)
 	if err != nil {
 		if errors.Is(err, errNoAddressInPkScript) {
-			return nil, nil, errUnownedScript
+			return nil, errUnownedScript
 		}
 
-		return nil, nil, fmt.Errorf("extract address: %w", err)
+		return nil, fmt.Errorf("extract address: %w", err)
 	}
 
 	for _, addr := range addrs {
-		acctStore, acctNum, err := s.addrStore.AddrAccount(addrmgrNs, addr)
+		owner, err := resolveOwnedAddress(
+			addrmgrNs, s.addrStore, addr, false,
+		)
 		if err != nil {
-			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+			if errors.Is(err, db.ErrAddressNotFound) {
 				continue
 			}
 
-			return nil, nil, fmt.Errorf("lookup account: %w", err)
+			return nil, fmt.Errorf("lookup account: %w", err)
 		}
 
 		binding := &utxoAccountBinding{
-			acctStore: acctStore,
-			acctNum:   acctNum,
-			scope:     db.KeyScope(acctStore.Scope()),
+			acctStore:              owner.acctStore,
+			acctNum:                owner.acctNum,
+			scope:                  db.KeyScope(owner.acctStore.Scope()),
+			managedAddr:            owner.managed,
+			spendableKnown:         owner.spendableKnown,
+			anyCompatibleSpendable: owner.anyCompatibleSpendable,
 		}
 
-		return binding, addr, nil
+		return binding, nil
 	}
 
-	return nil, nil, errUnownedScript
+	return nil, errUnownedScript
 }
 
 // enrichCredit produces an enriched db.UtxoInfo from one legacy credit
@@ -1019,8 +1038,7 @@ func (s *Store) resolveAccountForCredit(addrmgrNs walletdb.ReadBucket,
 // the only step that touches per-UTXO state outside the binding so the
 // caller can compute the set once for the whole listing.
 func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
-	credit *wtxmgr.Credit, addr address.Address,
-	binding *utxoAccountBinding,
+	credit *wtxmgr.Credit, binding *utxoAccountBinding,
 	leaseSet map[wire.OutPoint]struct{}) (*db.UtxoInfo, error) {
 
 	info := utxoInfoBase(credit)
@@ -1032,10 +1050,10 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 		return nil, fmt.Errorf("account properties: %w", err)
 	}
 
-	managedAddr, err := s.addrStore.Address(addrmgrNs, addr)
-	if err != nil {
-		return nil, fmt.Errorf("managed address: %w", err)
-	}
+	// Reuse the exact-script managed address resolved by
+	// resolveAccountForScript so address metadata stays consistent with
+	// the selected owning account when hash aliases exist across scopes.
+	managedAddr := binding.managedAddr
 
 	storeType, err := addresstype.FromWallet(managedAddr.AddrType())
 	if err != nil {
@@ -1047,12 +1065,18 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	info.HasScript = storeType.HasScript
 	info.KeyScope = binding.scope
 
-	spendable, err := ownerIsSpendable(
-		addrmgrNs, s.addrStore.WatchOnly(), binding.acctStore,
-		binding.acctNum, managedAddr,
-	)
-	if err != nil {
-		return nil, err
+	// Reuse compatible-owner spendability when multi-owner resolution
+	// already evaluated custody under the read lock; otherwise evaluate the
+	// lone owner directly.
+	spendable := binding.anyCompatibleSpendable
+	if !binding.spendableKnown {
+		spendable, err = ownerIsSpendable(
+			addrmgrNs, s.addrStore.WatchOnly(), binding.acctStore,
+			binding.acctNum, managedAddr,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	info.Spendable = &spendable
@@ -1188,7 +1212,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 		return nil, false, nil
 	}
 
-	binding, addr, err := s.resolveAccountForCredit(
+	binding, err := s.resolveAccountForCredit(
 		addrmgrNs, credit, chainParams,
 	)
 	if err != nil {
@@ -1212,9 +1236,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 		return nil, false, nil
 	}
 
-	enriched, err := s.enrichCredit(
-		addrmgrNs, credit, addr, binding, leaseSet,
-	)
+	enriched, err := s.enrichCredit(addrmgrNs, credit, binding, leaseSet)
 	if err != nil {
 		return nil, false, err
 	}

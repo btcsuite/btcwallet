@@ -395,13 +395,30 @@ func resolveOwnedScripts(ns walletdb.ReadBucket, addrMgr waddrmgr.AddrStore,
 // resolvedOwner holds the winning persisted owner for an address along with
 // custody captured under ForEachAddressOwner's read lock. spendableKnown is
 // true when captureCustody is requested or multiple owners compete; a lone
-// owner with captureCustody false leaves it false for caller evaluation.
+// owner with captureCustody false leaves it false for caller evaluation. When
+// spendableKnown is true, anyCompatibleSpendable reports whether any visited
+// owner whose key can spend the queried script holds local signing custody.
 type resolvedOwner struct {
-	acctStore      waddrmgr.AccountStore
-	acctNum        uint32
-	managed        waddrmgr.ManagedAddress
-	addrWatchOnly  bool
-	spendableKnown bool
+	acctStore              waddrmgr.AccountStore
+	acctNum                uint32
+	managed                waddrmgr.ManagedAddress
+	addrWatchOnly          bool
+	spendableKnown         bool
+	anyCompatibleSpendable bool
+}
+
+// isSingleKeyHashAddress reports whether addr pays to a single public key or
+// its 20-byte Hash160 digest (P2PKH, P2WPKH, or P2PK), where a matching key
+// alias in another scope proves control of the same signing key.
+func isSingleKeyHashAddress(addr address.Address) bool {
+	switch addr.(type) {
+	case *address.AddressPubKeyHash,
+		*address.AddressWitnessPubKeyHash,
+		*address.AddressPubKey:
+		return true
+	default:
+		return false
+	}
 }
 
 // ownedAddressBeats reports whether a candidate address owner ranks ahead of
@@ -432,9 +449,11 @@ type ownedAddressSelector struct {
 	ns             walletdb.ReadBucket
 	resolver       waddrmgr.AddrStore
 	encoded        string
+	queryIsKeyHash bool
 	captureCustody bool
 	owner          resolvedOwner
 	ownerExact     bool
+	ownerCompat    bool
 	ownerSpendable bool
 }
 
@@ -456,6 +475,7 @@ func (s *ownedAddressSelector) ensureOwnerCustody(watchOnly bool) error {
 	s.owner.addrWatchOnly = addrWO
 	s.owner.spendableKnown = true
 	s.ownerSpendable = spendable
+	s.owner.anyCompatibleSpendable = s.ownerCompat && spendable
 
 	return nil
 }
@@ -464,12 +484,17 @@ func (s *ownedAddressSelector) ensureOwnerCustody(watchOnly bool) error {
 func (s *ownedAddressSelector) visit(manager waddrmgr.AccountStore,
 	account uint32, managed waddrmgr.ManagedAddress) error {
 
-	exact := managed.Address().EncodeAddress() == s.encoded
+	managedAddr := managed.Address()
+	exact := managedAddr.EncodeAddress() == s.encoded
+	compatible := exact ||
+		(s.queryIsKeyHash && isSingleKeyHashAddress(managedAddr))
+
 	if s.owner.acctStore == nil {
 		s.owner.acctStore = manager
 		s.owner.acctNum = account
 		s.owner.managed = managed
 		s.ownerExact = exact
+		s.ownerCompat = compatible
 
 		if !s.captureCustody {
 			return nil
@@ -493,6 +518,10 @@ func (s *ownedAddressSelector) visit(manager waddrmgr.AccountStore,
 		return err
 	}
 
+	if compatible && candSpendable {
+		s.owner.anyCompatibleSpendable = true
+	}
+
 	if ownedAddressBeats(
 		exact, candSpendable, manager.Scope(),
 		s.ownerExact, s.ownerSpendable, s.owner.acctStore.Scope(),
@@ -503,6 +532,7 @@ func (s *ownedAddressSelector) visit(manager waddrmgr.AccountStore,
 		s.owner.managed = managed
 		s.owner.addrWatchOnly = candAddrWO
 		s.ownerExact = exact
+		s.ownerCompat = compatible
 		s.ownerSpendable = candSpendable
 	}
 
@@ -520,6 +550,7 @@ func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
 		ns:             ns,
 		resolver:       resolver,
 		encoded:        addr.EncodeAddress(),
+		queryIsKeyHash: isSingleKeyHashAddress(addr),
 		captureCustody: captureCustody,
 	}
 

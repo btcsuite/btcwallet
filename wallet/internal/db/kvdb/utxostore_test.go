@@ -450,38 +450,50 @@ func TestGetUtxoRejectsSpentByUnminedTx(t *testing.T) {
 func TestResolveAccountForCreditChecksAllScriptAddresses(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Build a 1-of-2 bare-multisig script where member 0 has no
+	// wallet owner and member 1 resolves to account 7 in BIP84.
 	members, script := newMultisigScriptMembers(t)
 
 	acctStore := &bwmock.AccountStore{}
 	acctStore.On("Scope").Return(waddrmgr.KeyScopeBIP0084)
 
+	managedAddr := &bwmock.ManagedAddress{}
+	managedAddr.On("Address").Return(members[1]).Once()
+
 	addrStore := &bwmock.AddrStore{}
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[0]),
-	).Return(
-		nil, uint32(0), waddrmgr.ManagerError{
-			ErrorCode:   waddrmgr.ErrAddressNotFound,
-			Description: "address not found",
-		},
-	).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[0]),
+		mock.Anything,
+	).Return(nil).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[1]),
-	).Return(acctStore, uint32(7), nil).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[1]),
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		visit, ok := args.Get(2).(func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error)
+		require.True(t, ok)
+		require.NoError(t, visit(acctStore, 7, managedAddr))
+	}).Return(nil).Once()
 
 	store := NewStore(nil, nil, addrStore)
 	credit := &wtxmgr.Credit{PkScript: script}
 
-	binding, addr, err := store.resolveAccountForCredit(
+	// Act: Resolve the owning account binding for the bare-multisig credit.
+	binding, err := store.resolveAccountForCredit(
 		nil, credit, &chaincfg.RegressionNetParams,
 	)
+
+	// Assert: Resolution skipped unowned member 0 and returned member 1's
+	// account store, number, scope, and managed address.
 	require.NoError(t, err)
-	require.Equal(t, members[1].EncodeAddress(), addr.EncodeAddress())
 	require.Same(t, acctStore, binding.acctStore)
+	require.Same(t, managedAddr, binding.managedAddr)
 	require.Equal(t, uint32(7), binding.acctNum)
 	require.Equal(t, db.KeyScope(waddrmgr.KeyScopeBIP0084), binding.scope)
 
 	addrStore.AssertExpectations(t)
 	acctStore.AssertExpectations(t)
+	managedAddr.AssertExpectations(t)
 }
 
 // TestCalcConfsGenesisHeight verifies the shared kvdb confirmation helper
