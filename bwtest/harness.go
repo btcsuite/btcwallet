@@ -11,8 +11,10 @@ import (
 	"runtime/debug"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/bwtest/wait"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet"
@@ -567,6 +569,138 @@ func (h *HarnessTest) setUpChainClient() {
 		return err == nil && minerTip.IsEqual(tip) &&
 			chainClient.IsCurrent()
 	}, defaultTestTimeout, wait.PollInterval)
+}
+
+// ScanHold pauses one historical block-hash fetch made through the harness
+// chain client, so a case can act while a Wallet's scan is in flight.
+//
+// Live blocks reach a Wallet through its chain event subscription, while
+// historical scans fetch block hashes by height range. Holding the fetch for
+// one exact start height therefore pauses only the scan that requested it.
+type ScanHold struct {
+	h *HarnessTest
+
+	// mu protects used, pending and startHeight.
+	mu sync.Mutex
+
+	// used reports whether HoldAt was called. It stays set after the held
+	// fetch clears pending, so HoldAt cannot be called again.
+	used bool
+
+	// pending reports whether the next fetch from startHeight is held.
+	pending bool
+
+	// startHeight is the first height of the fetch to hold.
+	startHeight int64
+
+	// entered closes once the held fetch arrives.
+	entered chan struct{}
+
+	// release closes to let the held fetch continue.
+	release chan struct{}
+
+	// releaseOnce makes Release idempotent.
+	releaseOnce sync.Once
+}
+
+// scanHoldChain is the chain client a ScanHold installs. It forwards every
+// call except GetBlockHashes to the wrapped client.
+type scanHoldChain struct {
+	chain.Interface
+
+	hold *ScanHold
+}
+
+// HoldChainScan wraps the harness chain client so a case can later hold one
+// historical scan with HoldAt. Call it before NewWalletManager, which hands the
+// client to every Wallet it assembles.
+//
+// The wrapper hides the concrete client type, so Wallet startup does not set a
+// Neutrino client's birthday start time.
+func (h *HarnessTest) HoldChainScan() *ScanHold {
+	h.Helper()
+
+	hold := &ScanHold{
+		h:       h,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h.ChainClient = &scanHoldChain{
+		Interface: h.ChainClient,
+		hold:      hold,
+	}
+
+	return hold
+}
+
+// HoldAt holds the next block-hash fetch that starts at startHeight. It can be
+// called once.
+func (s *ScanHold) HoldAt(startHeight uint32) {
+	s.h.Helper()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	require.False(s.h, s.used, "scan hold already used")
+
+	s.used, s.pending, s.startHeight = true, true, int64(startHeight)
+}
+
+// AssertEntered waits until the fetch set by HoldAt arrives and is held.
+func (s *ScanHold) AssertEntered() {
+	s.h.Helper()
+
+	select {
+	case <-s.entered:
+
+	case <-time.After(defaultTestTimeout):
+		s.h.Fatalf("no scan fetched block hashes from height %d",
+			s.startHeight)
+	}
+}
+
+// Release lets the held fetch continue.
+func (s *ScanHold) Release() {
+	s.releaseOnce.Do(func() {
+		close(s.release)
+	})
+}
+
+// take reports whether a fetch from startHeight is the one to hold, and clears
+// pending if so.
+func (s *ScanHold) take(startHeight int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.pending || startHeight != s.startHeight {
+		return false
+	}
+
+	s.pending = false
+
+	return true
+}
+
+// GetBlockHashes holds the fetch set by HoldAt until Release. The chain
+// interface takes no context, so the test context also ends the hold: it is
+// canceled before cleanup runs, letting Wallet shutdown join a scan held by a
+// failed case.
+func (c *scanHoldChain) GetBlockHashes(startHeight,
+	endHeight int64) ([]chainhash.Hash, error) {
+
+	if c.hold.take(startHeight) {
+		close(c.hold.entered)
+
+		select {
+		case <-c.hold.release:
+
+		case <-c.hold.h.Context().Done():
+			return nil, fmt.Errorf("scan hold: %w",
+				c.hold.h.Context().Err())
+		}
+	}
+
+	return c.Interface.GetBlockHashes(startHeight, endHeight)
 }
 
 // setUpWalletDB prepares an isolated wallet data source for the configured
