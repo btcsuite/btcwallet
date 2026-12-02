@@ -11,8 +11,10 @@ import (
 
 // DeriveAccountKey derives the extended account key along the BIP44 path
 // m/purpose'/coin'/account' from root. Every step is hardened, so root must be
-// a private extended key. Each level goes through DeriveChild so accounts that
-// waddrmgr derived round-trip exactly; see DeriveChild for BIP-32 issue #172.
+// a private extended key. Purpose, coin-type, and account 0 use DeriveChild
+// (falling back to DeriveNonStandard for <32-byte scalars, BIP-32 issue #172),
+// while account > 0 uses standard Derive to match waddrmgr's Base58Check
+// 32-byte coin-type key reload without allocating an unzeroable heap string.
 //
 // The caller keeps ownership of root and must zero the returned key. The
 // purpose and coin-type keys are zeroed here. An account above
@@ -46,9 +48,24 @@ func DeriveAccountKey(root *hdkeychain.ExtendedKey, scope waddrmgr.KeyScope,
 	}
 	defer coinKey.Zero()
 
-	accountKey, err := DeriveChild(
-		coinKey, account+hdkeychain.HardenedKeyStart,
-	)
+	// waddrmgr derives account 0 in memory directly from coinKey (so a
+	// <32-byte scalar takes the btcd/btcutil issue #172 non-standard path;
+	// see DeriveChild), whereas it persists coinKey as Base58Check
+	// (left-padded to 32 bytes) and reloads it before deriving any
+	// account > 0. Calling Derive directly for account > 0 reproduces that
+	// 32-byte HMAC input in memory without allocating a heap string copy
+	// of coinKey.
+	var accountKey *hdkeychain.ExtendedKey
+	if account == 0 {
+		accountKey, err = DeriveChild(
+			coinKey, hdkeychain.HardenedKeyStart,
+		)
+	} else {
+		accountKey, err = coinKey.Derive(
+			account + hdkeychain.HardenedKeyStart,
+		)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("account: %w", err)
 	}
