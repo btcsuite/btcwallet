@@ -106,8 +106,8 @@ var allTestCases = []*testCase{
 		TestFunc: testAddressManagerNewAddressFingerprint,
 	},
 	{
-		Name:     "manager multi wallet transactions",
-		TestFunc: testManagerMultiWalletTransactions,
+		Name:     "manager multi wallet isolation",
+		TestFunc: testManagerMultiWalletIsolation,
 	},
 	{
 		Name:     "manager neutrino watch replay",
