@@ -54,7 +54,9 @@ func testLabelTx(h *bwtest.HarnessTest) {
 	// wallet holds, and the transaction is selected by hash rather than by
 	// position, so this asserts the label and nothing about what else that
 	// history contains.
-	details, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	details, err := w.ListTxns(
+		h.Context(), wallet.TxQuery{StartHeight: unminedHeight},
+	)
 	require.NoError(h, err, "failed to list transactions")
 
 	listed := make(map[chainhash.Hash]string, len(details))
@@ -123,7 +125,9 @@ func testLabelTxClear(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to read the cleared transaction")
 	require.Empty(h, detail.Label, "point read still reports a label")
 
-	details, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	details, err := w.ListTxns(
+		h.Context(), wallet.TxQuery{StartHeight: unminedHeight},
+	)
 	require.NoError(h, err, "failed to list transactions")
 
 	listed := make(map[chainhash.Hash]string, len(details))
@@ -322,7 +326,9 @@ func testLabelTxSurvivesReload(h *bwtest.HarnessTest) {
 		h, label, detail.Label, "reloaded wallet lost the label",
 	)
 
-	details, err := reloaded.ListTxns(h.Context(), unminedHeight, 0)
+	details, err := reloaded.ListTxns(
+		h.Context(), wallet.TxQuery{StartHeight: unminedHeight},
+	)
 	require.NoError(h, err, "failed to list transactions")
 
 	listed := make(map[chainhash.Hash]string, len(details))

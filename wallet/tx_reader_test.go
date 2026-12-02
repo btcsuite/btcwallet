@@ -307,7 +307,7 @@ func TestListTxnsPropagatesNilMsgTx(t *testing.T) {
 	}).Return([]db.TxDetailInfo{*txDetails}, nil).Once()
 
 	// Act: List transactions through the public wallet method.
-	_, err := w.ListTxns(t.Context(), 0, 1000)
+	_, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that the contract violation is propagated.
 	require.ErrorIs(t, err, ErrNilTxDetailMsgTx)
@@ -459,7 +459,7 @@ func TestListTxnsSuccess(t *testing.T) {
 		Once()
 
 	// Act: List txns.
-	details, err := w.ListTxns(t.Context(), 0, 1000)
+	details, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that the correct details are returned.
 	require.NoError(t, err)
@@ -511,7 +511,7 @@ func TestListTxnsStatus(t *testing.T) {
 	).Return(storeDetails, nil).Once()
 
 	// Act: List every transaction through one public wallet call.
-	details, err := w.ListTxns(t.Context(), 0, 1000)
+	details, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that every returned row preserves its corresponding
 	// persisted status in order.

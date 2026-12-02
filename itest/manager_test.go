@@ -830,7 +830,8 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	require.Equal(h, -btcutil.Amount(oneBTC), sent.Value)
 	require.Equal(h, btcutil.Amount(oneBTC-spendFee), received.Value)
 
-	firstHistory, err := first.ListTxns(ctx, 0, unminedHeight)
+	txQuery := wallet.TxQuery{EndHeight: unminedHeight}
+	firstHistory, err := first.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Len(h, firstHistory, 2)
 	require.ElementsMatch(
@@ -838,7 +839,7 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 		[]chainhash.Hash{firstHistory[0].Hash, firstHistory[1].Hash},
 	)
 
-	secondHistory, err := second.ListTxns(ctx, 0, unminedHeight)
+	secondHistory, err := second.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Len(h, secondHistory, 2)
 	require.ElementsMatch(
@@ -939,10 +940,10 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	)
 	first, second = reopened[firstID], reopened[secondID]
 
-	reopenedHistory, err := first.ListTxns(ctx, 0, unminedHeight)
+	reopenedHistory, err := first.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Equal(h, firstHistory, reopenedHistory)
-	reopenedHistory, err = second.ListTxns(ctx, 0, unminedHeight)
+	reopenedHistory, err = second.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Equal(h, secondHistory, reopenedHistory)
 

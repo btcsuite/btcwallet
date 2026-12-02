@@ -486,7 +486,10 @@ func BenchmarkListTxnsAPI(b *testing.B) {
 
 				for i := 0; b.Loop(); i++ {
 					result, err = bw.ListTxns(
-						b.Context(), startHeight, endHeight,
+						b.Context(), TxQuery{
+							StartHeight: startHeight,
+							EndHeight:   endHeight,
+						},
 					)
 					require.NoError(b, err)
 
@@ -541,9 +544,13 @@ func BenchmarkListTxnsAPI(b *testing.B) {
 				// Resolve request inputs before timing;
 				// repeat only the native API operation.
 				ctx := b.Context()
+				query := TxQuery{
+					StartHeight: 0,
+					EndHeight:   -1,
+				}
 
 				return func() error {
-					_, err := w.ListTxns(ctx, 0, -1)
+					_, err := w.ListTxns(ctx, query)
 
 					return err
 				}
@@ -658,14 +665,17 @@ func BenchmarkListTxnsAPIConcurrently(b *testing.B) {
 			})
 
 			b.Run("1-After", func(b *testing.B) {
+				query := TxQuery{
+					StartHeight: startHeight,
+					EndHeight:   endHeight,
+				}
+
 				b.ReportAllocs()
 				b.ResetTimer()
 
 				b.RunParallel(func(pb *testing.PB) {
 					for pb.Next() {
-						res, err := bw.ListTxns(
-							b.Context(), startHeight, endHeight,
-						)
+						res, err := bw.ListTxns(b.Context(), query)
 						require.NoError(b, err)
 						require.NotNil(b, res)
 					}
@@ -677,9 +687,10 @@ func BenchmarkListTxnsAPIConcurrently(b *testing.B) {
 			)
 			require.NoError(b, err)
 
-			afterResult, err := bw.ListTxns(
-				b.Context(), startHeight, endHeight,
-			)
+			afterResult, err := bw.ListTxns(b.Context(), TxQuery{
+				StartHeight: startHeight,
+				EndHeight:   endHeight,
+			})
 			require.NoError(b, err)
 
 			assertListTxnsAPIsEquivalent(

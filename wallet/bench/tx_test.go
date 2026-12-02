@@ -71,9 +71,13 @@ func BenchmarkListTxns(b *testing.B) {
 			// Resolve request inputs before timing;
 			// repeat only the native API operation.
 			ctx := b.Context()
+			query := wallet.TxQuery{
+				StartHeight: 0,
+				EndHeight:   -1,
+			}
 
 			return func() error {
-				_, err := w.ListTxns(ctx, 0, -1)
+				_, err := w.ListTxns(ctx, query)
 
 				return err
 			}
