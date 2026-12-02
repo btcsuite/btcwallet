@@ -72,9 +72,10 @@ func testListTxnsEmptyHistory(h *bwtest.HarnessTest) {
 	}}
 
 	for _, tc := range testCases {
-		details, err := w.ListTxns(
-			h.Context(), tc.startHeight, tc.endHeight,
-		)
+		details, err := w.ListTxns(h.Context(), wallet.TxQuery{
+			StartHeight: tc.startHeight,
+			EndHeight:   tc.endHeight,
+		})
 		require.NoError(h, err, "failed to list %s", tc.name)
 		require.Empty(h, details, "%s reported a transaction", tc.name)
 	}
@@ -714,9 +715,10 @@ func testListTxnsBoundaries(h *bwtest.HarnessTest) {
 	}}
 
 	for _, tc := range testCases {
-		details, err := w.ListTxns(
-			h.Context(), tc.startHeight, tc.endHeight,
-		)
+		details, err := w.ListTxns(h.Context(), wallet.TxQuery{
+			StartHeight: tc.startHeight,
+			EndHeight:   tc.endHeight,
+		})
 		require.NoError(h, err, "failed to list %s", tc.name)
 
 		got := make([]chainhash.Hash, 0, len(details))
@@ -742,7 +744,9 @@ func testListTxnsAgreesWithGetTx(h *bwtest.HarnessTest) {
 	// This range covers the whole history, the transaction still waiting in
 	// the mempool included, so the comparison covers a result with no block
 	// as well as confirmed ones.
-	listed, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	listed, err := w.ListTxns(h.Context(), wallet.TxQuery{
+		StartHeight: unminedHeight,
+	})
 	require.NoError(h, err, "failed to list transactions")
 	require.Len(
 		h, listed, len(hist.txids()), "unexpected transaction count",
@@ -780,7 +784,9 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 
 	// Compare whole results rather than chosen fields, so nothing the
 	// reopen lost can hide in a field the comparison skipped.
-	before, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	allTxns := wallet.TxQuery{StartHeight: unminedHeight}
+
+	before, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "failed to list transactions")
 
 	// Everything below compares the history against itself, which an empty
@@ -896,7 +902,7 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 	// confirmations. Waiting here would hide it if that were ever untrue.
 	require.Equal(h, id, w.ID(), "the reopened wallet has another identity")
 
-	after, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	after, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "failed to list transactions after reopen")
 	require.Equal(
 		h, before, after, "the reopened wallet lists a different history",
@@ -1171,7 +1177,10 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err := w.ListTxns(h.Context(), 0, unminedHeight)
+
+	allTxns := wallet.TxQuery{EndHeight: unminedHeight}
+
+	details, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual := normalizeWalletCompatibilityFacts(info, coins, details)
@@ -1234,7 +1243,7 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	details, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual = normalizeWalletCompatibilityFacts(info, coins, details)
@@ -1272,7 +1281,7 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	details, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual = normalizeWalletCompatibilityFacts(info, coins, details)
