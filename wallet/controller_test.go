@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -2510,6 +2511,260 @@ func TestControllerResync(t *testing.T) {
 		err := w.Resync(t.Context(), 50)
 		require.NoError(t, err)
 	})
+}
+
+// setupPendingResync starts a mocked wallet whose syncer captures a single
+// rewind request without resolving its done channel, letting tests drive error
+// delivery, caller cancellation, or shutdown deterministically.
+func setupPendingResync(t *testing.T) (*Wallet, *mockWalletDeps,
+	<-chan *scanReq) {
+
+	t.Helper()
+
+	w, deps := createTestWalletWithMocks(t)
+	startLoadedWalletForTest(t, w)
+
+	submitted := make(chan *scanReq, 1)
+
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.chain.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(100), nil,
+	).Once()
+	deps.syncer.On(
+		"requestScan",
+		mock.Anything,
+		mock.MatchedBy(func(req *scanReq) bool {
+			return req.typ == scanTypeRewind && req.done != nil
+		}),
+	).Run(func(args mock.Arguments) {
+		req, ok := args.Get(1).(*scanReq)
+		require.True(t, ok)
+
+		submitted <- req
+	}).Return(nil).Once()
+
+	return w, deps, submitted
+}
+
+// TestControllerResyncRewindError verifies that Wallet.Resync waits for the
+// syncer's done channel and propagates any rewind commit error.
+func TestControllerResyncRewindError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a started wallet whose mocked syncer holds the
+	// rewind request open until the test delivers an error on done.
+	w, _, submitted := setupPendingResync(t)
+	rewindErr := errors.New("rewind commit failed")
+
+	// Act: Start Resync, verify it remains blocked until done resolves,
+	// then resolve done with the rewind error.
+	resultChan := make(chan error, 1)
+	go func() { resultChan <- w.Resync(t.Context(), 50) }()
+
+	req := <-submitted
+
+	select {
+	case err := <-resultChan:
+		require.Failf(t, "Resync returned before rewind commit", "%v", err)
+	default:
+	}
+
+	req.finish(rewindErr)
+
+	// Assert: Resync returns the rewind commit error delivered on done.
+	require.ErrorIs(t, <-resultChan, rewindErr)
+}
+
+// TestControllerResyncCallerCancel verifies that canceling the caller context
+// unblocks Wallet.Resync while waiting in waitForRewindCommit without blocking
+// a later syncer completion write.
+func TestControllerResyncCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start a mocked wallet that holds the rewind request
+		// open until the test cancels after handoff completes.
+		w, _, submitted := setupPendingResync(t)
+		ctx, cancel := context.WithCancel(t.Context())
+
+		resultChan := make(chan error, 1)
+		go func() { resultChan <- w.Resync(ctx, 50) }()
+
+		// Wait until handleRescanReq has returned and Resync is
+		// durably blocked in waitForRewindCommit, not waitForReq.
+		req := <-submitted
+
+		synctest.Wait()
+
+		// Act: Cancel the caller during the commit wait, then resolve
+		// done afterward to verify the buffered channel never blocks.
+		cancel()
+
+		err := <-resultChan
+
+		req.finish(nil)
+
+		// Assert: Caller observes context.Canceled immediately.
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+// TestControllerResyncHandoffCallerCancel verifies that canceling the caller
+// context cancels the scanCtx passed to syncer.requestScan during a blocked
+// rewind mailbox handoff.
+func TestControllerResyncHandoffCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Block requestScan on its context argument so cancellation
+	// must propagate from the caller's ctx into the mailbox handoff.
+	w, deps := createTestWalletWithMocks(t)
+	startLoadedWalletForTest(t, w)
+
+	entered := make(chan struct{})
+	handoffCanceled := make(chan struct{})
+
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.chain.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(100), nil,
+	).Once()
+	deps.syncer.On(
+		"requestScan", mock.Anything, mock.Anything,
+	).Run(func(args mock.Arguments) {
+		scanCtx, ok := args.Get(0).(context.Context)
+		require.True(t, ok)
+
+		close(entered)
+		<-scanCtx.Done()
+		close(handoffCanceled)
+	}).Return(context.Canceled).Once()
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	resultChan := make(chan error, 1)
+	go func() { resultChan <- w.Resync(ctx, 50) }()
+
+	// Act: Cancel the caller once handleRescanReq has entered requestScan.
+	<-entered
+
+	cancel()
+
+	// Assert: Both the mailbox handoff context and Resync observe
+	// context.Canceled promptly.
+	select {
+	case <-handoffCanceled:
+	case <-time.After(time.Second):
+		require.Fail(t, "rewind handoff ignored caller cancellation")
+	}
+
+	require.ErrorIs(t, <-resultChan, context.Canceled)
+}
+
+// TestControllerResyncStopUnblocks verifies that Wallet.stop completes cleanly
+// and unblocks a caller waiting outside mainLoop on a rewind commit.
+func TestControllerResyncStopUnblocks(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a mocked wallet whose syncer accepts the rewind
+	// request but never resolves done before shutdown.
+	w, deps, submitted := setupPendingResync(t)
+	deps.vault.On("Lock").Return().Once()
+
+	resultChan := make(chan error, 1)
+	go func() { resultChan <- w.Resync(t.Context(), 50) }()
+
+	<-submitted
+
+	// Act: Stop the wallet while Resync is waiting on resp.done.
+	stoppedChan := make(chan error, 1)
+	go func() { stoppedChan <- w.stop() }()
+
+	// Assert: Stop finishes promptly and Resync unblocks with
+	// ErrWalletStopped.
+	select {
+	case err := <-stoppedChan:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.Fail(t, "Resync commit wait stranded Stop")
+	}
+
+	require.ErrorIs(t, <-resultChan, ErrWalletStopped)
+}
+
+// TestControllerWaitForRewindCommitPrefersDoneOnShutdown verifies that when
+// both done and lifetimeCtx are ready, waitForRewindCommit deterministically
+// returns the outcome on done rather than ErrWalletStopped.
+func TestControllerWaitForRewindCommitPrefersDoneOnShutdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a wallet with an already-canceled lifetime context
+	// and a sentinel rewind error ready on done.
+	w, _ := createTestWalletWithMocks(t)
+	w.cancel()
+
+	rewindErr := errors.New("rewind commit failed")
+
+	// Repeat enough iterations that random select choice hits
+	// lifetimeCtx.Done() and exercises the non-blocking done check.
+	for range 64 {
+		done := make(chan error, 1)
+		done <- rewindErr
+
+		// Wait for rewind commit with both done and lifetimeCtx ready.
+		err := w.waitForRewindCommit(t.Context(), done)
+
+		// Verify the already-signaled rewind error is never masked by
+		// ErrWalletStopped.
+		require.ErrorIs(t, err, rewindErr)
+	}
+}
+
+// TestControllerRescanPostAdmissionCancelPreservesTransfer verifies ADR 0015
+// admission semantics: canceling the caller context after mainLoop admits a
+// targeted Rescan does not cancel its syncer mailbox transfer or hide success.
+func TestControllerRescanPostAdmissionCancelPreservesTransfer(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Gate handleRescanReq inside GetBestBlock so the test can
+	// cancel the caller context after mainLoop admission and before
+	// requestScan runs.
+	w, deps := createTestWalletWithMocks(t)
+	startLoadedWalletForTest(t, w)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.chain.On("GetBestBlock").Run(func(mock.Arguments) {
+		close(entered)
+		<-release
+	}).Return(&chainhash.Hash{}, int32(100), nil).Once()
+	deps.syncer.On(
+		"requestScan",
+		mock.MatchedBy(func(scanCtx context.Context) bool {
+			return scanCtx.Err() == nil
+		}),
+		mock.MatchedBy(func(req *scanReq) bool {
+			return req.typ == scanTypeTargeted && req.done == nil
+		}),
+	).Return(nil).Once()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	targets := []waddrmgr.AccountScope{{Account: 1}}
+
+	// Act: Submit Rescan, cancel the caller after admission, then release
+	// GetBestBlock so handleRescanReq transfers the job to the syncer.
+	resultChan := make(chan error, 1)
+	go func() { resultChan <- w.Rescan(ctx, 50, targets) }()
+
+	<-entered
+	cancel()
+	close(release)
+
+	// Assert: The admitted targeted Rescan still completes transfer and
+	// reports its real transfer outcome.
+	require.NoError(t, <-resultChan)
 }
 
 // TestControllerRescan verifies the Rescan method.
