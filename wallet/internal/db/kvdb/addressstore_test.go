@@ -1292,3 +1292,92 @@ func testTaprootScript(t *testing.T,
 		Leaves: []txscript.TapLeaf{leaf},
 	}, pkScript
 }
+
+// TestResolveOwnedAddressesConcurrentWatchOnlyConversion verifies that
+// ResolveOwnedAddresses captures address custody under ForEachAddressOwner's
+// read lock and does not race with ConvertToWatchingOnly.
+func TestResolveOwnedAddressesConcurrentWatchOnlyConversion(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Import a real BIP44 private key so cached privKeyEncrypted
+	// is populated and cleared concurrently by ConvertToWatchingOnly.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	wif, err := btcutil.NewWIF(privKey, mgr.ChainParams(), true)
+	require.NoError(t, err)
+
+	bip44Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0044)
+	require.NoError(t, err)
+
+	var pkScript []byte
+
+	require.NoError(t, walletdb.Update(
+		store.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			imported, err := bip44Mgr.ImportPrivateKey(ns, wif, nil)
+			if err != nil {
+				return err
+			}
+
+			pkScript, err = txscript.PayToAddrScript(
+				imported.Address(),
+			)
+
+			return err
+		},
+	))
+
+	// Act: Start bounded concurrent ResolveOwnedAddresses reads alongside
+	// ConvertToWatchingOnly, joining both goroutines before asserting.
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+
+	var owned map[string]*db.AddressInfo
+
+	go func() {
+		<-start
+
+		for range 16 {
+			var err error
+
+			owned, err = store.ResolveOwnedAddresses(
+				t.Context(), db.ResolveOwnedAddressesQuery{
+					ScriptPubKeys: [][]byte{pkScript},
+				},
+			)
+			if err != nil {
+				errs <- err
+
+				return
+			}
+		}
+
+		errs <- nil
+	}()
+	go func() {
+		<-start
+
+		errs <- walletdb.Update(
+			store.db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+				return mgr.ConvertToWatchingOnly(ns)
+			},
+		)
+	}()
+
+	close(start)
+
+	first, second := <-errs, <-errs
+
+	// Assert: Both operations complete cleanly without racing on cached
+	// private-key custody state.
+	require.NoError(t, first)
+	require.NoError(t, second)
+	require.Len(t, owned, 1)
+}
