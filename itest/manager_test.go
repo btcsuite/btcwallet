@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
@@ -732,11 +733,12 @@ func testManagerNeutrinoWatchReplay(h *bwtest.HarnessTest) {
 	require.NotNil(h, got.Block, "payment was not recorded as confirmed")
 }
 
-// testManagerMultiWalletTransactions verifies one Manager's Wallets retain
-// their own coins and record both sides of a confirmed inter-Wallet payment.
-func testManagerMultiWalletTransactions(h *bwtest.HarnessTest) {
-	// Only SQL supports several Wallets in one Manager; all chain backends
-	// deliver the confirmed state this scenario observes, including Neutrino.
+// testManagerMultiWalletIsolation verifies one Manager's Wallets share the
+// chain tip but keep their own accounts, addresses, transactions and coins
+// through an inter-Wallet payment and a fresh Manager over the same database.
+// Every chain backend, including Neutrino, delivers the confirmed state it
+// observes.
+func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	//nolint:staticcheck // SA1019: kvdb remains a maintained test backend.
 	if *dbBackend == string(wallet.DBBackendKVDB) {
 		h.Skip("kvdb supports one Wallet per Manager")
@@ -744,8 +746,9 @@ func testManagerMultiWalletTransactions(h *bwtest.HarnessTest) {
 
 	// Arrange: Give two independently seeded Wallets one coin each through
 	// the existing harness, which owns their cleanup and mined-tip readiness.
+	ctx := h.Context()
 	manager := h.NewWalletManager()
-	_, err := manager.Start(h.Context())
+	_, err := manager.Start(ctx)
 	require.NoError(h, err)
 	firstParams := h.TestWalletParams()
 	firstParams.Name += "-first"
@@ -758,63 +761,224 @@ func testManagerMultiWalletTransactions(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	h.RegisterWallet(manager, second)
 
-	firstFunding := h.FundWalletOfType(first, waddrmgr.WitnessPubKey, oneBTC)
-	secondFunding := h.FundWalletOfType(second, waddrmgr.WitnessPubKey, oneBTC)
-	receiving := h.NewWalletAddressOfType(second, waddrmgr.WitnessPubKey)
+	addrType := waddrmgr.WitnessPubKey
+	scope, err := addrType.KeyScope()
+	require.NoError(h, err)
+	firstFunding := h.FundWalletOfType(first, addrType, oneBTC)
+	secondFunding := h.FundWalletOfType(second, addrType, oneBTC)
+	_, firstFunded, _, err := txscript.ExtractPkScriptAddrs(
+		firstFunding.Tx.TxOut[firstFunding.WalletOutpoints[0].Index].PkScript,
+		h.NetParams(),
+	)
+	require.NoError(h, err)
+	_, secondFunded, _, err := txscript.ExtractPkScriptAddrs(
+		secondFunding.Tx.TxOut[secondFunding.WalletOutpoints[0].Index].PkScript,
+		h.NetParams(),
+	)
+	require.NoError(h, err)
+	receiving := h.NewWalletAddressOfType(second, addrType)
 	script, err := txscript.PayToAddrScript(receiving)
 	require.NoError(h, err)
+
+	// Each Wallet also owns a named account with one address. Both Wallets
+	// already hold an account named default, so equal names must still
+	// resolve to each Wallet's own contents.
 	h.UnlockWallet(first)
+	h.UnlockWallet(second)
+
+	_, err = first.NewAccount(
+		ctx, wallet.NewAccountParams{Scope: scope, Name: "first savings"},
+	)
+	require.NoError(h, err)
+	_, err = second.NewAccount(
+		ctx, wallet.NewAccountParams{Scope: scope, Name: "second savings"},
+	)
+	require.NoError(h, err)
+	firstSavings, err := first.NewAddress(
+		ctx, wallet.NewAccountSelectorByName(scope, "first savings"), false,
+	)
+	require.NoError(h, err)
+	secondSavings, err := second.NewAddress(
+		ctx, wallet.NewAccountSelectorByName(scope, "second savings"), false,
+	)
+	require.NoError(h, err)
 
 	// Spend the whole first coin less a known fee, so final ownership needs
 	// no change/selection policy assertion and the second coin is a control.
 	transfer := h.SignSpend(first, bwtest.SpendFixture{
-		Inputs: firstFunding.WalletOutpoints,
-		Outputs: []wire.TxOut{
-			{
-				Value:    oneBTC - spendFee,
-				PkScript: script,
-			},
-		},
+		Inputs:  firstFunding.WalletOutpoints,
+		Outputs: []wire.TxOut{{Value: oneBTC - spendFee, PkScript: script}},
 	})
 
 	// Act: Publish through the sender's public API, then let harness mining
 	// synchronize both Wallets before querying their confirmed views directly.
-	err = first.Broadcast(h.Context(), transfer, "")
+	err = first.Broadcast(ctx, transfer, "")
 	require.NoError(h, err)
-	h.MineBlockWithTx(h.AssertTxInMempool(transfer.TxHash()))
+	block := h.MineBlockWithTx(h.AssertTxInMempool(transfer.TxHash()))
 
-	// Assert: Both Wallets see the same confirmed transaction with opposite
-	// net values. A has no coin; B keeps its funding and receives the payment.
-	sent, err := first.GetTx(h.Context(), transfer.TxHash())
+	// Assert: Both Wallets place the transfer in the mined block.
+	sent, err := first.GetTx(ctx, transfer.TxHash())
 	require.NoError(h, err)
-	require.NotNil(h, sent.Block)
+	require.Equal(h, block.BlockHash(), sent.Block.Hash)
+
+	received, err := second.GetTx(ctx, transfer.TxHash())
+	require.NoError(h, err)
+	require.Equal(h, sent.Block, received.Block)
+
+	// Each Wallet values the shared transfer from its own side, and its
+	// history holds only its own funding.
 	require.Equal(h, -btcutil.Amount(oneBTC), sent.Value)
-	received, err := second.GetTx(h.Context(), transfer.TxHash())
-	require.NoError(h, err)
-	require.NotNil(h, received.Block)
 	require.Equal(h, btcutil.Amount(oneBTC-spendFee), received.Value)
 
+	firstHistory, err := first.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Len(h, firstHistory, 2)
+	require.ElementsMatch(
+		h, []chainhash.Hash{firstFunding.Tx.TxHash(), transfer.TxHash()},
+		[]chainhash.Hash{firstHistory[0].Hash, firstHistory[1].Hash},
+	)
+
+	secondHistory, err := second.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Len(h, secondHistory, 2)
+	require.ElementsMatch(
+		h, []chainhash.Hash{secondFunding.Tx.TxHash(), transfer.TxHash()},
+		[]chainhash.Hash{secondHistory[0].Hash, secondHistory[1].Hash},
+	)
+
+	// The first Wallet has no coin; the second keeps its funding and
+	// receives the payment.
 	query := wallet.UtxoQuery{
 		MinConfs: 1,
 		MaxConfs: maxConfsLimit,
 	}
-	firstCoins, err := first.ListUnspent(h.Context(), query)
+	firstCoins, err := first.ListUnspent(ctx, query)
 	require.NoError(h, err)
 	require.Empty(h, firstCoins)
-	secondCoins, err := second.ListUnspent(h.Context(), query)
+
+	secondCoins, err := second.ListUnspent(ctx, query)
 	require.NoError(h, err)
 	require.Len(h, secondCoins, 2)
-	require.ElementsMatch(h, []wire.OutPoint{
-		secondFunding.WalletOutpoints[0],
-		{
-			Hash: transfer.TxHash(),
+	require.ElementsMatch(
+		h, []wire.OutPoint{
+			secondFunding.WalletOutpoints[0], {Hash: transfer.TxHash()},
 		},
-	}, []wire.OutPoint{
-		secondCoins[0].OutPoint,
-		secondCoins[1].OutPoint,
-	})
-	require.Equal(
-		h, btcutil.Amount(twoBTC-spendFee),
-		secondCoins[0].Amount+secondCoins[1].Amount,
+		[]wire.OutPoint{secondCoins[0].OutPoint, secondCoins[1].OutPoint},
 	)
+
+	// Neither Wallet resolves the other's named-account address.
+	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
+	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
+
+	// Each Wallet lists only its default and named accounts.
+	firstAccounts, err := first.ListAccounts(ctx)
+	require.NoError(h, err)
+	require.Len(h, firstAccounts, 2)
+	require.ElementsMatch(
+		h, []string{waddrmgr.DefaultAccountName, "first savings"},
+		[]string{firstAccounts[0].AccountName, firstAccounts[1].AccountName},
+	)
+
+	secondAccounts, err := second.ListAccounts(ctx)
+	require.NoError(h, err)
+	require.Len(h, secondAccounts, 2)
+	require.ElementsMatch(
+		h, []string{waddrmgr.DefaultAccountName, "second savings"},
+		[]string{
+			secondAccounts[0].AccountName, secondAccounts[1].AccountName,
+		},
+	)
+
+	// The shared default name lists exactly each Wallet's own addresses and
+	// balances: the first Wallet's spent funding address, and the second
+	// Wallet's funding and receiving addresses.
+	firstDefault, err := first.ListAddresses(
+		ctx, waddrmgr.DefaultAccountName, addrType,
+	)
+	require.NoError(h, err)
+	require.Equal(
+		h, []wallet.AddressProperty{{Address: firstFunded[0]}}, firstDefault,
+	)
+
+	secondDefault, err := second.ListAddresses(
+		ctx, waddrmgr.DefaultAccountName, addrType,
+	)
+	require.NoError(h, err)
+	require.ElementsMatch(h, []wallet.AddressProperty{
+		{Address: secondFunded[0], Balance: oneBTC},
+		{Address: receiving, Balance: oneBTC - spendFee},
+	}, secondDefault)
+
+	// Act: Stop the Manager and start a fresh one over the same database.
+	firstID, secondID := first.ID(), second.ID()
+
+	require.NoError(h, manager.Stop())
+	require.True(h, h.DeregisterWallet(first), "failed to deregister wallet")
+	require.True(h, h.DeregisterWallet(second), "failed to deregister wallet")
+	require.True(h, h.ReleaseManager(manager), "failed to release manager")
+	manager = h.NewWalletManager()
+	loaded, err := manager.Start(ctx)
+	require.NoError(h, err)
+
+	for _, w := range loaded {
+		h.RegisterWallet(manager, w)
+	}
+
+	// Assert: Start returns both Wallets by durable identity, and each
+	// reopened Wallet serves exactly the state it held before the stop.
+	require.Len(h, loaded, 2)
+	reopened := map[uint32]*wallet.Wallet{
+		loaded[0].ID(): loaded[0],
+		loaded[1].ID(): loaded[1],
+	}
+	require.ElementsMatch(
+		h, []uint32{firstID, secondID},
+		[]uint32{loaded[0].ID(), loaded[1].ID()},
+	)
+	first, second = reopened[firstID], reopened[secondID]
+
+	reopenedHistory, err := first.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Equal(h, firstHistory, reopenedHistory)
+	reopenedHistory, err = second.ListTxns(ctx, 0, unminedHeight)
+	require.NoError(h, err)
+	require.Equal(h, secondHistory, reopenedHistory)
+
+	reopenedCoins, err := first.ListUnspent(ctx, query)
+	require.NoError(h, err)
+	require.Equal(h, firstCoins, reopenedCoins)
+	reopenedCoins, err = second.ListUnspent(ctx, query)
+	require.NoError(h, err)
+	require.Equal(h, secondCoins, reopenedCoins)
+
+	reopenedAccounts, err := first.ListAccounts(ctx)
+	require.NoError(h, err)
+	require.Equal(h, firstAccounts, reopenedAccounts)
+	reopenedAccounts, err = second.ListAccounts(ctx)
+	require.NoError(h, err)
+	require.Equal(h, secondAccounts, reopenedAccounts)
+
+	reopenedAddresses, err := first.ListAddresses(
+		ctx, waddrmgr.DefaultAccountName, addrType,
+	)
+	require.NoError(h, err)
+	require.Equal(h, firstDefault, reopenedAddresses)
+	reopenedAddresses, err = second.ListAddresses(
+		ctx, waddrmgr.DefaultAccountName, addrType,
+	)
+	require.NoError(h, err)
+	require.Equal(h, secondDefault, reopenedAddresses)
+
+	// Each reopened Wallet still resolves its own named-account address, so
+	// the other Wallet's refusal reflects isolation rather than a lost row.
+	_, err = first.GetAddressInfo(ctx, firstSavings.Addr)
+	require.NoError(h, err)
+	_, err = second.GetAddressInfo(ctx, secondSavings.Addr)
+	require.NoError(h, err)
+	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
+	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 }
