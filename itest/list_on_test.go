@@ -110,6 +110,10 @@ var allTestCases = []*testCase{
 		TestFunc: testManagerMultiWalletIsolation,
 	},
 	{
+		Name:     "manager multi wallet rescan isolation",
+		TestFunc: testManagerMultiWalletRescanIsolation,
+	},
+	{
 		Name:     "manager neutrino watch replay",
 		TestFunc: testManagerNeutrinoWatchReplay,
 	},
