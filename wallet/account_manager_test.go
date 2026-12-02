@@ -191,6 +191,144 @@ func TestAccountInfoFromStoreCopiesMutableFields(t *testing.T) {
 	require.Equal(t, []byte{4, 5, 6}, second.PublicKey)
 }
 
+// TestFormatDerivedAccountPubKey verifies that accountInfoFromStore applies
+// SLIP-0132 version bytes to derived non-watch-only BIP-49 and BIP-84 accounts
+// across networks while passing through BIP-44, BIP-86, custom, imported, and
+// watch-only accounts untouched.
+func TestFormatDerivedAccountPubKey(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build one deterministic account xpub per network so every
+	// test case starts from a real serialized extended public key.
+	seed := fixedTestSeed()
+	rawXPub := func(params *chaincfg.Params) []byte {
+		t.Helper()
+
+		root, err := hdkeychain.NewMaster(seed, params)
+		require.NoError(t, err)
+
+		defer root.Zero()
+
+		pub, err := root.Neuter()
+		require.NoError(t, err)
+
+		return []byte(pub.String())
+	}
+
+	customScope := waddrmgr.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+
+	tests := []struct {
+		name        string
+		params      *chaincfg.Params
+		scope       waddrmgr.KeyScope
+		isImported  bool
+		isWatchOnly bool
+		wantPrefix  string
+	}{
+		{
+			name:       "mainnet bip49 formats ypub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0049Plus,
+			wantPrefix: "ypub",
+		},
+		{
+			name:       "mainnet bip84 formats zpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "zpub",
+		},
+		{
+			name:       "mainnet bip44 stays xpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0044,
+			wantPrefix: "xpub",
+		},
+		{
+			name:       "mainnet custom scope stays xpub",
+			params:     &chaincfg.MainNetParams,
+			scope:      customScope,
+			wantPrefix: "xpub",
+		},
+		{
+			name:       "testnet3 bip49 formats upub",
+			params:     &chaincfg.TestNet3Params,
+			scope:      waddrmgr.KeyScopeBIP0049Plus,
+			wantPrefix: "upub",
+		},
+		{
+			name:       "signet bip84 formats vpub",
+			params:     &chaincfg.SigNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "vpub",
+		},
+		{
+			name:       "simnet bip84 formats zpub",
+			params:     &chaincfg.SimNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			wantPrefix: "zpub",
+		},
+		{
+			name:       "imported bip84 passes through",
+			params:     &chaincfg.MainNetParams,
+			scope:      waddrmgr.KeyScopeBIP0084,
+			isImported: true,
+			wantPrefix: "xpub",
+		},
+		{
+			name:        "watch-only bip84 passes through",
+			params:      &chaincfg.MainNetParams,
+			scope:       waddrmgr.KeyScopeBIP0084,
+			isWatchOnly: true,
+			wantPrefix:  "xpub",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure a wallet with the target network
+			// and a store account snapshot carrying a raw xpub.
+			w := &Wallet{
+				cfg: Config{
+					ChainParams: tc.params,
+				},
+			}
+			storeInfo := db.AccountInfo{
+				IsImported:  tc.isImported,
+				IsWatchOnly: tc.isWatchOnly,
+				KeyScope:    db.KeyScope(tc.scope),
+				AddrSchema: db.ScopeAddrSchema{
+					ExternalAddrType: db.WitnessPubKey,
+					InternalAddrType: db.WitnessPubKey,
+				},
+				PublicKey: rawXPub(tc.params),
+			}
+
+			// Act: Convert the store snapshot into public AccountInfo.
+			got, err := w.accountInfoFromStore(&storeInfo)
+
+			// Assert: Prefix matches the expected SLIP-0132 or raw
+			// network version and remains a valid extended key.
+			require.NoError(t, err)
+			require.True(
+				t, strings.HasPrefix(
+					string(got.PublicKey), tc.wantPrefix,
+				),
+				"got %q, want prefix %q",
+				string(got.PublicKey), tc.wantPrefix,
+			)
+			_, err = hdkeychain.NewKeyFromString(
+				string(got.PublicKey),
+			)
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestAccountInfoFromStoreRejectsInvalidSchema verifies a malformed Store
 // schema fails conversion instead of producing a partial public result.
 func TestAccountInfoFromStoreRejectsInvalidSchema(t *testing.T) {
