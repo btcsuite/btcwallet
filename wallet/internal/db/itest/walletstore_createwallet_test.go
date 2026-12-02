@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/require"
 )
@@ -258,4 +259,110 @@ func TestCreateSpendableWalletRejectsIncompleteSecrets(t *testing.T) {
 			require.ErrorContains(t, err, test.wantContain)
 		})
 	}
+}
+
+// TestCreateWalletWithInitialAccounts verifies that CreateWallet commits all
+// four default derived accounts, their fingerprints, and their encrypted
+// secrets atomically inside the wallet creation transaction.
+func TestCreateWalletWithInitialAccounts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare spendable wallet creation params carrying account-0
+	// material for all four canonical default scopes.
+	store := NewTestStore(t)
+	deriveFn := SpendableDeriveFn()
+	params := CreateWalletParamsFixture("genesis-default-accounts")
+
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		dbScope := db.KeyScope(scope)
+		derived, err := deriveFn(t.Context(), dbScope, 0, false)
+		require.NoError(t, err)
+
+		params.InitialAccounts = append(
+			params.InitialAccounts, db.InitialDerivedAccount{
+				Scope:   dbScope,
+				Derived: derived,
+			},
+		)
+	}
+
+	// Act: Create the wallet with its initial accounts in one transaction.
+	info, err := store.CreateWallet(t.Context(), params)
+	require.NoError(t, err)
+
+	// Assert: All four default accounts exist with matching public keys,
+	// fingerprints, and persisted encrypted account secrets.
+	accounts, err := store.ListAccounts(t.Context(), db.ListAccountsQuery{
+		WalletID:    info.ID,
+		SkipBalance: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, accounts, len(waddrmgr.DefaultKeyScopes))
+
+	for _, initAcct := range params.InitialAccounts {
+		acctNum := uint32(waddrmgr.DefaultAccountNum)
+		got, err := store.GetAccount(t.Context(), db.GetAccountQuery{
+			WalletID:      info.ID,
+			Scope:         initAcct.Scope,
+			AccountNumber: &acctNum,
+			SkipBalance:   true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, waddrmgr.DefaultAccountName, got.AccountName)
+		require.Equal(t, initAcct.Derived.PublicKey, got.PublicKey)
+		require.NotNil(t, got.MasterKeyFingerprint)
+		require.Equal(
+			t, initAcct.Derived.MasterKeyFingerprint,
+			*got.MasterKeyFingerprint,
+		)
+
+		secret, err := store.GetAccountSecret(
+			t.Context(), db.GetAccountSecretQuery{
+				WalletID:      info.ID,
+				Scope:         initAcct.Scope,
+				AccountNumber: acctNum,
+			},
+		)
+		require.NoError(t, err)
+		require.Equal(
+			t, initAcct.Derived.EncryptedPrivateKey,
+			secret.EncryptedPrivateKey,
+		)
+	}
+}
+
+// TestCreateWalletWithInitialAccountsRollback verifies that a failure while
+// inserting an initial derived account rolls back the entire wallet creation
+// transaction so no partial wallet row survives.
+func TestCreateWalletWithInitialAccountsRollback(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Provide one valid initial account followed by an invalid
+	// entry with nil derived data so the second insert fails mid-tx.
+	store := NewTestStore(t)
+	deriveFn := SpendableDeriveFn()
+	validDerived, err := deriveFn(t.Context(), db.KeyScopeBIP0084, 0, false)
+	require.NoError(t, err)
+
+	params := CreateWalletParamsFixture("genesis-rollback")
+	params.InitialAccounts = []db.InitialDerivedAccount{
+		{
+			Scope:   db.KeyScopeBIP0084,
+			Derived: validDerived,
+		},
+		{
+			Scope:   db.KeyScopeBIP0086,
+			Derived: nil,
+		},
+	}
+
+	// Act: Attempt atomic wallet creation with the failing second account.
+	info, err := store.CreateWallet(t.Context(), params)
+
+	// Assert: Creation fails and no wallet row was committed.
+	require.ErrorIs(t, err, db.ErrNilDerivedAccountData)
+	require.Nil(t, info)
+
+	_, getErr := store.GetWallet(t.Context(), params.Name)
+	require.ErrorIs(t, getErr, db.ErrWalletNotFound)
 }
