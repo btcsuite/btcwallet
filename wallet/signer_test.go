@@ -313,8 +313,9 @@ func TestDerivePubKeyAccountNotInStore(t *testing.T) {
 	// Act: Attempt to derive the public key.
 	_, err := w.DerivePubKey(t.Context(), params)
 
-	// Assert: Check that the account-miss error is surfaced.
+	// Assert: Check that both public missing-account sentinels match.
 	require.ErrorIs(t, err, ErrAccountNotInStore)
+	require.ErrorIs(t, err, ErrAccountNotFound)
 	mocks.store.AssertExpectations(t)
 }
 
@@ -847,13 +848,14 @@ func TestSignDigestFail(t *testing.T) {
 	intent := &SignDigestIntent{Digest: digest}
 
 	// Test Case 1: The signing account is not in the store. We expect
-	// ErrAccountNotInStore to be returned.
+	// both ErrAccountNotInStore and ErrAccountNotFound to match.
 	mocks.vault.On("SignDigest", mock.Anything, mock.Anything).Return(
 		nil, fmt.Errorf("lookup: %w", db.ErrAccountNotFound),
 	).Once()
 
 	_, err := w.SignDigest(t.Context(), path, intent)
 	require.ErrorIs(t, err, ErrAccountNotInStore)
+	require.ErrorIs(t, err, ErrAccountNotFound)
 
 	// Test Case 2: The account exists but is watch-only (no encrypted
 	// private material). We expect ErrWatchOnlyAccount to be returned.
@@ -2046,8 +2048,9 @@ func TestSQLImportedXPubDerivation(t *testing.T) {
 		},
 	)
 
-	// Assert: The missing semantic identity maps to the wallet-level error.
+	// Assert: The missing semantic identity maps to both public sentinels.
 	require.ErrorIs(t, err, ErrAccountNotInStore)
+	require.ErrorIs(t, err, ErrAccountNotFound)
 }
 
 // newSpendableAddressManager creates and unlocks a deterministic legacy

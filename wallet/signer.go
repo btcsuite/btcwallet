@@ -41,7 +41,8 @@ var (
 	ErrWatchOnlyAccount = errors.New("account is watch-only")
 
 	// ErrAccountNotInStore is returned when neither legacy waddrmgr nor the
-	// durable store can resolve the signing account.
+	// durable store can resolve the signing account. Missing-account signer
+	// errors wrap both ErrAccountNotFound and ErrAccountNotInStore.
 	ErrAccountNotInStore = errors.New("account not in store")
 )
 
@@ -1276,9 +1277,15 @@ func (w *Wallet) resolveDerivedPrivKeyFromStore(ctx context.Context,
 // signer errors. Other errors are returned unchanged.
 func mapAccountSecretErr(err error) error {
 	switch {
-	case errors.Is(err, db.ErrAccountSecretUnavailable),
-		errors.Is(err, db.ErrAccountNotFound):
+	case errors.Is(err, db.ErrAccountNotFound):
+		// Wrap both public sentinels so callers matching either
+		// wallet.ErrAccountNotFound or wallet.ErrAccountNotInStore
+		// recognize missing signing accounts uniformly across backends.
+		return fmt.Errorf(
+			"%w: %w", ErrAccountNotFound, ErrAccountNotInStore,
+		)
 
+	case errors.Is(err, db.ErrAccountSecretUnavailable):
 		return ErrAccountNotInStore
 
 	case errors.Is(err, keyvault.ErrNoPrivateKey):
@@ -1348,7 +1355,11 @@ func (w *Wallet) resolveDerivedPubKeyFromStore(ctx context.Context,
 	account, err := w.cache.GetAccount(ctx, query)
 	switch {
 	case errors.Is(err, db.ErrAccountNotFound):
-		return nil, ErrAccountNotInStore
+		// Wrap both sentinels so missing-account public-key lookups
+		// match wallet.ErrAccountNotFound alongside ErrAccountNotInStore.
+		return nil, fmt.Errorf(
+			"%w: %w", ErrAccountNotFound, ErrAccountNotInStore,
+		)
 
 	case err != nil:
 		return nil, fmt.Errorf("fetch account: %w", err)
