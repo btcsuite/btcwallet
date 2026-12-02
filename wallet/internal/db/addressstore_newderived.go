@@ -84,6 +84,24 @@ type CreateDerivedAddressRow struct {
 	CreatedAt time.Time
 }
 
+// DerivedAddressCandidateOps provides the index-stepping and script-ownership
+// checks shared by derived address allocation and read-only previews.
+type DerivedAddressCandidateOps interface {
+	// NextIndex returns the next address index for the account and
+	// advances the counter (persistently for allocation, in memory for
+	// previews). change selects the internal (change) branch counter;
+	// otherwise the external counter is used.
+	NextIndex(ctx context.Context, accountID int64, change bool) (
+		int64, error)
+
+	// AddressOwned reports whether the wallet already owns a script.
+	// Persistent batch allocation uses this transaction-bound check, and
+	// previews use it to skip owned scripts without replacing existing
+	// address metadata.
+	AddressOwned(ctx context.Context, walletID int64,
+		scriptPubKey []byte) (bool, error)
+}
+
 // NewDerivedAddressOps is the backend adapter the shared NewDerivedAddress
 // and NewDerivedAddresses workflows use.
 //
@@ -108,22 +126,13 @@ type CreateDerivedAddressRow struct {
 // the sequencing and invariants while each backend keeps its sqlc query types,
 // index counters, and row conversions local.
 type NewDerivedAddressOps interface {
+	DerivedAddressCandidateOps
+
 	// GetAccount loads the owning account, normalized to a
 	// DerivedAddressAccount. It returns ErrAccountNotFound when no matching
 	// account exists.
 	GetAccount(ctx context.Context,
 		key AccountLookupKey) (DerivedAddressAccount, error)
-
-	// NextIndex allocates and returns the next address index for the account.
-	// change selects the internal (change) branch counter; otherwise the
-	// external counter is used.
-	NextIndex(ctx context.Context, accountID int64, change bool) (int64, error)
-
-	// AddressOwned reports whether the wallet already owns a script. Batch
-	// allocation uses this transaction-bound check to consume collisions
-	// without replacing existing address metadata.
-	AddressOwned(ctx context.Context, walletID int64,
-		scriptPubKey []byte) (bool, error)
 
 	// CreateDerivedAddress inserts the derived address row and its derivation
 	// path, returning the backend-independent identity fields.
@@ -240,12 +249,71 @@ func newDerivedAddressesForAccount(ctx context.Context,
 	return addresses, false, nil
 }
 
+// previewCandidateOps adapts an in-memory index cursor and optional ownership
+// probe to DerivedAddressCandidateOps for read-only address previews.
+type previewCandidateOps struct {
+	nextIndex  int64
+	checkOwned func(ctx context.Context, scriptPubKey []byte) (bool, error)
+}
+
+// NextIndex returns the current preview index and advances the cursor.
+func (o *previewCandidateOps) NextIndex(_ context.Context, _ int64,
+	_ bool) (int64, error) {
+
+	idx := o.nextIndex
+	o.nextIndex++
+
+	return idx, nil
+}
+
+// AddressOwned reports whether scriptPubKey is already owned by the wallet.
+func (o *previewCandidateOps) AddressOwned(ctx context.Context, _ int64,
+	scriptPubKey []byte) (bool, error) {
+
+	if o.checkOwned == nil {
+		return false, nil
+	}
+
+	return o.checkOwned(ctx, scriptPubKey)
+}
+
+// PreviewDerivedAddress derives the next eligible address candidate starting
+// from startIndex without persisting any rows, reusing the same
+// candidate-selection rules as NewDerivedAddressesWithOps.
+func PreviewDerivedAddress(ctx context.Context, params NewDerivedAddressParams,
+	account DerivedAddressAccount, number *uint32, startIndex uint32,
+	checkOwned func(ctx context.Context, scriptPubKey []byte) (bool, error),
+	deriveFn AddressDerivationFunc) (CreateDerivedAddressRequest, error) {
+
+	if deriveFn == nil {
+		return CreateDerivedAddressRequest{}, errNilAddressDerivationFunc
+	}
+
+	ops := &previewCandidateOps{
+		nextIndex:  int64(startIndex),
+		checkOwned: checkOwned,
+	}
+
+	candidates, exhausted, err := derivedAddressCandidates(
+		ctx, params, 1, account, number, ops, deriveFn,
+	)
+	if err != nil {
+		return CreateDerivedAddressRequest{}, err
+	}
+
+	if exhausted {
+		return CreateDerivedAddressRequest{}, ErrMaxAddressIndexReached
+	}
+
+	return candidates[0], nil
+}
+
 // derivedAddressCandidates collects children before inserting any address rows.
 // Separating this loop makes exhausted progress distinct from a partial batch
 // and retains the existing derivation callback and counter-locking mechanism.
 func derivedAddressCandidates(ctx context.Context,
 	params NewDerivedAddressParams, count uint32, account DerivedAddressAccount,
-	number *uint32, ops NewDerivedAddressOps,
+	number *uint32, ops DerivedAddressCandidateOps,
 	deriveFn AddressDerivationFunc) (
 	[]CreateDerivedAddressRequest, bool, error) {
 
@@ -357,7 +425,7 @@ func insertDerivedAddress(ctx context.Context, req CreateDerivedAddressRequest,
 // default itself.
 func derivedAddressInput(ctx context.Context,
 	params NewDerivedAddressParams, account DerivedAddressAccount,
-	accountNumber *uint32, ops NewDerivedAddressOps,
+	accountNumber *uint32, ops DerivedAddressCandidateOps,
 	deriveFn AddressDerivationFunc) (AddressType, uint32, uint32,
 	[]byte, []byte, error) {
 
