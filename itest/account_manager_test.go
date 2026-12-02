@@ -3295,6 +3295,9 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	h.MineBlockWithTx(funding)
 
 	for i := range cases {
+		// Both custodial addresses received confirmed outputs in funding.
+		cases[i].address.Used = true
+
 		for index, output := range funding.TxOut {
 			if bytes.Equal(output.PkScript, cases[i].script) {
 				cases[i].outpoint = wire.OutPoint{
@@ -3580,6 +3583,10 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 	after, err := w.GetAccount(h.Context(), scope, params.Name)
 	require.NoError(h, err)
 	require.Equal(h, before, after)
+
+	// Only the external child received the confirmed funding output; the
+	// internal child stays unused across the reopen check below.
+	external.Used = true
 
 	for _, info := range []wallet.AddressInfo{external, internal} {
 		stored, err := w.GetAddressInfo(h.Context(), info.Addr)

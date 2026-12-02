@@ -830,8 +830,19 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 		h, account.AccountNumber, accountBefore.AccountNumber,
 		"receiving account has a different number",
 	)
+	// receiveAddr was captured before funding; GetAddressInfo after the
+	// payment must match every field except Used flipping from false to
+	// true.
+	require.False(h, receiveAddr.Used, "fresh receiving address was used")
+	require.True(
+		h, addrBefore.Used, "funded receiving address is not used",
+	)
+
+	expectedAddr := receiveAddr
+	expectedAddr.Used = true
 	require.Equal(
-		h, receiveAddr, addrBefore, "receiving address reads differently",
+		h, expectedAddr, addrBefore,
+		"receiving address reads differently",
 	)
 	// Only the account path is joined here: kvdb reports a zero root
 	// fingerprint for derived addresses, which the SQL-only address manager
