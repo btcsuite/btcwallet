@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -377,4 +378,122 @@ func TestCreateWalletParamsRejectSpendableMissingPrivateSecrets(
 			require.ErrorContains(t, err, test.wantContain)
 		})
 	}
+}
+
+// TestCreateWalletWithOpsInitialAccounts verifies that CreateWalletWithOps
+// inserts each initial derived account in order after sync state and before
+// fetching the wallet for a validated spendable request.
+func TestCreateWalletWithOpsInitialAccounts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure a valid spendable request with one initial
+	// derived account and expect InsertInitialAccount between sync state
+	// and final wallet readback.
+	acct := InitialDerivedAccount{
+		Scope: KeyScopeBIP0084,
+		Derived: &DerivedAccountData{
+			PublicKey:           []byte("xpub"),
+			EncryptedPrivateKey: []byte("enc"),
+		},
+	}
+	params := CreateWalletParams{
+		Name:                     "primary",
+		MasterPubKey:             []byte("master-xpub"),
+		MasterKeyPrivParams:      []byte{1},
+		EncryptedCryptoPrivKey:   []byte{2},
+		EncryptedCryptoScriptKey: []byte{3},
+		EncryptedMasterPrivKey:   []byte{4},
+		InitialAccounts:          []InitialDerivedAccount{acct},
+	}
+	require.NoError(t, params.Validate())
+
+	expectedWallet := &WalletInfo{
+		ID:   42,
+		Name: "primary",
+	}
+
+	ops := &mockCreateWalletOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	accountZero := uint32(waddrmgr.DefaultAccountNum)
+	wantParams := CreateDerivedAccountParams{
+		WalletID:      42,
+		Scope:         KeyScopeBIP0084,
+		Name:          waddrmgr.DefaultAccountName,
+		AccountNumber: &accountZero,
+	}
+
+	var (
+		gotDerived *DerivedAccountData
+		deriveErr  error
+	)
+
+	createCall := ops.On("CreateWallet", mock.Anything, params).
+		Return(int64(42), nil).Once()
+	secretCall := ops.On(
+		"InsertWalletSecrets", mock.Anything, int64(42), params,
+	).Return(nil).Once()
+	syncCall := ops.On(
+		"InsertWalletSyncState", mock.Anything, int64(42), mock.Anything,
+	).Return(nil).Once()
+	acctCall := ops.On(
+		"InsertInitialAccount", mock.Anything, wantParams,
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		derive, ok := args.Get(2).(AccountDerivationFunc)
+		if ok {
+			gotDerived, deriveErr = derive(
+				t.Context(), KeyScopeBIP0084, accountZero,
+				false,
+			)
+		}
+	}).Return(nil).Once()
+	fetchCall := ops.On("GetWalletByID", mock.Anything, int64(42)).
+		Return(expectedWallet, nil).Once()
+	mock.InOrder(createCall, secretCall, syncCall, acctCall, fetchCall)
+
+	// Execute the shared genesis write workflow with one initial account.
+	info, err := CreateWalletWithOps(t.Context(), params, ops)
+
+	// Verify the workflow returns the created wallet after inserting the
+	// initial derived account with default account-zero parameters and the
+	// pre-derived material callback.
+	require.NoError(t, err)
+	require.NoError(t, deriveErr)
+	require.Same(t, acct.Derived, gotDerived)
+	require.Equal(t, expectedWallet, info)
+}
+
+// TestCreateWalletParamsValidateWatchOnlyInitialAccounts verifies that
+// CreateWalletParams.Validate rejects pre-derived initial accounts on
+// watch-only wallets.
+func TestCreateWalletParamsValidateWatchOnlyInitialAccounts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct a watch-only creation request carrying a
+	// pre-derived initial account.
+	params := CreateWalletParams{
+		Name:                     "watch-only",
+		IsWatchOnly:              true,
+		MasterKeyPrivParams:      []byte{1},
+		EncryptedCryptoScriptKey: []byte{2},
+		InitialAccounts: []InitialDerivedAccount{
+			{
+				Scope: KeyScopeBIP0084,
+				Derived: &DerivedAccountData{
+					PublicKey:           []byte("xpub"),
+					EncryptedPrivateKey: []byte("enc"),
+				},
+			},
+		},
+	}
+
+	// Act: Validate the watch-only creation parameters.
+	err := params.Validate()
+
+	// Assert: Watch-only initial derived accounts are rejected with
+	// ErrWatchOnlyViolation.
+	require.ErrorIs(t, err, ErrWatchOnlyViolation)
 }
