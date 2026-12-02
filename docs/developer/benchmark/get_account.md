@@ -1,18 +1,32 @@
 # GetAccount
 
-Read the default BIP86 account with its normal balance retrieval.
+Look up a wallet account by scope and name, including its current balance.
 Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
 [Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
-### Benchmark Results
+## Summary
 
-Baseline: Legacy kvdb.
+Large-node speed comparison against the **Legacy kvdb** baseline:
 
-🟢 below baseline · 🔴 above baseline · ⚪ baseline/equal.
+- **Repeated lookup (default BIP86 account):** maintained kvdb is 1.03× faster,
+  SQLite matches latency at 1.00, and PostgreSQL is 10.7× slower.
+- **Distinct lookups (50 unique accounts):** maintained kvdb is 1.14× faster,
+  SQLite is 33.0× faster, and PostgreSQL is 1.37× slower.
+- **Missing keys (50 not-found lookups):** maintained kvdb is 13,833× faster,
+  SQLite is 809× faster, and PostgreSQL is 555× faster.
 
-#### Repeated existing item
+## Benchmark Results
 
-##### small-node
+- **Baseline:** Legacy kvdb (`⚪ 1.00`)
+- `🟢 N` — N× faster or smaller than baseline
+- `🔴 N` — N× slower or larger than baseline
+- `⚪ 1.00` — equal to baseline
+
+### Repeated lookup (same account)
+
+Look up the default BIP86 account repeatedly.
+
+#### small-node (260 accounts, 101 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -21,7 +35,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 2,363,982 | 🔴 4.34 | 3,432 | 🟢 105.48 | 48 | 🟢 154.36 |
 | SQLite | 1,808,443 | 🔴 3.32 | 4,866 | 🟢 74.39 | 113 | 🟢 65.57 |
 
-##### medium-node
+#### medium-node (260 accounts, 1,010 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -30,7 +44,7 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 92,499,213 | 🔴 15.10 | 4,797 | 🟢 979.33 | 51 | 🟢 2459.26 |
 | SQLite | 8,820,161 | 🔴 1.44 | 4,892 | 🟢 960.32 | 115 | 🟢 1090.63 |
 
-##### large-node
+#### large-node (260 accounts, 10,100 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -39,13 +53,14 @@ Baseline: Legacy kvdb.
 | PostgreSQL | 921,371,480 | 🔴 10.69 | 5,920 | 🟢 7882.78 | 81 | 🟢 18763.82 |
 | SQLite | 85,882,807 | 🟢 1.00 | 5,177 | 🟢 9014.98 | 118 | 🟢 12880.25 |
 
-#### Different existing items
+### Distinct lookups (50 unique accounts)
 
-Read different accounts once each. Use the ordinary default accounts first,
-then the BIP1017 channel-key accounts. The scope and name identify an account;
-family zero is named `default`, and later families use `act:1` to `act:255`.
+Look up 50 distinct accounts (one call per account after one untimed warmup
+lookup on the first ordinary default account), covering the remaining three
+ordinary default accounts and BIP1017 channel-key families 0 (`default`)
+through 46 (`act:46`).
 
-##### small-node
+#### small-node (260 accounts, 101 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +69,7 @@ family zero is named `default`, and later families use `act:1` to `act:255`.
 | PostgreSQL | 7,413,054 | 🟢 1.31 | 3,839 | 🟢 158.33 | 49 | 🟢 205.58 |
 | SQLite | 929,574 | 🟢 10.43 | 5,718 | 🟢 106.29 | 114 | 🟢 88.36 |
 
-##### medium-node
+#### medium-node (260 accounts, 1,010 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -63,7 +78,7 @@ family zero is named `default`, and later families use `act:1` to `act:255`.
 | PostgreSQL | 18,899,816 | 🔴 1.19 | 4,235 | 🟢 1167.72 | 49 | 🟢 2616.13 |
 | SQLite | 1,106,619 | 🟢 14.30 | 6,217 | 🟢 795.45 | 115 | 🟢 1114.70 |
 
-##### large-node
+#### large-node (260 accounts, 10,100 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -72,11 +87,12 @@ family zero is named `default`, and later families use `act:1` to `act:255`.
 | PostgreSQL | 142,471,851 | 🔴 1.37 | 4,580 | 🟢 10242.56 | 54 | 🟢 28458.41 |
 | SQLite | 3,146,981 | 🟢 32.96 | 5,874 | 🟢 7986.20 | 115 | 🟢 13239.35 |
 
-#### Not found
+### Missing keys (50 not-found lookups)
 
-Read a different absent account name in an existing scope on each call.
+Look up 50 distinct absent account names in existing key scopes (one call per
+name).
 
-##### small-node
+#### small-node (260 accounts, 101 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -85,7 +101,7 @@ Read a different absent account name in an existing scope on each call.
 | PostgreSQL | 159,250 | 🟢 61.78 | 1,787 | 🟢 339.35 | 33 | 🟢 304.36 |
 | SQLite | 113,908 | 🟢 86.38 | 3,786 | 🟢 160.15 | 74 | 🟢 135.73 |
 
-##### medium-node
+#### medium-node (260 accounts, 1,010 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -94,7 +110,7 @@ Read a different absent account name in an existing scope on each call.
 | PostgreSQL | 224,823 | 🟢 75.72 | 1,785 | 🟢 2769.57 | 33 | 🟢 3881.61 |
 | SQLite | 115,560 | 🟢 147.31 | 3,835 | 🟢 1288.90 | 74 | 🟢 1730.99 |
 
-##### large-node
+#### large-node (260 accounts, 10,100 UTXOs)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -103,12 +119,12 @@ Read a different absent account name in an existing scope on each call.
 | PostgreSQL | 170,109 | 🟢 554.78 | 1,786 | 🟢 26271.30 | 33 | 🟢 46149.88 |
 | SQLite | 116,708 | 🟢 808.63 | 3,860 | 🟢 12155.58 | 74 | 🟢 20580.35 |
 
-### Note
+## Notes
 
-The legacy helper lists accounts, selects the requested account and maps its
-total balance to `ConfirmedBalance`. The modern API separates confirmed and
-unconfirmed balances and adds creation time and sync policy. This fixture's
-current credits are confirmed, but legacy omits some modern metadata. For future
-optimization, use maintained kvdb's modern snapshot as the reference. Inspect
-balance aggregation and repeated metadata reads while preserving the returned
-fields.
+- **API contract differences:** The legacy path lists accounts, selects the
+  requested account, and maps its total balance to `ConfirmedBalance`. The
+  modern API separates confirmed and unconfirmed balances and adds creation
+  time and sync policy. Current fixture credits are confirmed, but legacy omits
+  modern metadata fields.
+- **Optimization focus:** Compare SQL against maintained kvdb under the modern
+  account snapshot; inspect balance aggregation and repeated metadata reads.
