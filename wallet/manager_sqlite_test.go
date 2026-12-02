@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -408,6 +409,95 @@ func TestManagerSQLiteCreatePublishes(t *testing.T) {
 
 	// A successful public operation proves the returned pointer is active.
 	require.NoError(t, w.Lock(t.Context()))
+}
+
+// TestManagerSQLiteCreatePersistsDefaultsBeforeSync verifies that spendable
+// SQLite wallet creation commits all four canonical default accounts before
+// the syncer makes its first chain query.
+func TestManagerSQLiteCreatePersistsDefaultsBeforeSync(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Intercept the syncer's first IsCurrent call to inspect the
+	// durable SQLite account rows at the moment chain synchronization starts.
+	chainMock := bwmock.NewGenesisChain(t, true)
+	chainMock.On("IsCurrent").Unset()
+
+	m := testSQLiteManagerWithChain(t, chainMock)
+	sqlBackend, ok := m.backend.(*sqlManagerBackend)
+	require.True(t, ok)
+
+	params := sqliteCreateParams(t)
+	observed := make(chan []db.AccountInfo, 1)
+
+	var observeOnce sync.Once
+	chainMock.On("IsCurrent").Run(func(mock.Arguments) {
+		observeOnce.Do(func() {
+			info, getErr := sqlBackend.store.GetWallet(
+				t.Context(), params.Name,
+			)
+			require.NoError(t, getErr)
+
+			accounts, listErr := sqlBackend.store.ListAccounts(
+				t.Context(), db.ListAccountsQuery{
+					WalletID: info.ID,
+				},
+			)
+			require.NoError(t, listErr)
+
+			observed <- accounts
+		})
+	}).Return(true).Maybe()
+
+	// Act: Create the spendable SQLite wallet and capture the durable
+	// accounts visible when the syncer starts.
+	_, err := m.Create(params)
+	require.NoError(t, err)
+
+	accounts := <-observed
+
+	// Assert: All four canonical default scopes already exist at account 0
+	// before syncer catch-up begins.
+	require.Len(t, accounts, len(waddrmgr.DefaultKeyScopes))
+
+	gotScopes := make([]waddrmgr.KeyScope, 0, len(accounts))
+	for _, acct := range accounts {
+		require.Equal(t, waddrmgr.DefaultAccountName, acct.AccountName)
+		require.NotNil(t, acct.AccountNumber)
+		require.EqualValues(
+			t, waddrmgr.DefaultAccountNum, *acct.AccountNumber,
+		)
+
+		gotScopes = append(gotScopes, waddrmgr.KeyScope(acct.KeyScope))
+	}
+
+	require.ElementsMatch(t, waddrmgr.DefaultKeyScopes, gotScopes)
+}
+
+// TestManagerSQLiteCreateWatchOnlyStartsEmpty verifies that watch-only
+// ModeShell SQLite wallets persist no initial derived accounts at creation.
+func TestManagerSQLiteCreateWatchOnlyStartsEmpty(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare a running SQLite Manager and ModeShell watch-only
+	// creation parameters.
+	m := testSQLiteManager(t)
+	params := CreateWalletParams{
+		Name:              "watch-only-shell",
+		Mode:              ModeShell,
+		WatchOnly:         true,
+		PrivatePassphrase: []byte("private"),
+		Birthday:          chainParams.GenesisBlock.Header.Timestamp,
+	}
+
+	// Act: Create the watch-only wallet and read its persisted accounts.
+	shell, err := m.Create(params)
+	require.NoError(t, err)
+
+	accounts, err := shell.ListAccounts(t.Context())
+
+	// Assert: Watch-only genesis starts with no accounts.
+	require.NoError(t, err)
+	require.Empty(t, accounts)
 }
 
 // TestNewManagerClassifiesDatabaseIdentityMismatch proves public callers can
