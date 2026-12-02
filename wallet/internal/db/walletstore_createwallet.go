@@ -36,9 +36,17 @@ func (p *CreateWalletParams) Validate() error {
 	}
 
 	if len(p.EncryptedCryptoPrivKey) == 0 &&
-		len(p.EncryptedMasterPrivKey) == 0 {
+		len(p.EncryptedMasterPrivKey) == 0 &&
+		len(p.InitialAccounts) == 0 {
 
 		return nil
+	}
+
+	if len(p.InitialAccounts) > 0 {
+		return fmt.Errorf(
+			"watch-only wallet %q initial derived accounts: %w",
+			p.Name, ErrWatchOnlyViolation,
+		)
 	}
 
 	return fmt.Errorf("watch-only wallet %q private secrets: %w", p.Name,
@@ -52,6 +60,7 @@ func (p *CreateWalletParams) Validate() error {
 //   - insert the wallet row first to allocate the stable wallet ID
 //   - insert wallet secrets second using that allocated ID
 //   - insert wallet sync state third using the same ID
+//   - insert any pre-derived initial accounts fourth using that ID
 //   - fetch the created wallet info last using backend-local row conversion
 //
 // The adapter methods map directly to those transactional stages so the shared
@@ -70,6 +79,12 @@ type CreateWalletOps interface {
 	// allocated wallet ID.
 	InsertWalletSyncState(ctx context.Context, walletID int64,
 		birthday time.Time) error
+
+	// InsertInitialAccount inserts one pre-derived account-zero row and
+	// its scope and secret rows for the allocated wallet ID inside the
+	// same genesis transaction.
+	InsertInitialAccount(ctx context.Context, walletID int64,
+		acct InitialDerivedAccount) error
 
 	// GetWalletByID fetches and normalizes the created wallet row using
 	// backend-local query and conversion logic.
@@ -99,6 +114,20 @@ func CreateWalletWithOps(ctx context.Context, params CreateWalletParams,
 	err = ops.InsertWalletSyncState(ctx, walletID, params.Birthday)
 	if err != nil {
 		return nil, fmt.Errorf("insert wallet sync state: %w", err)
+	}
+
+	// Persist all pre-derived initial accounts inside the same genesis
+	// transaction before reading the wallet back so account rows commit
+	// atomically with wallet secrets and any account refusal rolls back
+	// wallet creation.
+	for _, acct := range params.InitialAccounts {
+		err = ops.InsertInitialAccount(ctx, walletID, acct)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"insert initial account %v: %w",
+				acct.Scope, err,
+			)
+		}
 	}
 
 	info, err := ops.GetWalletByID(ctx, walletID)

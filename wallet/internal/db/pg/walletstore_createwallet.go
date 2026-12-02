@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/pg/sqlc"
 )
@@ -99,6 +100,40 @@ func (o createWalletOps) InsertWalletSyncState(ctx context.Context,
 		BirthdayHeight:    sql.NullInt32{},
 		BirthdayTimestamp: birthdayTimestamp,
 	})
+}
+
+// InsertInitialAccount implements db.CreateWalletOps by delegating directly to
+// the shared derived-account creation workflow and ADR 0013 identity check
+// within the same genesis transaction.
+func (o createWalletOps) InsertInitialAccount(ctx context.Context,
+	walletID int64, acct db.InitialDerivedAccount) error {
+
+	uid, err := db.Int64ToUint32(walletID)
+	if err != nil {
+		return err
+	}
+
+	accountZero := uint32(waddrmgr.DefaultAccountNum)
+
+	info, err := db.CreateDerivedAccountWithOps(
+		ctx, db.CreateDerivedAccountParams{
+			WalletID:      uid,
+			Scope:         acct.Scope,
+			Name:          waddrmgr.DefaultAccountName,
+			AccountNumber: &accountZero,
+		},
+		createDerivedAccountOps(o),
+		func(_ context.Context, _ db.KeyScope, _ uint32,
+			_ bool) (*db.DerivedAccountData, error) {
+
+			return acct.Derived, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	return checkAccountIdentity(ctx, o.q, uid, info)
 }
 
 // GetWalletByID implements db.CreateWalletOps.
