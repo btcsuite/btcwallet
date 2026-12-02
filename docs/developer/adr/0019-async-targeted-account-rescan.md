@@ -222,8 +222,7 @@ admission define a real independent boundary.
   requests starting above `SyncedTo` to catch-up by exiting live mode and
   marking `Syncing` while keeping the live subscription open, reconciles
   recorded post-commit disconnects via `safeHeight` / `nextTailStart` (#1557),
-  and otherwise validates `lastCommitted` canonically before anchoring any
-  forward tail pass to `lastCommitted`.
+  and otherwise anchors any forward tail pass to `lastCommitted`.
 - **Compatibility and validation:** No public RPC or storage schema changes are
   introduced. Final verification runs on the composed base including
   prerequisite PR #1561 and covers race-enabled unit tests alongside repeated,

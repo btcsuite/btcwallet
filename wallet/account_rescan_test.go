@@ -424,7 +424,7 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	currentWallet := &db.WalletInfo{SyncedTo: tipOne}
 	store.On("GetWallet", mock.Anything, "").
 		Return(currentWallet, nil).Times(9)
-	expectSyncedBlockLookup(store, tipOne, 2)
+	expectSyncedBlockLookup(store, tipOne, 1)
 	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 		WalletID: testRescanWalletID, UnminedOnly: true,
 	}).Return(nil, nil).Once()
@@ -1375,11 +1375,6 @@ func TestAccountRescanRejectsTailPassPrevBlockMismatch(t *testing.T) {
 		Run(func(mock.Arguments) {
 			currentWallet.SyncedTo = tipTwo
 		}).Return(nil).Once()
-	store.On("ListSyncedBlocks", mock.Anything, db.ListSyncedBlocksQuery{
-		WalletID:    testRescanWalletID,
-		StartHeight: 1,
-		EndHeight:   1,
-	}).Return([]db.Block{*tipOne}, nil).Once()
 
 	backend.On("GetBlockHashes", int64(1), int64(1)).
 		Return([]chainhash.Hash{hash1}, nil).Once()
@@ -1738,103 +1733,6 @@ func TestAccountRescanPreBirthdayBatchSuccess(t *testing.T) {
 	// Assert: Pre-birthday batch commits cleanly and records lastCommitted.
 	require.NoError(t, err)
 	require.Equal(t, hash1, s.activeAccountRescan.lastCommitted.Hash)
-}
-
-// TestAccountRescanDetectsCompletionTailMismatch verifies against real SQLite
-// that completeAccountRescan validates lastCommitted canonically when no
-// recorded disconnect lowered safeHeight, stopping without launching an
-// anchored tail scan if SyncedTo advanced on a divergent branch above
-// endHeight.
-func TestAccountRescanDetectsCompletionTailMismatch(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Seed real SQLite to orphan block 2, commit a 2..2 pass, and
-	// replace height 2 with a competing branch through height 3 directly in
-	// SQLite while safeHeight remains at endHeight (unrecorded divergence).
-	ob := newOrphanBlock2SQLiteFixture(t, false)
-	s, backend := ob.fx.syncer, ob.fx.backend
-
-	backend.On("GetBlockHashes", int64(testRescanTipTwo),
-		int64(testRescanTipTwo)).
-		Return([]chainhash.Hash{ob.orphanHash}, nil).Once()
-	backend.On("GetBlocks", []chainhash.Hash{ob.orphanHash}).
-		Return([]*wire.MsgBlock{ob.orphanBlock}, nil).Once()
-	backend.On("GetBlockHash", int64(testRescanTipTwo)).
-		Return(&ob.orphanHash, nil).Once()
-
-	cleanupAccountRescan(t, s, ob.ev.sub, backend)
-
-	require.NoError(t, s.requestScan(
-		t.Context(), newTargetScanReq(testRescanTipTwo, ob.fx.target),
-	))
-
-	// Act: Commit the 2..2 batch, wait for clean worker exit, replace the
-	// stored branch from height 1 through replacement blocks 2' and 3
-	// without lowering safeHeight, then run completeAccountRescan.
-	require.NoError(t, s.waitForEvent(t.Context()))
-	res, ok := <-s.activeAccountRescan.results
-	require.True(t, ok)
-	require.NoError(t, s.handleAccountRescanResult(t.Context(), res))
-	<-s.activeAccountRescan.done
-
-	replHeader := &wire.BlockHeader{
-		PrevBlock: ob.fx.hash1,
-		Nonce:     1,
-		Timestamp: time.Unix(int64(testRescanTipThree), 0).UTC(),
-	}
-	replHash := replHeader.BlockHash()
-	block3Header := &wire.BlockHeader{
-		PrevBlock: replHash,
-		Timestamp: replHeader.Timestamp.Add(time.Second),
-	}
-	block3Hash := block3Header.BlockHash()
-
-	require.NoError(t, s.store.DisconnectBlock(
-		t.Context(), ob.fx.wallet.id,
-		db.Block{
-			Height:    uint32(testRescanTipTwo),
-			Hash:      ob.orphanHash,
-			Timestamp: ob.orphanBlock.Header.Timestamp,
-		},
-		db.OptionalBlockFromBlockStamp(waddrmgr.BlockStamp{
-			Height:    1,
-			Hash:      ob.fx.hash1,
-			Timestamp: ob.fx.block1.Header.Timestamp,
-		}),
-		map[uint32]*chainhash.Hash{
-			uint32(testRescanTipTwo): &replHash,
-		},
-	))
-	require.NoError(t, s.store.ApplyScanBatch(
-		t.Context(), db.ScanBatchParams{
-			WalletID: ob.fx.wallet.id,
-			SyncedBlocks: []db.Block{
-				{
-					Height:    uint32(testRescanTipTwo),
-					Hash:      replHash,
-					Timestamp: replHeader.Timestamp,
-				},
-				{
-					Height:    uint32(testRescanTipThree),
-					Hash:      block3Hash,
-					Timestamp: block3Header.Timestamp,
-				},
-			},
-		},
-	))
-
-	err := s.completeAccountRescan(t.Context())
-
-	// Assert: Completion rejects the unrecorded height-2 replacement
-	// beneath height-3 SyncedTo without launching a tail scan.
-	require.NoError(t, err)
-	require.Nil(t, s.activeAccountRescan)
-	require.Equal(t, syncStateSynced, s.syncState())
-
-	tip, err := s.syncedTo(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, testRescanTipThree, tip.Height)
-	require.Equal(t, block3Hash, tip.Hash)
 }
 
 // TestAccountRescanPreservesSyncingOnCanonicalCommitAfterDisconnect verifies
