@@ -392,58 +392,171 @@ func resolveOwnedScripts(ns walletdb.ReadBucket, addrMgr waddrmgr.AddrStore,
 	return nil
 }
 
-// resolvedOwnedAddressInfo prefers a persisted owner of the exact script.
-// If only hash aliases match, it preserves the first legacy owner.
+// resolvedOwner holds the winning persisted owner for an address along with
+// custody captured under ForEachAddressOwner's read lock. spendableKnown is
+// true when captureCustody is requested or multiple owners compete; a lone
+// owner with captureCustody false leaves it false for caller evaluation.
+type resolvedOwner struct {
+	acctStore      waddrmgr.AccountStore
+	acctNum        uint32
+	managed        waddrmgr.ManagedAddress
+	addrWatchOnly  bool
+	spendableKnown bool
+}
+
+// ownedAddressBeats reports whether a candidate address owner ranks ahead of
+// the current selection by exact script format, then local signing custody,
+// then lowest (Purpose, Coin) scope.
+func ownedAddressBeats(candExact, candSpendable bool,
+	candScope waddrmgr.KeyScope, curExact, curSpendable bool,
+	curScope waddrmgr.KeyScope) bool {
+
+	if candExact != curExact {
+		return candExact
+	}
+
+	if candSpendable != curSpendable {
+		return candSpendable
+	}
+
+	if candScope.Purpose != curScope.Purpose {
+		return candScope.Purpose < curScope.Purpose
+	}
+
+	return candScope.Coin < curScope.Coin
+}
+
+// ownedAddressSelector ranks owners inside ForEachAddressOwner while the root
+// read lock protects privKeyEncrypted from watch-only conversion.
+type ownedAddressSelector struct {
+	ns             walletdb.ReadBucket
+	resolver       waddrmgr.AddrStore
+	encoded        string
+	captureCustody bool
+	owner          resolvedOwner
+	ownerExact     bool
+	ownerSpendable bool
+}
+
+// ensureOwnerCustody populates custody metadata for the current selection
+// under ForEachAddressOwner's read lock.
+func (s *ownedAddressSelector) ensureOwnerCustody(watchOnly bool) error {
+	if s.owner.spendableKnown {
+		return nil
+	}
+
+	addrWO, spendable, err := ownerCustody(
+		s.ns, watchOnly, s.owner.acctStore, s.owner.acctNum,
+		s.owner.managed,
+	)
+	if err != nil {
+		return err
+	}
+
+	s.owner.addrWatchOnly = addrWO
+	s.owner.spendableKnown = true
+	s.ownerSpendable = spendable
+
+	return nil
+}
+
+// visit folds one persisted owner into the selector's current winner.
+func (s *ownedAddressSelector) visit(manager waddrmgr.AccountStore,
+	account uint32, managed waddrmgr.ManagedAddress) error {
+
+	exact := managed.Address().EncodeAddress() == s.encoded
+	if s.owner.acctStore == nil {
+		s.owner.acctStore = manager
+		s.owner.acctNum = account
+		s.owner.managed = managed
+		s.ownerExact = exact
+
+		if !s.captureCustody {
+			return nil
+		}
+
+		return s.ensureOwnerCustody(s.resolver.WatchOnly())
+	}
+
+	// WatchOnly is an atomic load safe inside ForEachAddressOwner's lock.
+	watchOnly := s.resolver.WatchOnly()
+
+	err := s.ensureOwnerCustody(watchOnly)
+	if err != nil {
+		return err
+	}
+
+	candAddrWO, candSpendable, err := ownerCustody(
+		s.ns, watchOnly, manager, account, managed,
+	)
+	if err != nil {
+		return err
+	}
+
+	if ownedAddressBeats(
+		exact, candSpendable, manager.Scope(),
+		s.ownerExact, s.ownerSpendable, s.owner.acctStore.Scope(),
+	) {
+
+		s.owner.acctStore = manager
+		s.owner.acctNum = account
+		s.owner.managed = managed
+		s.owner.addrWatchOnly = candAddrWO
+		s.ownerExact = exact
+		s.ownerSpendable = candSpendable
+	}
+
+	return nil
+}
+
+// resolveOwnedAddress selects the persisted owner for addr under
+// ForEachAddressOwner's read lock, preferring exact script format, local
+// signing custody, then lowest (Purpose, Coin) scope. When captureCustody is
+// false, a lone owner leaves spendableKnown false for caller evaluation.
+func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
+	addr address.Address, captureCustody bool) (resolvedOwner, error) {
+
+	selector := ownedAddressSelector{
+		ns:             ns,
+		resolver:       resolver,
+		encoded:        addr.EncodeAddress(),
+		captureCustody: captureCustody,
+	}
+
+	err := resolver.ForEachAddressOwner(ns, addr, selector.visit)
+	if err != nil {
+		return resolvedOwner{}, fmt.Errorf(
+			"lookup scoped owners: %w", err,
+		)
+	}
+
+	if selector.owner.acctStore == nil {
+		return resolvedOwner{}, db.ErrAddressNotFound
+	}
+
+	return selector.owner, nil
+}
+
+// resolvedOwnedAddressInfo resolves the exact-script owner for addr while
+// capturing address custody under ForEachAddressOwner's read lock.
 func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 	resolver waddrmgr.AddrStore,
 	addr address.Address) (*db.AddressInfo, error) {
 
-	// Read wallet mode before entering the root-locked callback. Encoded
-	// identity distinguishes script formats and already normalizes P2PK
-	// addresses to P2PKH, matching the legacy scoped lookup contract.
-	watchOnly := resolver.WatchOnly()
-	encoded := addr.EncodeAddress()
-
-	var (
-		owned      *db.AddressInfo
-		ownedExact bool
-	)
-
-	err := resolver.ForEachAddressOwner(ns, addr, func(
-		manager waddrmgr.AccountStore, account uint32,
-		managed waddrmgr.ManagedAddress) error {
-
-		imported, err := accountIsImported(ns, manager, account)
-		if err != nil {
-			return err
-		}
-
-		info, err := managedAddressInfo(
-			ns, manager, watchOnly, imported, managed,
-		)
-		if err != nil {
-			return err
-		}
-
-		// An exact match carries the requested script's metadata. Keep
-		// the first owner when two matches have the same exactness.
-		exact := managed.Address().EncodeAddress() == encoded
-		if owned == nil || (exact && !ownedExact) {
-			owned = info
-			ownedExact = exact
-		}
-
-		return nil
-	})
+	owner, err := resolveOwnedAddress(ns, resolver, addr, true)
 	if err != nil {
-		return nil, fmt.Errorf("lookup scoped owners: %w", err)
+		return nil, err
 	}
 
-	if owned == nil {
-		return nil, db.ErrAddressNotFound
+	imported, err := accountIsImported(ns, owner.acctStore, owner.acctNum)
+	if err != nil {
+		return nil, err
 	}
 
-	return owned, nil
+	return managedAddressInfoWithWatchOnly(
+		ns, owner.acctStore, imported, owner.addrWatchOnly,
+		owner.managed,
+	)
 }
 
 // resolvedAddressInfo resolves one legacy managed address without enumerating
