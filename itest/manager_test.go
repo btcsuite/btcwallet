@@ -873,23 +873,16 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
-	// Each Wallet lists only its default and named accounts.
+	// Each Wallet lists only its four canonical default accounts plus its
+	// own named account.
 	firstAccounts, err := first.ListAccounts(ctx)
 	require.NoError(h, err)
-	require.Len(h, firstAccounts, 2)
-	require.ElementsMatch(
-		h, []string{waddrmgr.DefaultAccountName, "first savings"},
-		[]string{firstAccounts[0].AccountName, firstAccounts[1].AccountName},
-	)
+	assertDefaultPlusNamedAccounts(h, firstAccounts, scope, "first savings")
 
 	secondAccounts, err := second.ListAccounts(ctx)
 	require.NoError(h, err)
-	require.Len(h, secondAccounts, 2)
-	require.ElementsMatch(
-		h, []string{waddrmgr.DefaultAccountName, "second savings"},
-		[]string{
-			secondAccounts[0].AccountName, secondAccounts[1].AccountName,
-		},
+	assertDefaultPlusNamedAccounts(
+		h, secondAccounts, scope, "second savings",
 	)
 
 	// The shared default name lists exactly each Wallet's own addresses and
@@ -1149,4 +1142,41 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	coinsAfter, err := bystander.ListUnspent(ctx, query)
 	require.NoError(h, err)
 	require.Equal(h, bystanderCoins, coinsAfter)
+}
+
+// assertDefaultPlusNamedAccounts verifies that accounts holds the four
+// canonical default accounts plus one named account in scope.
+func assertDefaultPlusNamedAccounts(h *bwtest.HarnessTest,
+	accounts []wallet.AccountInfo, scope waddrmgr.KeyScope, named string) {
+
+	h.Helper()
+
+	// Every default account shares the "default" name across key scopes,
+	// so compare (KeyScope, AccountName) identities rather than bare names
+	// to catch missing, duplicated, or leaked accounts independently of
+	// row ordering and mutable fields.
+	want := make(
+		[]wallet.ScopedAccount, 0, len(waddrmgr.DefaultKeyScopes)+1,
+	)
+	for _, defaultScope := range waddrmgr.DefaultKeyScopes {
+		want = append(want, wallet.ScopedAccount{
+			KeyScope:    defaultScope,
+			AccountName: waddrmgr.DefaultAccountName,
+		})
+	}
+
+	want = append(want, wallet.ScopedAccount{
+		KeyScope:    scope,
+		AccountName: named,
+	})
+
+	got := make([]wallet.ScopedAccount, len(accounts))
+	for i, acct := range accounts {
+		got[i] = wallet.ScopedAccount{
+			KeyScope:    acct.KeyScope,
+			AccountName: acct.AccountName,
+		}
+	}
+
+	require.ElementsMatch(h, want, got)
 }
