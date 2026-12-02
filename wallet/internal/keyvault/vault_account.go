@@ -3,6 +3,7 @@ package keyvault
 import (
 	"fmt"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
@@ -49,7 +50,18 @@ func (v *WalletVault) deriveAccount(scope waddrmgr.KeyScope, account uint32,
 		return nil, err
 	}
 
-	root := v.unlockedState.hdRootKey
+	return deriveAccountMaterial(
+		v.unlockedState.hdRootKey, cryptoKey, scope, account, encrypt,
+	)
+}
+
+// deriveAccountMaterial derives one account's public key, encrypted private
+// key, and master key fingerprint from root and cryptoKey. Both unlocked
+// WalletVault.DeriveAccount and spendable genesis creation share this helper
+// so account material and key zeroing stay in one place.
+func deriveAccountMaterial(root *hdkeychain.ExtendedKey,
+	cryptoKey *snacl.CryptoKey, scope waddrmgr.KeyScope, account uint32,
+	encrypt accountEncryptor) (*db.DerivedAccountData, error) {
 
 	rootPubKey, err := root.ECPubKey()
 	if err != nil {

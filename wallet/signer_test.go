@@ -3163,7 +3163,7 @@ func newSQLScriptVault(t *testing.T) (db.Store, *keyvault.WalletVault,
 	})
 
 	passphrase := []byte("watch-only-passphrase")
-	secrets, err := keyvault.CreateWalletSecrets(passphrase, nil, true)
+	secrets, _, err := keyvault.CreateWalletSecrets(passphrase, nil, true)
 	require.NoError(t, err)
 
 	walletInfo, err := store.CreateWallet(
