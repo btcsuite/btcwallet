@@ -858,10 +858,10 @@ func testAccountManagerCreateAccount(h *bwtest.HarnessTest) {
 	require.Equal(
 		h, waddrmgr.WitnessPubKey, created.AddrSchema.InternalAddrType,
 	)
-	normalizedPublicKey := canonicalAccountKey(h, created.PublicKey)
 	require.NotEmpty(
-		h, normalizedPublicKey, "derived account has no public key",
+		h, created.PublicKey, "derived account has no public key",
 	)
+	requireSLIP0132Key(h, scope, created.PublicKey)
 	require.NotNil(
 		h, created.MasterKeyFingerprint,
 		"derived account has no master key fingerprint",
@@ -870,22 +870,53 @@ func testAccountManagerCreateAccount(h *bwtest.HarnessTest) {
 		h, *created.MasterKeyFingerprint,
 		"derived account has no master key fingerprint",
 	)
-	want := *created
-	want.PublicKey = normalizedPublicKey
+
 	got, err := w.GetAccount(ctx, scope, accountName)
 	require.NoError(h, err, "failed to read created account")
+	require.Equal(h, *created, *got)
 
-	gotInfo := *got
-	gotInfo.PublicKey = canonicalAccountKey(h, gotInfo.PublicKey)
-	require.Equal(h, want, gotInfo)
+	// Also verify a derived BIP-49 account preserves exact SLIP-0132
+	// version bytes across creation, immediate read, and reload.
+	const bip49Name = "account manager created bip49"
+
+	bip49Scope := waddrmgr.KeyScopeBIP0049Plus
+	createdBIP49, err := w.NewAccount(ctx, wallet.NewAccountParams{
+		Scope: bip49Scope,
+		Name:  bip49Name,
+	})
+	require.NoError(h, err, "failed to create derived bip49 account")
+	requireSLIP0132Key(h, bip49Scope, createdBIP49.PublicKey)
+	gotBIP49, err := w.GetAccount(ctx, bip49Scope, bip49Name)
+	require.NoError(h, err, "failed to read created bip49 account")
+	require.Equal(h, *createdBIP49, *gotBIP49)
 
 	w = h.ReloadWallet(w)
 	durable, err := w.GetAccount(ctx, scope, accountName)
 	require.NoError(h, err, "failed to read account after reload")
+	require.Equal(h, *created, *durable)
 
-	durableInfo := *durable
-	durableInfo.PublicKey = canonicalAccountKey(h, durableInfo.PublicKey)
-	require.Equal(h, want, durableInfo)
+	durableBIP49, err := w.GetAccount(ctx, bip49Scope, bip49Name)
+	require.NoError(h, err, "failed to read bip49 account after reload")
+	require.Equal(h, *createdBIP49, *durableBIP49)
+}
+
+// requireSLIP0132Key verifies rawKey encodes an extended public key carrying
+// the exact SLIP-0132 version bytes defined by waddrmgr.ScopeHDVersion.
+func requireSLIP0132Key(h *bwtest.HarnessTest, scope waddrmgr.KeyScope,
+	rawKey []byte) {
+
+	h.Helper()
+
+	parsed, err := hdkeychain.NewKeyFromString(string(rawKey))
+	require.NoError(h, err)
+	version, err := waddrmgr.ScopeHDVersion(scope, h.NetParams())
+	require.NoError(h, err)
+
+	var versionBytes [4]byte
+	binary.BigEndian.PutUint32(versionBytes[:], uint32(version))
+	want, err := parsed.CloneWithVersion(versionBytes[:])
+	require.NoError(h, err)
+	require.Equal(h, want.String(), string(rawKey))
 }
 
 // testAccountManagerCreateExactAccount verifies exact identity and the
