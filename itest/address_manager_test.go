@@ -1551,6 +1551,9 @@ func testAddressManagerGetAddressInfo(h *bwtest.HarnessTest) {
 		createTestAddressInfos(h, account, false, 1)[0],
 		createTestAddressInfos(h, account, true, 1)[0],
 	}
+	// The external child received the fixture funding output, while the
+	// internal child remains unused.
+	wantInfo[0].Used = true
 
 	_, err = w.NewAddress(
 		ctx, wallet.NewAccountSelectorByName(

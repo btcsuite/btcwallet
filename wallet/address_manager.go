@@ -114,6 +114,10 @@ type AddressInfo struct {
 	// compressed keys.
 	Compressed bool
 
+	// Used reports whether the address has been credited by a wallet
+	// transaction.
+	Used bool
+
 	// PubKey is set for managed pubkey addresses.
 	PubKey *btcec.PublicKey
 
@@ -352,6 +356,7 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 		Imported:   !storeAddr.HasDerivationPath,
 		Internal:   internal,
 		Compressed: storeAddressPubKeyCompressed(storeAddr.PubKey),
+		Used:       storeAddr.IsUsed,
 	}
 
 	if len(storeAddr.PubKey) == 0 {
