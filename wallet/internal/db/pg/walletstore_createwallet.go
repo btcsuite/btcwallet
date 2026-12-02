@@ -101,6 +101,23 @@ func (o createWalletOps) InsertWalletSyncState(ctx context.Context,
 	})
 }
 
+// InsertInitialAccount implements db.CreateWalletOps by delegating directly to
+// the shared derived-account creation workflow and ADR 0013 identity check
+// within the same genesis transaction.
+func (o createWalletOps) InsertInitialAccount(ctx context.Context,
+	params db.CreateDerivedAccountParams,
+	derive db.AccountDerivationFunc) error {
+
+	info, err := db.CreateDerivedAccountWithOps(
+		ctx, params, createDerivedAccountOps(o), derive,
+	)
+	if err != nil {
+		return err
+	}
+
+	return checkAccountIdentity(ctx, o.q, params.WalletID, info)
+}
+
 // GetWalletByID implements db.CreateWalletOps.
 func (o createWalletOps) GetWalletByID(ctx context.Context,
 	walletID int64) (*db.WalletInfo, error) {
