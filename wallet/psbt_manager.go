@@ -231,6 +231,13 @@ type FundIntent struct {
 	// can be used to associate a memo with the transaction for later
 	// reference.
 	Label string
+
+	// NoLease skips final input lease reservation when true, leaving
+	// FundResult.LeaseID zero-valued. Validation, locked-input rejection,
+	// change allocation/watching, and BIP-69 packet decoration still run.
+	// Callers that set NoLease are responsible for serializing concurrent
+	// coin selection or acquiring their own leases afterward.
+	NoLease bool
 }
 
 // FundResult is the outcome of a successful FundPsbt attempt.
@@ -242,9 +249,10 @@ type FundResult struct {
 	// `Packet.UnsignedTx.TxOut`, or -1 if no change output was added.
 	ChangeIndex int32
 
-	// LeaseID is the lock ID the wallet generated for this attempt. Every
-	// input of Packet is leased under it until the lease expires or the
-	// caller releases it through ReleaseOutput with this ID. The wallet
+	// LeaseID is the lock ID the wallet generated for this attempt, or the
+	// zero value when FundIntent.NoLease is true. When leasing is enabled,
+	// every input of Packet is leased under it until the lease expires or
+	// the caller releases it through ReleaseOutput with this ID. The wallet
 	// draws a fresh random ID for every attempt, so no two attempts share
 	// a lease owner.
 	LeaseID wtxmgr.LockID
@@ -915,23 +923,30 @@ func validatePsbtParentOutput(outPoint wire.OutPoint,
 //     packet from the live tip. A registration failure returns no packet while
 //     the committed change address stays in the wallet, and acquires no lease.
 //     Kvdb change and change for NoChainSync accounts are not registered.
-//  5. Reservation: Atomically leasing the packet's complete input set under a
-//     fresh random lease ID generated for this attempt. Either every input is
-//     leased or none is, and no packet is returned unless the attempt owns a
-//     lease on every input.
+//  5. Reservation: Unless `FundIntent.NoLease` is true, atomically leasing the
+//     packet's complete input set under a fresh random lease ID generated for
+//     this attempt. Either every input is leased or none is, and no packet is
+//     returned unless the attempt owns a lease on every input. When `NoLease`
+//     is true, reservation is skipped, `FundResult.LeaseID` is zero, and the
+//     caller is responsible for serializing concurrent coin selection or
+//     acquiring custom leases afterward.
 //
-// The wallet owns lease ID generation so that two attempts can never share a
-// lease owner: the Store renews an active lease held under the same ID, so a
-// reused ID would let two attempts both reserve the same input.
+// When leasing is enabled (`!intent.NoLease`), the wallet owns lease ID
+// generation so that two attempts can never share a lease owner: the Store
+// renews an active lease held under the same ID, so a reused ID would let two
+// attempts both reserve the same input.
 //
-// On success the caller owns unexpired leases for every input of the returned
-// packet under `FundResult.LeaseID`. They expire on their own after a fixed
-// wallet-defined duration, and the caller may release them earlier through
-// ReleaseOutput with that ID. If the reservation commit is ambiguous, FundPsbt
-// attempts to release every input under that ID before it returns, even if the
-// caller has canceled, and then returns no result and a *FundReservationError,
-// which matches ErrIndeterminateCommit, carries the lease ID and inputs, and
-// wraps any release failure. Every other failure acquires no lease.
+// On success with leasing enabled, the caller owns unexpired leases for every
+// input of the returned packet under `FundResult.LeaseID`. They expire on their
+// own after a fixed wallet-defined duration, and the caller may release them
+// earlier through ReleaseOutput with that ID. If the reservation commit is
+// ambiguous, FundPsbt attempts to release every input under that ID before it
+// returns, even if the caller has canceled, and then returns no result and a
+// *FundReservationError, which matches ErrIndeterminateCommit, carries the
+// lease ID and inputs, and wraps any release failure. Every other failure
+// acquires no lease. With `FundIntent.NoLease` set, no lease is created,
+// `FundResult.LeaseID` is zero, and the caller must serialize concurrent
+// funding or acquire its own leases.
 //
 // A change address is committed only once input selection keeps a positive,
 // non-dust change output. Funding that fails before that point, and packets
@@ -944,9 +959,10 @@ func validatePsbtParentOutput(outPoint wire.OutPoint,
 //
 // A caller-selected input that is already leased is refused with
 // ErrUtxoNotEligible when it is checked during authoring. If another attempt
-// leases it after that check, input decoration or the reservation refuses it
-// with ErrOutputAlreadyLocked instead. Callers should treat both as an
-// unavailable input.
+// leases it after that check, input decoration (or reservation, when leasing
+// is enabled) refuses it with ErrOutputAlreadyLocked instead; `NoLease`
+// callers do not hold a reservation lock after return and must protect the
+// inputs themselves. Callers should treat both errors as an unavailable input.
 //
 // FundPsbt deliberately invokes the neutral authoring boundary instead of the
 // public CreateTransaction wrapper. Their construction flow is identical
@@ -1043,6 +1059,17 @@ func (w *Wallet) handleFundPsbt(r fundPsbtReq) {
 	)
 	if err != nil {
 		r.respChan <- fundPsbtResp{err: err}
+
+		return
+	}
+
+	// When the caller opted out of wallet-managed input leases, skip
+	// reservation and return the funded packet with a zero LeaseID.
+	if r.intent.NoLease {
+		r.respChan <- fundPsbtResp{result: &FundResult{
+			Packet:      packet,
+			ChangeIndex: changeIndex,
+		}}
 
 		return
 	}

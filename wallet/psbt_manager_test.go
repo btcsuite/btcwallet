@@ -8189,3 +8189,60 @@ func TestSignPsbtRejectsConflictingOrigins(t *testing.T) {
 		})
 	}
 }
+
+// TestFundPsbtNoLease verifies that FundIntent.NoLease skips input lease
+// reservation and returns a zero LeaseID while still allocating and watching
+// kept change.
+func TestFundPsbtNoLease(t *testing.T) {
+	t.Parallel()
+
+	// Set up a synced SQL wallet mock with one spendable coin and kept
+	// change, deliberately omitting any LeaseOutputs expectation.
+	w, deps := createStartedSQLWalletWithMocks(t)
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	fixture := expectDefaultAuthoringSources(t, w, deps)
+	expectKeptChange(t, w, deps)
+
+	deps.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
+		WalletID: w.id,
+		OutPoint: fixture.utxo.OutPoint,
+	}).Return(&fixture.utxo, nil).Once()
+	deps.store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+		WalletID: w.id,
+		Txid:     fixture.utxo.OutPoint.Hash,
+	}).Return(testStoreTxDetail(
+		fixture.utxo.OutPoint.Hash, wire.NewTxOut(
+			int64(fixture.utxo.Amount), fixture.utxo.PkScript,
+		),
+	), nil).Once()
+	expectSignerDerivedAddressInfo(
+		t, w, deps, fixture.inputAddr, db.WitnessPubKey,
+		fixture.inputKey.PubKey(),
+	)
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxOut(&wire.TxOut{
+		Value:    50_000,
+		PkScript: fixture.payment.PkScript,
+	})
+	packet, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(t, err)
+
+	// Fund the PSBT with NoLease enabled so reservation is bypassed.
+	result, err := w.FundPsbt(t.Context(), &FundIntent{
+		Packet:  packet,
+		Policy:  &InputsPolicy{},
+		FeeRate: defaultFeeRate,
+		NoLease: true,
+	})
+
+	// Confirm change was added and watched, LeaseID is zero, and no lease
+	// was written.
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, wtxmgr.LockID{}, result.LeaseID)
+	require.GreaterOrEqual(t, result.ChangeIndex, int32(0))
+	deps.store.AssertNotCalled(
+		t, "LeaseOutputs", mock.Anything, mock.Anything,
+	)
+}
