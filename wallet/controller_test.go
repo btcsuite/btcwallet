@@ -1232,7 +1232,7 @@ func TestControllerUnlockRepeatedPreservesSchedule(t *testing.T) {
 		// the request loops and timers share its clock. The fixtures own
 		// shutdown and verify their existing chain mocks.
 		birthday := chainParams.GenesisBlock.Header.Timestamp
-		wantErr := keyvault.ErrVaultUnlocked
+		wantErr := ErrVaultUnlocked
 
 		for _, manager := range []*Manager{
 			testKVDBManager(t),
