@@ -65,13 +65,14 @@ func TestCreateWalletSecretsRoundtrip(t *testing.T) {
 				hdRootKey = testGenesisRootKey(t)
 			}
 
-			secrets, err := createWalletSecretsFast(
+			secrets, initAccts, err := createWalletSecretsFast(
 				[]byte(passphrase), hdRootKey, test.watchOnly,
 			)
 			require.NoError(t, err)
 
 			// The master private params are always persisted; the
-			// private halves only for a spendable wallet.
+			// private halves and default accounts only for a
+			// spendable wallet.
 			require.NotEmpty(t, secrets.MasterPrivParams)
 			require.NotEmpty(t, secrets.EncryptedCryptoScriptKey)
 
@@ -80,12 +81,17 @@ func TestCreateWalletSecretsRoundtrip(t *testing.T) {
 				require.Empty(
 					t, secrets.EncryptedMasterHdPrivKey,
 				)
+				require.Nil(t, initAccts)
 			} else {
 				require.NotEmpty(
 					t, secrets.EncryptedCryptoPrivKey,
 				)
 				require.NotEmpty(
 					t, secrets.EncryptedMasterHdPrivKey,
+				)
+				require.Len(
+					t, initAccts,
+					len(waddrmgr.DefaultKeyScopes),
 				)
 			}
 
@@ -126,6 +132,48 @@ func TestCreateWalletSecretsRoundtrip(t *testing.T) {
 			require.NotEqual(
 				t, snacl.CryptoKey{}, state.cryptoKeyPrivate,
 			)
+
+			// Verify every default account ciphertext decrypts with
+			// the unlocked private crypto key and matches
+			// DeriveAccountKey with the root key's fingerprint.
+			rootPub, err := hdRootKey.ECPubKey()
+			require.NoError(t, err)
+
+			wantFP := db.MasterKeyFingerprint(rootPub)
+			require.NotZero(t, wantFP)
+
+			for i, scope := range waddrmgr.DefaultKeyScopes {
+				acct := initAccts[i]
+				require.Equal(t, db.KeyScope(scope), acct.Scope)
+				require.NotNil(t, acct.Derived)
+				require.Equal(
+					t, wantFP,
+					acct.Derived.MasterKeyFingerprint,
+				)
+
+				wantPriv, err := DeriveAccountKey(
+					hdRootKey, scope,
+					waddrmgr.DefaultAccountNum,
+				)
+				require.NoError(t, err)
+
+				defer wantPriv.Zero()
+
+				wantPub, err := wantPriv.Neuter()
+				require.NoError(t, err)
+				require.Equal(
+					t, []byte(wantPub.String()),
+					acct.Derived.PublicKey,
+				)
+
+				gotPriv, err := state.cryptoKeyPrivate.Decrypt(
+					acct.Derived.EncryptedPrivateKey,
+				)
+				require.NoError(t, err)
+				require.Equal(
+					t, wantPriv.String(), string(gotPriv),
+				)
+			}
 		})
 	}
 }
@@ -215,13 +263,14 @@ func TestCreateWalletSecretsInputGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			secrets, err := createWalletSecretsFast(
+			secrets, initAccts, err := createWalletSecretsFast(
 				tc.passphrase, tc.rootKey(t), tc.watchOnly,
 			)
 
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				require.Nil(t, secrets)
+				require.Nil(t, initAccts)
 
 				return
 			}
@@ -243,7 +292,7 @@ func TestCreateWalletSecretsCiphertextOnly(t *testing.T) {
 	hdRootKey := testGenesisRootKey(t)
 	plaintextXPriv := []byte(hdRootKey.String())
 
-	secrets, err := createWalletSecretsFast(passphrase, hdRootKey, false)
+	secrets, _, err := createWalletSecretsFast(passphrase, hdRootKey, false)
 	require.NoError(t, err)
 
 	// None of the returned fields may embed the plaintext xprv bytes.
@@ -265,7 +314,7 @@ func TestCreateWalletSecretsCiphertextOnly(t *testing.T) {
 // by TestCreateWalletSecretsUsesProductionScrypt.
 func createWalletSecretsFast(privatePassphrase []byte,
 	hdRootKey *hdkeychain.ExtendedKey, watchOnly bool) (*db.WalletSecrets,
-	error) {
+	[]db.InitialDerivedAccount, error) {
 
 	return createWalletSecretsWithScrypt(
 		privatePassphrase, hdRootKey, watchOnly,
@@ -283,7 +332,7 @@ func createWalletSecretsFast(privatePassphrase []byte,
 func TestCreateWalletSecretsUsesProductionScrypt(t *testing.T) {
 	t.Parallel()
 
-	secrets, err := CreateWalletSecrets([]byte("passphrase"), nil, true)
+	secrets, _, err := CreateWalletSecrets([]byte("passphrase"), nil, true)
 	require.NoError(t, err)
 
 	var masterKey snacl.SecretKey

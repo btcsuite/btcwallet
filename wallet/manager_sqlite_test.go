@@ -388,10 +388,11 @@ func TestSQLiteCreateWalletParamsCreatesSpendableSecrets(t *testing.T) {
 	require.NotEmpty(t, got.EncryptedCryptoPrivKey)
 	require.NotEmpty(t, got.EncryptedCryptoScriptKey)
 	require.NotEmpty(t, got.EncryptedMasterPrivKey)
+	require.Len(t, got.InitialAccounts, len(waddrmgr.DefaultKeyScopes))
 }
 
 // TestManagerSQLiteCreatePublishes verifies that Create returns an active
-// Wallet while another Start correctly rejects the already running Manager.
+// Wallet and that another Start rejects the already running Manager.
 func TestManagerSQLiteCreatePublishes(t *testing.T) {
 	t.Parallel()
 
@@ -570,17 +571,8 @@ func TestManagerSQLiteReopenDerivesAddress(t *testing.T) {
 		info, err := w.Info(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
-	require.NoError(t, w.Unlock(t.Context(), UnlockRequest{
-		Passphrase: params.PrivatePassphrase,
-		Timeout:    -1,
-	}))
 
-	_, err = w.NewAccount(t.Context(), NewAccountParams{
-		Scope: waddrmgr.KeyScopeBIP0084,
-		Name:  waddrmgr.DefaultAccountName,
-	})
-	require.NoError(t, err)
-
+	// Spendable SQL creation already persists BIP-84 "default" at genesis.
 	info, err := w.NewAddress(
 		t.Context(), NewAccountSelectorByName(
 			waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
