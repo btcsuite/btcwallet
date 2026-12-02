@@ -794,6 +794,10 @@ var allTestCases = []*testCase{
 		TestFunc: testTxReaderDurableReopen,
 	},
 	{
+		Name:     "txreader account filter",
+		TestFunc: testListTxnsAccountFilter,
+	},
+	{
 		Name:     "transaction subscription publication",
 		TestFunc: testTransactionSubscriptionPublication,
 	},
