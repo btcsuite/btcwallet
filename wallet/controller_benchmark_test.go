@@ -31,6 +31,80 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 )
 
+// BenchmarkStartToSynced compares native startup using the shared lnd-inspired
+// inventory. Each sample restores metadata at the base and discovers history
+// from the same fixed daemon target, without the old stress suite's lookahead.
+func BenchmarkStartToSynced(b *testing.B) {
+	benchmarkStartToSynced(b, SyncMethodFullBlocks)
+}
+
+// BenchmarkStartToSyncedCFilters measures the same restored native Wallet with
+// forced compact filters; unavailable filters fail instead of selecting Auto.
+func BenchmarkStartToSyncedCFilters(b *testing.B) {
+	benchmarkStartToSynced(b, SyncMethodCFilters)
+}
+
+// benchmarkStartToSynced shares fixtures and timer boundaries between the two
+// maintained strategies, retaining legacy rescan only as the baseline leaf.
+func benchmarkStartToSynced(b *testing.B, method SyncMethod) {
+	b.Helper()
+
+	// Profile files correspond to one sample. Only the leaves own its b.N.
+	profile := os.Getenv("BTCWALLET_BENCH_PROFILE") != ""
+	for _, scenario := range bwtest.SyncBenchmarkCases() {
+		b.Run(scenario.ID, func(b *testing.B) {
+			fixture, target := prepareSyncBenchmarkKVDB(b, scenario)
+			_, node, rpc, _ := bwtest.RestoreSyncBenchmarkNode(
+				b.Context(), b, target,
+			)
+			hash, err := rpc.GetBestBlockHash()
+			require.NoError(b, err)
+			header, err := rpc.GetBlockHeaderVerbose(hash)
+			require.NoError(b, err)
+
+			height := header.Height
+
+			tip := waddrmgr.BlockStamp{Hash: *hash, Height: height}
+
+			// Separate leaves keep native API ownership and exclude fixture
+			// preparation from each reported startup lifecycle.
+			if method == SyncMethodFullBlocks {
+				b.Run("Legacy", func(b *testing.B) {
+					if profile {
+						require.Equal(
+							b, 1, b.N, "startup profiles require benchtime=1x",
+						)
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					b.StopTimer()
+
+					for range b.N {
+						runLegacyStartToSynced(b, fixture, node, tip)
+					}
+				})
+			}
+
+			b.Run("KVDB", func(b *testing.B) {
+				if profile {
+					require.Equal(
+						b, 1, b.N, "startup profiles require benchtime=1x",
+					)
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.StopTimer()
+
+				for range b.N {
+					runMaintainedStartToSynced(b, fixture, node, tip, method)
+				}
+			})
+		})
+	}
+}
+
 // runLegacyStartToSynced includes durable Wallet loading, matching the work
 // performed inside Manager.Start. Defers drain this sample before the next.
 func runLegacyStartToSynced(b *testing.B, fixture string,
