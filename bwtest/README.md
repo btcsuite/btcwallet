@@ -99,6 +99,17 @@ imported account's `AccountScope` as a `Rescan` target with the usual
 `WalletFunding`, whose `WalletOutpoints` the wallet owns once a scan credits
 them.
 
+`(*HarnessTest).HoldChainScan` lets a case act while a historical scan is in
+flight. It wraps the harness chain client, so call it before
+`NewWalletManager`. `HoldAt(startHeight)` holds the next block-hash fetch
+that starts at that height. `AssertEntered` waits until that fetch is held,
+and `Release` lets it continue. Live blocks reach Wallets through their event
+subscriptions and never take that fetch, so other Wallets keep syncing while
+one scan is held. The test context also ends the hold, so a failed case can
+still stop its Wallets. The wrapper hides the concrete client type, so Wallet
+startup does not set a Neutrino client's birthday start time; do not use the
+hold in a case that depends on it.
+
 `(*HarnessTest).CreateTestAccount` creates a named sequential account when
 account creation is fixture setup rather than the behavior under test. The
 wallet must already be started and unlocked. The helper fails the current test
