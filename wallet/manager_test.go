@@ -2618,6 +2618,12 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 		return readErr == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
+	// Stop the wallet's background workers before reconfiguring the mock
+	// chain source and invoking syncer block handlers directly from the
+	// test goroutine, preventing concurrent writes to syncer state. The
+	// KVDB backend and store stay open until m.Stop runs in cleanup.
+	require.NoError(t, w.stop())
+
 	backend, ok := m.backend.(*kvdbManagerBackend)
 	require.True(t, ok)
 	s, ok := w.sync.(*syncer)
@@ -2643,8 +2649,8 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 	oldTx, newTx := reorgRecord(t, 80), reorgRecord(t, 81)
 
 	// The configured source must supply the canonical observation. After
-	// it, a lower source tip keeps background catch-up idle, so recovery
-	// and stale replay must preserve history before any rescan can help.
+	// it, a lower source tip answers the delayed stale-detach lookup
+	// without advancing history before any rescan can help.
 	source.On("GetBestBlock").Unset()
 	source.On("GetBestBlock").Return(&replacement.Hash, int32(2), nil).Twice()
 	source.On("GetBestBlock").Return(chainParams.GenesisHash, int32(0), nil).
