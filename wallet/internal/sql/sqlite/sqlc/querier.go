@@ -385,6 +385,11 @@ type Querier interface {
 	//   the block_height guards skip both view probes for them.
 	// - Aggregating in SQL returns one row per funded address instead of one
 	//   row per credit.
+	// - Grouping by da.address_id follows the order the account index scan
+	//   already yields, so SQLite needs no temporary B-tree for the GROUP BY.
+	// - The script is read once per result row, so addresses rows are read
+	//   only for addresses with counted credits, not for every derived address
+	//   in the account.
 	ListAddressBalancesByAccount(ctx context.Context, arg ListAddressBalancesByAccountParams) ([]ListAddressBalancesByAccountRow, error)
 	// Returns all address types ordered by ID.
 	ListAddressTypes(ctx context.Context) ([]AddressType, error)

@@ -429,11 +429,14 @@ func (q *Queries) InsertAddressSecret(ctx context.Context, arg InsertAddressSecr
 
 const ListAddressBalancesByAccount = `-- name: ListAddressBalancesByAccount :many
 SELECT
-    a.script_pub_key,
-    cast(sum(u.amount) AS INTEGER) AS balance
+    cast(sum(u.amount) AS INTEGER) AS balance,
+    (
+        SELECT a.script_pub_key
+        FROM addresses AS a
+        WHERE a.id = da.address_id
+    ) AS script_pub_key
 FROM derived_addresses AS da
-INNER JOIN addresses AS a ON da.address_id = a.id
-INNER JOIN utxos AS u ON a.id = u.address_id
+INNER JOIN utxos AS u ON da.address_id = u.address_id
 INNER JOIN transactions AS t ON u.tx_id = t.id
 WHERE
     da.account_id = (
@@ -476,7 +479,7 @@ WHERE
             WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
         )
     )
-GROUP BY a.id
+GROUP BY da.address_id
 `
 
 type ListAddressBalancesByAccountParams struct {
@@ -487,8 +490,8 @@ type ListAddressBalancesByAccountParams struct {
 }
 
 type ListAddressBalancesByAccountRow struct {
-	ScriptPubKey []byte
 	Balance      int64
+	ScriptPubKey []byte
 }
 
 // Sums the current credits of each address in one account.
@@ -508,6 +511,11 @@ type ListAddressBalancesByAccountRow struct {
 //     the block_height guards skip both view probes for them.
 //   - Aggregating in SQL returns one row per funded address instead of one
 //     row per credit.
+//   - Grouping by da.address_id follows the order the account index scan
+//     already yields, so SQLite needs no temporary B-tree for the GROUP BY.
+//   - The script is read once per result row, so addresses rows are read
+//     only for addresses with counted credits, not for every derived address
+//     in the account.
 func (q *Queries) ListAddressBalancesByAccount(ctx context.Context, arg ListAddressBalancesByAccountParams) ([]ListAddressBalancesByAccountRow, error) {
 	rows, err := q.query(ctx, q.listAddressBalancesByAccountStmt, ListAddressBalancesByAccount,
 		arg.WalletID,
@@ -522,7 +530,7 @@ func (q *Queries) ListAddressBalancesByAccount(ctx context.Context, arg ListAddr
 	var items []ListAddressBalancesByAccountRow
 	for rows.Next() {
 		var i ListAddressBalancesByAccountRow
-		if err := rows.Scan(&i.ScriptPubKey, &i.Balance); err != nil {
+		if err := rows.Scan(&i.Balance, &i.ScriptPubKey); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
