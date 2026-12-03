@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -1199,7 +1200,19 @@ func nodeBenchmarkKVDBPath(tb testing.TB,
 	seedNodeBenchmarkKVDB(tb, w, backend.db, workload)
 	require.NoError(tb, manager.Stop())
 
-	data, err = os.ReadFile(filepath.Clean(path))
+	saveKVDBBenchmarkFixture(tb, path, fixture)
+
+	tb.Logf("fixture preparation: %s", time.Since(preparationStarted))
+
+	return path
+}
+
+// saveKVDBBenchmarkFixture publishes the closed source only after its
+// entire copy is written. Both read and startup preparation stop Manager first.
+func saveKVDBBenchmarkFixture(tb testing.TB, path, fixture string) {
+	tb.Helper()
+
+	data, err := os.ReadFile(filepath.Clean(path))
 	require.NoError(tb, err)
 	require.NoError(tb, os.MkdirAll(filepath.Dir(fixture), 0o700))
 
@@ -1210,10 +1223,6 @@ func nodeBenchmarkKVDBPath(tb testing.TB,
 
 	require.NoError(tb, os.WriteFile(pending, data, 0o600))
 	require.NoError(tb, os.Rename(pending, fixture))
-
-	tb.Logf("fixture preparation: %s", time.Since(preparationStarted))
-
-	return path
 }
 
 // createNodeBenchmarkWallet uses normal Manager publication and an
@@ -1235,11 +1244,41 @@ func createNodeBenchmarkWallet(tb testing.TB, manager *Manager,
 	return w
 }
 
-// seedNodeBenchmarkKVDB uses native scoped bulk derivation and Store history
-// writes. The borrowed DB remains Manager-owned; shared batch order gives SQL
-// and kvdb identical ordinary scripts and internal key-family indexes.
+// seedNodeBenchmarkKVDB applies read history after reusable native metadata
+// allocation; real-chain startup preparation needs only the unsynced inventory.
 func seedNodeBenchmarkKVDB(tb testing.TB, w *Wallet,
 	dbConn walletdb.DB, workload bwtest.NodeBenchmarkWorkload) {
+
+	tb.Helper()
+
+	scripts := allocateNodeBenchmarkKVDB(tb, w, dbConn, workload)
+
+	phaseStarted := time.Now()
+
+	// Legacy sync metadata needs each confirmed predecessor tip. The shared
+	// builder leaves force-close records unconfirmed without adding credits;
+	// later confirmed sweep credits preserve the observed resolved endpoint.
+	batch := workload.Batch(w.id, scripts)
+	for _, transaction := range batch.Transactions {
+		require.NoError(tb, w.store.ApplyTxBatch(
+			tb.Context(), db.TxBatchParams{
+				WalletID:     w.id,
+				Transactions: []db.CreateTxParams{transaction},
+				SyncedTo:     transaction.Block,
+			},
+		))
+	}
+
+	tb.Logf("fixture history: %s", time.Since(phaseStarted))
+
+	// Both runtimes reuse this snapshot, so check its committed totals once.
+	bwtest.AssertNodeBenchmarkWallet(tb, w.store, w.id, workload)
+}
+
+// allocateNodeBenchmarkKVDB derives the established inventory without
+// applying history, so a real-chain fixture can save an unsynced baseline.
+func allocateNodeBenchmarkKVDB(tb testing.TB, w *Wallet,
+	dbConn walletdb.DB, workload bwtest.NodeBenchmarkWorkload) [][]byte {
 
 	tb.Helper()
 
@@ -1314,26 +1353,148 @@ func seedNodeBenchmarkKVDB(tb testing.TB, w *Wallet,
 	}
 
 	tb.Logf("fixture allocation: %s", time.Since(phaseStarted))
-	phaseStarted = time.Now()
 
-	// Legacy sync metadata needs each confirmed predecessor tip. The shared
-	// builder leaves force-close records unconfirmed without adding credits;
-	// later confirmed sweep credits preserve the observed resolved endpoint.
-	batch := workload.Batch(w.id, scripts)
-	for _, transaction := range batch.Transactions {
-		require.NoError(tb, w.store.ApplyTxBatch(
-			tb.Context(), db.TxBatchParams{
-				WalletID:     w.id,
-				Transactions: []db.CreateTxParams{transaction},
-				SyncedTo:     transaction.Block,
-			},
-		))
+	return scripts
+}
+
+// prepareSyncBenchmarkKVDB reuses native metadata allocation, stopping at the
+// shared base tip. Both native runtimes restore this same closed baseline.
+func prepareSyncBenchmarkKVDB(tb testing.TB,
+	scenario bwtest.SyncBenchmarkCase) (string, string) {
+
+	tb.Helper()
+
+	ctx, cancel := context.WithTimeout(tb.Context(), 20*time.Minute)
+	defer cancel()
+
+	workload := scenario.Workload
+	base, target := bwtest.PrepareSyncBenchmarkBase(ctx, tb, scenario.ID)
+	fixture := filepath.Join(
+		os.Getenv("BTCWALLET_BENCH_FIXTURE_DIR"),
+		"kvdb", scenario.ID+".db",
+	)
+
+	_, err := os.Stat(fixture)
+	if !errors.Is(err, os.ErrNotExist) {
+		require.NoError(tb, err)
+		return fixture, target
 	}
 
-	tb.Logf("fixture history: %s", time.Since(phaseStarted))
+	// Prepare through a real source, never the read fixture's chain mock.
+	started := time.Now()
+	dir, node, rpc, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
+	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, tb, node)
+	path := testKVDBPath(tb)
+	manager, err := NewManager(ctx, ManagerConfig{
+		Backend: DBBackendKVDB, DataSource: path,
+		ChainParams: chaincfg.RegressionNetParams, ChainSource: source,
+		SyncMethod:              SyncMethodFullBlocks,
+		WalletSyncRetryInterval: 10 * time.Millisecond,
+		KVDBPubPassphrase:       []byte(InsecurePubPassphrase),
+	})
+	require.NoError(tb, err)
+	tb.Cleanup(func() {
+		// Preparation closes this Manager before saving metadata; the
+		// fixture disposer also handles an earlier startup failure.
+		require.NoError(tb, stopManagerForTest(tb, manager))
+	})
 
-	// Both runtimes reuse this snapshot, so check its committed totals once.
-	bwtest.AssertNodeBenchmarkWallet(tb, w.store, w.id, workload)
+	_, err = manager.Start(ctx)
+	require.NoError(tb, err)
+
+	params := CreateWalletParams{
+		Name:              "start-to-synced-benchmark",
+		Mode:              ModeImportSeed,
+		Seed:              workload.Seed,
+		Birthday:          workload.Birthday,
+		PubPassphrase:     []byte(InsecurePubPassphrase),
+		PrivatePassphrase: []byte("private"),
+	}
+	w := createNodeBenchmarkWallet(tb, manager, params)
+	backend, ok := manager.backend.(*kvdbManagerBackend)
+	require.True(tb, ok)
+	scripts := allocateNodeBenchmarkKVDB(tb, w, backend.db, workload)
+
+	history, prepareTarget := bwtest.PrepareSyncBenchmarkTargetHistory(
+		ctx, tb, target, rpc, scenario, scripts,
+		func(ctx context.Context, tx *wire.MsgTx, index int,
+			output *wire.TxOut, hashes *txscript.TxSigHashes,
+			hashType txscript.SigHashType) (wire.TxWitness, error) {
+
+			// Use native wallet keys to sign the shared history.
+			unlock, err := w.ComputeUnlockingScript(ctx,
+				&UnlockingScriptParams{
+					Tx: tx, InputIndex: index, Output: output,
+					SigHashes: hashes, HashType: hashType,
+				},
+			)
+			if err != nil {
+				return nil, fmt.Errorf("sign startup wallet input: %w", err)
+			}
+
+			return unlock.Witness, nil
+		},
+	)
+
+	// Exact-base observation fixes the durable scan origin before shutdown;
+	// no mining can race this save or consume the history being measured.
+	hash, height, err := source.GetBestBlock()
+	require.NoError(tb, err)
+
+	for {
+		info, err := w.Info(ctx)
+		require.NoError(tb, err)
+
+		if info.Synced && info.SyncedTo.Height == height &&
+			info.SyncedTo.Hash.IsEqual(hash) {
+
+			break
+		}
+
+		require.NoError(tb, ctx.Err())
+		runtime.Gosched()
+	}
+
+	// Confirm the committed key inventory and absence of wallet history
+	// before publishing the unfunded baseline.
+	baseline := workload
+	baseline.NumTransactions = 0
+	baseline.NumUTXOs = 0
+	bwtest.AssertNodeBenchmarkWallet(tb, w.store, w.id, baseline)
+
+	require.NoError(tb, manager.Stop())
+	stopSource()
+
+	// A missing target needs publication even when its Wallet graph is empty;
+	// reuse the stat result instead of treating nil history as a cache hit.
+	if prepareTarget {
+		bwtest.SaveSyncBenchmarkTarget(
+			ctx, tb, dir, target, rpc, stopNode, scenario, history,
+		)
+	} else {
+		stopNode()
+	}
+
+	saveKVDBBenchmarkFixture(tb, path, fixture)
+	tb.Logf("fixture preparation: %s; base=%d:%s",
+		time.Since(started), height, hash)
+
+	return fixture, target
+}
+
+// syncBenchmarkKVDBPath gives each sample a private file without rebuilding
+// keys or history, using the same closed-copy mechanism as the read suite.
+func syncBenchmarkKVDBPath(tb testing.TB, fixture string) string {
+	tb.Helper()
+
+	started := time.Now()
+	path := testKVDBPath(tb)
+	data, err := os.ReadFile(filepath.Clean(fixture))
+	require.NoError(tb, err)
+	require.NoError(tb, os.WriteFile(path, data, 0o600))
+	tb.Logf("fixture restoration: %s", time.Since(started))
+
+	return path
 }
 
 // RunKVDBBenchmark reopens each shared snapshot through its native runtime and
