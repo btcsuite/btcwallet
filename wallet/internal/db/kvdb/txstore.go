@@ -1253,6 +1253,16 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 			)
 		}
 
+		// Resolve owning accounts only when addrStore is configured so
+		// tx-store-only unit fixtures stay usable without waddrmgr.
+		var addrmgrNs walletdb.ReadBucket
+		if s.addrStore != nil {
+			addrmgrNs = tx.ReadBucket(waddrmgr.NamespaceKey)
+			if addrmgrNs == nil {
+				return errMissingAddrmgrNamespace
+			}
+		}
+
 		return s.txStore.RangeTransactions(
 			ns, query.StartHeight, query.EndHeight,
 			func(txDetails []wtxmgr.TxDetails) (bool, error) {
@@ -1266,10 +1276,16 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 						)
 					}
 
-					details = append(
-						details,
-						*kvdbTxDetailInfo(&txDetails[i], status),
+					detail := kvdbTxDetailInfo(&txDetails[i], status)
+
+					err = s.populateEdgeAccounts(
+						ns, addrmgrNs, &txDetails[i], detail,
 					)
+					if err != nil {
+						return false, err
+					}
+
+					details = append(details, *detail)
 				}
 
 				return false, nil
@@ -1288,6 +1304,77 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 	}
 
 	return details, nil
+}
+
+// populateEdgeAccounts populates AccountName on owned outputs and spent inputs
+// of a listed KVDB tx detail when addrmgrNs is present.
+func (s *Store) populateEdgeAccounts(txmgrNs, addrmgrNs walletdb.ReadBucket,
+	raw *wtxmgr.TxDetails, detail *db.TxDetailInfo) error {
+
+	if addrmgrNs == nil {
+		return nil
+	}
+
+	// Credits store only output indexes, so resolve each owned output's
+	// owning account from the transaction's indexed PkScript in this view.
+	for i, out := range detail.OwnedOutputs {
+		name, err := s.resolveScriptAccount(
+			addrmgrNs, raw.MsgTx.TxOut[out.Index].PkScript,
+		)
+		if err != nil {
+			return err
+		}
+
+		detail.OwnedOutputs[i].AccountName = name
+	}
+
+	// Debits carry only outpoints, so read each parent tx inside this same
+	// read view to inherit the owning account from the spent output script.
+	for i, in := range detail.OwnedInputs {
+		prevOut := raw.MsgTx.TxIn[in.Index].PreviousOutPoint
+
+		prev, err := s.txStore.TxDetails(txmgrNs, &prevOut.Hash)
+		if err != nil {
+			return err
+		}
+
+		// Skip missing parents or out-of-range indexes rather than
+		// failing the listing; AccountName stays empty for that edge.
+		if prev == nil || int(prevOut.Index) >= len(prev.MsgTx.TxOut) {
+			continue
+		}
+
+		name, err := s.resolveScriptAccount(
+			addrmgrNs, prev.MsgTx.TxOut[prevOut.Index].PkScript,
+		)
+		if err != nil {
+			return err
+		}
+
+		detail.OwnedInputs[i].AccountName = name
+	}
+
+	return nil
+}
+
+// resolveScriptAccount maps a scriptPubKey to its owning KVDB account name,
+// sharing resolveAccountForScript with UTXO enrichment and returning "" when
+// unowned.
+func (s *Store) resolveScriptAccount(addrmgrNs walletdb.ReadBucket,
+	pkScript []byte) (string, error) {
+
+	owner, err := s.resolveAccountForScript(
+		addrmgrNs, pkScript, s.addrStore.ChainParams(),
+	)
+	if errors.Is(err, errUnownedScript) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	return owner.acctStore.AccountName(addrmgrNs, owner.acctNum)
 }
 
 // DeleteTx is not yet implemented for kvdb.

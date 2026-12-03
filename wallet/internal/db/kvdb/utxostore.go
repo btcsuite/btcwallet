@@ -963,13 +963,24 @@ func (s *Store) activeLeaseSet(txmgrNs walletdb.ReadBucket,
 
 // resolveAccountForCredit maps one legacy credit's pkScript to its
 // exact-script-preferred persisted owner, including managed address, account
-// origin, and read-locked spendability. Unowned scripts surface as
-// errUnownedScript so callers can skip them defensively.
+// origin, and read-locked spendability.
 func (s *Store) resolveAccountForCredit(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit,
 	chainParams *chaincfg.Params) (resolvedOwner, error) {
 
-	addrs, err := addressesFromPkScript(credit.PkScript, chainParams)
+	return s.resolveAccountForScript(
+		addrmgrNs, credit.PkScript, chainParams,
+	)
+}
+
+// resolveAccountForScript maps a scriptPubKey to its exact-script-preferred
+// persisted owner. Unowned scripts surface as errUnownedScript so callers can
+// skip or leave them unattributed.
+func (s *Store) resolveAccountForScript(addrmgrNs walletdb.ReadBucket,
+	pkScript []byte,
+	chainParams *chaincfg.Params) (resolvedOwner, error) {
+
+	addrs, err := addressesFromPkScript(pkScript, chainParams)
 	if err != nil {
 		if errors.Is(err, errNoAddressInPkScript) {
 			return resolvedOwner{}, errUnownedScript
