@@ -4244,3 +4244,131 @@ func TestDisconnectBlockIdentityError(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+// TestListTxDetailsAccountNames verifies that KVDB ListTxDetails resolves
+// AccountName on OwnedOutputs and spend-only OwnedInputs for both derived
+// accounts and raw imported addresses.
+func TestListTxDetailsAccountNames(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a BIP84 savings address and import a separate raw
+	// public key so the funding and spend txns touch both accounts.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	acctNum := createDerivedAccount(
+		t, acctStore.db, mgr, waddrmgr.KeyScopeBIP0084,
+		savingsAccountName,
+	)
+	bip84Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	impKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	var (
+		derivedAddr, importedAddr     address.Address
+		derivedScript, importedScript []byte
+	)
+
+	require.NoError(t, walletdb.Update(acctStore.db,
+		func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			addrs, err := bip84Mgr.NextExternalAddresses(ns, acctNum, 1)
+			require.NoError(t, err)
+
+			derivedAddr = addrs[0].Address()
+			derivedScript, err = txscript.PayToAddrScript(derivedAddr)
+			require.NoError(t, err)
+
+			imp, err := bip84Mgr.ImportPublicKey(
+				ns, impKey.PubKey(), nil,
+			)
+			require.NoError(t, err)
+
+			importedAddr = imp.Address()
+			importedScript, err = txscript.PayToAddrScript(importedAddr)
+
+			return err
+		},
+	))
+
+	// Record a funding tx paying both addresses and a spend-only tx.
+	fundingTx := wire.NewMsgTx(wire.TxVersion)
+	fundingTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&chainhash.Hash{91}, 0), nil, nil,
+	))
+	fundingTx.AddTxOut(wire.NewTxOut(10_000, derivedScript))
+	fundingTx.AddTxOut(wire.NewTxOut(20_000, importedScript))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       fundingTx,
+		Received: time.Unix(1710005000, 0),
+		Status:   db.TxStatusPending,
+		Credits: map[uint32]address.Address{
+			0: derivedAddr,
+			1: importedAddr,
+		},
+	}))
+
+	fundingHash := fundingTx.TxHash()
+	spendTx := wire.NewMsgTx(wire.TxVersion)
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 0), nil, nil,
+	))
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 1), nil, nil,
+	))
+	spendTx.AddTxOut(wire.NewTxOut(29_000, []byte{0x51}))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       spendTx,
+		Received: time.Unix(1710005010, 0),
+		Status:   db.TxStatusPending,
+	}))
+
+	// Act: List unmined tx details through the KVDB store adapter.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		StartHeight: -1,
+		EndHeight:   -1,
+	})
+
+	// Assert: Both OwnedOutputs on the funding tx and OwnedInputs on the
+	// spend-only tx carry their owning account names.
+	const imported = db.DefaultImportedAccountName
+
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+
+	byHash := map[chainhash.Hash]db.TxDetailInfo{
+		details[0].Hash: details[0],
+		details[1].Hash: details[1],
+	}
+
+	require.Equal(t, []db.TxOwnedOutput{
+		{
+			Index:       0,
+			Amount:      10_000,
+			AccountName: savingsAccountName,
+		},
+		{
+			Index:       1,
+			Amount:      20_000,
+			AccountName: imported,
+		},
+	}, byHash[fundingHash].OwnedOutputs)
+	require.Empty(t, byHash[fundingHash].OwnedInputs)
+	require.Empty(t, byHash[spendTx.TxHash()].OwnedOutputs)
+	require.Equal(t, []db.TxOwnedInput{
+		{
+			Index:       0,
+			Amount:      10_000,
+			AccountName: savingsAccountName,
+		},
+		{
+			Index:       1,
+			Amount:      20_000,
+			AccountName: imported,
+		},
+	}, byHash[spendTx.TxHash()].OwnedInputs)
+}
