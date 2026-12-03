@@ -1079,7 +1079,8 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	_, err = scanner.GetTx(ctx, payment.Hash)
 	require.ErrorIs(h, err, wallet.ErrTxNotFound)
 
-	bystanderHistory, err := bystander.ListTxns(ctx, 0, unminedHeight)
+	txQuery := wallet.TxQuery{EndHeight: unminedHeight}
+	bystanderHistory, err := bystander.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Len(h, bystanderHistory, 2)
 	require.ElementsMatch(h, []chainhash.Hash{
@@ -1118,7 +1119,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	require.Equal(h, history.BlockHeight, confirmed.Detail.Block.Height)
 	require.Equal(h, history.Block.BlockHash(), confirmed.Detail.Block.Hash)
 
-	scannerHistory, err := scanner.ListTxns(ctx, 0, unminedHeight)
+	scannerHistory, err := scanner.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Len(h, scannerHistory, 1)
 	require.Equal(h, payment.Hash, scannerHistory[0].Hash)
@@ -1141,7 +1142,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 
 	_, err = bystander.GetTx(ctx, payment.Hash)
 	require.ErrorIs(h, err, wallet.ErrTxNotFound)
-	historyAfter, err := bystander.ListTxns(ctx, 0, unminedHeight)
+	historyAfter, err := bystander.ListTxns(ctx, txQuery)
 	require.NoError(h, err)
 	require.Equal(h, bystanderHistory, historyAfter)
 
