@@ -1,14 +1,15 @@
 # Benchmarks
 
-This directory describes Wallet read benchmarks, their shared datasets and
-how to collect and report results. Use `make bench` from the repository root;
-see the [execution commands](./reproducibility.md#run-and-repeat).
+This directory covers Wallet read and startup synchronization benchmarks,
+their datasets, and how to collect and report results. Run `make bench` from
+the repository root. See the [read commands](reproducibility.md#run-and-repeat)
+and [startup commands](reproducibility.md#run-startup-benchmarks).
 
 ---
 
 ## 📐 Methodology
 
-Read scope, suite boundaries and comparison principles.
+Read and startup sync scope, suite boundaries, and comparison principles.
 
 **[➡️ Read the Methodology](./methodology.md)**
 
@@ -32,19 +33,26 @@ A short API report with measured sources, results and comparison notes.
 
 ## API reports
 
-Large-node latency summary (20,400 txns, 10,100 UTXOs, 20,300 ordinary
-addresses, 260 accounts) from the
-[full read collection](./reproducibility.md#full-read-collection). Get APIs
-show the repeated-lookup case; open each report for distinct-key, not-found,
-allocation, and smaller-node tables.
+- [ListUnspent](list_unspent.md)
+- [GetUtxo](get_utxo.md)
+- [ListAddresses](list_addresses.md)
+- [GetAddressInfo](get_address_info.md)
+- [GetTx](get_tx.md)
+- [ListTxns](list_txns.md)
+- [GetAccount](get_account.md)
+- [ListAccounts](list_accounts.md)
 
-| Wallet API | Legacy kvdb | Maintained kvdb | PostgreSQL | SQLite |
-| --- | ---: | ---: | ---: | ---: |
-| [ListUnspent](list_unspent.md) | 144.7 ms | 116.0 ms | 1.78 s | 172.5 ms |
-| [GetUtxo](get_utxo.md) | 18.6 µs | 54.0 ms | 1.56 ms | 1.46 ms |
-| [ListAddresses](list_addresses.md) | 37.0 s (1 call) | 34.3 s (1 call) | 169 ms (1 call) | 200 ms (1 call) |
-| [GetAddressInfo](get_address_info.md) | 3.3 µs | 33.8 µs | 256.9 µs | 120.4 µs |
-| [GetTx](get_tx.md) | 10.9 µs | 13.6 µs | 1.46 ms | 215.9 µs |
-| [ListTxns](list_txns.md) | 370.2 ms | 185.8 ms | 177.5 ms | 2.28 s |
-| [GetAccount](get_account.md) | 86.2 ms | 84.1 ms | 921.4 ms | 85.9 ms |
-| [ListAccounts](list_accounts.md) | 402.6 ms | 77.2 ms | 939.1 ms | 126.8 ms |
+## Startup-to-synced
+
+Startup-to-synced benchmarks define a 1,000-block catch-up matrix across
+`0%-hit`, `0.1%-hit`, `1%-hit`, and `10%-hit` on small, medium, and large
+Wallets plus coinbase-only controls for each size. Only `Large 0.1%-hit` is
+excluded because its 20,400 modeled Wallet transactions exceed Bitcoin's
+4,000,000 WU block-weight limit on their own; `Medium 0.1%-hit` and
+`Large 1%-hit` fit by trimming background payments in their hit blocks. The
+current collection measures all 14 feasible datasets (98 configurations: one
+unprofiled `1x` run per dataset, backend, and sync mode).
+
+| Dataset | Commands | Results |
+| --- | --- | --- |
+| [Startup matrix and cases](reproducibility.md#startup-chain-dataset) | [Run startup benchmarks](reproducibility.md#run-startup-benchmarks) | [Startup to synced](start_to_synced.md) |

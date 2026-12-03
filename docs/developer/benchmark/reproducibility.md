@@ -70,7 +70,8 @@ CPUs and architectures; a speedup factor applies to its measured environment.
 
 | Component | Image and settings |
 | --- | --- |
-| Wallet client | `golang:1.27.3-bookworm`; 1 CPU, 4 GiB, no swap, GOMAXPROCS=1, CGO=0, `-buildvcs=false -trimpath -p=1`. |
+| Wallet client | `golang:1.27.3-bookworm`; 1 CPU, 4 GiB for reads or 16 GiB for start-to-synced, no swap, GOMAXPROCS=1, CGO=0, `-buildvcs=false -trimpath -p=1`. |
+| Bitcoin Core (startup only) | `lightninglabs/bitcoin-core:30`, version 30.2, digest `sha256:844f2a308e243ce3aa3df7918bd2fe230259419280f7826a62b896510ad3dcbd`, 1 CPU, 12 GiB, no swap, regtest, `-disablewallet -txindex -blockfilterindex=1 -mocktime=2100000000`, RPC/ZMQ. |
 | PostgreSQL | `postgres:18-alpine`, version 18.4; 1 CPU, 1 GiB, same-host bridge TCP, `fsync=on`. |
 | SQLite | Embedded in the client; WAL, native `synchronous=FULL`, foreign keys, 5s busy timeout. Both SQL pools use the normal 25-connection limit. |
 
@@ -407,3 +408,197 @@ before Wallet startup so timed reads have planner statistics. Preparation and
 restoration remain outside timing.
 
 [lnd-revocation]: https://github.com/lightningnetwork/lnd/blob/1a359d4aa1e58daad2c3c5ade1ff3f415f91ac1b/lnwallet/revocation_producer.go#L23-L33
+
+## Startup chain dataset
+
+Startup reuses the shared Wallet account, address, key, and transaction
+lifecycles from [Shared node datasets](#shared-node-datasets) and
+[Observed reference](#observed-reference) with controlled block placement. See
+[Chain synchronization](methodology.md#chain-synchronization) for comparison
+scope.
+
+Starting unfunded Wallet state:
+
+- Pre-allocates the selected case's accounts, ordinary addresses (BIP84
+  receiving, BIP86 change/closing), and unused scope-1017 channel keys with zero
+  recovery lookahead, using the `small-node`, `medium-node`, or `large-node`
+  inventory matching the case's Wallet size (`smoke` uses `small-node`).
+- Starts at the common base height 104 with no transaction history; each native
+  Wallet discovers its transactions from Bitcoin Core blocks.
+- Kvdb allocates metadata through its scoped address manager, while SQL
+  bulk-loads the same genesis metadata via the shared read-fixture loaders.
+
+Nonzero workload graph:
+
+- Uses the [observed small-node lifecycle](#observed-reference) breakdown (one
+  deposit, 100 openings, 98 cooperative closes, two force closes, three sweeps;
+  204 transactions producing 101 spendable outputs) and repeats it 10x for
+  `medium-node` and 100x for `large-node` per
+  [Shared node datasets](#shared-node-datasets).
+- Transaction shapes: 1-to-2 openings and cooperative closes, 1-to-14
+  commitments, a 2-to-1 balance sweep, a 21-to-21 timeout/fee sweep, and a
+  20-to-1 final sweep.
+- Foreign-only force parents (two per deposit) need not appear as discovered
+  Wallet records.
+
+| Dataset | Background tx/block | Hit blocks (catch-up index) | Small wallet | Medium wallet | Large wallet |
+| --- | ---: | --- | --- | --- | --- |
+| Coinbase only | 0 | 0 (none) | `empty` (0 txns) | `medium-empty` (0 txns) | `large-empty` (0 txns) |
+| 0%-hit | 6,000 | 0 (none) | `hits-0` (0 txns) | `medium-hits-0` (0 txns) | `large-hits-0` (0 txns) |
+| 0.1%-hit | 6,000 (4,000 trimmed) | 1 (500) | `hits-1` (204 txns) | `medium-hits-1` (2,040 txns, trimmed) | — (>4M WU alone) |
+| 1%-hit | 6,000 (4,000 trimmed) | 10 (100,200,...,1,000) | `small-node` (204 txns) | `medium-hits-10` (2,040 txns) | `large-hits-10` (20,400 txns, trimmed) |
+| 10%-hit | 6,000 | 100 (10,20,...,1,000) | `hits-100` (204 txns) | `medium-node` (2,040 txns) | `large-node` (20,400 txns) |
+
+- **Matrix and current coverage**: Every cell catches up over 1,000 blocks
+  (heights 105..1,104). Backticked names are the 14 runner case IDs in the
+  current collection (98 measured configurations across seven backend/sync-mode
+  combinations per dataset). Only `Large 0.1%-hit` is excluded: placing all
+  20,400 modeled Wallet transactions into one hit block weighs about 13.8M WU
+  for the modeled Wallet history alone, so removing background traffic cannot
+  make it fit within Bitcoin's 4,000,000 WU consensus block-weight limit.
+- **Hit-rate and Wallet-size comparisons**: Within each Wallet size, nonzero
+  hit rates distribute the same Wallet transaction history in dependency order
+  across 1, 10, or 100 hit blocks (204 txns for small, 2,040 for medium, 20,400
+  for large, scaling payment/change addresses and transaction volume 10x and
+  100x per [Shared node datasets](#shared-node-datasets)). Hit rates count
+  blocks with actual Wallet matches, not transaction fractions, compact-filter
+  positives, or foreign-only parents.
+- **Coinbase-only controls (`empty`, `medium-empty`, `large-empty`)**: Mine
+  1,000 blocks containing only coinbase transactions (no unrelated traffic or
+  Wallet transactions) for each Wallet size, kept separate from the populated
+  hit-rate comparison.
+- **Development sanity case (`smoke`)**: Mines 10 populated catch-up blocks
+  (heights 105..114, 6,000 background tx/block) with all 204 small-Wallet
+  transactions in catch-up block 5 (height 109); used for quick local checks,
+  not the 14 measured datasets.
+- **Block assembly and background load**: Before mining, the fixture assigns
+  modeled Wallet transactions to hit blocks in dependency order. Populated
+  blocks normally carry 6,000 unrelated P2WPKH-to-P2WSH payments (~3.66M WU,
+  ~1.4 MB) followed by any scheduled Wallet transactions, approximating the
+  [mainnet reference window](https://mempool.space/api/v1/blocks/973183)
+  (heights 973169..973183, ~3.99M WU, 1.58 MB median). In `medium-hits-1` and
+  `large-hits-10`, each hit block carries 2,040 modeled Wallet transactions
+  (~1.38M WU), so those hit blocks cap background at 4,000 payments (at most
+  3,816,000 WU per hit block). The 2,000 held payments move into the next
+  catch-up block when one follows (replacing their lanes' next payments), so
+  every non-hit block keeps 6,000 payments (`medium-hits-1` mines 5,998,000 and
+  `large-hits-10` mines 5,980,000 of 6,000,000 background payments; the final
+  hit block at catch-up block 1,000 in `large-hits-10` has no subsequent block).
+- **Simplifications**: Controlled placement compresses the observed 731-block
+  lnd lifecycle and substitutes tagged P2WSH witnesses for Lightning CSV/CLTV
+  contracts, omitting mainnet script variety and contract timing.
+
+### Prepare and reuse the startup fixture
+
+- **Common base (`chain/base`)**: Stopped regtest chain at height 104 holding
+  the miner deposit coinbases (each maturing by the block that spends it) and
+  the background-lane fan-out. Only a first SQL preparation emits the base-104
+  hash in benchmark stdout; kvdb leaf selectors suppress parent logs without
+  `-test.v`, and reused fixtures emit only `startup target:`.
+- **Case targets (`chain/<case>/target`)**: Mined through real Bitcoin Core
+  `generateblock` after Wallet shutdown, ending at height 114 (`smoke`) or 1104
+  (full cases). Every case, including zero-history controls, saves its own
+  closed target.
+- **Fixture layout**: Stored under `start-to-synced/v3/bitcoin-30.2` on
+  `btcwallet-bench-fixtures`, with kvdb baselines at `kvdb/<case>.db` and SQL
+  baselines at `<schema-hash>/<backend>/<case>.db`. Each sample restores a
+  private copy.
+- **Timeouts**: Allow 20 minutes for untimed preparation and 30 minutes for the
+  measured sample (1-hour command timeout). Inspect block weights, bytes, and
+  placement separately from timing runs.
+
+To record the base-104 hash when running kvdb leaf selectors or reusing saved
+fixtures, inspect a writable private copy of the saved target outside timing
+with the fixture volume mounted read-only (substitute `chain/base` for
+`chain/$CASE/target` to query the shared base alone):
+
+```sh
+# Query height 104 and the target tip from a private copy without mutating
+# the saved fixture volume. Replace smoke with the measured case ID.
+case=smoke
+docker run --rm --entrypoint sh -e CASE="$case" \
+  -v btcwallet-bench-fixtures:/fixtures:ro \
+  lightninglabs/bitcoin-core:30@sha256:844f2a308e243ce3aa3df7918bd2fe230259419280f7826a62b896510ad3dcbd \
+  -ec 'cp -a "/fixtures/start-to-synced/v3/bitcoin-30.2/chain/$CASE/target" \
+      /tmp/chain
+    bitcoind -regtest -server -datadir=/tmp/chain -disablewallet \
+      -listen=0 -mocktime=2100000000 -daemonwait
+    bitcoin-cli -regtest -datadir=/tmp/chain -rpcwait getblockhash 104
+    bitcoin-cli -regtest -datadir=/tmp/chain getbestblockhash
+    bitcoin-cli -regtest -datadir=/tmp/chain stop'
+```
+
+### Run startup benchmarks
+
+Run these commands from a checkout that includes the startup runner cases and
+entrypoints; [start_to_synced.md](start_to_synced.md) records the measured
+source revisions for each group of cases. Select one backend and case per
+invocation. The case in the benchmark pattern must match `case=`. Repeat a
+smoke command to reuse its saved fixture.
+
+```sh
+BENCH_PACKAGE=./wallet/bench \
+BENCH_CASE='^BenchmarkStartToSynced$/^smoke$' \
+  make bench method=start-to-synced db=sqlite case=smoke duration=1x \
+  out=/tmp/btcwallet-bench/startup-smoke
+```
+
+For kvdb, use `./wallet` with `^BenchmarkStartToSynced$/^smoke$/^Legacy$`
+for `db=legacy` or `^BenchmarkStartToSynced$/^smoke$/^KVDB$` for `db=kvdb`.
+For PostgreSQL, use the SQLite package and pattern with `db=postgres`.
+For a full case, substitute any of the 14 matrix case IDs above for `smoke`:
+`empty`, `hits-0`, `hits-1`, `small-node`, `hits-100`, `medium-empty`,
+`medium-hits-0`, `medium-hits-1`, `medium-hits-10`, `medium-node`,
+`large-empty`, `large-hits-0`, `large-hits-10`, or `large-node`. Keep separate
+output roots and logs for each sample.
+
+For forced compact filters, use
+`^BenchmarkStartToSyncedCFilters$/^smoke$/^KVDB$` in `./wallet`, or
+`^BenchmarkStartToSyncedCFilters$/^smoke$` in `./wallet/bench`. Both modes
+restore the same fixtures and use the same resources.
+
+```sh
+BENCH_PACKAGE=./wallet/bench \
+BENCH_CASE='^BenchmarkStartToSyncedCFilters$/^smoke$' \
+  make bench method=start-to-synced db=sqlite case=smoke duration=1x \
+  out=/tmp/btcwallet-bench/startup-cfilters
+```
+
+Capture profiles in separate 1x invocations. Use `profile=mem` for a heap
+capture.
+
+```sh
+BENCH_PACKAGE=./wallet/bench \
+BENCH_CASE='^BenchmarkStartToSynced$/^small-node$' \
+  make bench method=start-to-synced db=sqlite case=small-node \
+  profile=cpu duration=1x out=/tmp/btcwallet-bench/startup-profiles
+```
+
+## Matched sync-mode protocol
+
+- **Configurations**: Compare legacy rescan (`BenchmarkStartToSynced`) with
+  both full-block (`BenchmarkStartToSynced`) and forced compact-filter
+  (`BenchmarkStartToSyncedCFilters`) modes on maintained kvdb, SQLite, and
+  PostgreSQL using the same chain, Wallet baselines, and resource limits (seven
+  configurations per dataset; 98 measured configurations across the 14 current
+  datasets).
+- **Sampling**: Run one unprofiled `1x` startup per dataset, backend, and sync
+  mode, running configurations serially on the same host and fixtures. The read
+  API suite keeps its eight-sample
+  [serial schedule](#serial-schedule-and-collection-record). Measured startup
+  result tables are published in [start_to_synced.md](start_to_synced.md).
+- **Output census**: After timing, each sample logs its unspent outpoints and
+  satoshi values. Sort by outpoint and verify identical sets across
+  configurations matching the spendable UTXO count and owned value in
+  [Shared node datasets](#shared-node-datasets): 0 outputs and 0 sat for all
+  coinbase-only and `0%-hit` controls (`empty`, `hits-0`, `medium-empty`,
+  `large-empty`, `medium-hits-0`, `large-hits-0`), the `small-node` column for
+  `smoke`, `hits-1`, `small-node`, and `hits-100`, the `medium-node` column for
+  `medium-hits-1`, `medium-hits-10`, and `medium-node`, and the `large-node`
+  column for `large-hits-10` and `large-node`.
+- **Run evidence**: Record preparation and measured revisions, base-104 and
+  target hashes, raw logs, executable hashes, run order, and exclusions. Each
+  leaf logs `startup target:`; for kvdb leaves or reused fixtures, query the
+  base-104 hash outside timing with the
+  [private-copy inspection command](#prepare-and-reuse-the-startup-fixture)
+  and confirm its tip matches `startup target:`.
