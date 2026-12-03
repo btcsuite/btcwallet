@@ -95,7 +95,7 @@ func listRawImportedAddresses(ctx context.Context, q *sqlc.Queries,
 		ctx, sqlc.ListRawImportedAddressesParams{
 			WalletID:  int64(query.WalletID),
 			PageLimit: int64(query.Page.Limit()) + 1,
-			CursorID:  rawAddressCursor(query),
+			CursorID:  addressCursor(query),
 		},
 	)
 	if err != nil {
@@ -115,8 +115,8 @@ func listRawImportedAddresses(ctx context.Context, q *sqlc.Queries,
 	return items, nil
 }
 
-// rawAddressCursor converts an optional page cursor into a nullable sqlc value.
-func rawAddressCursor(q db.ListAddressesQuery) sql.NullInt64 {
+// addressCursor converts an optional page cursor into a nullable sqlc value.
+func addressCursor(q db.ListAddressesQuery) sql.NullInt64 {
 	if q.Page.After == nil {
 		return sql.NullInt64{}
 	}
@@ -132,20 +132,12 @@ func rawAddressCursor(q db.ListAddressesQuery) sql.NullInt64 {
 func buildAddressPageParams(
 	q db.ListAddressesQuery) sqlc.ListAddressesByAccountParams {
 
-	params := sqlc.ListAddressesByAccountParams{
+	return sqlc.ListAddressesByAccountParams{
 		WalletID:    int64(q.WalletID),
 		Purpose:     int64(q.Scope.Purpose),
 		CoinType:    int64(q.Scope.Coin),
 		AccountName: *q.AccountName,
+		CursorID:    addressCursor(q),
 		PageLimit:   int64(q.Page.Limit()) + 1,
 	}
-
-	if q.Page.After != nil {
-		params.CursorID = sql.NullInt64{
-			Int64: int64(*q.Page.After),
-			Valid: true,
-		}
-	}
-
-	return params
 }

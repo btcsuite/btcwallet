@@ -460,20 +460,27 @@ FROM derived_addresses AS da
 INNER JOIN addresses AS a ON da.address_id = a.id
 INNER JOIN accounts AS acc ON da.account_id = acc.id
 INNER JOIN key_scopes AS ks ON acc.scope_id = ks.id
-INNER JOIN wallets AS w ON a.wallet_id = w.id
+INNER JOIN wallets AS w ON acc.wallet_id = w.id
 LEFT JOIN address_secrets AS s ON a.id = s.address_id
 WHERE
-    da.wallet_id = ?1
-    AND ks.purpose = ?2
-    AND ks.coin_type = ?3
-    AND acc.account_name = ?4
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = ?1
+            AND target_scope.wallet_id = ?1
+            AND target_scope.purpose = ?2
+            AND target_scope.coin_type = ?3
+            AND target.account_name = ?4
+    )
     -- sqlc.arg()/sqlc.narg() calls are bind parameters, not column
     -- references; the RF02 suppression below silences a false-positive
     -- from sqlfluff, which cannot distinguish sqlc pseudo-functions
     -- from column names in a multi-table JOIN context.
-    AND (
-        ?5 IS NULL -- noqa: RF02
-        OR da.address_id > ?5 -- noqa: RF02
+    AND da.address_id > coalesce(
+        cast(?5 AS INTEGER), 0 -- noqa: RF02
     )
 ORDER BY da.address_id
 LIMIT ?6
@@ -484,7 +491,7 @@ type ListAddressesByAccountParams struct {
 	Purpose     int64
 	CoinType    int64
 	AccountName string
-	CursorID    interface{}
+	CursorID    sql.NullInt64
 	PageLimit   int64
 }
 
@@ -513,6 +520,14 @@ type ListAddressesByAccountRow struct {
 
 // Lists HD-derived addresses for an account identified by wallet_id, key scope
 // (purpose/coin_type), and account name, ordered by address ID.
+//
+// Performance:
+//   - The scalar subquery resolves the account once, so the page is a range
+//     scan of idx_derived_addresses_account_address that already yields
+//     address ID order. The scan stops after page_limit rows instead of joining
+//     and sorting every derived address in the wallet on each page.
+//   - Address IDs start at 1, so a NULL cursor becomes 0 and keeps the cursor a
+//     sargable range bound instead of an OR that disables the index range.
 func (q *Queries) ListAddressesByAccount(ctx context.Context, arg ListAddressesByAccountParams) ([]ListAddressesByAccountRow, error) {
 	rows, err := q.query(ctx, q.listAddressesByAccountStmt, ListAddressesByAccount,
 		arg.WalletID,

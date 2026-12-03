@@ -373,6 +373,14 @@ type Querier interface {
 	ListAddressTypes(ctx context.Context) ([]AddressType, error)
 	// Lists HD-derived addresses for an account identified by wallet_id, key scope
 	// (purpose/coin_type), and account name, ordered by address ID.
+	//
+	// Performance:
+	// - The scalar subquery resolves the account once, so the page is a range
+	//   scan of idx_derived_addresses_account_address that already yields
+	//   address ID order. The scan stops after page_limit rows instead of joining
+	//   and sorting every derived address in the wallet on each page.
+	// - Address IDs start at 1, so a NULL cursor becomes 0 and keeps the cursor a
+	//   sargable range bound instead of an OR that disables the index range.
 	ListAddressesByAccount(ctx context.Context, arg ListAddressesByAccountParams) ([]ListAddressesByAccountRow, error)
 	// Resolves a batch of script pubkeys to the wallet-owned address rows in a
 	// single query. Returns one row per matching script; scripts with no matching

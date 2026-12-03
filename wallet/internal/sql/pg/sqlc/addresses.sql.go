@@ -445,30 +445,40 @@ SELECT
     acc.master_fingerprint,
     w.is_watch_only AS wallet_is_watch_only,
     (s.encrypted_script IS NOT NULL)::BOOLEAN AS has_script,
-    exists(
-        SELECT 1
-        FROM utxos AS u
-        WHERE u.address_id = a.id
-    ) AS is_used
+    (used.address_id IS NOT NULL)::BOOLEAN AS is_used
 FROM derived_addresses AS da
 INNER JOIN addresses AS a ON da.address_id = a.id
 INNER JOIN accounts AS acc ON da.account_id = acc.id
 INNER JOIN key_scopes AS ks ON acc.scope_id = ks.id
-INNER JOIN wallets AS w ON a.wallet_id = w.id
+INNER JOIN wallets AS w ON acc.wallet_id = w.id
 LEFT JOIN address_secrets AS s ON a.id = s.address_id
+LEFT JOIN LATERAL (
+    SELECT u.address_id
+    FROM utxos AS u
+    WHERE u.address_id = a.id
+    -- Every candidate shares this key; the ordering only satisfies AM09.
+    ORDER BY u.address_id
+    LIMIT 1
+) AS used ON TRUE
 WHERE
-    da.wallet_id = $1
-    AND ks.purpose = $2
-    AND ks.coin_type = $3
-    AND acc.account_name = $4
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = $1
+            AND target_scope.wallet_id = $1
+            AND target_scope.purpose = $2
+            AND target_scope.coin_type = $3
+            AND target.account_name = $4
+    )
     -- sqlc.arg()/sqlc.narg() calls are bind parameters, not column
     -- references; the RF02 suppression below silences a false-positive
     -- from sqlfluff, which cannot distinguish sqlc pseudo-functions
     -- from column names in a multi-table JOIN context.
-    AND (
-        $5::BIGINT IS NULL -- noqa: RF02
-        OR da.address_id > $5::BIGINT -- noqa: RF02
-    )
+    AND da.address_id > coalesce($5::BIGINT, 0) -- noqa: RF02
+    AND a.id > coalesce($5::BIGINT, 0) -- noqa: RF02
 ORDER BY da.address_id
 LIMIT $6::BIGINT
 `
@@ -507,6 +517,20 @@ type ListAddressesByAccountRow struct {
 
 // Lists HD-derived addresses for an account identified by wallet_id, key scope
 // (purpose/coin_type), and account name, ordered by address ID.
+//
+// Performance:
+//   - The scalar subquery resolves the account once, so the page is a range
+//     scan of idx_derived_addresses_account_address that already yields
+//     address ID order. The scan stops after page_limit rows instead of joining
+//     and sorting every derived address in the wallet on each page.
+//   - Address IDs start at 1, so a NULL cursor becomes 0 and keeps the cursor a
+//     sargable range bound instead of an OR that disables the index range.
+//   - a.id repeats the cursor bound because the planner may merge-join on the
+//     addresses primary key; the bound starts that scan at the page.
+//   - is_used is still derived from utxos (ADR 0011), but through a lateral
+//     probe that reads one idx_utxos_by_address entry per listed address. With
+//     a plain EXISTS the planner builds a hash over the entire utxos table on
+//     every page instead.
 func (q *Queries) ListAddressesByAccount(ctx context.Context, arg ListAddressesByAccountParams) ([]ListAddressesByAccountRow, error) {
 	rows, err := q.db.Query(ctx, ListAddressesByAccount,
 		arg.WalletID,
