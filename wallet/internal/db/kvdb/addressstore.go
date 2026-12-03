@@ -292,7 +292,7 @@ func (s *Store) GetAddress(ctx context.Context,
 			return errMissingAddrmgrNamespace
 		}
 
-		info, err = resolvedAddressInfo(ns, addrMgr, addr)
+		info, err = resolvedOwnedAddressInfo(ns, addrMgr, addr)
 
 		return err
 	})
@@ -392,99 +392,132 @@ func resolveOwnedScripts(ns walletdb.ReadBucket, addrMgr waddrmgr.AddrStore,
 	return nil
 }
 
-// resolvedOwnedAddressInfo prefers a persisted owner of the exact script.
-// If only hash aliases match, it preserves the first legacy owner.
-func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
-	resolver waddrmgr.AddrStore,
-	addr address.Address) (*db.AddressInfo, error) {
+// resolvedOwner holds the winning persisted owner for an address along with
+// its account origin and local signing custody captured under
+// ForEachAddressOwner's read lock.
+type resolvedOwner struct {
+	acctStore       waddrmgr.AccountStore
+	managed         waddrmgr.ManagedAddress
+	acctNum         uint32
+	accountImported bool
+	spendable       bool
+}
 
-	// Read wallet mode before entering the root-locked callback. Encoded
-	// identity distinguishes script formats and already normalizes P2PK
-	// addresses to P2PKH, matching the legacy scoped lookup contract.
-	watchOnly := resolver.WatchOnly()
+// ownedAddressBeats reports whether a candidate address owner ranks ahead of
+// the current selection across waddrmgr's unordered scoped-manager map. It
+// establishes a deterministic total order: exact script format first, then
+// local signing custody, then lowest (Purpose, Coin) scope.
+func ownedAddressBeats(candExact, candSpendable bool,
+	candScope waddrmgr.KeyScope, curExact, curSpendable bool,
+	curScope waddrmgr.KeyScope) bool {
+
+	// Prefer an exact script-format match over a hash-only alias so each
+	// script carries its own row metadata and matches SQL's unique
+	// script_pub_key lookup.
+	if candExact != curExact {
+		return candExact
+	}
+
+	// Among equally exact owners, prefer local signing custody so a
+	// watch-only import in another scope cannot downgrade a spendable key.
+	if candSpendable != curSpendable {
+		return candSpendable
+	}
+
+	// Break remaining ties by lowest (Purpose, Coin) scope so selection is
+	// independent of Go's randomized map iteration order.
+	if candScope.Purpose != curScope.Purpose {
+		return candScope.Purpose < curScope.Purpose
+	}
+
+	return candScope.Coin < curScope.Coin
+}
+
+// resolveOwnedAddress selects the persisted owner for addr under
+// ForEachAddressOwner's read lock, preferring exact script format, local
+// signing custody, then lowest (Purpose, Coin) scope.
+func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
+	addr address.Address) (resolvedOwner, error) {
+
+	// Encoded identity distinguishes script formats and normalizes P2PK
+	// addresses to P2PKH, matching waddrmgr's legacy scoped lookup.
 	encoded := addr.EncodeAddress()
 
 	var (
-		owned      *db.AddressInfo
-		ownedExact bool
+		owner      resolvedOwner
+		ownerExact bool
 	)
 
 	err := resolver.ForEachAddressOwner(ns, addr, func(
 		manager waddrmgr.AccountStore, account uint32,
 		managed waddrmgr.ManagedAddress) error {
 
-		imported, err := accountIsImported(ns, manager, account)
+		// Capture account origin once here so downstream callers reuse
+		// it without issuing a second account-bucket lookup.
+		accountImported, err := accountIsImported(ns, manager, account)
 		if err != nil {
 			return err
 		}
 
-		info, err := managedAddressInfo(
-			ns, manager, watchOnly, imported, managed,
+		// Read the lock-free WatchOnly atomic and per-address
+		// privKeyEncrypted together inside ForEachAddressOwner's read
+		// lock so both observe the same side of ConvertToWatchingOnly.
+		spendable, err := ownerIsSpendable(
+			resolver.WatchOnly(), accountImported, account, managed,
 		)
 		if err != nil {
 			return err
 		}
 
-		// An exact match carries the requested script's metadata. Keep
-		// the first owner when two matches have the same exactness.
+		// Compare the candidate against the current winner using the
+		// deterministic exactness, custody, and scope ranking.
 		exact := managed.Address().EncodeAddress() == encoded
-		if owned == nil || (exact && !ownedExact) {
-			owned = info
-			ownedExact = exact
+		if owner.acctStore == nil || ownedAddressBeats(
+			exact, spendable, manager.Scope(),
+			ownerExact, owner.spendable, owner.acctStore.Scope(),
+		) {
+
+			owner = resolvedOwner{
+				acctStore:       manager,
+				managed:         managed,
+				acctNum:         account,
+				accountImported: accountImported,
+				spendable:       spendable,
+			}
+			ownerExact = exact
 		}
 
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("lookup scoped owners: %w", err)
+		return resolvedOwner{}, fmt.Errorf(
+			"lookup scoped owners: %w", err,
+		)
 	}
 
-	if owned == nil {
-		return nil, db.ErrAddressNotFound
+	if owner.acctStore == nil {
+		return resolvedOwner{}, db.ErrAddressNotFound
 	}
 
-	return owned, nil
+	return owner, nil
 }
 
-// resolvedAddressInfo resolves one legacy managed address without enumerating
-// its account; synthetic address IDs are only pagination cursors.
-func resolvedAddressInfo(ns walletdb.ReadBucket,
+// resolvedOwnedAddressInfo resolves the exact-script owner for addr while
+// reusing the account origin and custody captured under ForEachAddressOwner's
+// read lock.
+func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 	resolver waddrmgr.AddrStore,
 	addr address.Address) (*db.AddressInfo, error) {
 
-	managedAddr, err := resolver.Address(ns, addr)
-	if err != nil {
-		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-			return nil, db.ErrAddressNotFound
-		}
-
-		return nil, fmt.Errorf("lookup address: %w", err)
-	}
-
-	// Look the account up by the address waddrmgr actually persisted, not by
-	// the one the caller passed. ScopedKeyManager.Address normalizes a P2PK
-	// address to its P2PKH form before reading the row, but AddrAccount does
-	// not, so handing it the original address would miss every wallet-owned
-	// P2PK address — its serialized-pubkey lookup cannot match a pubkey-hash
-	// row.
-	manager, account, err := resolver.AddrAccount(ns, managedAddr.Address())
-	if err != nil {
-		return nil, fmt.Errorf("lookup address account: %w", err)
-	}
-
-	accountImported, err := accountIsImported(ns, manager, account)
+	owner, err := resolveOwnedAddress(ns, resolver, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := managedAddressInfo(
-		ns, manager, resolver.WatchOnly(), accountImported, managedAddr,
+	return managedAddressInfoWithWatchOnly(
+		ns, owner.acctStore, owner.accountImported, !owner.spendable,
+		owner.managed,
 	)
-	if err != nil {
-		return nil, err
-	}
-
-	return info, nil
 }
 
 // ListAddresses returns one page of addresses from the legacy address-manager
@@ -627,8 +660,7 @@ func (s *Store) buildAddressSecret(ns walletdb.ReadBucket,
 	// normalizes a P2PK address to its P2PKH form before reading the row,
 	// but AddrAccount does not, so handing it the caller's original address
 	// would miss every wallet-owned P2PK address — its serialized-pubkey
-	// lookup cannot match a pubkey-hash row. resolvedAddressInfo resolves
-	// the same way for the info path.
+	// lookup cannot match a pubkey-hash row.
 	managedAddr, err := s.addrStore.Address(ns, addr)
 	if err != nil {
 		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
@@ -1215,6 +1247,29 @@ func managedAddressInfo(
 	walletIsWatchOnly bool, accountImported bool,
 	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
 
+	// Reuse the single KVDB custody predicate so list/creation paths apply
+	// the same watch-only classification as owner resolution.
+	spendable, err := ownerIsSpendable(
+		walletIsWatchOnly, accountImported,
+		managedAddr.InternalAccount(), managedAddr,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return managedAddressInfoWithWatchOnly(
+		ns, manager, accountImported, !spendable, managedAddr,
+	)
+}
+
+// managedAddressInfoWithWatchOnly adapts one legacy managed address using a
+// pre-captured watch-only flag so read-locked owner resolution does not
+// re-read privKeyEncrypted after releasing ForEachAddressOwner's lock.
+func managedAddressInfoWithWatchOnly(
+	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
+	accountImported bool, isWatchOnly bool,
+	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
+
 	scriptPubKey, err := txscript.PayToAddrScript(managedAddr.Address())
 	if err != nil {
 		return nil, fmt.Errorf("pay to address script: %w", err)
@@ -1231,17 +1286,10 @@ func managedAddressInfo(
 		keyScope      = db.KeyScope(manager.Scope())
 	)
 
-	rawImported := managedAddr.Imported()
-
-	// Only HD accounts contribute account custody. Raw imports retain their
-	// own private-key classification even when the bucket is imported.
-	accountWatchOnly := accountImported
 	isImported := accountImported
-
-	if rawImported {
+	if managedAddr.Imported() {
 		// Raw imports report imported status independently of account custody.
 		isImported = true
-		accountWatchOnly = false
 		accountNumber = 0
 		accountName = db.DefaultImportedAccountName
 	} else {
@@ -1253,13 +1301,6 @@ func managedAddressInfo(
 
 	derivation, err := managedAddressDerivation(
 		ns, managedAddr, keyScope, accountNumber, accountImported,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	isWatchOnly, err := managedAddressIsWatchOnly(
-		walletIsWatchOnly, managedAddr,
 	)
 	if err != nil {
 		return nil, err
@@ -1289,7 +1330,7 @@ func managedAddressInfo(
 		ScriptPubKey:         scriptPubKey,
 		PubKey:               derivation.pubKey,
 		HasScript:            addrType.HasScript,
-		IsWatchOnly:          isWatchOnly || accountWatchOnly,
+		IsWatchOnly:          isWatchOnly,
 		IsUsed:               managedAddr.Used(ns),
 	}, nil
 }
@@ -1379,6 +1420,29 @@ func managedAddressPubKey(
 	}
 
 	return managedAddr.PubKey().SerializeUncompressed()
+}
+
+// ownerIsSpendable reports whether an address owner holds local signing
+// custody under KVDB's unified spendability rules: neither wallet/address-level
+// watch-only nor an account-level imported xpub.
+func ownerIsSpendable(walletWatchOnly, accountImported bool, acctNum uint32,
+	managedAddr waddrmgr.ManagedAddress) (bool, error) {
+
+	addrWatchOnly, err := managedAddressIsWatchOnly(
+		walletWatchOnly, managedAddr,
+	)
+	if err != nil {
+		return false, err
+	}
+
+	// The raw-imported pseudo-account can hold imported private-key rows,
+	// so address-level key material decides spendability there. Ordinary
+	// imported xpub accounts are account-level watch-only and remain
+	// non-spendable independent of wallet lock state.
+	accountWatchOnly := accountImported &&
+		acctNum != waddrmgr.ImportedAddrAccount
+
+	return !addrWatchOnly && !accountWatchOnly, nil
 }
 
 // managedAddressIsWatchOnly reports whether a managed address is unable to
