@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
@@ -23,8 +25,166 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/chain/port"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
 )
+
+// runLegacyStartToSynced includes durable Wallet loading, matching the work
+// performed inside Manager.Start. Defers drain this sample before the next.
+func runLegacyStartToSynced(b *testing.B, fixture string,
+	node *testcontainers.DockerContainer, tip waddrmgr.BlockStamp) {
+
+	b.Helper()
+	// Go reports leaf logs; retain the actual endpoint with each sample.
+	b.Logf("startup target: %d:%s", tip.Height, tip.Hash)
+
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Minute)
+	defer cancel()
+
+	path := syncBenchmarkKVDBPath(b, fixture)
+	// Persist freelists like Manager's default; otherwise the native leaves
+	// perform different bbolt writes during the measured synchronization.
+	dbConn, err := walletdb.Open("bdb", path, false, time.Minute, false)
+
+	require.NoError(b, err)
+	defer func() { require.NoError(b, dbConn.Close()) }()
+
+	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, b, node)
+	defer stopSource()
+
+	finishProfile := bwtest.StartBenchmarkProfile(b)
+	defer finishProfile()
+
+	b.StartTimer()
+
+	// Load the durable wallet inside the same measured startup boundary.
+	w, err := OpenWithRetry(
+		dbConn, []byte(InsecurePubPassphrase), nil,
+		&chaincfg.RegressionNetParams, 0, 10*time.Millisecond,
+	)
+	require.NoError(b, err)
+
+	defer func() {
+		finishProfile()
+		w.StopDeprecated()
+		w.WaitForShutdown()
+	}()
+
+	w.StartDeprecated()
+	w.SynchronizeRPC(source)
+
+	// Match Info's live-tip RPC so netpoll can run on one processor. A
+	// memory-only runnable observer delays the scanner's network replies.
+	for {
+		hash, height, err := source.GetBestBlock()
+		require.NoError(b, err)
+
+		stamp := w.addrStore.SyncedTo()
+		if height == tip.Height && hash.IsEqual(&tip.Hash) &&
+			w.ChainSynced() && stamp.Height == tip.Height &&
+			stamp.Hash == tip.Hash {
+
+			break
+		}
+
+		require.NoError(b, ctx.Err())
+		runtime.Gosched()
+	}
+
+	b.StopTimer()
+	finishProfile()
+
+	// Preserve a public result census after measurement so external receipts
+	// can reject a completed scan that omitted or changed wallet funds.
+	utxos, err := w.ListUnspentDeprecated(0, 999999, "")
+	require.NoError(b, err)
+
+	outputs := make([]string, 0, len(utxos))
+	for _, utxo := range utxos {
+		amount, err := btcutil.NewAmount(utxo.Amount)
+		require.NoError(b, err)
+
+		outputs = append(outputs, fmt.Sprintf(
+			"%s:%d=%d", utxo.TxID, utxo.Vout, amount,
+		))
+	}
+	// Keep both census fields inside Go’s benchmark log limit.
+	b.Logf("startup outputs: %d, startup output set: %s",
+		len(utxos), strings.Join(outputs, ","))
+}
+
+// runMaintainedStartToSynced times Start through exact public Info readiness;
+// physical storage opening and all teardown remain outside the sample.
+func runMaintainedStartToSynced(b *testing.B, fixture string,
+	node *testcontainers.DockerContainer, tip waddrmgr.BlockStamp,
+	method SyncMethod) {
+
+	b.Helper()
+	// Go reports leaf logs; retain the actual endpoint with each sample.
+	b.Logf("startup target: %d:%s", tip.Height, tip.Hash)
+
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Minute)
+	defer cancel()
+
+	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, b, node)
+	defer stopSource()
+
+	manager, err := NewManager(ctx, ManagerConfig{
+		Backend: DBBackendKVDB, DataSource: syncBenchmarkKVDBPath(b, fixture),
+		ChainParams: chaincfg.RegressionNetParams, ChainSource: source,
+		SyncMethod:              method,
+		WalletSyncRetryInterval: 10 * time.Millisecond,
+		KVDBPubPassphrase:       []byte(InsecurePubPassphrase),
+	})
+
+	require.NoError(b, err)
+	defer func() { require.NoError(b, manager.Stop()) }()
+
+	finishProfile := bwtest.StartBenchmarkProfile(b)
+	defer finishProfile()
+
+	b.StartTimer()
+
+	wallets, err := manager.Start(ctx)
+	require.NoError(b, err)
+
+	for {
+		info, err := wallets[0].Info(ctx)
+		require.NoError(b, err)
+
+		if info.Synced && info.SyncedTo.Height == tip.Height &&
+			info.SyncedTo.Hash == tip.Hash {
+
+			break
+		}
+
+		require.NoError(b, ctx.Err())
+		runtime.Gosched()
+	}
+
+	b.StopTimer()
+	finishProfile()
+
+	// Read only after timer/profile capture; the same canonical outpoints and
+	// satoshi values must be discovered by both forced strategies.
+	utxos, err := wallets[0].ListUnspent(ctx, UtxoQuery{
+		MinConfs: 0,
+		MaxConfs: 999999,
+	})
+	require.NoError(b, err)
+
+	outputs := make([]string, 0, len(utxos))
+	for _, utxo := range utxos {
+		outputs = append(outputs, fmt.Sprintf(
+			"%s=%d", utxo.OutPoint.String(), utxo.Amount,
+		))
+	}
+	// Keep both census fields inside Go’s benchmark log limit.
+	b.Logf("startup outputs: %d, startup output set: %s",
+		len(utxos), strings.Join(outputs, ","))
+}
 
 const (
 	// benchBlocksToSync is the number of blocks to generate and sync during
