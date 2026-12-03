@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -161,7 +160,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 
 	chainParams := s.addrStore.ChainParams()
 
-	binding, addr, err := s.resolveAccountForCredit(
+	owner, err := s.resolveAccountForCredit(
 		addrmgrNs, credit, chainParams,
 	)
 	if err != nil {
@@ -172,7 +171,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 		return nil, err
 	}
 
-	return s.enrichCredit(addrmgrNs, credit, addr, binding, leaseSet)
+	return s.enrichCredit(addrmgrNs, credit, owner, leaseSet)
 }
 
 // ListUTXOs lists current wallet-owned UTXOs through the legacy wtxmgr query
@@ -658,7 +657,7 @@ func (s *Store) balanceOutputAccepted(addrmgrNs walletdb.ReadBucket,
 		return false, nil
 	}
 
-	owner, account, ok := s.classifyBalanceUTXO(
+	owner, ok := s.classifyBalanceUTXO(
 		addrmgrNs, output, chainParams,
 	)
 	if !ok {
@@ -666,7 +665,7 @@ func (s *Store) balanceOutputAccepted(addrmgrNs walletdb.ReadBucket,
 	}
 
 	allowed, err := balanceFilterAllows(
-		addrmgrNs, scopeFilter, owner, params, nameAcct, account,
+		addrmgrNs, scopeFilter, owner, params, nameAcct,
 	)
 	if err != nil {
 		return false, err
@@ -729,52 +728,49 @@ func (s *Store) resolveBalanceNameFilter(addrmgrNs walletdb.ReadBucket,
 	return &acctNum, true, nil
 }
 
-// classifyBalanceUTXO maps an unspent output to its owning address and
-// wallet account. It returns ok=false when the script does not extract
-// to a recognized address or waddrmgr cannot map it to an account; the
-// caller should skip such outputs.
+// classifyBalanceUTXO maps an unspent output to its exact-script-preferred
+// resolved owner. It returns ok=false when the script does not extract to a
+// recognized address or waddrmgr cannot map it to an owner; the caller should
+// skip such outputs.
 func (s *Store) classifyBalanceUTXO(addrmgrNs walletdb.ReadBucket,
 	output *wtxmgr.Credit,
-	chainParams *chaincfg.Params) (waddrmgr.AccountStore, uint32, bool) {
+	chainParams *chaincfg.Params) (resolvedOwner, bool) {
 
-	binding, _, err := s.resolveAccountForCredit(
+	owner, err := s.resolveAccountForCredit(
 		addrmgrNs, output, chainParams,
 	)
 	if err != nil {
-		return nil, 0, false
+		return resolvedOwner{}, false
 	}
 
-	return binding.acctStore, binding.acctNum, true
+	return owner, true
 }
 
-// balanceFilterAllows reports whether an output's owning address and account
-// survive the Scope and account filters from BalanceParams. nameAcct is the
-// account number resolved from a Name filter, if any; it selects that account
-// by exact number regardless of origin. A numeric params.Account filter, by
-// contrast, requires a known path number (see numericAccountMatches).
-// Account and Name are mutually exclusive, so at most one of the two account
-// filters applies.
+// balanceFilterAllows reports whether an output's resolved owner survives the
+// Scope and account filters from BalanceParams. nameAcct is the account number
+// resolved from a Name filter, if any; it selects that account by exact number
+// regardless of origin. A numeric params.Account filter, by contrast, requires
+// a known path number (see numericAccountMatches). Account and Name are
+// mutually exclusive, so at most one of the two account filters applies.
 func balanceFilterAllows(addrmgrNs walletdb.ReadBucket,
-	scopeFilter *waddrmgr.KeyScope, owner waddrmgr.AccountStore,
-	params db.BalanceParams, nameAcct *uint32, account uint32) (bool, error) {
+	scopeFilter *waddrmgr.KeyScope, owner resolvedOwner,
+	params db.BalanceParams, nameAcct *uint32) (bool, error) {
 
-	if scopeFilter != nil && *scopeFilter != owner.Scope() {
+	if scopeFilter != nil && *scopeFilter != owner.acctStore.Scope() {
 		return false, nil
 	}
 
 	// A Name filter resolves to a concrete account number and matches it
 	// exactly; imported accounts are reachable this way by design.
 	if nameAcct != nil {
-		return account == *nameAcct, nil
+		return owner.acctNum == *nameAcct, nil
 	}
 
 	if params.Account == nil {
 		return true, nil
 	}
 
-	return numericAccountMatches(
-		addrmgrNs, owner, account, *params.Account,
-	)
+	return numericAccountMatches(addrmgrNs, owner, *params.Account)
 }
 
 // confsAllowed reports whether an unspent output's confirmation depth
@@ -965,79 +961,66 @@ func (s *Store) activeLeaseSet(txmgrNs walletdb.ReadBucket,
 	return leaseSet, nil
 }
 
-// utxoAccountBinding captures the per-row account resolution shared
-// between filter checks and enrichment population. The owning account
-// store and number are computed once and reused so callers do not
-// re-resolve the same address twice per UTXO row.
-type utxoAccountBinding struct {
-	acctStore waddrmgr.AccountStore
-	acctNum   uint32
-	scope     db.KeyScope
-}
-
 // resolveAccountForCredit maps one legacy credit's pkScript to its
-// owning account store and number. Outputs whose script cannot be
-// resolved to a wallet-owned account surface as errUnownedScript so
-// callers can skip them defensively.
+// exact-script-preferred persisted owner, including managed address, account
+// origin, and read-locked spendability. Unowned scripts surface as
+// errUnownedScript so callers can skip them defensively.
 func (s *Store) resolveAccountForCredit(addrmgrNs walletdb.ReadBucket,
-	credit *wtxmgr.Credit, chainParams *chaincfg.Params) (
-	*utxoAccountBinding, address.Address, error) {
+	credit *wtxmgr.Credit,
+	chainParams *chaincfg.Params) (resolvedOwner, error) {
 
 	addrs, err := addressesFromPkScript(credit.PkScript, chainParams)
 	if err != nil {
 		if errors.Is(err, errNoAddressInPkScript) {
-			return nil, nil, errUnownedScript
+			return resolvedOwner{}, errUnownedScript
 		}
 
-		return nil, nil, fmt.Errorf("extract address: %w", err)
+		return resolvedOwner{}, fmt.Errorf("extract address: %w", err)
 	}
 
+	// Walk every extracted address so bare-multisig scripts still attribute
+	// to the first wallet-owned member when earlier keys are foreign.
 	for _, addr := range addrs {
-		acctStore, acctNum, err := s.addrStore.AddrAccount(addrmgrNs, addr)
+		owner, err := resolveOwnedAddress(
+			addrmgrNs, s.addrStore, addr,
+		)
 		if err != nil {
-			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+			if errors.Is(err, db.ErrAddressNotFound) {
 				continue
 			}
 
-			return nil, nil, fmt.Errorf("lookup account: %w", err)
+			return resolvedOwner{}, fmt.Errorf(
+				"lookup account: %w", err,
+			)
 		}
 
-		binding := &utxoAccountBinding{
-			acctStore: acctStore,
-			acctNum:   acctNum,
-			scope:     db.KeyScope(acctStore.Scope()),
-		}
-
-		return binding, addr, nil
+		return owner, nil
 	}
 
-	return nil, nil, errUnownedScript
+	return resolvedOwner{}, errUnownedScript
 }
 
-// enrichCredit produces an enriched db.UtxoInfo from one legacy credit
-// plus its already-resolved account binding. The lease-set lookup is
-// the only step that touches per-UTXO state outside the binding so the
-// caller can compute the set once for the whole listing.
+// enrichCredit produces an enriched db.UtxoInfo from one legacy credit plus
+// its already-resolved owner. The lease-set lookup is the only step that
+// touches per-UTXO state outside the resolved owner so the caller can compute
+// the set once for the whole listing.
 func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
-	credit *wtxmgr.Credit, addr address.Address,
-	binding *utxoAccountBinding,
+	credit *wtxmgr.Credit, owner resolvedOwner,
 	leaseSet map[wire.OutPoint]struct{}) (*db.UtxoInfo, error) {
 
 	info := utxoInfoBase(credit)
 
-	props, err := binding.acctStore.AccountProperties(
-		addrmgrNs, binding.acctNum,
+	props, err := owner.acctStore.AccountProperties(
+		addrmgrNs, owner.acctNum,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("account properties: %w", err)
 	}
 
-	managedAddr, err := s.addrStore.Address(addrmgrNs, addr)
-	if err != nil {
-		return nil, fmt.Errorf("managed address: %w", err)
-	}
-
-	storeType, err := addresstype.FromWallet(managedAddr.AddrType())
+	// Reuse the exact-script managed address and read-locked spendability
+	// captured by resolveAccountForCredit so UTXO metadata stays
+	// consistent with the selected owner without unlocked custody reads.
+	storeType, err := addresstype.FromWallet(owner.managed.AddrType())
 	if err != nil {
 		return nil, fmt.Errorf("address type: %w", err)
 	}
@@ -1045,33 +1028,9 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	info.AccountName = props.AccountName
 	info.AddrType = storeType.Type
 	info.HasScript = storeType.HasScript
-	info.KeyScope = binding.scope
+	info.KeyScope = db.KeyScope(owner.acctStore.Scope())
 
-	addrWatchOnly, err := managedAddressIsWatchOnly(
-		s.addrStore.WatchOnly(), managedAddr,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// The raw-imported pseudo-account can hold imported private-key rows,
-	// so let address-level key material decide spendability there. Ordinary
-	// imported xpub accounts are account-level watch-only rows and must stay
-	// non-spendable when adapted through the new db UTXO contract.
-	//
-	// Custody comes from the stored account type rather than
-	// props.IsWatchOnly, which also reports a derived account as watch-only
-	// while the manager is locked.
-	accountImported, err := accountIsImported(
-		addrmgrNs, binding.acctStore, binding.acctNum,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	accountWatchOnly := accountImported &&
-		binding.acctNum != waddrmgr.ImportedAddrAccount
-	spendable := !addrWatchOnly && !accountWatchOnly
+	spendable := owner.spendable
 	info.Spendable = &spendable
 
 	if _, ok := leaseSet[credit.OutPoint]; ok {
@@ -1158,7 +1117,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 		return nil, false, nil
 	}
 
-	binding, addr, err := s.resolveAccountForCredit(
+	owner, err := s.resolveAccountForCredit(
 		addrmgrNs, credit, chainParams,
 	)
 	if err != nil {
@@ -1173,7 +1132,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 		return nil, false, nil
 	}
 
-	accountOK, err := accountMatchesQuery(addrmgrNs, query, binding)
+	accountOK, err := accountMatchesQuery(addrmgrNs, query, owner)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1183,7 +1142,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 	}
 
 	enriched, err := s.enrichCredit(
-		addrmgrNs, credit, addr, binding, leaseSet,
+		addrmgrNs, credit, owner, leaseSet,
 	)
 	if err != nil {
 		return nil, false, err
@@ -1218,14 +1177,16 @@ func utxoMatchesConfirmations(txHeight int32, currentHeight int32,
 	return true
 }
 
-// accountMatchesQuery reports whether the owning account satisfies
-// the numeric Account and Scope filters in the query. The
-// AccountName filter is applied separately after enrichment because
-// resolving the name requires an additional account-properties read.
+// accountMatchesQuery reports whether the resolved owner satisfies the numeric
+// Account and Scope filters in the query. The AccountName filter is applied
+// separately after enrichment because resolving the name requires an
+// additional account-properties read.
 func accountMatchesQuery(addrmgrNs walletdb.ReadBucket,
-	query db.ListUtxosQuery, binding *utxoAccountBinding) (bool, error) {
+	query db.ListUtxosQuery, owner resolvedOwner) (bool, error) {
 
-	if query.Scope != nil && binding.scope != *query.Scope {
+	if query.Scope != nil &&
+		db.KeyScope(owner.acctStore.Scope()) != *query.Scope {
+
 		return false, nil
 	}
 
@@ -1233,9 +1194,7 @@ func accountMatchesQuery(addrmgrNs walletdb.ReadBucket,
 		return true, nil
 	}
 
-	return numericAccountMatches(
-		addrmgrNs, binding.acctStore, binding.acctNum, *query.Account,
-	)
+	return numericAccountMatches(addrmgrNs, owner, *query.Account)
 }
 
 // accountIsImported reports the owning account's key source. Number presence
@@ -1260,20 +1219,22 @@ func accountIsImported(addrmgrNs walletdb.ReadBucket,
 	return imported, nil
 }
 
-// numericAccountMatches applies the known-number contract to either key source.
-// Numberless and raw imports remain selectable only by name; a stored declared
-// number prevents legacy internal IDs from accidentally becoming path numbers.
-func numericAccountMatches(ns walletdb.ReadBucket,
-	owner waddrmgr.AccountStore, ownerAcct, wantAcct uint32) (bool, error) {
+// numericAccountMatches applies the known-number contract to either key source
+// using the account origin already captured on owner. Numberless and raw
+// imports remain selectable only by name; a stored declared number prevents
+// legacy internal IDs from accidentally becoming path numbers.
+func numericAccountMatches(ns walletdb.ReadBucket, owner resolvedOwner,
+	wantAcct uint32) (bool, error) {
 
-	imported, err := accountIsImported(ns, owner, ownerAcct)
-	if err != nil {
-		return false, err
-	}
+	// The raw pseudo-account has no account key or declared path metadata,
+	// whereas an imported xpub account may store an explicit declared
+	// account number in side metadata.
+	if owner.accountImported &&
+		owner.acctNum != waddrmgr.ImportedAddrAccount {
 
-	// The raw pseudo-account has no account key or declared path metadata.
-	if imported && ownerAcct != waddrmgr.ImportedAddrAccount {
-		_, number, err := readAccountCreatedAt(ns, owner.Scope(), ownerAcct)
+		_, number, err := readAccountCreatedAt(
+			ns, owner.acctStore.Scope(), owner.acctNum,
+		)
 		if err != nil {
 			return false, fmt.Errorf("read account number: %w", err)
 		}
@@ -1281,5 +1242,5 @@ func numericAccountMatches(ns walletdb.ReadBucket,
 		return number != nil && *number == wantAcct, nil
 	}
 
-	return !imported && ownerAcct == wantAcct, nil
+	return !owner.accountImported && owner.acctNum == wantAcct, nil
 }

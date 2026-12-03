@@ -126,7 +126,7 @@ func (s *Store) walkAccountUTXOs(addrmgrNs,
 			continue
 		}
 
-		binding, _, err := s.resolveAccountForCredit(
+		owner, err := s.resolveAccountForCredit(
 			addrmgrNs, output, chainParams,
 		)
 		if err != nil {
@@ -134,8 +134,8 @@ func (s *Store) walkAccountUTXOs(addrmgrNs,
 		}
 
 		key := accountBalanceKey{
-			scope:   binding.acctStore.Scope(),
-			account: binding.acctNum,
+			scope:   owner.acctStore.Scope(),
+			account: owner.acctNum,
 		}
 
 		isConfirmed := output.Height > 0 &&
