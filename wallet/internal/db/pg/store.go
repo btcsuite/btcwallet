@@ -62,6 +62,12 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 	poolConfig.ConnConfig.RuntimeParams["search_path"] =
 		pg.WalletSchemaName + ", pg_temp"
 
+	// The correlated recursive eligibility views are costed for every row
+	// even though they only run for unconfirmed transactions. Their inflated
+	// estimates cross jit_above_cost while the plans themselves stay cheap,
+	// so JIT compilation dominates those reads instead of speeding them up.
+	poolConfig.ConnConfig.RuntimeParams["jit"] = "off"
+
 	maxConns := db.DefaultMaxConnections
 	if cfg.MaxConnections > 0 {
 		maxConns = cfg.MaxConnections
