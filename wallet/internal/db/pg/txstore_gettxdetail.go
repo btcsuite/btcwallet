@@ -25,7 +25,7 @@ type getTxDetailOps struct {
 
 var _ db.GetTxDetailOps = (*getTxDetailOps)(nil)
 
-// ownedInputOutpointKey keys wallet-owned previous output amounts by outpoint.
+// ownedInputOutpointKey keys wallet-owned previous outputs by outpoint.
 type ownedInputOutpointKey struct {
 	hash  chainhash.Hash
 	index uint32
@@ -130,8 +130,9 @@ func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
 		}
 
 		result[row.TxID] = append(result[row.TxID], db.TxOwnedOutput{
-			Index:  index,
-			Amount: btcutil.Amount(row.Amount),
+			Index:       index,
+			Amount:      btcutil.Amount(row.Amount),
+			AccountName: db.AccountNameOrImported(row.AccountName.String),
 		})
 	}
 
@@ -174,7 +175,7 @@ func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
 		)
 	}
 
-	prevAmounts := make(map[ownedInputOutpointKey]btcutil.Amount)
+	prevOutputs := make(map[ownedInputOutpointKey]db.TxOwnedOutput)
 	for _, row := range rows {
 		prevHash, err := chainhash.NewHash(row.TxHash)
 		if err != nil {
@@ -187,14 +188,18 @@ func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
 				err)
 		}
 
-		prevAmounts[ownedInputOutpointKey{
+		prevOutputs[ownedInputOutpointKey{
 			hash:  *prevHash,
 			index: index,
-		}] = btcutil.Amount(row.Amount)
+		}] = db.TxOwnedOutput{
+			Index:       index,
+			Amount:      btcutil.Amount(row.Amount),
+			AccountName: db.AccountNameOrImported(row.AccountName.String),
+		}
 	}
 
 	for _, inputOutpoint := range inputOutpoints {
-		amount, ok := prevAmounts[ownedInputOutpointKey{
+		prevOut, ok := prevOutputs[ownedInputOutpointKey{
 			hash:  inputOutpoint.PrevTxHash,
 			index: inputOutpoint.PrevOutputIndex,
 		}]
@@ -204,8 +209,9 @@ func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
 
 		result[inputOutpoint.TxID] = append(
 			result[inputOutpoint.TxID], db.TxOwnedInput{
-				Index:  inputOutpoint.InputIndex,
-				Amount: amount,
+				Index:       inputOutpoint.InputIndex,
+				Amount:      prevOut.Amount,
+				AccountName: prevOut.AccountName,
 			},
 		)
 	}

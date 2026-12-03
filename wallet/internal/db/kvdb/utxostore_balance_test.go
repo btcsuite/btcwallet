@@ -606,22 +606,30 @@ func newBareMultisigBalanceStore(t *testing.T) (*Store, *bwmock.AddrStore,
 	acctStore := &bwmock.AccountStore{}
 	acctStore.On("Scope").Return(waddrmgr.KeyScopeBIP0084).Maybe()
 
+	managedAddr := &bwmock.ManagedAddress{}
+	managedAddr.On("Address").Return(members[1]).Once()
+	t.Cleanup(func() {
+		managedAddr.AssertExpectations(t)
+	})
+
 	addrStore := &bwmock.AddrStore{}
 	addrStore.On("SyncedTo").Return(waddrmgr.BlockStamp{
 		Height: balanceTestTipHeight,
 	}).Once()
 	addrStore.On("ChainParams").Return(&chaincfg.RegressionNetParams).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[0]),
-	).Return(
-		nil, uint32(0), waddrmgr.ManagerError{
-			ErrorCode:   waddrmgr.ErrAddressNotFound,
-			Description: "address not found",
-		},
-	).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[0]),
+		mock.Anything,
+	).Return(nil).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[1]),
-	).Return(acctStore, uint32(7), nil).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[1]),
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		visit, ok := args.Get(2).(func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error)
+		require.True(t, ok)
+		require.NoError(t, visit(acctStore, 7, managedAddr))
+	}).Return(nil).Once()
 
 	return NewStore(dbConn, txStore, addrStore), addrStore, acctStore, amount
 }

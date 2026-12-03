@@ -4244,3 +4244,296 @@ func TestDisconnectBlockIdentityError(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+// TestListTxDetailsAccountNames verifies that KVDB ListTxDetails resolves
+// AccountName on OwnedOutputs and spend-only OwnedInputs, preserving exact
+// script-scoped ownership when a BIP84 derived key and a BIP44 raw import
+// share the same public key hash.
+func TestListTxDetailsAccountNames(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a BIP84 savings key and import the same pubkey into
+	// BIP44 so both scripts share a 20-byte hash under different accounts.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	acctNum := createDerivedAccount(
+		t, acctStore.db, mgr, waddrmgr.KeyScopeBIP0084,
+		savingsAccountName,
+	)
+	bip84Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+	bip44Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0044)
+	require.NoError(t, err)
+
+	var (
+		derivedAddr, importedAddr     address.Address
+		derivedScript, importedScript []byte
+	)
+
+	require.NoError(t, walletdb.Update(acctStore.db,
+		func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			addrs, err := bip84Mgr.NextExternalAddresses(ns, acctNum, 1)
+			require.NoError(t, err)
+
+			derivedAddr = addrs[0].Address()
+			derivedScript, err = txscript.PayToAddrScript(derivedAddr)
+			require.NoError(t, err)
+
+			pubAddr, ok := addrs[0].(waddrmgr.ManagedPubKeyAddress)
+			require.True(t, ok)
+
+			imp, err := bip44Mgr.ImportPublicKey(ns, pubAddr.PubKey(), nil)
+			require.NoError(t, err)
+
+			importedAddr = imp.Address()
+			importedScript, err = txscript.PayToAddrScript(importedAddr)
+
+			return err
+		},
+	))
+
+	// Record a funding tx paying both scripts and a spend-only tx.
+	fundingTx := wire.NewMsgTx(2)
+	fundingTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&chainhash.Hash{91}, 0), nil, nil,
+	))
+	fundingTx.AddTxOut(wire.NewTxOut(10_000, derivedScript))
+	fundingTx.AddTxOut(wire.NewTxOut(20_000, importedScript))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       fundingTx,
+		Received: time.Unix(1710005000, 0),
+		Status:   db.TxStatusPending,
+		Credits: map[uint32]address.Address{
+			0: derivedAddr,
+			1: importedAddr,
+		},
+	}))
+
+	// Capture the pre-spend UTXO snapshot while both funding outputs are
+	// still unspent, then record a spend-only tx consuming both outputs.
+	utxos, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{})
+	require.NoError(t, err)
+
+	fundingHash := fundingTx.TxHash()
+	spendTx := wire.NewMsgTx(2)
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 0), nil, nil,
+	))
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 1), nil, nil,
+	))
+	spendTx.AddTxOut(wire.NewTxOut(29_000, []byte{0x51}))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       spendTx,
+		Received: time.Unix(1710005010, 0),
+		Status:   db.TxStatusPending,
+	}))
+
+	// Act: List unmined tx details through the KVDB store adapter.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		StartHeight: -1,
+		EndHeight:   -1,
+	})
+
+	// Assert: Pre-spend ListUTXOs and ListTxDetails agree on exact
+	// script-scoped ownership and address type without collapsing aliases.
+	const imported = db.DefaultImportedAccountName
+
+	require.Len(t, utxos, 2)
+
+	utxoByIndex := map[uint32]db.UtxoInfo{
+		utxos[0].OutPoint.Index: utxos[0],
+		utxos[1].OutPoint.Index: utxos[1],
+	}
+	require.Equal(t, savingsAccountName, utxoByIndex[0].AccountName)
+	require.Equal(t, db.WitnessPubKey, utxoByIndex[0].AddrType)
+	require.Equal(t, imported, utxoByIndex[1].AccountName)
+	require.Equal(t, db.PubKeyHash, utxoByIndex[1].AddrType)
+
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+
+	byHash := map[chainhash.Hash]db.TxDetailInfo{
+		details[0].Hash: details[0],
+		details[1].Hash: details[1],
+	}
+
+	require.Equal(t, []db.TxOwnedOutput{
+		{
+			Index:       0,
+			Amount:      10_000,
+			AccountName: savingsAccountName,
+		},
+		{
+			Index:       1,
+			Amount:      20_000,
+			AccountName: imported,
+		},
+	}, byHash[fundingHash].OwnedOutputs)
+	require.Empty(t, byHash[fundingHash].OwnedInputs)
+	require.Empty(t, byHash[spendTx.TxHash()].OwnedOutputs)
+	require.Equal(t, []db.TxOwnedInput{
+		{
+			Index:       0,
+			Amount:      10_000,
+			AccountName: savingsAccountName,
+		},
+		{
+			Index:       1,
+			Amount:      20_000,
+			AccountName: imported,
+		},
+	}, byHash[spendTx.TxHash()].OwnedInputs)
+}
+
+// TestListTxDetailsExactOwnerStableAcrossScopes verifies that when a locally
+// controlled high-purpose scope (purpose 1017) and a lower-purpose BIP84
+// watch-only import own the exact same P2WPKH script, repeated ListTxDetails
+// and ListUTXOs reads stably resolve to the locally spendable owner.
+func TestListTxDetailsExactOwnerStableAcrossScopes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a locally controlled derived P2WPKH account under
+	// purpose 1017 (higher than BIP84's 84), derive an address, import the
+	// same public key as a watch-only WitnessPubKey (which lands in BIP84's
+	// imported account), and fund that shared script.
+	store, mgr, derived := newPurpose1017DerivedFixture(t)
+
+	_, err := store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			AddressType:  db.WitnessPubKey,
+			ScriptPubKey: derived.ScriptPubKey,
+			PubKey:       derived.PubKey,
+		},
+	)
+	require.NoError(t, err)
+
+	recordPendingCreditTx(
+		t, store, 92, 15_000, derived.ScriptPubKey,
+		addressFromScript(derived.ScriptPubKey, mgr.ChainParams()),
+	)
+
+	// Repeat paired reads across 32 iterations to exercise unordered scope
+	// map iteration without any intervening wallet mutation.
+	const iterations = 32
+
+	for range iterations {
+		// Act: Read tx history and unspent UTXOs for the same state.
+		details, histErr := store.ListTxDetails(
+			t.Context(), db.ListTxDetailsQuery{
+				StartHeight: -1,
+				EndHeight:   -1,
+			},
+		)
+		utxos, utxoErr := store.ListUTXOs(
+			t.Context(), db.ListUtxosQuery{},
+		)
+
+		// Assert: Both readers stably resolve to the locally spendable
+		// purpose-1017 savings owner instead of the BIP84 watch-only
+		// import.
+		require.NoError(t, histErr)
+		require.Len(t, details, 1)
+		require.Len(t, details[0].OwnedOutputs, 1)
+		require.Equal(
+			t, savingsAccountName,
+			details[0].OwnedOutputs[0].AccountName,
+		)
+
+		require.NoError(t, utxoErr)
+		require.Len(t, utxos, 1)
+		require.Equal(t, savingsAccountName, utxos[0].AccountName)
+		require.NotNil(t, utxos[0].Spendable)
+		require.True(t, *utxos[0].Spendable)
+	}
+}
+
+// TestListTxDetailsConcurrentWatchOnlyConversion verifies that multi-owner
+// ListTxDetails reads do not race with ConvertToWatchingOnly.
+func TestListTxDetailsConcurrentWatchOnlyConversion(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Fund a credit with competing BIP84 derived and BIP44
+	// watch-only owners sharing the same public key hash.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	derived, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			Scope:       db.KeyScopeBIP0084,
+			AccountName: waddrmgr.DefaultAccountName,
+		},
+	)
+	require.NoError(t, err)
+
+	pubKey, err := btcec.ParsePubKey(derived.PubKey)
+	require.NoError(t, err)
+
+	bip44Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0044)
+	require.NoError(t, err)
+	require.NoError(t, walletdb.Update(
+		acctStore.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+			_, err := bip44Mgr.ImportPublicKey(ns, pubKey, nil)
+
+			return err
+		},
+	))
+
+	recordPendingCreditTx(t, store, 94, 11_000, derived.ScriptPubKey, nil)
+
+	// Act: Start bounded concurrent ListTxDetails reads alongside
+	// ConvertToWatchingOnly, joining both goroutines before asserting.
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+
+	var details []db.TxDetailInfo
+
+	go func() {
+		<-start
+
+		for range 16 {
+			var err error
+
+			details, err = store.ListTxDetails(
+				t.Context(), db.ListTxDetailsQuery{
+					StartHeight: -1,
+					EndHeight:   -1,
+				},
+			)
+			if err != nil {
+				errs <- err
+
+				return
+			}
+		}
+
+		errs <- nil
+	}()
+	go func() {
+		<-start
+
+		errs <- walletdb.Update(
+			acctStore.db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+				return mgr.ConvertToWatchingOnly(ns)
+			},
+		)
+	}()
+
+	close(start)
+
+	first, second := <-errs, <-errs
+
+	// Assert: Both operations complete cleanly without racing on cached
+	// private-key custody state.
+	require.NoError(t, first)
+	require.NoError(t, second)
+	require.Len(t, details, 1)
+}

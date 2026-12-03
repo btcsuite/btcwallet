@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
@@ -739,4 +740,99 @@ func TestPendingOutputVisibilitySQLite(t *testing.T) {
 	require.ErrorIs(t, fundErr, insufficientFundsError(t))
 	require.Nil(t, funded)
 	require.Empty(t, leases)
+}
+
+// TestCreateTransactionDryRunMatchesAllocationAfterImport verifies that dry-run
+// skips an already-owned imported candidate on SQLite without advancing stored
+// counters, producing the exact change script subsequent allocation selects.
+func TestCreateTransactionDryRunMatchesAllocationAfterImport(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a synced SQLite wallet with one funded UTXO and import
+	// internal child 1's public key through the public API so both preview
+	// and real allocation must skip child 1 and advance to child 2.
+	w := createSQLiteWallet(t, bwmock.NewGenesisChain(t, true))
+	require.Eventually(t, func() bool {
+		info, err := w.Info(t.Context())
+		return err == nil && info.Synced
+	}, 5*time.Second, time.Millisecond)
+
+	script, first, _ := storeFundingCredits(t, w)
+	scope := waddrmgr.KeyScopeBIP0084
+	source := &ScopedAccount{
+		KeyScope:    scope,
+		AccountName: "funding",
+	}
+
+	ctx := t.Context()
+	acct, _, err := w.resolveChangeAccount(ctx, source)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), acct.InternalKeyCount)
+
+	nextChild, err := w.deriveAddressData(ctx, db.AddressDerivationParams{
+		Scope:                db.KeyScope(scope),
+		DerivedAccountNumber: acct.AccountNumber,
+		Branch:               1,
+		Index:                acct.InternalKeyCount,
+		AddrType:             acct.AddrSchema.InternalAddrType,
+		AccountPubKey:        acct.PublicKey,
+	})
+	require.NoError(t, err)
+
+	pubKey, err := btcec.ParsePubKey(nextChild.PubKey)
+	require.NoError(t, err)
+	require.NoError(t, w.ImportPublicKey(
+		ctx, pubKey, waddrmgr.WitnessPubKey,
+	))
+
+	// Act: Author a dry-run tx keeping change so preview skips child 1.
+	intent := &TxIntent{
+		Outputs: []wire.TxOut{{
+			Value:    10_000,
+			PkScript: script,
+		}},
+		Inputs: &InputsManual{
+			UTXOs: []wire.OutPoint{first},
+		},
+		FeeRate:      defaultFeeRate,
+		ChangeSource: source,
+		DryRun:       true,
+	}
+	dryRun, err := w.CreateTransaction(ctx, intent)
+
+	// Assert: Dry-run skipped the imported child 1 without persisting
+	// child 2 or advancing InternalKeyCount.
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, dryRun.ChangeIndex, 0)
+
+	dryScript := dryRun.Tx.TxOut[dryRun.ChangeIndex].PkScript
+	require.NotEqual(t, nextChild.ScriptPubKey, dryScript)
+
+	dryQuery := db.GetAddressQuery{
+		WalletID:     w.id,
+		ScriptPubKey: dryScript,
+	}
+	_, err = w.store.GetAddress(ctx, dryQuery)
+	require.ErrorIs(t, err, db.ErrAddressNotFound)
+
+	afterDry, _, err := w.resolveChangeAccount(ctx, source)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), afterDry.InternalKeyCount)
+
+	// Act: Follow immediately with real authoring using the same intent.
+	intent.DryRun = false
+	realTx, err := w.CreateTransaction(ctx, intent)
+
+	// Assert: Real authoring persists child 2 and produces the exact same
+	// change script as the preceding dry-run preview.
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, realTx.ChangeIndex, 0)
+	require.Equal(
+		t, dryScript, realTx.Tx.TxOut[realTx.ChangeIndex].PkScript,
+	)
+
+	stored, err := w.store.GetAddress(ctx, dryQuery)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), stored.Branch)
+	require.Equal(t, uint32(2), stored.Index)
 }

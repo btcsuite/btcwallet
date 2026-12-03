@@ -5,6 +5,7 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -12,7 +13,9 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -307,7 +310,7 @@ func TestListTxnsPropagatesNilMsgTx(t *testing.T) {
 	}).Return([]db.TxDetailInfo{*txDetails}, nil).Once()
 
 	// Act: List transactions through the public wallet method.
-	_, err := w.ListTxns(t.Context(), 0, 1000)
+	_, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that the contract violation is propagated.
 	require.ErrorIs(t, err, ErrNilTxDetailMsgTx)
@@ -459,7 +462,7 @@ func TestListTxnsSuccess(t *testing.T) {
 		Once()
 
 	// Act: List txns.
-	details, err := w.ListTxns(t.Context(), 0, 1000)
+	details, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that the correct details are returned.
 	require.NoError(t, err)
@@ -511,7 +514,7 @@ func TestListTxnsStatus(t *testing.T) {
 	).Return(storeDetails, nil).Once()
 
 	// Act: List every transaction through one public wallet call.
-	details, err := w.ListTxns(t.Context(), 0, 1000)
+	details, err := w.ListTxns(t.Context(), TxQuery{EndHeight: 1000})
 
 	// Assert: Check that every returned row preserves its corresponding
 	// persisted status in order.
@@ -523,6 +526,119 @@ func TestListTxnsStatus(t *testing.T) {
 	require.Equal(t, TxStatusReplaced, details[2].Status)
 	require.Equal(t, TxStatusFailed, details[3].Status)
 	require.Equal(t, TxStatusOrphaned, details[4].Status)
+}
+
+// TestListTxnsAccountFilter verifies that TxQuery.Account filters listed txns
+// by wallet-owned outputs and inputs and returns an empty slice on no match.
+func TestListTxnsAccountFilter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build three distinct txns with distinct standard P2WPKH
+	// scripts, real hashes, serialized bytes, and matching ownership edges.
+	newDetail := func(prev wire.OutPoint, scriptTag byte, outAmt int64,
+		outAcct, inAcct string, inAmt int64) db.TxDetailInfo {
+
+		pkScript := append(
+			[]byte{txscript.OP_0, txscript.OP_DATA_20},
+			bytes.Repeat([]byte{scriptTag}, 20)...,
+		)
+		msgTx := wire.NewMsgTx(2)
+		msgTx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
+		msgTx.AddTxOut(wire.NewTxOut(outAmt, pkScript))
+
+		var raw bytes.Buffer
+		require.NoError(t, msgTx.Serialize(&raw))
+
+		detail := db.TxDetailInfo{
+			Hash:         msgTx.TxHash(),
+			MsgTx:        msgTx,
+			SerializedTx: raw.Bytes(),
+			Received:     time.Unix(1710005000, 0),
+			Status:       db.TxStatusPending,
+		}
+		if outAcct != "" {
+			detail.OwnedOutputs = []db.TxOwnedOutput{{
+				Index:       0,
+				Amount:      btcutil.Amount(outAmt),
+				AccountName: outAcct,
+			}}
+		}
+
+		if inAcct != "" {
+			detail.OwnedInputs = []db.TxOwnedInput{{
+				Index:       0,
+				Amount:      btcutil.Amount(inAmt),
+				AccountName: inAcct,
+			}}
+		}
+
+		return detail
+	}
+
+	outputOnly := newDetail(
+		wire.OutPoint{Hash: chainhash.Hash{1}}, 0x11, 10_000,
+		"savings", "", 0,
+	)
+	inputOnly := newDetail(
+		wire.OutPoint{Hash: outputOnly.Hash}, 0x22, 9_000,
+		"", "savings", 10_000,
+	)
+	otherAcct := newDetail(
+		wire.OutPoint{Hash: chainhash.Hash{3}}, 0x33, 20_000,
+		"other", "", 0,
+	)
+	records := []db.TxDetailInfo{outputOnly, inputOnly, otherAcct}
+
+	testCases := []struct {
+		name       string
+		account    string
+		wantHashes []chainhash.Hash
+	}{
+		{
+			name:       "output and spend-only input match",
+			account:    "savings",
+			wantHashes: []chainhash.Hash{outputOnly.Hash, inputOnly.Hash},
+		},
+		{
+			name:       "unknown account returns empty slice",
+			account:    "unknown",
+			wantHashes: []chainhash.Hash{},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure the mocked store to return all three
+			// distinct transaction rows.
+			w, mocks := createStartedWalletWithMocks(t)
+			mocks.store.On(
+				"ListTxDetails", mock.Anything,
+				db.ListTxDetailsQuery{
+					WalletID:  w.id,
+					EndHeight: -1,
+				},
+			).Return(records, nil).Once()
+
+			// Act: Query tx history filtered by the requested account.
+			details, err := w.ListTxns(t.Context(), TxQuery{
+				EndHeight: -1,
+				Account:   tc.account,
+			})
+
+			// Assert: Only txns matching the account's owned edges are
+			// returned in order.
+			require.NoError(t, err)
+
+			got := make([]chainhash.Hash, 0, len(details))
+			for _, detail := range details {
+				got = append(got, detail.Hash)
+			}
+
+			require.Equal(t, tc.wantHashes, got)
+		})
+	}
 }
 
 // createUnminedTxDetail creates a test transaction that sends funds from the

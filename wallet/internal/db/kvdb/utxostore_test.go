@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -450,38 +451,50 @@ func TestGetUtxoRejectsSpentByUnminedTx(t *testing.T) {
 func TestResolveAccountForCreditChecksAllScriptAddresses(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Build a 1-of-2 bare-multisig script where member 0 has no
+	// wallet owner and member 1 resolves to account 7 in BIP84.
 	members, script := newMultisigScriptMembers(t)
 
 	acctStore := &bwmock.AccountStore{}
 	acctStore.On("Scope").Return(waddrmgr.KeyScopeBIP0084)
 
+	managedAddr := &bwmock.ManagedAddress{}
+	managedAddr.On("Address").Return(members[1]).Once()
+
 	addrStore := &bwmock.AddrStore{}
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[0]),
-	).Return(
-		nil, uint32(0), waddrmgr.ManagerError{
-			ErrorCode:   waddrmgr.ErrAddressNotFound,
-			Description: "address not found",
-		},
-	).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[0]),
+		mock.Anything,
+	).Return(nil).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[1]),
-	).Return(acctStore, uint32(7), nil).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[1]),
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		visit, ok := args.Get(2).(func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error)
+		require.True(t, ok)
+		require.NoError(t, visit(acctStore, 7, managedAddr))
+	}).Return(nil).Once()
 
 	store := NewStore(nil, nil, addrStore)
 	credit := &wtxmgr.Credit{PkScript: script}
 
-	binding, addr, err := store.resolveAccountForCredit(
+	// Act: Resolve the owning account binding for the bare-multisig credit.
+	binding, err := store.resolveAccountForCredit(
 		nil, credit, &chaincfg.RegressionNetParams,
 	)
+
+	// Assert: Resolution skipped unowned member 0 and returned member 1's
+	// account store, number, scope, and managed address.
 	require.NoError(t, err)
-	require.Equal(t, members[1].EncodeAddress(), addr.EncodeAddress())
 	require.Same(t, acctStore, binding.acctStore)
+	require.Same(t, managedAddr, binding.managedAddr)
 	require.Equal(t, uint32(7), binding.acctNum)
 	require.Equal(t, db.KeyScope(waddrmgr.KeyScopeBIP0084), binding.scope)
 
 	addrStore.AssertExpectations(t)
 	acctStore.AssertExpectations(t)
+	managedAddr.AssertExpectations(t)
 }
 
 // TestCalcConfsGenesisHeight verifies the shared kvdb confirmation helper
@@ -1506,4 +1519,194 @@ func TestUTXOConflictMetadata(t *testing.T) {
 	require.Equal(t, btcutil.Amount(1000), balance.Total)
 	require.Equal(t, btcutil.Amount(1000), info.ConfirmedBalance)
 	require.Zero(t, info.UnconfirmedBalance)
+}
+
+// TestGetUtxoPreservesSpendableWithExactWatchOnlyAlias verifies that a P2PKH
+// credit to a locally controlled purpose-1017 P2WPKH key remains spendable
+// after importing only the public key as a watch-only BIP44 P2PKH address,
+// while preserving exact-script attribution on the UTXO.
+func TestGetUtxoPreservesSpendableWithExactWatchOnlyAlias(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a locally controlled P2WPKH key under purpose 1017,
+	// build the P2PKH script for the same compressed public key, import
+	// only the public key as a watch-only BIP44 PubKeyHash address, and
+	// credit that P2PKH script.
+	store, mgr, derived := newPurpose1017DerivedFixture(t)
+
+	p2pkhAddr, err := address.NewAddressPubKeyHash(
+		address.Hash160(derived.PubKey), mgr.ChainParams(),
+	)
+	require.NoError(t, err)
+
+	p2pkhScript, err := txscript.PayToAddrScript(p2pkhAddr)
+	require.NoError(t, err)
+
+	_, err = store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			AddressType:  db.PubKeyHash,
+			ScriptPubKey: p2pkhScript,
+			PubKey:       derived.PubKey,
+		},
+	)
+	require.NoError(t, err)
+
+	outPoint := recordPendingCreditTx(
+		t, store, 93, 12_000, p2pkhScript, p2pkhAddr,
+	)
+
+	// Repeat reads across 32 iterations to exercise unordered scope map
+	// iteration without intervening mutations.
+	const iterations = 32
+
+	for range iterations {
+		// Act: Read the credited P2PKH UTXO through GetUtxo.
+		utxo, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+			OutPoint: outPoint,
+		})
+
+		// Assert: Exact-script attribution selects the BIP44 imported
+		// owner while Spendable remains true via the local key alias.
+		require.NoError(t, err)
+		require.Equal(
+			t, db.DefaultImportedAccountName, utxo.AccountName,
+		)
+		require.Equal(t, db.PubKeyHash, utxo.AddrType)
+		require.NotNil(t, utxo.Spendable)
+		require.True(t, *utxo.Spendable)
+	}
+}
+
+// TestGetUtxoScriptHashIgnoresPubKeyCustody verifies that an imported P2SH
+// credit remains non-spendable even when its 20-byte script hash matches a
+// locally controlled pubkey hash in another scope.
+func TestGetUtxoScriptHashIgnoresPubKeyCustody(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a local BIP84 key and import its raw 33-byte pubkey
+	// as a BIP44 P2SH redeem script so both share the same Hash160 digest.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	derived, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			Scope:       db.KeyScopeBIP0084,
+			AccountName: waddrmgr.DefaultAccountName,
+		},
+	)
+	require.NoError(t, err)
+
+	bip44Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0044)
+	require.NoError(t, err)
+	require.NoError(t, walletdb.Update(
+		acctStore.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+			bs := mgr.SyncedTo()
+			_, err := bip44Mgr.ImportScript(
+				ns, derived.PubKey, &bs,
+			)
+
+			return err
+		},
+	))
+
+	p2shAddr, err := address.NewAddressScriptHash(
+		derived.PubKey, mgr.ChainParams(),
+	)
+	require.NoError(t, err)
+
+	p2shScript, err := txscript.PayToAddrScript(p2shAddr)
+	require.NoError(t, err)
+
+	outPoint := recordPendingCreditTx(
+		t, store, 95, 13_000, p2shScript, p2shAddr,
+	)
+
+	// Repeat reads across 32 iterations to cover unordered scope maps.
+	const iterations = 32
+
+	for range iterations {
+		// Act: Read the credited P2SH UTXO through GetUtxo.
+		utxo, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+			OutPoint: outPoint,
+		})
+
+		// Assert: Exact-script attribution selects the BIP44 script
+		// import and never inherits spendability from the BIP84 key.
+		require.NoError(t, err)
+		require.Equal(
+			t, db.DefaultImportedAccountName, utxo.AccountName,
+		)
+		require.Equal(t, db.ScriptHash, utxo.AddrType)
+		require.NotNil(t, utxo.Spendable)
+		require.False(t, *utxo.Spendable)
+	}
+}
+
+// newPurpose1017DerivedFixture creates a KVDB store with one locally
+// controlled P2WPKH address under purpose 1017 (higher than BIP84's 84).
+func newPurpose1017DerivedFixture(t *testing.T) (*Store, *waddrmgr.Manager,
+	*db.AddressInfo) {
+
+	t.Helper()
+
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	customScope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    1,
+	}
+	schema := db.ScopeAddrSchema{
+		ExternalAddrType: db.WitnessPubKey,
+		InternalAddrType: db.WitnessPubKey,
+	}
+	acctNum := uint32(0)
+
+	_, err := store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			Scope:         customScope,
+			Name:          savingsAccountName,
+			AddrSchema:    &schema,
+			AccountNumber: &acctNum,
+		}, kvdbDeriveFnFixture(t, mgr),
+	)
+	require.NoError(t, err)
+
+	derived, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			Scope:       customScope,
+			AccountName: savingsAccountName,
+		},
+	)
+	require.NoError(t, err)
+
+	return store, mgr, derived
+}
+
+// recordPendingCreditTx inserts one unmined credit tx paying script and
+// returns its credited outpoint.
+func recordPendingCreditTx(t *testing.T, store *Store, prevByte byte,
+	amount int64, script []byte, addr address.Address) wire.OutPoint {
+
+	t.Helper()
+
+	fundingTx := wire.NewMsgTx(wire.TxVersion)
+	fundingTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&chainhash.Hash{prevByte}, 0), nil, nil,
+	))
+	fundingTx.AddTxOut(wire.NewTxOut(amount, script))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       fundingTx,
+		Received: time.Unix(1710005100, 0),
+		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: addr},
+	}))
+
+	return wire.OutPoint{
+		Hash:  fundingTx.TxHash(),
+		Index: 0,
+	}
 }

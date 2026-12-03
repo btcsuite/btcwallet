@@ -38,14 +38,25 @@ var (
 	ErrInvalidTxStatus = errors.New("invalid tx status")
 )
 
+// TxQuery defines parameters for querying wallet transactions.
+type TxQuery struct {
+	// StartHeight is the inclusive start height; negative starts unmined.
+	StartHeight int32
+
+	// EndHeight is the inclusive end height; negative includes unmined.
+	EndHeight int32
+
+	// Account filters to txns touching the named account; empty lists all.
+	Account string
+}
+
 // TxReader provides an interface for querying tx history.
 type TxReader interface {
 	// GetTx returns a detailed description of a tx given its tx hash.
 	GetTx(ctx context.Context, txHash chainhash.Hash) (*TxDetail, error)
 
-	// ListTxns returns detailed transaction views over a block range.
-	ListTxns(ctx context.Context, startHeight, endHeight int32) (
-		[]*TxDetail, error)
+	// ListTxns returns detailed transaction views matching the given query.
+	ListTxns(ctx context.Context, query TxQuery) ([]*TxDetail, error)
 }
 
 // A compile-time assertion to ensure that Wallet implements the TxReader
@@ -236,9 +247,8 @@ type txDetailResp struct {
 type listTxnsReq struct {
 	reqCtx
 
-	startHeight int32
-	endHeight   int32
-	respChan    chan txDetailsResp
+	query    TxQuery
+	respChan chan txDetailsResp
 }
 
 // txDetailsResp delivers a complete history result after cancellation or Stop.
@@ -276,10 +286,10 @@ func (w *Wallet) GetTx(ctx context.Context, txHash chainhash.Hash) (
 	return result.detail, result.err
 }
 
-// ListTxns returns detailed transaction views over a block range.
+// ListTxns returns detailed transaction views matching the given query.
 //
 // NOTE: This method is part of the TxReader interface.
-func (w *Wallet) ListTxns(ctx context.Context, startHeight, endHeight int32) (
+func (w *Wallet) ListTxns(ctx context.Context, query TxQuery) (
 	[]*TxDetail, error) {
 
 	err := w.state.validateStarted()
@@ -289,10 +299,9 @@ func (w *Wallet) ListTxns(ctx context.Context, startHeight, endHeight int32) (
 
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := listTxnsReq{
-		reqCtx:      reqCtx{ctx: ctx},
-		startHeight: startHeight,
-		endHeight:   endHeight,
-		respChan:    make(chan txDetailsResp, 1),
+		reqCtx:   reqCtx{ctx: ctx},
+		query:    query,
+		respChan: make(chan txDetailsResp, 1),
 	}
 
 	err = w.sendReq(ctx, r)
@@ -342,28 +351,32 @@ func (w *Wallet) handleListTxns(r listTxnsReq) {
 	// Reuse the existing detailed mapper with the accepted tip snapshot.
 	currentHeight := w.SyncedTo().Height
 
-	details, err := w.listTxDetails(
-		r.ctx, r.startHeight, r.endHeight, currentHeight,
-	)
+	details, err := w.listTxDetails(r.ctx, r.query, currentHeight)
 	r.respChan <- txDetailsResp{details: details, err: err}
 }
 
-// listTxDetails loads detailed transactions over the requested wallet range and
-// builds full wallet responses.
-func (w *Wallet) listTxDetails(ctx context.Context, startHeight,
-	endHeight int32, currentHeight int32) ([]*TxDetail, error) {
+// listTxDetails loads detailed transactions over the requested wallet range,
+// applies any optional account filter, and builds full wallet responses.
+func (w *Wallet) listTxDetails(ctx context.Context, query TxQuery,
+	currentHeight int32) ([]*TxDetail, error) {
 
 	records, err := w.store.ListTxDetails(ctx, db.ListTxDetailsQuery{
 		WalletID:    w.id,
-		StartHeight: startHeight,
-		EndHeight:   endHeight,
+		StartHeight: query.StartHeight,
+		EndHeight:   query.EndHeight,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list tx details: %w", err)
 	}
 
+	// Filter on internal edge ownership before converting rows so
+	// non-matching txns skip decoding and public detail types stay narrow.
 	details := make([]*TxDetail, 0, len(records))
 	for i := range records {
+		if !txDetailMatchesAccount(&records[i], query.Account) {
+			continue
+		}
+
 		txDetail, err := w.buildTxDetailFromStore(&records[i], currentHeight)
 		if err != nil {
 			return nil, err
@@ -373,6 +386,33 @@ func (w *Wallet) listTxDetails(ctx context.Context, startHeight,
 	}
 
 	return details, nil
+}
+
+// txDetailMatchesAccount reports whether a store detail row matches the
+// requested account filter.
+func txDetailMatchesAccount(detail *db.TxDetailInfo, account string) bool {
+	if account == "" {
+		return true
+	}
+
+	// Check owned outputs first so receipts and change short-circuit; fall
+	// through to owned inputs to retain spend-only txns paying externally.
+	hasOut := slices.ContainsFunc(
+		detail.OwnedOutputs,
+		func(out db.TxOwnedOutput) bool {
+			return out.AccountName == account
+		},
+	)
+	if hasOut {
+		return true
+	}
+
+	return slices.ContainsFunc(
+		detail.OwnedInputs,
+		func(in db.TxOwnedInput) bool {
+			return in.AccountName == account
+		},
+	)
 }
 
 // buildTxDetailFromStore builds a wallet tx response from the db-native detail

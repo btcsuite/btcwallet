@@ -57,7 +57,9 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	}, mined.Block)
 	require.Equal(h, int32(1), mined.Confirmations)
 
-	history, err := w.ListTxns(h.Context(), 0, unminedHeight)
+	allTxns := wallet.TxQuery{EndHeight: unminedHeight}
+
+	history, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err)
 	require.Equal(h, []*wallet.TxDetail{mined}, history)
 
@@ -106,7 +108,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	wantUnmined.Confirmations = 0
 	require.Equal(h, &wantUnmined, unmined)
 
-	history, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	history, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err)
 	require.Equal(h, []*wallet.TxDetail{unmined}, history)
 
@@ -157,7 +159,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	wantReconfirmed.ReceivedTime = reconfirmed.ReceivedTime
 	require.Equal(h, &wantReconfirmed, reconfirmed)
 
-	history, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	history, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err)
 	require.Equal(h, []*wallet.TxDetail{reconfirmed}, history)
 
@@ -191,7 +193,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, reconfirmed, reopenedTx)
 
-	reopenedHistory, err := w.ListTxns(h.Context(), 0, unminedHeight)
+	reopenedHistory, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err)
 	require.Equal(h, history, reopenedHistory)
 

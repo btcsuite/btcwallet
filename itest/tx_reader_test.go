@@ -72,9 +72,10 @@ func testListTxnsEmptyHistory(h *bwtest.HarnessTest) {
 	}}
 
 	for _, tc := range testCases {
-		details, err := w.ListTxns(
-			h.Context(), tc.startHeight, tc.endHeight,
-		)
+		details, err := w.ListTxns(h.Context(), wallet.TxQuery{
+			StartHeight: tc.startHeight,
+			EndHeight:   tc.endHeight,
+		})
 		require.NoError(h, err, "failed to list %s", tc.name)
 		require.Empty(h, details, "%s reported a transaction", tc.name)
 	}
@@ -714,9 +715,10 @@ func testListTxnsBoundaries(h *bwtest.HarnessTest) {
 	}}
 
 	for _, tc := range testCases {
-		details, err := w.ListTxns(
-			h.Context(), tc.startHeight, tc.endHeight,
-		)
+		details, err := w.ListTxns(h.Context(), wallet.TxQuery{
+			StartHeight: tc.startHeight,
+			EndHeight:   tc.endHeight,
+		})
 		require.NoError(h, err, "failed to list %s", tc.name)
 
 		got := make([]chainhash.Hash, 0, len(details))
@@ -742,7 +744,9 @@ func testListTxnsAgreesWithGetTx(h *bwtest.HarnessTest) {
 	// This range covers the whole history, the transaction still waiting in
 	// the mempool included, so the comparison covers a result with no block
 	// as well as confirmed ones.
-	listed, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	listed, err := w.ListTxns(h.Context(), wallet.TxQuery{
+		StartHeight: unminedHeight,
+	})
 	require.NoError(h, err, "failed to list transactions")
 	require.Len(
 		h, listed, len(hist.txids()), "unexpected transaction count",
@@ -780,7 +784,9 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 
 	// Compare whole results rather than chosen fields, so nothing the
 	// reopen lost can hide in a field the comparison skipped.
-	before, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	allTxns := wallet.TxQuery{StartHeight: unminedHeight}
+
+	before, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "failed to list transactions")
 
 	// Everything below compares the history against itself, which an empty
@@ -907,7 +913,7 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 	// confirmations. Waiting here would hide it if that were ever untrue.
 	require.Equal(h, id, w.ID(), "the reopened wallet has another identity")
 
-	after, err := w.ListTxns(h.Context(), unminedHeight, 0)
+	after, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "failed to list transactions after reopen")
 	require.Equal(
 		h, before, after, "the reopened wallet lists a different history",
@@ -948,6 +954,130 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 
 	// The harness requires an empty mempool once a case succeeds.
 	h.MineBlockWithTx(hist.unminedTx)
+}
+
+// testListTxnsAccountFilter verifies that ListTxns filters wallet history by
+// TxQuery.Account across credit matches, spend-only input matches, and
+// non-matching accounts on real stores.
+func testListTxnsAccountFilter(h *bwtest.HarnessTest) {
+	// Arrange: Fund the default account first, then create and fund a
+	// second account so each owns a distinct confirmed receipt transaction.
+	w, funding := h.NewWallet(bwtest.WalletFixture{
+		AddrType: txReaderFundingType,
+		Amounts:  []btcutil.Amount{oneBTC},
+		Unlocked: true,
+	})
+
+	scope, err := txReaderFundingType.KeyScope()
+	require.NoError(h, err, "failed to resolve funding scope")
+
+	savings := h.CreateTestAccount(w, scope, "txreader savings")
+
+	savingsAddr, err := w.NewAddress(
+		h.Context(), wallet.NewAccountSelectorByName(
+			scope, savings.AccountName,
+		), false,
+	)
+	require.NoError(h, err, "failed to derive savings address")
+
+	savingsScript, err := txscript.PayToAddrScript(savingsAddr.Addr)
+	require.NoError(h, err, "failed to build savings pkscript")
+
+	receiptTxid := h.SendOutput(&wire.TxOut{
+		Value:    int64(oneBTC),
+		PkScript: savingsScript,
+	}, bwtest.MinerFeeRate)
+	receiptTx := h.AssertTxInMempool(*receiptTxid)
+	h.MineBlockWithTx(receiptTx)
+
+	// Locate the savings output among the miner tx outputs (which may also
+	// carry miner change) so the follow-up spend targets the exact UTXO.
+	receiptIndex := -1
+	for i, txOut := range receiptTx.TxOut {
+		if bytes.Equal(txOut.PkScript, savingsScript) {
+			receiptIndex = i
+
+			break
+		}
+	}
+
+	require.NotEqual(h, -1, receiptIndex, "receipt pays no savings output")
+
+	// Spend the savings coin to an external script so spendTx has only an
+	// owned input in savings and no wallet-owned outputs.
+	const witnessProgramSize = 20
+
+	foreignAddr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, witnessProgramSize), h.NetParams(),
+	)
+	require.NoError(h, err)
+
+	foreignScript, err := txscript.PayToAddrScript(foreignAddr)
+	require.NoError(h, err)
+
+	spendTx := h.SignSpend(w, bwtest.SpendFixture{
+		Inputs: []wire.OutPoint{{
+			Hash:  receiptTx.TxHash(),
+			Index: uint32(receiptIndex),
+		}},
+		Outputs: []wire.TxOut{{
+			Value:    oneBTC - spendFee,
+			PkScript: foreignScript,
+		}},
+	})
+	require.NoError(h, w.Broadcast(h.Context(), spendTx, ""))
+	h.MineBlockWithTx(spendTx)
+
+	// Exercise the three distinct account-filter contracts: default excludes
+	// both savings txns, savings includes both its receipt and spend-only
+	// tx, and an unknown account returns an empty slice.
+	testCases := []struct {
+		name       string
+		account    string
+		wantHashes []chainhash.Hash
+	}{
+		{
+			name:    "default excludes savings receipt and spend",
+			account: "default",
+			wantHashes: []chainhash.Hash{
+				funding.Tx.TxHash(),
+			},
+		},
+		{
+			name:    "savings includes receipt and spend-only tx",
+			account: savings.AccountName,
+			wantHashes: []chainhash.Hash{
+				receiptTx.TxHash(),
+				spendTx.TxHash(),
+			},
+		},
+		{
+			name:       "unknown account returns empty history",
+			account:    "nonexistent account",
+			wantHashes: []chainhash.Hash{},
+		},
+	}
+
+	for _, tc := range testCases {
+		// Act: Query transaction history through the public ListTxns
+		// API for each account filter case directly in the test body.
+		details, err := w.ListTxns(h.Context(), wallet.TxQuery{
+			StartHeight: 0,
+			EndHeight:   unminedHeight,
+			Account:     tc.account,
+		})
+
+		// Assert: Verify the returned tx hashes match the account's
+		// exact owned-output and owned-input attribution.
+		require.NoError(h, err, "failed to list account %q", tc.account)
+
+		hashes := make([]chainhash.Hash, 0, len(details))
+		for _, detail := range details {
+			hashes = append(hashes, detail.Hash)
+		}
+
+		require.Equal(h, tc.wantHashes, hashes, tc.name)
+	}
 }
 
 // testTransactionSubscriptionPublication verifies local publication provides
@@ -1182,7 +1312,10 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err := w.ListTxns(h.Context(), 0, unminedHeight)
+
+	allTxns := wallet.TxQuery{EndHeight: unminedHeight}
+
+	details, err := w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual := normalizeWalletCompatibilityFacts(info, coins, details)
@@ -1245,7 +1378,7 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	details, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual = normalizeWalletCompatibilityFacts(info, coins, details)
@@ -1283,7 +1416,7 @@ func testBitcoindCompatibilityCheck(h *bwtest.HarnessTest) {
 		MaxConfs: maxConfsLimit,
 	})
 	require.NoError(h, err, "read Wallet compatibility coins")
-	details, err = w.ListTxns(h.Context(), 0, unminedHeight)
+	details, err = w.ListTxns(h.Context(), allTxns)
 	require.NoError(h, err, "read Wallet compatibility history")
 
 	actual = normalizeWalletCompatibilityFacts(info, coins, details)

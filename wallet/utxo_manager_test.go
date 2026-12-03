@@ -49,12 +49,13 @@ func TestListUnspent(t *testing.T) {
 	require.NoError(t, err)
 
 	utxoDefault := db.UtxoInfo{
-		OutPoint:    wire.OutPoint{Hash: [32]byte{1}, Index: 0},
-		Amount:      200000,
-		PkScript:    pkScriptDefault,
-		Height:      1,
-		AccountName: defaultAccountName,
-		AddrType:    db.WitnessPubKey,
+		OutPoint:     wire.OutPoint{Hash: [32]byte{1}, Index: 0},
+		Amount:       200000,
+		PkScript:     pkScriptDefault,
+		Height:       1,
+		FromCoinBase: true,
+		AccountName:  defaultAccountName,
+		AddrType:     db.WitnessPubKey,
 	}
 	utxoTest := db.UtxoInfo{
 		OutPoint:         wire.OutPoint{Hash: [32]byte{2}, Index: 0},
@@ -82,16 +83,18 @@ func TestListUnspent(t *testing.T) {
 	utxos, err := w.ListUnspent(t.Context(), query)
 	require.NoError(t, err)
 
-	// Assert: Discovery preserves contingent change and its conflict bit while
-	// keeping the ordinary output unflagged and both existing lease states.
+	// Assert: Discovery preserves contingent change, its conflict bit,
+	// lease states, and coinbase origin for both outputs.
 	require.Len(t, utxos, 2)
 	require.Equal(t, addrTest.String(), utxos[0].Address.String())
 	require.Equal(t, btcutil.Amount(100000), utxos[0].Amount)
 	require.True(t, utxos[0].Locked)
 	require.True(t, utxos[0].HasConflictingTx)
+	require.False(t, utxos[0].IsCoinbase)
 	require.Equal(t, addrDefault.String(), utxos[1].Address.String())
 	require.False(t, utxos[1].Locked)
 	require.False(t, utxos[1].HasConflictingTx)
+	require.True(t, utxos[1].IsCoinbase)
 }
 
 // TestListUnspentFiltersByAccount tests that ListUnspent applies the
@@ -226,6 +229,8 @@ func TestListUnspentFiltersRawImportsByAlias(t *testing.T) {
 func TestGetUtxo(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Seed the mocked store with an immature coinbase UTXO at
+	// height 1 (matching the synced tip height 1) under the default account.
 	w, mocks := createStartedWalletWithMocks(t)
 
 	privKeyDefault, err := btcec.NewPrivateKey()
@@ -239,12 +244,13 @@ func TestGetUtxo(t *testing.T) {
 	require.NoError(t, err)
 
 	utxoInfo := &db.UtxoInfo{
-		OutPoint:    wire.OutPoint{Hash: [32]byte{1}, Index: 0},
-		Amount:      100000,
-		PkScript:    pkScriptDefault,
-		Height:      1,
-		AccountName: defaultAccountName,
-		AddrType:    db.WitnessPubKey,
+		OutPoint:     wire.OutPoint{Hash: [32]byte{1}, Index: 0},
+		Amount:       100000,
+		PkScript:     pkScriptDefault,
+		Height:       1,
+		FromCoinBase: true,
+		AccountName:  defaultAccountName,
+		AddrType:     db.WitnessPubKey,
 	}
 
 	mocks.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
@@ -252,19 +258,24 @@ func TestGetUtxo(t *testing.T) {
 		OutPoint: utxoInfo.OutPoint,
 	}).Return(utxoInfo, nil).Once()
 
+	// Act: Retrieve the coinbase UTXO via the point-lookup API.
+	utxo, err := w.GetUtxo(t.Context(), utxoInfo.OutPoint)
+
+	// Assert: Verify the returned UTXO propagates IsCoinbase=true and
+	// reports Spendable=false because 1 confirmation is below maturity.
 	expectedUtxo := &Utxo{
 		OutPoint:      utxoInfo.OutPoint,
 		Amount:        utxoInfo.Amount,
 		PkScript:      utxoInfo.PkScript,
 		Confirmations: 1,
-		Spendable:     true,
+		Spendable:     false,
 		Address:       addrDefault,
 		Account:       defaultAccountName,
 		AddressType:   waddrmgr.WitnessPubKey,
 		Locked:        false,
+		IsCoinbase:    true,
 	}
 
-	utxo, err := w.GetUtxo(t.Context(), utxoInfo.OutPoint)
 	require.NoError(t, err)
 	require.Equal(t, expectedUtxo, utxo)
 }

@@ -93,6 +93,9 @@ type Utxo struct {
 
 	// Locked indicates whether the output is locked.
 	Locked bool
+
+	// IsCoinbase indicates whether the output was created by a coinbase tx.
+	IsCoinbase bool
 }
 
 // LeasedOutput describes one currently leased wallet output.
@@ -326,11 +329,7 @@ func (w *Wallet) handleListUnspent(r listUnspentReq) {
 // walletUtxoAccountName returns the wallet-facing account name for a store UTXO
 // row.
 func walletUtxoAccountName(info *db.UtxoInfo) string {
-	if info.AccountName != "" {
-		return info.AccountName
-	}
-
-	return db.DefaultImportedAccountName
+	return db.AccountNameOrImported(info.AccountName)
 }
 
 // buildWalletUtxoFromStore converts one store-level UTXO row into the
@@ -391,6 +390,7 @@ func (w *Wallet) buildWalletUtxoFromStore(info *db.UtxoInfo,
 		AddressType:      walletAddrType,
 		Locked:           info.IsLocked,
 		HasConflictingTx: info.HasConflictingTx,
+		IsCoinbase:       info.FromCoinBase,
 	}, nil
 }
 
