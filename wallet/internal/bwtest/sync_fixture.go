@@ -123,15 +123,28 @@ func PrepareSyncBenchmarkTargetHistory(ctx context.Context, tb testing.TB,
 		return nil, true
 	}
 
-	// The model's single deposit spends the base chain's reserved coinbase.
-	hash, err := rpc.GetBlockHash(walletDepositHeight)
-	require.NoError(tb, err)
-	block, err := rpc.GetBlock(hash)
-	require.NoError(tb, err)
+	// Single-deposit cases retain their original ancestor. Larger cases
+	// spend later base coinbases, after the three used for background lanes.
+	// Their placement leaves each coinbase mature when its deposit is mined.
+	deposits := scenario.Workload.NumFundingUTXOs
+
+	firstHeight := walletDepositHeight
+	if deposits > 1 {
+		firstHeight = lastFundingHeight + 1
+	}
+
+	funding := make([]*wire.MsgTx, 0, deposits)
+	for index := range deposits {
+		hash, err := rpc.GetBlockHash(firstHeight + int64(index))
+		require.NoError(tb, err)
+		block, err := rpc.GetBlock(hash)
+		require.NoError(tb, err)
+
+		funding = append(funding, block.Transactions[0])
+	}
 
 	history, err := buildSyncBenchmarkHistory(
-		ctx, scenario.Workload, scripts,
-		[]*wire.MsgTx{block.Transactions[0]}, sign,
+		ctx, scenario.Workload, scripts, funding, sign,
 	)
 	require.NoError(tb, err)
 

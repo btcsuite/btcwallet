@@ -14,6 +14,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestPrepareStartToSyncedFixture builds exactly one closed startup fixture
+// via the native backend's preparation path, without running a benchmark.
+func TestPrepareStartToSyncedFixture(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: select the runner's requested fixture from the shared case
+	// list so ordinary tests skip before touching a backend.
+	scenario := bwtest.SyncBenchmarkPreparationCase(t)
+
+	// Act: prepare and close the native Wallet baseline and its shared
+	// Bitcoin Core target through the existing backend helper.
+	_, fixture, target := prepareSQLSyncBenchmarkWallet(t, scenario)
+
+	// Assert: the saved baseline and chain target are available for later
+	// runs to restore from disk.
+	require.FileExists(t, fixture)
+	require.DirExists(t, target)
+}
+
 // BenchmarkStartToSynced restores closed build-selected SQL storage before
 // each sample. Only Manager.Start through exact public readiness is timed,
 // including observation, with native SQLite and PostgreSQL fixtures.

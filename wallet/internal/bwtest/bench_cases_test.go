@@ -123,24 +123,17 @@ func TestSyncHistoryBuildsValidSpends(t *testing.T) {
 func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: reference ownership comes from the unchanged lnd graph. Fixed
-	// script bytes suffice because this test checks placement, not signing.
-	workload := NodeBenchmarkCases()[0]
-
-	scripts := make([][]byte, workload.NumAddresses)
-	for i := range scripts {
-		scripts[i] = append(
-			[]byte{txscript.OP_0, txscript.OP_DATA_20},
-			make([]byte, 20)...,
-		)
-	}
-
-	records := workload.Batch(1, scripts).Transactions
+	// Arrange: reference credits come from each case's lnd workload.
+	// Fixed script bytes suffice to check placement without signing.
+	script := append(
+		[]byte{txscript.OP_0, txscript.OP_DATA_20}, make([]byte, 20)...,
+	)
 	tests := []struct {
 		id      string
 		blocks  int32
 		noise   bool
 		matches int
+		txns    int
 		first   int32
 		last    int32
 		step    int32
@@ -190,6 +183,26 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			last:    1000,
 			step:    10,
 		},
+		{
+			id:      "medium-node",
+			blocks:  1000,
+			noise:   true,
+			matches: 100,
+			txns:    2040,
+			first:   10,
+			last:    1000,
+			step:    10,
+		},
+		{
+			id:      "large-node",
+			blocks:  1000,
+			noise:   true,
+			matches: 100,
+			txns:    20400,
+			first:   10,
+			last:    1000,
+			step:    10,
+		},
 	}
 
 	// Act: obtain only the public case factory's schedules. Expectations above
@@ -211,7 +224,17 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			continue
 		}
 
+		scripts := make([][]byte, scenario.Workload.NumAddresses)
+		for i := range scripts {
+			scripts[i] = script
+		}
+
+		records := scenario.Workload.Batch(1, scripts).Transactions
 		require.Len(t, scenario.HistoryBlocks, len(records))
+
+		if test.txns != 0 {
+			require.Len(t, scenario.HistoryBlocks, test.txns)
+		}
 
 		matched := make(map[int32]bool)
 

@@ -9,6 +9,7 @@ bench_workload=${3:-smoke}
 bench_profile=${4:-}
 bench_duration=${5:-}
 bench_out=${6:-/tmp/btcwallet-bench}
+bench_prepare_only=${BENCH_PREPARE_ONLY:-0}
 
 # Explicit package and pattern selection makes the command usable before a
 # method installs its selectors. The method label groups its artifacts.
@@ -16,6 +17,15 @@ bench_pkg=${BENCH_PACKAGE:-}
 bench_case=${BENCH_CASE:-}
 if [[ -z "$bench_method" ]]; then
     echo 'Select a method label' >&2
+    exit 1
+fi
+
+# Preparation is an explicit mode. Reject invalid settings here so a
+# preparation command cannot fall through to timed runs.
+if [[ "$bench_prepare_only" != 0 ]] &&
+    [[ "$bench_prepare_only" != 1 || "$bench_method" != start-to-synced ||
+        -n "$bench_profile" ]]; then
+    echo 'Set BENCH_PREPARE_ONLY=1 only for start-to-synced without profiling' >&2
     exit 1
 fi
 
@@ -79,9 +89,9 @@ fi
 # Keep read selection and duration unchanged while each startup is one lifecycle.
 if [[ "$bench_method" == start-to-synced ]]; then
     case "$bench_workload" in
-        smoke|empty|hits-0|hits-1|small-node|hits-100)
+        smoke|empty|hits-0|hits-1|small-node|hits-100|medium-node|large-node)
             bench_duration=${bench_duration:-1x} ;;
-        *) echo 'Select case=smoke|empty|hits-0|hits-1|small-node|hits-100' >&2; exit 1 ;;
+        *) echo 'Select case=smoke|empty|hits-0|hits-1|small-node|hits-100|medium-node|large-node' >&2; exit 1 ;;
     esac
 else
     case "$bench_workload" in
@@ -102,6 +112,14 @@ case "$bench_db" in
     legacy|kvdb|sqlite|postgres) ;;
     *) echo 'Select db=legacy|kvdb|sqlite|postgres' >&2; exit 1 ;;
 esac
+# Select the native preparation entrypoint independently of its timing pattern.
+if [[ "$bench_prepare_only" == 1 ]]; then
+    case "$bench_db" in
+        legacy|kvdb) bench_pkg=./wallet ;;
+        sqlite|postgres) bench_pkg=./wallet/bench ;;
+    esac
+    bench_case='^TestPrepareStartToSyncedFixture$'
+fi
 # Selectors fill omitted inputs; explicit calls retain their exact selection.
 if [[ -n "$bench_api" &&
     -z "$bench_pkg" && -z "$bench_case" ]]; then
@@ -172,6 +190,7 @@ docker run --rm --cpus=1 --memory="$bench_memory" --memory-swap="$bench_memory" 
     -e BENCH_PACKAGE="$bench_pkg" -e BENCH_CASE="$bench_case" \
     -e BENCH_DURATION="$bench_duration" \
     -e BENCH_METHOD="$bench_method" \
+    -e BENCH_PREPARE_ONLY="$bench_prepare_only" -e BENCH_WORKLOAD="$bench_workload" \
     -e BENCH_FIXTURE_REVISION="$bench_fixture_revision" \
     -e BENCH_SCHEMA="$bench_schema" \
     -e BTCWALLET_BENCH_FIXTURE_VOLUME="$bench_fixture_volume" \
@@ -202,6 +221,13 @@ docker run --rm --cpus=1 --memory="$bench_memory" --memory-swap="$bench_memory" 
             fixture_key="$fixture_key/${schema_key%% *}"
         fi
         export BTCWALLET_BENCH_FIXTURE_DIR="$BTCWALLET_BENCH_FIXTURE_ROOT/$fixture_key"
+        # Run only fixture preparation and exit before the timing path.
+        if [ "$BENCH_PREPARE_ONLY" = 1 ]; then
+            BTCWALLET_BENCH_PREPARE_CASE="$BENCH_WORKLOAD" \
+                /artifacts/benchmark.test -test.run="$BENCH_CASE" \
+                -test.count=1 -test.v -test.timeout="$bench_timeout"
+            exit
+        fi
         /artifacts/benchmark.test -test.run="^$" \
             -test.bench="$BENCH_CASE" -test.benchtime="$BENCH_DURATION" \
             -test.count=1 -test.cpu=1 -test.benchmem -test.timeout="$bench_timeout"

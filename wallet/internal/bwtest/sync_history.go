@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"testing"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -13,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/stretchr/testify/require"
 )
 
 // syncBenchmarkDepositFee keeps external funding fees separate from the
@@ -28,7 +31,7 @@ const (
 	syncBenchmarkTxVersion       = 2
 )
 
-// SyncBenchmarkCase separates block placement from the shared Wallet inventory.
+// SyncBenchmarkCase separates block placement from Wallet inventory.
 // HistoryBlocks gives each modeled transaction's one-based catch-up block;
 // an empty schedule requests metadata only, including populated zero-hit cases.
 // WithBackgroundPayments enables the fixed lanes in each catch-up block.
@@ -40,9 +43,9 @@ type SyncBenchmarkCase struct {
 	HistoryBlocks          []int32
 }
 
-// SyncBenchmarkCases holds Wallet inventory and nonzero graph volume fixed.
-// Only placement changes across the populated hit cases; coinbase-only empty
-// blocks are a separate control. Each value owns its deterministic seed.
+// SyncBenchmarkCases uses the small-node inventory for the placement cases
+// and coinbase-only control. Medium and large vary the Wallet inventory on
+// the same dense schedule. Each case owns its deterministic seed.
 func SyncBenchmarkCases() []SyncBenchmarkCase {
 	const (
 		smokeBlocks   int32 = 10
@@ -111,7 +114,44 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 		cases[i].Workload = NodeBenchmarkCases()[0]
 	}
 
+	// Medium and large use the same occupied heights so their wallet
+	// graph sizes can vary without changing the block schedule.
+	for _, workload := range NodeBenchmarkCases()[1:3] {
+		cases = append(cases, SyncBenchmarkCase{
+			ID:                     workload.ID,
+			Workload:               workload,
+			Blocks:                 historyBlocks,
+			WithBackgroundPayments: true,
+			HistoryBlocks: syncBenchmarkHistoryBlocks(
+				workload.NumTransactions, dense,
+			),
+		})
+	}
+
 	return cases
+}
+
+// SyncBenchmarkPreparationCase returns the runner's explicit fixture case.
+// Ordinary tests skip, and unknown requests fail before opening a backend.
+func SyncBenchmarkPreparationCase(tb testing.TB) SyncBenchmarkCase {
+	tb.Helper()
+
+	caseID := os.Getenv("BTCWALLET_BENCH_PREPARE_CASE")
+	if caseID == "" {
+		tb.Skip("startup fixture preparation not requested")
+	}
+
+	// Use the same case list as measured runs so both preparation
+	// entrypoints validate names against the actual fixture definitions.
+	for _, scenario := range SyncBenchmarkCases() {
+		if scenario.ID == caseID {
+			return scenario
+		}
+	}
+
+	require.FailNow(tb, "unknown startup fixture case", "%q", caseID)
+
+	return SyncBenchmarkCase{}
 }
 
 // syncBenchmarkHistoryBlocks evenly groups the ordered graph into the explicit
