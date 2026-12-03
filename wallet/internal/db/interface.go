@@ -5,6 +5,7 @@ import (
 	"errors"
 	"iter"
 
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
@@ -416,6 +417,17 @@ type AddressStore interface {
 	// yields addresses one by one until exhaustion or error.
 	IterAddresses(ctx context.Context,
 		query ListAddressesQuery) iter.Seq2[AddressInfo, error]
+
+	// ListAddressBalances sums the current credits of each address owned by
+	// the named account. It counts the outputs ListUTXOs would return for
+	// that account, minus those marked HasConflictingTx, so callers get the
+	// same sums without materializing a ListUTXOs listing themselves.
+	//
+	// The result is keyed by string(ScriptPubKey). Addresses without counted
+	// credits are absent, as is every address of an unknown account; neither
+	// case is an error.
+	ListAddressBalances(ctx context.Context,
+		query ListAddressBalancesQuery) (map[string]btcutil.Amount, error)
 
 	// OldestUnusedOrNewAddress returns the unused HD-derived child with the
 	// lowest index on the selected branch, or allocates exactly one when the

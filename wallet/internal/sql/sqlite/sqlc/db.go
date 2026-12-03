@@ -240,6 +240,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listActiveUtxoLeasesStmt, err = db.PrepareContext(ctx, ListActiveUtxoLeases); err != nil {
 		return nil, fmt.Errorf("error preparing query ListActiveUtxoLeases: %w", err)
 	}
+	if q.listAddressBalancesByAccountStmt, err = db.PrepareContext(ctx, ListAddressBalancesByAccount); err != nil {
+		return nil, fmt.Errorf("error preparing query ListAddressBalancesByAccount: %w", err)
+	}
 	if q.listAddressTypesStmt, err = db.PrepareContext(ctx, ListAddressTypes); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAddressTypes: %w", err)
 	}
@@ -689,6 +692,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listActiveUtxoLeasesStmt: %w", cerr)
 		}
 	}
+	if q.listAddressBalancesByAccountStmt != nil {
+		if cerr := q.listAddressBalancesByAccountStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listAddressBalancesByAccountStmt: %w", cerr)
+		}
+	}
 	if q.listAddressTypesStmt != nil {
 		if cerr := q.listAddressTypesStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listAddressTypesStmt: %w", cerr)
@@ -940,6 +948,7 @@ type Queries struct {
 	listAccountsByWalletAndNameStmt               *sql.Stmt
 	listAccountsByWalletScopeStmt                 *sql.Stmt
 	listActiveUtxoLeasesStmt                      *sql.Stmt
+	listAddressBalancesByAccountStmt              *sql.Stmt
 	listAddressTypesStmt                          *sql.Stmt
 	listAddressesByAccountStmt                    *sql.Stmt
 	listAddressesByScriptPubKeysStmt              *sql.Stmt
@@ -1046,6 +1055,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listAccountsByWalletAndNameStmt:               q.listAccountsByWalletAndNameStmt,
 		listAccountsByWalletScopeStmt:                 q.listAccountsByWalletScopeStmt,
 		listActiveUtxoLeasesStmt:                      q.listActiveUtxoLeasesStmt,
+		listAddressBalancesByAccountStmt:              q.listAddressBalancesByAccountStmt,
 		listAddressTypesStmt:                          q.listAddressTypesStmt,
 		listAddressesByAccountStmt:                    q.listAddressesByAccountStmt,
 		listAddressesByScriptPubKeysStmt:              q.listAddressesByScriptPubKeysStmt,

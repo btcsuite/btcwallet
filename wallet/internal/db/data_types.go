@@ -997,6 +997,23 @@ type ListAddressesQuery struct {
 	Page page.Request[uint32]
 }
 
+// ListAddressBalancesQuery names one account whose per-address balances are
+// read.
+type ListAddressBalancesQuery struct {
+	// WalletID is the ID of the wallet to query.
+	//
+	// NOTE: uint32 is used to ensure compatibility with standard SQL
+	// databases (signed 64-bit integers).
+	WalletID uint32
+
+	// Scope is the key scope of AccountName.
+	Scope KeyScope
+
+	// AccountName names the account whose addresses are summed. Account
+	// names are unique within a scope.
+	AccountName string
+}
+
 // --------------------
 // TxStore Types
 // --------------------

@@ -423,6 +423,113 @@ func (q *Queries) InsertAddressSecret(ctx context.Context, arg InsertAddressSecr
 	return err
 }
 
+const ListAddressBalancesByAccount = `-- name: ListAddressBalancesByAccount :many
+SELECT
+    a.script_pub_key,
+    sum(u.amount)::BIGINT AS balance
+FROM derived_addresses AS da
+INNER JOIN addresses AS a ON da.address_id = a.id
+INNER JOIN utxos AS u ON a.id = u.address_id
+INNER JOIN transactions AS t ON u.tx_id = t.id
+WHERE
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = $1
+            AND target_scope.wallet_id = $1
+            AND target_scope.purpose = $2
+            AND target_scope.coin_type = $3
+            AND target.account_name = $4
+    )
+    AND t.wallet_id = $1
+    AND t.tx_status = 1
+    AND (
+        t.block_height IS NOT NULL
+        OR EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
+    )
+    -- All eligible claimants reserve the credit, even without prior ownership.
+    AND NOT EXISTS (
+        SELECT 1 FROM tx_inputs AS claim
+        INNER JOIN eligible_transactions AS claimant
+            ON
+                claim.wallet_id = claimant.wallet_id
+                AND claim.tx_id = claimant.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+    )
+    AND NOT (
+        t.block_height IS NULL
+        AND EXISTS (
+            SELECT 1 FROM conflict_affected_transactions AS affected
+            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+        )
+    )
+GROUP BY a.id
+`
+
+type ListAddressBalancesByAccountParams struct {
+	WalletID    int64
+	Purpose     int64
+	CoinType    int64
+	AccountName string
+}
+
+type ListAddressBalancesByAccountRow struct {
+	ScriptPubKey []byte
+	Balance      int64
+}
+
+// Sums the current credits of each address in one account.
+//
+// How:
+//   - Counts the same credits as ListUtxos for this account: published
+//     creators that are eligible and not claimed by an eligible spender.
+//   - Drops credits whose creator is conflict-affected, matching the
+//     has_conflicting_tx exclusion applied by ListAddresses balances.
+//   - Addresses without counted credits produce no row.
+//
+// Performance:
+//   - The scalar subquery resolves the account once; credits are reached
+//     through idx_derived_addresses_account_address and idx_utxos_by_address,
+//     so other accounts' credits are never read.
+//   - Confirmed creators are always eligible and never conflict-affected, so
+//     the block_height guards skip both view probes for them. Without the
+//     guards a generic plan probes the conflict view for every credit.
+//   - Aggregating in SQL returns one row per funded address instead of one
+//     row per credit.
+func (q *Queries) ListAddressBalancesByAccount(ctx context.Context, arg ListAddressBalancesByAccountParams) ([]ListAddressBalancesByAccountRow, error) {
+	rows, err := q.db.Query(ctx, ListAddressBalancesByAccount,
+		arg.WalletID,
+		arg.Purpose,
+		arg.CoinType,
+		arg.AccountName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAddressBalancesByAccountRow
+	for rows.Next() {
+		var i ListAddressBalancesByAccountRow
+		if err := rows.Scan(&i.ScriptPubKey, &i.Balance); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListAddressesByAccount = `-- name: ListAddressesByAccount :many
 SELECT
     a.id,

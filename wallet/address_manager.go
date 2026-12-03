@@ -504,9 +504,35 @@ func storeAddressPubKeyCompressed(pubKey []byte) bool {
 	return len(pubKey) == btcec.PubKeyBytesLenCompressed
 }
 
-// addrBalances sums the backend's listed credits per output script. Keys are
-// raw pkScript bytes, so callers look up a listed address by its own
-// ScriptPubKey without encoding an address string for every credit.
+// listAddressBalances returns the balances of the addresses that query lists,
+// keyed by pkScript. A by-account listing reads only that account's credits
+// through the Store aggregate. The reserved imported alias has no account row,
+// so it sums the wallet-wide credit listing instead.
+func (w *Wallet) listAddressBalances(ctx context.Context,
+	query db.ListAddressesQuery) (map[string]btcutil.Amount, error) {
+
+	if query.AccountName == nil {
+		return w.addrBalances(ctx)
+	}
+
+	balances, err := w.store.ListAddressBalances(
+		ctx, db.ListAddressBalancesQuery{
+			WalletID:    query.WalletID,
+			Scope:       *query.Scope,
+			AccountName: *query.AccountName,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list address balances: %w", err)
+	}
+
+	return balances, nil
+}
+
+// addrBalances sums the backend's listed credits per output script with the
+// same reduction that defines ListAddressBalances. Keys are raw pkScript bytes,
+// so callers look up a listed address by its own ScriptPubKey without encoding
+// an address string for every credit.
 // SQL discovery omits Pending creators while factual account reads retain them.
 func (w *Wallet) addrBalances(ctx context.Context) (map[string]btcutil.Amount,
 	error) {
@@ -518,18 +544,7 @@ func (w *Wallet) addrBalances(ctx context.Context) (map[string]btcutil.Amount,
 		return nil, fmt.Errorf("list utxos: %w", err)
 	}
 
-	balances := make(map[string]btcutil.Amount, len(utxos))
-	for i := range utxos {
-		// Listed credits still need the compatibility filter: two competing
-		// change outputs cannot both contribute funds to the same script.
-		if utxos[i].HasConflictingTx {
-			continue
-		}
-
-		balances[string(utxos[i].PkScript)] += utxos[i].Amount
-	}
-
-	return balances, nil
+	return db.SumScriptBalances(utxos), nil
 }
 
 // allocateNextKeyReq keeps key allocation inside existing Wallet admission
@@ -1249,7 +1264,7 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	balances, err := w.addrBalances(r.ctx)
+	balances, err := w.listAddressBalances(r.ctx, query)
 	if err != nil {
 		r.respChan <- listAddressesResp{err: err}
 

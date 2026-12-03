@@ -1469,8 +1469,8 @@ func TestGetDerivationInfoImportedXpubNoAccountNumber(t *testing.T) {
 func TestListAddresses(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Return one owned address with ordinary funds and flagged
-	// competing change paying the same script, using the existing Store mock.
+	// Arrange: Return one owned address and the Store's account-scoped
+	// balance for its script, using the existing Store mock.
 	w, deps := createStartedWalletWithMocks(t)
 
 	mockAddr, _ := address.NewAddressWitnessPubKeyHash(
@@ -1502,33 +1502,23 @@ func TestListAddresses(t *testing.T) {
 		},
 	).Return(addressIter(db.AddressInfo{ScriptPubKey: pkScript})).Once()
 	deps.store.On(
-		"ListUTXOs", mock.Anything, db.ListUtxosQuery{
-			WalletID: w.id,
+		"ListAddressBalances", mock.Anything, db.ListAddressBalancesQuery{
+			WalletID:    w.id,
+			Scope:       scope,
+			AccountName: accountName,
 		},
 	).Return(
-		[]db.UtxoInfo{
-			{
-				Amount:   1000,
-				PkScript: pkScript,
-			},
-			{
-				Amount:           9000,
-				PkScript:         pkScript,
-				Height:           db.UnminedHeight,
-				HasConflictingTx: true,
-			},
-		}, nil,
+		map[string]btcutil.Amount{string(pkScript): 1000}, nil,
 	).Once()
 
-	// Act: Request public account addresses so the balance aggregation runs
-	// against the returned UTXOs rather than an independently computed sum.
+	// Act: Request public account addresses so their balances come from the
+	// account-scoped Store read rather than a wallet-wide UTXO listing.
 	addrs, err := w.ListAddresses(
 		t.Context(), waddrmgr.DefaultAccountName, waddrmgr.WitnessPubKey,
 	)
 	require.NoError(t, err)
 
-	// Assert: The same-script contingent change contributes no safe funds;
-	// the address still reports its ordinary 1000-sat balance.
+	// Assert: The address reports the balance stored for its script.
 	require.Len(t, addrs, 1)
 	require.Equal(t, addr.String(), addrs[0].Address.String())
 	require.Equal(t, btcutil.Amount(1000), addrs[0].Balance)
@@ -1587,7 +1577,9 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 }
 
 // TestListAddressesImportedAlias tests that raw imported addresses are listed
-// through the public imported alias without a scoped account selector.
+// through the public imported alias without a scoped account selector. The
+// alias has no account row, so its balances come from the wallet-wide UTXO
+// listing, where flagged competing change contributes no funds.
 func TestListAddressesImportedAlias(t *testing.T) {
 	t.Parallel()
 
@@ -1619,6 +1611,11 @@ func TestListAddressesImportedAlias(t *testing.T) {
 	).Return([]db.UtxoInfo{{
 		Amount:   1000,
 		PkScript: witnessScript,
+	}, {
+		Amount:           9000,
+		PkScript:         witnessScript,
+		Height:           db.UnminedHeight,
+		HasConflictingTx: true,
 	}, {
 		Amount:   2000,
 		PkScript: scriptScript,

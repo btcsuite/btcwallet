@@ -255,6 +255,73 @@ WHERE
 ORDER BY da.address_id
 LIMIT sqlc.arg('page_limit');
 
+-- name: ListAddressBalancesByAccount :many
+-- Sums the current credits of each address in one account.
+--
+-- How:
+-- - Counts the same credits as ListUtxos for this account: published
+--   creators that are eligible and not claimed by an eligible spender.
+-- - Drops credits whose creator is conflict-affected, matching the
+--   has_conflicting_tx exclusion applied by ListAddresses balances.
+-- - Addresses without counted credits produce no row.
+-- Performance:
+-- - The scalar subquery resolves the account once; credits are reached
+--   through idx_derived_addresses_account_address and idx_utxos_by_address,
+--   so other accounts' credits are never read.
+-- - Confirmed creators are always eligible and never conflict-affected, so
+--   the block_height guards skip both view probes for them.
+-- - Aggregating in SQL returns one row per funded address instead of one
+--   row per credit.
+SELECT
+    a.script_pub_key,
+    cast(sum(u.amount) AS INTEGER) AS balance
+FROM derived_addresses AS da
+INNER JOIN addresses AS a ON da.address_id = a.id
+INNER JOIN utxos AS u ON a.id = u.address_id
+INNER JOIN transactions AS t ON u.tx_id = t.id
+WHERE
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = sqlc.arg('wallet_id')
+            AND target_scope.wallet_id = sqlc.arg('wallet_id')
+            AND target_scope.purpose = sqlc.arg('purpose')
+            AND target_scope.coin_type = sqlc.arg('coin_type')
+            AND target.account_name = sqlc.arg('account_name')
+    )
+    AND t.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_status = 1
+    AND (
+        t.block_height IS NOT NULL
+        OR EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
+    )
+    -- All eligible claimants reserve the credit, even without prior ownership.
+    AND NOT EXISTS (
+        SELECT 1 FROM tx_inputs AS claim
+        INNER JOIN eligible_transactions AS claimant
+            ON
+                claim.wallet_id = claimant.wallet_id
+                AND claim.tx_id = claimant.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+    )
+    AND NOT (
+        t.block_height IS NULL
+        AND EXISTS (
+            SELECT 1 FROM conflict_affected_transactions AS affected
+            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+        )
+    )
+GROUP BY a.id;
+
 -- name: GetOldestUnusedAddress :one
 -- Returns the unused HD-derived child with the lowest derivation index on one
 -- branch of an already resolved account. An address is used once any utxo row

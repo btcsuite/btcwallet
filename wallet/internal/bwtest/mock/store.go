@@ -9,6 +9,7 @@ import (
 	"context"
 	"iter"
 
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
@@ -280,6 +281,18 @@ func (m *Store) ResolveOwnedAddresses(ctx context.Context,
 	}
 
 	return args.Get(0).(map[string]*db.AddressInfo), args.Error(1)
+}
+
+// ListAddressBalances implements the db.AddressStore interface.
+func (m *Store) ListAddressBalances(ctx context.Context,
+	query db.ListAddressBalancesQuery) (map[string]btcutil.Amount, error) {
+
+	args := m.Called(ctx, query)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).(map[string]btcutil.Amount), args.Error(1)
 }
 
 // ListAddresses implements the db.AddressStore interface.

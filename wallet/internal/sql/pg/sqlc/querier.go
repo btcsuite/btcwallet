@@ -379,6 +379,24 @@ type Querier interface {
 	// - Restricts first by wallet and expiration, then joins only the surviving
 	//   lease rows back to utxos/transactions.
 	ListActiveUtxoLeases(ctx context.Context, arg ListActiveUtxoLeasesParams) ([]ListActiveUtxoLeasesRow, error)
+	// Sums the current credits of each address in one account.
+	//
+	// How:
+	// - Counts the same credits as ListUtxos for this account: published
+	//   creators that are eligible and not claimed by an eligible spender.
+	// - Drops credits whose creator is conflict-affected, matching the
+	//   has_conflicting_tx exclusion applied by ListAddresses balances.
+	// - Addresses without counted credits produce no row.
+	// Performance:
+	// - The scalar subquery resolves the account once; credits are reached
+	//   through idx_derived_addresses_account_address and idx_utxos_by_address,
+	//   so other accounts' credits are never read.
+	// - Confirmed creators are always eligible and never conflict-affected, so
+	//   the block_height guards skip both view probes for them. Without the
+	//   guards a generic plan probes the conflict view for every credit.
+	// - Aggregating in SQL returns one row per funded address instead of one
+	//   row per credit.
+	ListAddressBalancesByAccount(ctx context.Context, arg ListAddressBalancesByAccountParams) ([]ListAddressBalancesByAccountRow, error)
 	// Returns all address types ordered by ID.
 	ListAddressTypes(ctx context.Context) ([]AddressType, error)
 	// Lists HD-derived addresses for an account identified by wallet_id, key scope
