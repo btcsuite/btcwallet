@@ -504,12 +504,12 @@ func storeAddressPubKeyCompressed(pubKey []byte) bool {
 	return len(pubKey) == btcec.PubKeyBytesLenCompressed
 }
 
-// addrBalances sums the backend's listed credits per address.
+// addrBalances sums the backend's listed credits per output script. Keys are
+// raw pkScript bytes, so callers look up a listed address by its own
+// ScriptPubKey without encoding an address string for every credit.
 // SQL discovery omits Pending creators while factual account reads retain them.
 func (w *Wallet) addrBalances(ctx context.Context) (map[string]btcutil.Amount,
 	error) {
-
-	balances := make(map[string]btcutil.Amount)
 
 	utxos, err := w.store.ListUTXOs(ctx, db.ListUtxosQuery{
 		WalletID: w.id,
@@ -518,6 +518,7 @@ func (w *Wallet) addrBalances(ctx context.Context) (map[string]btcutil.Amount,
 		return nil, fmt.Errorf("list utxos: %w", err)
 	}
 
+	balances := make(map[string]btcutil.Amount, len(utxos))
 	for i := range utxos {
 		// Listed credits still need the compatibility filter: two competing
 		// change outputs cannot both contribute funds to the same script.
@@ -525,14 +526,7 @@ func (w *Wallet) addrBalances(ctx context.Context) (map[string]btcutil.Amount,
 			continue
 		}
 
-		addr := extractAddrFromPKScript(
-			utxos[i].PkScript, w.cfg.ChainParams,
-		)
-		if addr == nil {
-			continue
-		}
-
-		balances[addr.String()] += utxos[i].Amount
+		balances[string(utxos[i].PkScript)] += utxos[i].Amount
 	}
 
 	return balances, nil
@@ -1289,7 +1283,7 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 
 		properties = append(properties, AddressProperty{
 			Address: addr,
-			Balance: balances[addr.String()],
+			Balance: balances[string(storeAddr.ScriptPubKey)],
 		})
 	}
 
