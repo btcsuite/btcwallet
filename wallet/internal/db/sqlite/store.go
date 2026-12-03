@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
@@ -97,7 +98,14 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 		return nil, fmt.Errorf("apply migrations: %w", err)
 	}
 
-	queries := sqlc.New(dbConn)
+	// Prepare every generated statement once after migrations. Unprepared
+	// sqlc calls compile their SQL text again on every read and write;
+	// database/sql instead caches each prepared statement per connection.
+	queries, err := sqlc.Prepare(ctx, dbConn)
+	if err != nil {
+		_ = dbConn.Close()
+		return nil, fmt.Errorf("prepare queries: %w", err)
+	}
 
 	return &Store{
 		db:            dbConn,
@@ -106,12 +114,24 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 	}, nil
 }
 
-// Close closes the database connection.
+// Close releases the prepared statements and then closes the database
+// connection. It always attempts both steps and returns every failure joined,
+// so a statement error is not lost when closing the database also fails.
 func (s *Store) Close() error {
-	err := s.db.Close()
+	// Release prepared statements before their connections close.
+	var stmtErr error
+
+	err := s.queries.Close()
 	if err != nil {
-		return fmt.Errorf("close database: %w", err)
+		stmtErr = fmt.Errorf("close prepared queries: %w", err)
 	}
 
-	return nil
+	var dbErr error
+
+	err = s.db.Close()
+	if err != nil {
+		dbErr = fmt.Errorf("close database: %w", err)
+	}
+
+	return errors.Join(stmtErr, dbErr)
 }
