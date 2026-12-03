@@ -450,38 +450,65 @@ func TestGetUtxoRejectsSpentByUnminedTx(t *testing.T) {
 func TestResolveAccountForCreditChecksAllScriptAddresses(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Build a 1-of-2 bare multisig script where only the second
+	// member is owned by the address store, and configure its BIP84
+	// managed address as the stored P2WPKH form returned after native
+	// bare-pubkey lookup normalization.
 	members, script := newMultisigScriptMembers(t)
 
+	storedAddr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(members[1].ScriptAddress()),
+		&chaincfg.RegressionNetParams,
+	)
+	require.NoError(t, err)
+
 	acctStore := &bwmock.AccountStore{}
-	acctStore.On("Scope").Return(waddrmgr.KeyScopeBIP0084)
+	acctStore.On(
+		"IsImportedAccount", mock.Anything, uint32(7),
+	).Return(false, nil).Once()
+
+	managedAddr := &bwmock.ManagedAddress{}
+	managedAddr.On("Address").Return(storedAddr).Once()
+	managedAddr.On("Imported").Return(false).Once()
 
 	addrStore := &bwmock.AddrStore{}
+	addrStore.On("WatchOnly").Return(false).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[0]),
-	).Return(
-		nil, uint32(0), waddrmgr.ManagerError{
-			ErrorCode:   waddrmgr.ErrAddressNotFound,
-			Description: "address not found",
-		},
-	).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[0]),
+		mock.Anything,
+	).Return(nil).Once()
 	addrStore.On(
-		"AddrAccount", mock.Anything, matchAddress(members[1]),
-	).Return(acctStore, uint32(7), nil).Once()
+		"ForEachAddressOwner", mock.Anything, matchAddress(members[1]),
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		visit, ok := args.Get(2).(func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error)
+		require.True(t, ok)
+		require.NoError(t, visit(acctStore, 7, managedAddr))
+	}).Return(nil).Once()
 
 	store := NewStore(nil, nil, addrStore)
 	credit := &wtxmgr.Credit{PkScript: script}
 
-	binding, addr, err := store.resolveAccountForCredit(
+	// Act: Resolve the owning persisted address for the bare-multisig
+	// credit through resolveAccountForCredit.
+	owner, err := store.resolveAccountForCredit(
 		nil, credit, &chaincfg.RegressionNetParams,
 	)
+
+	// Assert: Resolution skipped unowned member 0 and returned member 1's
+	// account store, number, managed address, account origin, and local
+	// spendability with all mock expectations satisfied.
 	require.NoError(t, err)
-	require.Equal(t, members[1].EncodeAddress(), addr.EncodeAddress())
-	require.Same(t, acctStore, binding.acctStore)
-	require.Equal(t, uint32(7), binding.acctNum)
-	require.Equal(t, db.KeyScope(waddrmgr.KeyScopeBIP0084), binding.scope)
+	require.Same(t, acctStore, owner.acctStore)
+	require.Same(t, managedAddr, owner.managed)
+	require.Equal(t, uint32(7), owner.acctNum)
+	require.False(t, owner.accountImported)
+	require.True(t, owner.spendable)
 
 	addrStore.AssertExpectations(t)
 	acctStore.AssertExpectations(t)
+	managedAddr.AssertExpectations(t)
 }
 
 // TestCalcConfsGenesisHeight verifies the shared kvdb confirmation helper
