@@ -1292,3 +1292,385 @@ func testTaprootScript(t *testing.T,
 		Leaves: []txscript.TapLeaf{leaf},
 	}, pkScript
 }
+
+// ownerHookAddrStore delegates all waddrmgr.AddrStore calls to the embedded
+// real manager except ForEachAddressOwner, which runs the configured hook
+// around native read-locked owner enumeration.
+type ownerHookAddrStore struct {
+	waddrmgr.AddrStore
+
+	// hook intercepts ForEachAddressOwner so tests can deterministically
+	// run ConvertToWatchingOnly immediately before or after native
+	// read-locked owner enumeration.
+	hook func(ns walletdb.ReadBucket, addr address.Address,
+		fn func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error) error
+}
+
+// ForEachAddressOwner delegates owner enumeration to the configured hook.
+func (s *ownerHookAddrStore) ForEachAddressOwner(ns walletdb.ReadBucket,
+	addr address.Address, fn func(waddrmgr.AccountStore, uint32,
+		waddrmgr.ManagedAddress) error) error {
+
+	return s.hook(ns, addr, fn)
+}
+
+// newPostEnumWatchOnlyAddrStore opens a Bolt write transaction with cleanup
+// rollback and returns an ownerHookAddrStore that runs native read-locked
+// owner enumeration first and then converts mgr to watch-only before
+// ForEachAddressOwner returns. Callers commit the returned transaction after
+// the outer Bolt view closes so any post-lock custody re-read observes cleared
+// privKeyEncrypted.
+func newPostEnumWatchOnlyAddrStore(t *testing.T, dbConn walletdb.DB,
+	mgr *waddrmgr.Manager) (waddrmgr.AddrStore, walletdb.ReadWriteTx) {
+
+	t.Helper()
+
+	rwTx, err := dbConn.BeginReadWriteTx()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = rwTx.Rollback()
+	})
+
+	resolver := &ownerHookAddrStore{
+		AddrStore: mgr,
+		hook: func(ns walletdb.ReadBucket, addr address.Address,
+			fn func(waddrmgr.AccountStore, uint32,
+				waddrmgr.ManagedAddress) error) error {
+
+			err := mgr.ForEachAddressOwner(ns, addr, fn)
+			if err != nil {
+				return err
+			}
+
+			wns := rwTx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			return mgr.ConvertToWatchingOnly(wns)
+		},
+	}
+
+	return resolver, rwTx
+}
+
+// TestGetAddressCustodyCapturedUnderReadLock verifies that GetAddress routes
+// through ForEachAddressOwner and reuses address custody captured under its
+// read lock even when ConvertToWatchingOnly clears privKeyEncrypted
+// immediately after enumeration releases the read lock.
+func TestGetAddressCustodyCapturedUnderReadLock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Import a real BIP44 private key and hook
+	// ForEachAddressOwner to convert the manager to watch-only right after
+	// read-locked owner enumeration finishes.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	pkScript := importTestPrivKey(
+		t, store.db, mgr, waddrmgr.KeyScopeBIP0044,
+	)
+	resolver, rwTx := newPostEnumWatchOnlyAddrStore(t, store.db, mgr)
+	ws := NewStore(store.db, nil, resolver)
+
+	// Act: Look up the imported script through GetAddress, then commit the
+	// conversion write transaction once the Bolt view has closed.
+	got, err := ws.GetAddress(
+		t.Context(), db.GetAddressQuery{
+			ScriptPubKey: pkScript,
+		},
+	)
+	commitErr := rwTx.Commit()
+
+	// Assert: GetAddress ran through ForEachAddressOwner (so conversion
+	// completed) and preserved local custody captured under the read lock
+	// rather than re-reading cleared key state.
+	require.NoError(t, err)
+	require.NoError(t, commitErr)
+	require.True(t, mgr.WatchOnly())
+	require.NotNil(t, got)
+	require.Equal(t, pkScript, got.ScriptPubKey)
+	require.False(t, got.IsWatchOnly)
+}
+
+// TestResolveOwnedAddressesWatchOnlyCapturedUnderReadLock verifies that
+// ResolveOwnedAddresses reads live wallet-level WatchOnly inside
+// ForEachAddressOwner's read lock so a derived owner observes a real
+// ConvertToWatchingOnly transition that completes just before enumeration.
+func TestResolveOwnedAddressesWatchOnlyCapturedUnderReadLock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a local BIP84 address, open a Bolt write transaction
+	// with cleanup rollback, and hook ForEachAddressOwner to convert the
+	// real manager to watch-only right before native enumeration while
+	// delegating WatchOnly directly to live manager state.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	derived, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			Scope:       db.KeyScopeBIP0084,
+			AccountName: waddrmgr.DefaultAccountName,
+		},
+	)
+	require.NoError(t, err)
+
+	rwTx, err := store.db.BeginReadWriteTx()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = rwTx.Rollback()
+	})
+
+	resolver := &ownerHookAddrStore{
+		AddrStore: mgr,
+		hook: func(ns walletdb.ReadBucket, addr address.Address,
+			fn func(waddrmgr.AccountStore, uint32,
+				waddrmgr.ManagedAddress) error) error {
+
+			wns := rwTx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			err := mgr.ConvertToWatchingOnly(wns)
+			if err != nil {
+				return err
+			}
+
+			return mgr.ForEachAddressOwner(ns, addr, fn)
+		},
+	}
+	ws := NewStore(store.db, nil, resolver)
+
+	// Act: Resolve the derived script through ResolveOwnedAddresses, then
+	// commit the conversion write transaction once the Bolt view closes.
+	owned, err := ws.ResolveOwnedAddresses(
+		t.Context(), db.ResolveOwnedAddressesQuery{
+			ScriptPubKeys: [][]byte{derived.ScriptPubKey},
+		},
+	)
+	commitErr := rwTx.Commit()
+
+	// Assert: Live mgr.WatchOnly() was read after ConvertToWatchingOnly
+	// ran inside the read-locked enumeration path, reporting the derived
+	// owner as watch-only.
+	require.NoError(t, err)
+	require.NoError(t, commitErr)
+	require.True(t, mgr.WatchOnly())
+	require.Len(t, owned, 1)
+	require.True(t, owned[string(derived.ScriptPubKey)].IsWatchOnly)
+}
+
+// TestAddressStoreResolveOwnedAddressScopeTieBreak verifies that equally exact,
+// equally spendable owners deterministically select the lowest (Purpose, Coin)
+// scope regardless of ForEachAddressOwner visit order.
+func TestAddressStoreResolveOwnedAddressScopeTieBreak(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Register two custom P2WPKH scopes (1017/0 and 1017/1), then
+	// persist two distinct keys—one owned solely by (BIP84 84/0, 1017/1)
+	// for purpose tie-breaking and one owned solely by (1017/0, 1017/1)
+	// for coin tie-breaking—so every persisted owner of each script is
+	// visited without suppressing any stored scope.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	scope1017Coin0 := waddrmgr.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	scope1017Coin1 := waddrmgr.KeyScope{
+		Purpose: 1017,
+		Coin:    1,
+	}
+	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+
+	require.NoError(t, walletdb.Update(
+		store.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			for _, customScope := range []waddrmgr.KeyScope{
+				scope1017Coin0,
+				scope1017Coin1,
+			} {
+				_, err := mgr.NewScopedKeyManager(
+					ns, customScope, schema,
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
+		},
+	))
+
+	purposeScript := importTestPrivKey(
+		t, store.db, mgr, waddrmgr.KeyScopeBIP0084, scope1017Coin1,
+	)
+	coinScript := importTestPrivKey(
+		t, store.db, mgr, scope1017Coin0, scope1017Coin1,
+	)
+
+	testCases := []struct {
+		name      string
+		script    []byte
+		order     []waddrmgr.KeyScope
+		wantScope db.KeyScope
+	}{
+		{
+			name:   "higher purpose visited first",
+			script: purposeScript,
+			order: []waddrmgr.KeyScope{
+				scope1017Coin1,
+				waddrmgr.KeyScopeBIP0084,
+			},
+			wantScope: db.KeyScopeBIP0084,
+		},
+		{
+			name:   "lower purpose visited first",
+			script: purposeScript,
+			order: []waddrmgr.KeyScope{
+				waddrmgr.KeyScopeBIP0084,
+				scope1017Coin1,
+			},
+			wantScope: db.KeyScopeBIP0084,
+		},
+		{
+			name:   "higher coin visited first",
+			script: coinScript,
+			order: []waddrmgr.KeyScope{
+				scope1017Coin1,
+				scope1017Coin0,
+			},
+			wantScope: db.KeyScope(scope1017Coin0),
+		},
+		{
+			name:   "lower coin visited first",
+			script: coinScript,
+			order: []waddrmgr.KeyScope{
+				scope1017Coin0,
+				scope1017Coin1,
+			},
+			wantScope: db.KeyScope(scope1017Coin0),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Control ForEachAddressOwner visit order
+			// across the script's two persisted scopes while
+			// delegating actual owner reads to the real manager.
+			resolver := newOrderedOwnerResolver(t, mgr, tc.order)
+			wrappedStore := NewStore(store.db, nil, resolver)
+
+			// Act: Resolve the shared P2WPKH script under the fixed
+			// scope visit order.
+			owned, err := wrappedStore.ResolveOwnedAddresses(
+				t.Context(), db.ResolveOwnedAddressesQuery{
+					ScriptPubKeys: [][]byte{tc.script},
+				},
+			)
+
+			// Assert: The lowest (Purpose, Coin) scope wins
+			// regardless of visit order, and custody stays local.
+			require.NoError(t, err)
+			require.Len(t, owned, 1)
+
+			info := owned[string(tc.script)]
+			require.NotNil(t, info)
+			require.Equal(t, tc.wantScope, info.KeyScope)
+			require.False(t, info.IsWatchOnly)
+			resolver.AssertExpectations(t)
+		})
+	}
+}
+
+// importTestPrivKey generates one compressed private key, imports it into each
+// listed scope inside one Bolt write transaction, and returns the resulting
+// script pubkey.
+func importTestPrivKey(t *testing.T, dbConn walletdb.DB,
+	mgr *waddrmgr.Manager, scopes ...waddrmgr.KeyScope) []byte {
+
+	t.Helper()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	wif, err := btcutil.NewWIF(privKey, mgr.ChainParams(), true)
+	require.NoError(t, err)
+
+	var pkScript []byte
+
+	require.NoError(t, walletdb.Update(
+		dbConn, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			for _, scope := range scopes {
+				scopedMgr, err := mgr.FetchScopedKeyManager(
+					scope,
+				)
+				if err != nil {
+					return err
+				}
+
+				imported, err := scopedMgr.ImportPrivateKey(
+					ns, wif, nil,
+				)
+				if err != nil {
+					return err
+				}
+
+				pkScript, err = txscript.PayToAddrScript(
+					imported.Address(),
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
+		},
+	))
+
+	return pkScript
+}
+
+// newOrderedOwnerResolver wraps mgr in a mock AddrStore whose
+// ForEachAddressOwner visits only the requested scopes in exact slice order.
+func newOrderedOwnerResolver(t *testing.T, mgr *waddrmgr.Manager,
+	order []waddrmgr.KeyScope) *bwmock.AddrStore {
+
+	t.Helper()
+
+	resolver := &bwmock.AddrStore{}
+	resolver.On("ChainParams").Return(mgr.ChainParams()).Once()
+	resolver.On("WatchOnly").Return(false).Times(len(order))
+	resolver.On(
+		"ForEachAddressOwner", mock.Anything, mock.Anything,
+		mock.Anything,
+	).Run(func(args mock.Arguments) {
+		ns, ok := args.Get(0).(walletdb.ReadBucket)
+		require.True(t, ok)
+
+		addr, ok := args.Get(1).(address.Address)
+		require.True(t, ok)
+
+		visit, ok := args.Get(2).(func(waddrmgr.AccountStore, uint32,
+			waddrmgr.ManagedAddress) error)
+		require.True(t, ok)
+
+		for _, scope := range order {
+			err := mgr.ForEachAddressOwner(ns, addr, func(
+				owner waddrmgr.AccountStore, account uint32,
+				managed waddrmgr.ManagedAddress) error {
+
+				if owner.Scope() != scope {
+					return nil
+				}
+
+				return visit(owner, account, managed)
+			})
+			require.NoError(t, err)
+		}
+	}).Return(nil).Once()
+
+	return resolver
+}
