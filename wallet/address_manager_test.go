@@ -1488,9 +1488,10 @@ func TestListAddresses(t *testing.T) {
 	scope := db.KeyScope(waddrmgr.KeyScopeBIP0084)
 
 	deps.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
-		WalletID: w.id,
-		Scope:    scope,
-		Name:     &accountName,
+		WalletID:    w.id,
+		Scope:       scope,
+		Name:        &accountName,
+		SkipBalance: true,
 	}).Return(&db.AccountInfo{}, nil).Once()
 	deps.store.On(
 		"IterAddresses", mock.Anything,
@@ -1559,9 +1560,10 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 			w, deps := createStartedWalletWithMocks(t)
 			accountName := "missing account"
 			deps.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
-				WalletID: w.id,
-				Scope:    db.KeyScope(waddrmgr.KeyScopeBIP0084),
-				Name:     &accountName,
+				WalletID:    w.id,
+				Scope:       db.KeyScope(waddrmgr.KeyScopeBIP0084),
+				Name:        &accountName,
+				SkipBalance: true,
 			}).Return(nil, tc.storeErr).Once()
 
 			// Act: list the unknown account.

@@ -1309,6 +1309,7 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 // the query's scope. SQL lists an unknown account as empty while kvdb fails
 // with its legacy error, so resolving the account first gives both one public
 // identity. The reserved imported alias has no account row and is skipped.
+// Only existence matters here, so the lookup skips the account balance scan.
 func (w *Wallet) checkListAccount(ctx context.Context,
 	query db.ListAddressesQuery) error {
 
@@ -1317,9 +1318,10 @@ func (w *Wallet) checkListAccount(ctx context.Context,
 	}
 
 	_, err := w.cache.GetAccount(ctx, db.GetAccountQuery{
-		WalletID: w.id,
-		Scope:    *query.Scope,
-		Name:     query.AccountName,
+		WalletID:    w.id,
+		Scope:       *query.Scope,
+		Name:        query.AccountName,
+		SkipBalance: true,
 	})
 	if err != nil {
 		return listAddressesErr(err)
