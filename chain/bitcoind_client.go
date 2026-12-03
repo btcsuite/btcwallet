@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,10 @@ import (
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/davecgh/go-spew/spew"
 )
+
+// maxGetBlocksRPCBatchSize bounds each full-block reply so scans avoid
+// replaying multi-gigabyte batches after an HTTP timeout.
+const maxGetBlocksRPCBatchSize = 100
 
 var (
 	// ErrBitcoindClientShuttingDown is an error returned when we attempt
@@ -1646,11 +1651,30 @@ func (c *BitcoindClient) GetCFilters(hashes []chainhash.Hash,
 	return filters, nil
 }
 
-// GetBlocks returns a slice of full blocks for the given block hashes.
+// GetBlocks returns full blocks in hash order and bounds each Core RPC batch
+// so it can consume the reply before requesting the next chunk.
 func (c *BitcoindClient) GetBlocks(hashes []chainhash.Hash) (
 	[]*wire.MsgBlock, error) {
 
-	return c.batchClients.getBlocks(hashes)
+	// Use the pool's ordinary path for a single batch, including empty
+	// inputs, which retain the pool's existing error behavior.
+	if len(hashes) <= maxGetBlocksRPCBatchSize {
+		return c.batchClients.getBlocks(hashes)
+	}
+
+	// Wait for each isolated batch before queuing the next and discard the
+	// accumulated blocks if any chunk fails.
+	blocks := make([]*wire.MsgBlock, 0, len(hashes))
+	for chunk := range slices.Chunk(hashes, maxGetBlocksRPCBatchSize) {
+		batch, err := c.batchClients.getBlocks(chunk)
+		if err != nil {
+			return nil, err
+		}
+
+		blocks = append(blocks, batch...)
+	}
+
+	return blocks, nil
 }
 
 // GetBlockHeaders returns a slice of block headers for the given block hashes.
