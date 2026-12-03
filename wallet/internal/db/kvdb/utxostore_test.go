@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -1533,4 +1534,332 @@ func TestUTXOConflictMetadata(t *testing.T) {
 	require.Equal(t, btcutil.Amount(1000), balance.Total)
 	require.Equal(t, btcutil.Amount(1000), info.ConfirmedBalance)
 	require.Zero(t, info.UnconfirmedBalance)
+}
+
+// TestListUTXOsExactOwnerStableAcrossScopes verifies that when a locally
+// controlled purpose-1017 derived account and a lower-purpose BIP84 watch-only
+// import own the exact same P2WPKH script, repeated UTXO, address, balance,
+// and account-total reads stably select the locally spendable owner.
+func TestListUTXOsExactOwnerStableAcrossScopes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a local P2WPKH key under purpose 1017, import the
+	// same public key as a watch-only BIP84 WitnessPubKey, and fund it via
+	// the existing unmined credit helper.
+	store, _, txStore, derived := newPurpose1017DerivedFixture(t)
+
+	_, err := store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			AddressType:  db.WitnessPubKey,
+			ScriptPubKey: derived.ScriptPubKey,
+			PubKey:       derived.PubKey,
+		},
+	)
+	require.NoError(t, err)
+
+	const creditAmount = int64(15_000)
+
+	insertKnownCredit(
+		t, store.db, txStore, derived.ScriptPubKey, creditAmount, -1,
+	)
+
+	winningScope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    1,
+	}
+	losingScope := db.KeyScopeBIP0084
+
+	// Repeat reads across 32 iterations to cover Go's unordered scope map.
+	const iterations = 32
+
+	for range iterations {
+		// Act: Read unspent UTXOs, single/batch address info, scoped
+		// balances, and scoped account totals through the KVDB store.
+		utxos, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{})
+		require.NoError(t, err)
+
+		gotAddr, err := store.GetAddress(
+			t.Context(), db.GetAddressQuery{
+				ScriptPubKey: derived.ScriptPubKey,
+			},
+		)
+		require.NoError(t, err)
+
+		owned, err := store.ResolveOwnedAddresses(
+			t.Context(), db.ResolveOwnedAddressesQuery{
+				ScriptPubKeys: [][]byte{derived.ScriptPubKey},
+			},
+		)
+		require.NoError(t, err)
+
+		winBal, err := store.Balance(t.Context(), db.BalanceParams{
+			Scope: &winningScope,
+		})
+		require.NoError(t, err)
+
+		loseBal, err := store.Balance(t.Context(), db.BalanceParams{
+			Scope: &losingScope,
+		})
+		require.NoError(t, err)
+
+		winAccts, err := store.ListAccounts(
+			t.Context(), db.ListAccountsQuery{
+				Scope: &winningScope,
+			},
+		)
+		require.NoError(t, err)
+
+		loseAccts, err := store.ListAccounts(
+			t.Context(), db.ListAccountsQuery{
+				Scope: &losingScope,
+			},
+		)
+		require.NoError(t, err)
+
+		// Assert: Local custody beats the equally exact watch-only row
+		// across UTXO, address, balance, and account-listing reads.
+		require.Len(t, utxos, 1)
+		require.Equal(t, savingsAccountName, utxos[0].AccountName)
+		require.Equal(t, winningScope, utxos[0].KeyScope)
+		require.NotNil(t, utxos[0].Spendable)
+		require.True(t, *utxos[0].Spendable)
+
+		require.Equal(t, savingsAccountName, gotAddr.AccountName)
+		require.Equal(t, winningScope, gotAddr.KeyScope)
+		require.Equal(t, db.WitnessPubKey, gotAddr.AddrType)
+		require.False(t, gotAddr.IsWatchOnly)
+
+		require.Len(t, owned, 1)
+		resolved := owned[string(derived.ScriptPubKey)]
+		require.NotNil(t, resolved)
+		require.Equal(t, savingsAccountName, resolved.AccountName)
+		require.Equal(t, winningScope, resolved.KeyScope)
+		require.Equal(t, db.WitnessPubKey, resolved.AddrType)
+		require.False(t, resolved.IsWatchOnly)
+
+		require.Equal(t, btcutil.Amount(creditAmount), winBal.Total)
+		require.Zero(t, loseBal.Total)
+
+		require.Len(t, winAccts, 1)
+		require.Equal(t, savingsAccountName, winAccts[0].AccountName)
+		require.Equal(
+			t, btcutil.Amount(creditAmount),
+			winAccts[0].UnconfirmedBalance,
+		)
+		require.Zero(t, winAccts[0].ConfirmedBalance)
+
+		for _, acct := range loseAccts {
+			require.Zero(t, acct.ConfirmedBalance)
+			require.Zero(t, acct.UnconfirmedBalance)
+		}
+	}
+}
+
+// TestGetUtxoExactWatchOnlyImportNotSpendable verifies that when an exact
+// BIP44 watch-only P2PKH import wins attribution over a P2WPKH alias of the
+// same key, GetUtxo, GetAddress, ResolveOwnedAddresses, Balance, and
+// ListAccounts agree on per-row watch-only custody and account attribution.
+func TestGetUtxoExactWatchOnlyImportNotSpendable(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a local purpose-1017 P2WPKH key, import its public
+	// key as a watch-only BIP44 P2PKH address, and fund the P2PKH script.
+	store, mgr, txStore, derived := newPurpose1017DerivedFixture(t)
+
+	p2pkhAddr, err := address.NewAddressPubKeyHash(
+		address.Hash160(derived.PubKey), mgr.ChainParams(),
+	)
+	require.NoError(t, err)
+
+	p2pkhScript, err := txscript.PayToAddrScript(p2pkhAddr)
+	require.NoError(t, err)
+
+	_, err = store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			AddressType:  db.PubKeyHash,
+			ScriptPubKey: p2pkhScript,
+			PubKey:       derived.PubKey,
+		},
+	)
+	require.NoError(t, err)
+
+	const creditAmount = int64(12_000)
+
+	outPoint := insertKnownCredit(
+		t, store.db, txStore, p2pkhScript, creditAmount, -1,
+	)
+
+	winningScope := db.KeyScopeBIP0044
+	losingScope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    1,
+	}
+
+	// Repeat reads across 32 iterations to cover Go's unordered scope map.
+	const iterations = 32
+
+	for range iterations {
+		// Act: Read the credited P2PKH output through GetUtxo,
+		// GetAddress, ResolveOwnedAddresses, scoped Balance, and
+		// losing-scope ListAccounts.
+		utxo, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+			OutPoint: outPoint,
+		})
+		require.NoError(t, err)
+
+		gotAddr, err := store.GetAddress(
+			t.Context(), db.GetAddressQuery{
+				ScriptPubKey: p2pkhScript,
+			},
+		)
+		require.NoError(t, err)
+
+		owned, err := store.ResolveOwnedAddresses(
+			t.Context(), db.ResolveOwnedAddressesQuery{
+				ScriptPubKeys: [][]byte{p2pkhScript},
+			},
+		)
+		require.NoError(t, err)
+
+		winBal, err := store.Balance(t.Context(), db.BalanceParams{
+			Scope: &winningScope,
+		})
+		require.NoError(t, err)
+
+		loseBal, err := store.Balance(t.Context(), db.BalanceParams{
+			Scope: &losingScope,
+		})
+		require.NoError(t, err)
+
+		loseAccts, err := store.ListAccounts(
+			t.Context(), db.ListAccountsQuery{
+				Scope: &losingScope,
+			},
+		)
+		require.NoError(t, err)
+
+		// Assert: Exact-script attribution selects the BIP44 watch-only
+		// import with Spendable == false, IsWatchOnly == true, and zero
+		// balance on the losing purpose-1017 derived account.
+		require.Equal(
+			t, db.DefaultImportedAccountName, utxo.AccountName,
+		)
+		require.Equal(t, winningScope, utxo.KeyScope)
+		require.Equal(t, db.PubKeyHash, utxo.AddrType)
+		require.NotNil(t, utxo.Spendable)
+		require.False(t, *utxo.Spendable)
+
+		require.Equal(
+			t, db.DefaultImportedAccountName, gotAddr.AccountName,
+		)
+		require.Equal(t, winningScope, gotAddr.KeyScope)
+		require.Equal(t, db.PubKeyHash, gotAddr.AddrType)
+		require.True(t, gotAddr.IsWatchOnly)
+
+		require.Len(t, owned, 1)
+		resolved := owned[string(p2pkhScript)]
+		require.NotNil(t, resolved)
+		require.Equal(
+			t, db.DefaultImportedAccountName, resolved.AccountName,
+		)
+		require.Equal(t, winningScope, resolved.KeyScope)
+		require.Equal(t, db.PubKeyHash, resolved.AddrType)
+		require.True(t, resolved.IsWatchOnly)
+
+		require.Equal(t, btcutil.Amount(creditAmount), winBal.Total)
+		require.Zero(t, loseBal.Total)
+
+		require.Len(t, loseAccts, 1)
+		require.Equal(t, savingsAccountName, loseAccts[0].AccountName)
+		require.Zero(t, loseAccts[0].ConfirmedBalance)
+		require.Zero(t, loseAccts[0].UnconfirmedBalance)
+	}
+}
+
+// TestGetUtxoCustodyCapturedUnderReadLock verifies that GetUtxo reuses custody
+// captured under ForEachAddressOwner's read lock even when
+// ConvertToWatchingOnly clears cached privKeyEncrypted immediately after
+// enumeration releases the read lock.
+func TestGetUtxoCustodyCapturedUnderReadLock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Import a real BIP44 private key, fund its P2PKH output via
+	// insertKnownCredit, and hook ForEachAddressOwner to convert the
+	// manager to watch-only right after read-locked enumeration finishes.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, acctStore.db)
+	pkScript := importTestPrivKey(
+		t, acctStore.db, mgr, waddrmgr.KeyScopeBIP0044,
+	)
+	outPoint := insertKnownCredit(
+		t, acctStore.db, txStore, pkScript, 11_000, -1,
+	)
+	resolver, rwTx := newPostEnumWatchOnlyAddrStore(t, acctStore.db, mgr)
+	store := NewStore(acctStore.db, txStore, resolver)
+
+	// Act: Fetch the funded imported UTXO through GetUtxo, then commit the
+	// conversion write transaction once the Bolt view has closed.
+	utxo, err := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{
+			OutPoint: outPoint,
+		},
+	)
+	commitErr := rwTx.Commit()
+
+	// Assert: Conversion completed before enrichCredit ran, yet GetUtxo
+	// reports Spendable == true from custody captured under the read lock.
+	require.NoError(t, err)
+	require.NoError(t, commitErr)
+	require.True(t, mgr.WatchOnly())
+	require.NotNil(t, utxo)
+	require.Equal(t, outPoint, utxo.OutPoint)
+	require.Equal(t, db.DefaultImportedAccountName, utxo.AccountName)
+	require.NotNil(t, utxo.Spendable)
+	require.True(t, *utxo.Spendable)
+}
+
+// newPurpose1017DerivedFixture creates a KVDB store with one locally
+// controlled P2WPKH address under purpose 1017 (higher than BIP84's 84) and
+// returns its underlying wtxmgr.Store so callers reuse insertKnownCredit.
+func newPurpose1017DerivedFixture(t *testing.T) (*Store, *waddrmgr.Manager,
+	*wtxmgr.Store, *db.AddressInfo) {
+
+	t.Helper()
+
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, acctStore.db)
+	store := NewStore(acctStore.db, txStore, mgr)
+	customScope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    1,
+	}
+	schema := db.ScopeAddrSchema{
+		ExternalAddrType: db.WitnessPubKey,
+		InternalAddrType: db.WitnessPubKey,
+	}
+	acctNum := uint32(0)
+
+	_, err := store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			Scope:         customScope,
+			Name:          savingsAccountName,
+			AddrSchema:    &schema,
+			AccountNumber: &acctNum,
+		}, kvdbDeriveFnFixture(t, mgr),
+	)
+	require.NoError(t, err)
+
+	derived, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			Scope:       customScope,
+			AccountName: savingsAccountName,
+		},
+	)
+	require.NoError(t, err)
+
+	return store, mgr, txStore, derived
 }
