@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
-	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/pg"
@@ -98,12 +97,9 @@ type sqlBenchmarkFixture struct {
 }
 
 // newSQLBenchmarkFixture provisions the native server before Wallet startup.
-// Register the chain mock first so Manager and container cleanup finish before
-// its expectations are checked.
 func newSQLBenchmarkFixture(tb testing.TB) *sqlBenchmarkFixture {
 	tb.Helper()
 
-	chain := bwmock.NewGenesisChain(tb, false)
 	container, dsn := setupBenchmarkPostgres(tb)
 
 	return &sqlBenchmarkFixture{
@@ -111,7 +107,6 @@ func newSQLBenchmarkFixture(tb testing.TB) *sqlBenchmarkFixture {
 			Backend:     wallet.DBBackendPostgres,
 			DataSource:  dsn,
 			ChainParams: chaincfg.RegressionNetParams,
-			ChainSource: chain,
 		},
 		container: container,
 	}

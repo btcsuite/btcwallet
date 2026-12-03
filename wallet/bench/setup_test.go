@@ -1,21 +1,148 @@
 package bench
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
 )
+
+// prepareSQLSyncBenchmarkWallet saves native metadata at the common real base.
+// Publish the closed target first so a cache hit needs no graph replay.
+func prepareSQLSyncBenchmarkWallet(tb testing.TB,
+	scenario bwtest.SyncBenchmarkCase) (*sqlBenchmarkFixture, string, string) {
+
+	tb.Helper()
+
+	ctx, cancel := context.WithTimeout(tb.Context(), 20*time.Minute)
+	defer cancel()
+
+	workload := scenario.Workload
+	base, target := bwtest.PrepareSyncBenchmarkBase(ctx, tb, scenario.ID)
+	native := newSQLBenchmarkFixture(tb)
+	config := native.config
+	config.SyncMethod = wallet.SyncMethodFullBlocks
+	config.WalletSyncRetryInterval = 10 * time.Millisecond
+	native.config = config
+	fixture := filepath.Join(
+		os.Getenv("BTCWALLET_BENCH_FIXTURE_DIR"),
+		string(config.Backend), scenario.ID+".db",
+	)
+
+	_, err := os.Stat(fixture)
+	if !errors.Is(err, os.ErrNotExist) {
+		require.NoError(tb, err)
+		return native, fixture, target
+	}
+
+	// Load metadata at genesis. The real source supplies every later block.
+	started := time.Now()
+	tables, scripts := generateBenchmarkFixtureTables(
+		tb, workload, "start-to-synced-benchmark", false,
+	)
+	func() {
+		_, closeStore := native.openStore(tb)
+		defer func() { require.NoError(tb, closeStore()) }()
+
+		native.loadBenchmarkFixtureRows(tb, tables)
+	}()
+
+	dir, node, rpc, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
+	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, tb, node)
+	config.ChainSource = source
+	manager, wallets := startSQLBenchmarkManager(ctx, tb, config)
+	w := wallets[0]
+	require.NoError(tb, w.Unlock(ctx, wallet.UnlockRequest{
+		Passphrase: []byte("private"),
+		Timeout:    -1,
+	}))
+
+	history, prepareTarget := bwtest.PrepareSyncBenchmarkTargetHistory(
+		ctx, tb, target, rpc, scenario, scripts,
+		func(ctx context.Context, tx *wire.MsgTx, index int,
+			output *wire.TxOut, hashes *txscript.TxSigHashes,
+			hashType txscript.SigHashType) (wire.TxWitness, error) {
+
+			// Use native wallet keys to sign the shared history.
+			unlock, err := w.ComputeUnlockingScript(ctx,
+				&wallet.UnlockingScriptParams{
+					Tx: tx, InputIndex: index, Output: output,
+					SigHashes: hashes, HashType: hashType,
+				},
+			)
+			if err != nil {
+				return nil, fmt.Errorf("sign startup wallet input: %w", err)
+			}
+
+			return unlock.Witness, nil
+		},
+	)
+
+	// Observe the base through the public contract before draining every SQL
+	// connection. The subsequent target mining cannot update this baseline.
+	hash, height, err := source.GetBestBlock()
+	require.NoError(tb, err)
+
+	for {
+		info, err := w.Info(ctx)
+		require.NoError(tb, err)
+
+		if info.Synced && info.SyncedTo.Height == height &&
+			info.SyncedTo.Hash.IsEqual(hash) {
+
+			break
+		}
+
+		require.NoError(tb, ctx.Err())
+		runtime.Gosched()
+	}
+
+	require.NoError(tb, manager.Stop())
+	stopSource()
+
+	// Confirm the committed inventory before publishing a reusable baseline.
+	// This wallet must carry only keys and accounts at the shared base tip.
+	baseline := workload
+	baseline.NumTransactions = 0
+	baseline.NumUTXOs = 0
+	func() {
+		store, closeStore := native.openStore(tb)
+		defer func() { require.NoError(tb, closeStore()) }()
+
+		bwtest.AssertNodeBenchmarkWallet(tb, store, w.ID(), baseline)
+	}()
+
+	// Zero-history cases still require a newly mined target; the existing
+	// stat result is the publication decision, independently of Wallet signing.
+	if prepareTarget {
+		bwtest.SaveSyncBenchmarkTarget(
+			ctx, tb, dir, target, rpc, stopNode, scenario, history,
+		)
+	} else {
+		stopNode()
+	}
+
+	saveSQLBenchmarkFixture(tb, native, fixture)
+	tb.Logf("fixture preparation: %s; base=%d:%s",
+		time.Since(started), height, hash)
+
+	return native, fixture, target
+}
 
 // setupSQLBenchmarkWallet restores private storage before Wallet startup and
 // unlock. A missing snapshot uses the common node seed; every run follows the
@@ -32,6 +159,8 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 
 	native := newSQLBenchmarkFixture(tb)
 	config := native.config
+	// Reads reopen a prepared database without a live chain daemon.
+	config.ChainSource = bwmock.NewGenesisChain(tb, false)
 	fixture := filepath.Join(
 		fixtureDir, string(config.Backend), workload.ID+".db",
 	)
@@ -41,7 +170,9 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 	_, err := os.Stat(filepath.Clean(fixture))
 	if errors.Is(err, os.ErrNotExist) {
 		preparationStarted := time.Now()
-		tables := generateBenchmarkFixtureTables(tb, workload)
+		tables, _ := generateBenchmarkFixtureTables(
+			tb, workload, "list-unspent-benchmark", true,
+		)
 
 		// Close the native Store and Manager before taking the snapshot.
 		func() {
@@ -49,7 +180,9 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 			defer func() { require.NoError(tb, closeStore()) }()
 
 			native.loadBenchmarkFixtureRows(tb, tables)
-			manager, wallets := startSQLBenchmarkManager(tb, config)
+			manager, wallets := startSQLBenchmarkManager(
+				tb.Context(), tb, config,
+			)
 			bwtest.AssertNodeBenchmarkWallet(
 				tb, store, wallets[0].ID(), workload,
 			)
@@ -70,7 +203,7 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 
 	native.restore(tb, fixture)
 	tb.Logf("fixture restoration: %s", time.Since(restoreStarted))
-	_, wallets := startSQLBenchmarkManager(tb, config)
+	_, wallets := startSQLBenchmarkManager(tb.Context(), tb, config)
 
 	w := wallets[0]
 	require.NoError(tb, w.Unlock(tb.Context(), wallet.UnlockRequest{
@@ -82,13 +215,13 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 }
 
 // startSQLBenchmarkManager registers shutdown before startup can fail. Stop
-// joins workers before the earlier chain mock and container cleanup run.
-func startSQLBenchmarkManager(tb testing.TB,
+// joins workers before the chain source and storage are released.
+func startSQLBenchmarkManager(ctx context.Context, tb testing.TB,
 	config wallet.ManagerConfig) (*wallet.Manager, []*wallet.Wallet) {
 
 	tb.Helper()
 
-	manager, err := wallet.NewManager(tb.Context(), config)
+	manager, err := wallet.NewManager(ctx, config)
 	require.NoError(tb, err)
 	tb.Cleanup(func() {
 		// Seed preparation closes this Manager before saving its snapshot.
@@ -100,7 +233,8 @@ func startSQLBenchmarkManager(tb testing.TB,
 
 		require.NoError(tb, err)
 	})
-	wallets, err := manager.Start(tb.Context())
+
+	wallets, err := manager.Start(ctx)
 	require.NoError(tb, err)
 
 	return manager, wallets
