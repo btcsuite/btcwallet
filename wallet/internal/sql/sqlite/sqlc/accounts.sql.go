@@ -8,7 +8,6 @@ package sqlc
 import (
 	"context"
 	"database/sql"
-	"strings"
 	"time"
 )
 
@@ -131,7 +130,13 @@ func (q *Queries) AccountBalance(ctx context.Context, arg AccountBalanceParams) 
 }
 
 const AccountBalancesByIDs = `-- name: AccountBalancesByIDs :many
-WITH unconfirmed_eligible AS (
+WITH requested_accounts AS (
+    -- A JSON array keeps the statement text fixed, so the prepared statement
+    -- is reused; sqlc.slice rewrote the text and SQLite compiled it per call.
+    SELECT cast(?2 AS TEXT) AS account_ids
+),
+
+unconfirmed_eligible AS (
     -- Only unmined rows need the recursive eligibility view; reading them via
     -- the unconfirmed index evaluates it once per statement, not per credit.
     SELECT
@@ -183,7 +188,11 @@ WHERE
     AND a.wallet_id = ?1
     AND da.wallet_id = ?1
     AND acc.wallet_id = ?1
-    AND da.account_id IN (/*SLICE:account_ids*/?)
+    AND da.account_id IN (
+        SELECT ids.value
+        FROM requested_accounts AS requested
+        CROSS JOIN json_each(requested.account_ids) AS ids
+    )
     -- Confirmed creators are eligible and never conflict-affected; unconfirmed
     -- creators must be eligible and outside every conflicting branch.
     AND t.tx_status IN (0, 1)
@@ -227,7 +236,7 @@ GROUP BY da.account_id
 
 type AccountBalancesByIDsParams struct {
 	WalletID   int64
-	AccountIds []int64
+	AccountIds string
 }
 
 type AccountBalancesByIDsRow struct {
@@ -237,8 +246,8 @@ type AccountBalancesByIDsRow struct {
 }
 
 // AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
-// account in account_ids that has well-formed funded UTXOs, grouped by
-// account_id.
+// account in account_ids, a JSON array of account row IDs, that has
+// well-formed funded UTXOs, grouped by account_id.
 //
 // Performance:
 //   - Confirmed transactions are always eligible and never conflict-affected,
@@ -246,18 +255,7 @@ type AccountBalancesByIDsRow struct {
 //     over the wallet's unconfirmed transactions instead of once per credit and
 //     claimant.
 func (q *Queries) AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error) {
-	query := AccountBalancesByIDs
-	var queryParams []interface{}
-	queryParams = append(queryParams, arg.WalletID)
-	if len(arg.AccountIds) > 0 {
-		for _, v := range arg.AccountIds {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:account_ids*/?", strings.Repeat(",?", len(arg.AccountIds))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:account_ids*/?", "NULL", 1)
-	}
-	rows, err := q.query(ctx, nil, query, queryParams...)
+	rows, err := q.query(ctx, q.accountBalancesByIDsStmt, AccountBalancesByIDs, arg.WalletID, arg.AccountIds)
 	if err != nil {
 		return nil, err
 	}
