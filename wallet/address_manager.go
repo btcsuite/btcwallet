@@ -83,17 +83,7 @@ var (
 // TODO(yy): Make this configurable once the address store is fully wired.
 const addressManagerPageLimit = 500
 
-// AddressProperty represents an address and its balance.
-type AddressProperty struct {
-	// Address is the address.
-	Address address.Address
-
-	// Balance sums the address's listed unspent outputs, excluding outputs
-	// marked HasConflictingTx. The result can understate available funds.
-	Balance btcutil.Amount
-}
-
-// AddressInfo describes wallet-owned metadata about one managed address.
+// AddressInfo describes a managed address and any requested balance.
 type AddressInfo struct {
 	// Addr is the bitcoin address itself.
 	Addr address.Address
@@ -124,6 +114,11 @@ type AddressInfo struct {
 	// Derivation is set when the account path and root fingerprint are known,
 	// so a complete BIP32 origin can be reported without guessing metadata.
 	Derivation *AddressDerivation
+
+	// Balance sums the address's listed unspent outputs, excluding
+	// outputs affected by conflicting transactions. It is zero when
+	// the caller omits balance calculation.
+	Balance btcutil.Amount
 }
 
 // AddressDerivation captures the wallet derivation metadata for one address.
@@ -244,7 +239,7 @@ type AddressManager interface {
 	// ErrAccountNotFound. An existing account with no addresses yields an
 	// empty list.
 	ListAddresses(ctx context.Context, accountName string,
-		addrType waddrmgr.AddressType) ([]AddressProperty, error)
+		addrType waddrmgr.AddressType) ([]AddressInfo, error)
 
 	// ImportPublicKey imports a public key for tracking in either root mode.
 	// SQL keeps the raw address accountless, with no HD derivation path or
@@ -613,7 +608,7 @@ type listAddressesReq struct {
 
 // listAddressesResp returns the list after balance and address iteration end.
 type listAddressesResp struct {
-	addresses []AddressProperty
+	addresses []AddressInfo
 	err       error
 }
 
@@ -1212,7 +1207,7 @@ func (w *Wallet) getAddressInfoByScript(ctx context.Context,
 // Address balances use the listed unspent outputs and can differ from
 // account balances.
 func (w *Wallet) ListAddresses(ctx context.Context, accountName string,
-	addrType waddrmgr.AddressType) ([]AddressProperty, error) {
+	addrType waddrmgr.AddressType) ([]AddressInfo, error) {
 
 	err := w.state.validateStarted()
 	if err != nil {
@@ -1271,38 +1266,76 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	properties := make([]AddressProperty, 0)
+	var addrTypeFilter *addresstype.StoreType
+	if r.accountName == db.DefaultImportedAccountName {
+		addrTypeFilter = &storeAddrType
+	}
 
-	addresses := w.store.IterAddresses(r.ctx, query)
-	for storeAddr, err := range addresses {
-		if err != nil {
-			r.respChan <- listAddressesResp{
-				err: listAddressesErr(err),
-			}
+	properties, err := w.appendListedAddresses(
+		r.ctx, query, addrTypeFilter, true, balances,
+		make([]AddressInfo, 0),
+	)
+	if err != nil {
+		r.respChan <- listAddressesResp{err: err}
 
-			return
-		}
-
-		if r.accountName == db.DefaultImportedAccountName &&
-			!walletAddressTypeMatches(storeAddr, storeAddrType) {
-
-			continue
-		}
-
-		addr := extractAddrFromPKScript(
-			storeAddr.ScriptPubKey, w.cfg.ChainParams,
-		)
-		if addr == nil {
-			continue
-		}
-
-		properties = append(properties, AddressProperty{
-			Address: addr,
-			Balance: balances[string(storeAddr.ScriptPubKey)],
-		})
+		return
 	}
 
 	r.respChan <- listAddressesResp{addresses: properties}
+}
+
+// appendListedAddresses streams and filters one store address query, then
+// appends the addresses with details when requested.
+func (w *Wallet) appendListedAddresses(ctx context.Context,
+	query db.ListAddressesQuery, addrTypeFilter *addresstype.StoreType,
+	includeDetails bool, balances map[string]btcutil.Amount,
+	properties []AddressInfo) ([]AddressInfo, error) {
+
+	for storeAddr, err := range w.store.IterAddresses(ctx, query) {
+		if err != nil {
+			return nil, listAddressesErr(err)
+		}
+
+		if addrTypeFilter != nil &&
+			!walletAddressTypeMatches(storeAddr, *addrTypeFilter) {
+
+			continue
+		}
+
+		// An address-only listing needs only the script's address, so
+		// skip the stored public-key parsing and origin conversion.
+		if !includeDetails {
+			addr := extractAddrFromPKScript(
+				storeAddr.ScriptPubKey, w.cfg.ChainParams,
+			)
+			if addr == nil {
+				continue
+			}
+
+			properties = append(properties, AddressInfo{Addr: addr})
+
+			continue
+		}
+
+		// Decode complete address metadata from the store row so
+		// callers receive derivation, pubkey, and usage fields without
+		// extra per-address lookups.
+		info, err := addressInfoFromStoreAddress(
+			&storeAddr, w.cfg.ChainParams,
+		)
+		if errors.Is(err, ErrUnableToExtractAddress) {
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		info.Balance = balances[string(storeAddr.ScriptPubKey)]
+		properties = append(properties, info)
+	}
+
+	return properties, nil
 }
 
 // checkListAccount rejects a by-account listing whose account is absent from

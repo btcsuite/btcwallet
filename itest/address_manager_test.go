@@ -156,7 +156,7 @@ func testAddressManagerRejectPublicKeyImport(h *bwtest.HarnessTest) {
 			w, _ := h.NewWallet(bwtest.WalletFixture{})
 			pubKey := btcec.Generator()
 
-			before := make([][]wallet.AddressProperty, len(addrTypes))
+			before := make([][]wallet.AddressInfo, len(addrTypes))
 			for i, addrType := range addrTypes {
 				listed, err := w.ListAddresses(
 					ctx, waddrmgr.ImportedAddrAccountName, addrType,
@@ -355,7 +355,7 @@ func testAddressManagerRejectTaprootScriptImport(h *bwtest.HarnessTest) {
 			ctx := h.Context()
 			w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 
-			before := make([][]wallet.AddressProperty, len(addrTypes))
+			before := make([][]wallet.AddressInfo, len(addrTypes))
 			for i, addrType := range addrTypes {
 				listed, err := w.ListAddresses(
 					ctx, waddrmgr.ImportedAddrAccountName, addrType,
@@ -453,7 +453,6 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 
 	selector := wallet.NewAccountSelectorByNumber(account.KeyScope, number)
 	wantInfo := make([]wallet.AddressInfo, 0, 2)
-	wantList := make([]wallet.AddressProperty, 0, 2)
 
 	for branch := range uint32(2) {
 		// Act: allocate on each branch through the public key-only operation
@@ -479,9 +478,6 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 		require.NoError(h, err)
 		require.Equal(h, want, info)
 		wantInfo = append(wantInfo, want)
-		wantList = append(wantList, wallet.AddressProperty{
-			Address: want.Addr,
-		})
 	}
 
 	// The account-filtered list proves membership and zero balances without
@@ -490,7 +486,7 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 		ctx, account.AccountName, account.AddrSchema.ExternalAddrType,
 	)
 	require.NoError(h, err)
-	require.ElementsMatch(h, wantList, listed)
+	require.ElementsMatch(h, wantInfo, listed)
 
 	// Act: replace the entire wallet/manager through the harness so cached
 	// ownership cannot mask a missing persisted child or derivation path.
@@ -509,7 +505,7 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 		ctx, account.AccountName, account.AddrSchema.ExternalAddrType,
 	)
 	require.NoError(h, err)
-	require.ElementsMatch(h, wantList, listed)
+	require.ElementsMatch(h, wantInfo, listed)
 }
 
 // testAddressManagerAllocateKeyConcurrent verifies unused custom-scope keys
@@ -779,12 +775,7 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 				wantAccount.ExternalKeyCount = tc.count
 			}
 
-			wantList := make([]wallet.AddressProperty, 0, tc.count)
-			for _, info := range want[:tc.count] {
-				wantList = append(wantList, wallet.AddressProperty{
-					Address: info.Addr,
-				})
-			}
+			wantList := want[:tc.count]
 
 			// Check synchronous visibility first, then the identical full
 			// public state through a fresh Wallet loaded from durable data.
@@ -1424,6 +1415,7 @@ func testAddressManagerListAddresses(h *bwtest.HarnessTest) {
 	account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
 	require.NoError(h, err)
 	external := createTestAddressInfos(h, account, false, 1)[0]
+	external.Used = true
 	internal := createTestAddressInfos(h, account, true, 1)[0]
 
 	_, err = w.NewAddress(
@@ -1433,12 +1425,24 @@ func testAddressManagerListAddresses(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err)
 
+	// Legacy KVDB default accounts lack persisted root fingerprint
+	// metadata; read the persisted default-account fingerprint before
+	// reload on KVDB while checking full XPub oracle fingerprints on SQL.
+	sqlWallet := *dbBackend == string(wallet.DBBackendSQLite) ||
+		*dbBackend == string(wallet.DBBackendPostgres)
+	if !sqlWallet {
+		persistedExt, err := w.GetAddressInfo(ctx, external.Addr)
+		require.NoError(h, err)
+
+		extFP := persistedExt.Derivation.MasterKeyFingerprint
+		external.Derivation.MasterKeyFingerprint = extFP
+		internal.Derivation.MasterKeyFingerprint = extFP
+	}
+
 	// The expected addresses come from the account XPub, not from the
 	// allocation results, so the listing is checked against an oracle.
-	wantList := []wallet.AddressProperty{
-		{Address: external.Addr, Balance: oneBTC},
-		{Address: internal.Addr},
-	}
+	external.Balance = oneBTC
+	wantList := []wallet.AddressInfo{external, internal}
 
 	// Check the live wallet first, then a fresh one loaded from durable
 	// data, so cached state cannot stand in for persisted rows.
@@ -1452,8 +1456,8 @@ func testAddressManagerListAddresses(h *bwtest.HarnessTest) {
 			ctx, waddrmgr.DefaultAccountName, addressManagerFundingType,
 		)
 
-		// Assert: exactly the allocated addresses and balances, with no
-		// ordering contract.
+		// Assert: exactly the allocated addresses, metadata, and
+		// balances, with no ordering contract.
 		require.NoError(h, err)
 		require.ElementsMatch(h, wantList, listed)
 	}
@@ -1795,7 +1799,7 @@ func testAddressManagerRawImportTracking(h *bwtest.HarnessTest) {
 		)
 		require.NoError(h, err)
 		require.Len(h, addresses, 1)
-		require.Equal(h, tc.addr, addresses[0].Address)
+		require.Equal(h, tc.addr, addresses[0].Addr)
 		require.Equal(h, tc.amount, addresses[0].Balance)
 
 		utxo, err := w.GetUtxo(ctx, tc.outpoint)
@@ -1848,7 +1852,7 @@ func testAddressManagerRawImportTracking(h *bwtest.HarnessTest) {
 		)
 		require.NoError(h, err)
 		require.Len(h, addresses, 1)
-		require.Equal(h, tc.addr, addresses[0].Address)
+		require.Equal(h, tc.addr, addresses[0].Addr)
 		require.Equal(h, tc.amount, addresses[0].Balance)
 
 		// Membership in the unchanged full list also verifies point-read
