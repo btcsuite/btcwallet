@@ -363,6 +363,191 @@ func TestAccountBalancesExcludeCorruptRawAddressChild(t *testing.T) {
 	require.Zero(t, listed.UnconfirmedBalance)
 }
 
+// TestAccountBalancesFollowSpendEligibility verifies that GetAccount and
+// ListAccounts apply the same eligibility rules to each credit's creator and
+// claimant. Credits spent by confirmed or pending transactions are excluded, a
+// failed spender releases its credit, and a failed unconfirmed creator
+// contributes nothing. This guards balance query rewrites that evaluate the
+// recursive eligibility views over unconfirmed rows only. Conflicting branches
+// are covered by TestBalanceReturnsTotalAndLocked, and empty accounts by
+// TestGetAccountPopulatesBalance and TestListAccountsPopulatesBalance.
+func TestAccountBalancesFollowSpendEligibility(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record confirmed and unconfirmed credits for two accounts,
+	// then claim or fail them in every way the views distinguish.
+	store := NewTestStore(t)
+	queries := store.Queries()
+	walletID := newWallet(t, store, "wallet-account-balance-eligibility")
+	scope := db.KeyScopeBIP0084
+
+	fundBlock := CreateBlockFixture(t, queries, walletID, 100)
+	spendBlock := CreateBlockFixture(t, queries, walletID, 200)
+	syncBlock := CreateBlockFixture(t, queries, walletID, 300)
+
+	err := store.UpdateWallet(
+		t.Context(), db.UpdateWalletParams{
+			WalletID: walletID,
+			SyncedTo: &syncBlock,
+		},
+	)
+	require.NoError(t, err)
+
+	const (
+		claimsName  = "claims"
+		pendingName = "pending"
+	)
+
+	createDerivedAccount(t, store, walletID, scope, claimsName)
+	createDerivedAccount(t, store, walletID, scope, pendingName)
+
+	claimsScript := newDerivedAddress(
+		t, store, walletID, scope, claimsName, false,
+	).ScriptPubKey
+	pendingScript := newDerivedAddress(
+		t, store, walletID, scope, pendingName, false,
+	).ScriptPubKey
+	externalScript := []byte{0x51}
+
+	record := func(tx *wire.MsgTx, block *db.Block, status db.TxStatus,
+		credits map[uint32]address.Address) {
+
+		t.Helper()
+
+		err := store.CreateTx(
+			t.Context(), db.CreateTxParams{
+				WalletID: walletID,
+				Tx:       tx,
+				Received: time.Unix(1710000500, 0),
+				Block:    block,
+				Status:   status,
+				Credits:  credits,
+			},
+		)
+		require.NoError(t, err)
+	}
+
+	invalidate := func(tx *wire.MsgTx) {
+		t.Helper()
+
+		err := store.InvalidateUnminedTx(
+			t.Context(), db.InvalidateUnminedTxParams{
+				WalletID: walletID,
+				Txid:     tx.TxHash(),
+			},
+		)
+		require.NoError(t, err)
+	}
+
+	spend := func(outpoint wire.OutPoint, value int64) *wire.MsgTx {
+		return newRegularTx(
+			[]wire.OutPoint{outpoint},
+			[]*wire.TxOut{{Value: value, PkScript: externalScript}},
+		)
+	}
+
+	// The claims account holds four confirmed credits: one unspent, one
+	// spent by a confirmed transaction, one reserved by a pending spender
+	// and one whose pending spender later fails.
+	fund := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 10000, PkScript: claimsScript},
+			{Value: 20000, PkScript: claimsScript},
+			{Value: 40000, PkScript: claimsScript},
+			{Value: 80000, PkScript: claimsScript},
+		},
+	)
+	record(
+		fund, &fundBlock, db.TxStatusPublished,
+		map[uint32]address.Address{0: nil, 1: nil, 2: nil, 3: nil},
+	)
+
+	fundHash := fund.TxHash()
+	record(
+		spend(wire.OutPoint{Hash: fundHash, Index: 1}, 19000), &spendBlock,
+		db.TxStatusPublished, nil,
+	)
+	record(
+		spend(wire.OutPoint{Hash: fundHash, Index: 2}, 39000), nil,
+		db.TxStatusPending, nil,
+	)
+
+	failedSpend := spend(wire.OutPoint{Hash: fundHash, Index: 3}, 79000)
+	record(failedSpend, nil, db.TxStatusPending, nil)
+	invalidate(failedSpend)
+
+	// The pending account holds one eligible unconfirmed credit and one from
+	// a failed creator.
+	pendingCredits := map[uint32]address.Address{0: nil}
+	eligible := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 1000, PkScript: pendingScript}},
+	)
+	record(eligible, nil, db.TxStatusPending, pendingCredits)
+
+	failedCredit := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 2000, PkScript: pendingScript}},
+	)
+	record(failedCredit, nil, db.TxStatusPending, pendingCredits)
+	invalidate(failedCredit)
+
+	type balances struct {
+		confirmed   btcutil.Amount
+		unconfirmed btcutil.Amount
+	}
+
+	want := map[string]balances{
+		claimsName:  {confirmed: 90000},
+		pendingName: {unconfirmed: 1000},
+	}
+
+	// Act: Read every account through both point and list paths.
+	got := make(map[string]balances, len(want))
+	for name := range want {
+		info, err := store.GetAccount(
+			t.Context(), getAccountQueryByName(walletID, scope, name),
+		)
+		require.NoError(t, err)
+
+		got[name] = balances{
+			confirmed:   info.ConfirmedBalance,
+			unconfirmed: info.UnconfirmedBalance,
+		}
+	}
+
+	listQueries := map[string]db.ListAccountsQuery{
+		"all":   {WalletID: walletID},
+		"scope": {WalletID: walletID, Scope: &scope},
+	}
+
+	listed := make(map[string]map[string]balances, len(listQueries))
+	for label, query := range listQueries {
+		accounts, err := store.ListAccounts(t.Context(), query)
+		require.NoError(t, err)
+
+		listed[label] = make(map[string]balances, len(accounts))
+		for _, account := range accounts {
+			listed[label][account.AccountName] = balances{
+				confirmed:   account.ConfirmedBalance,
+				unconfirmed: account.UnconfirmedBalance,
+			}
+		}
+	}
+
+	// Assert: Both paths count exactly the unspent eligible credits.
+	require.Equal(t, want, got)
+
+	for label, byName := range listed {
+		for name, wantBalance := range want {
+			require.Contains(t, byName, name, label)
+			require.Equal(t, wantBalance, byName[name], "%s: %s", label,
+				name)
+		}
+	}
+}
+
 // TestGetAccountSkipBalanceZerosFields verifies that GetAccount with
 // SkipBalance=true skips the dedicated AccountBalance dispatch on both
 // the by-name and by-number selectors and leaves the balance fields at
