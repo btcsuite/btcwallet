@@ -19,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/btcsuite/btcwallet/wallet/internal/signing"
 	"github.com/stretchr/testify/mock"
@@ -3134,4 +3135,459 @@ func TestSignPsbtSegwitSingleWithoutOutput(t *testing.T) {
 		t, packet, 1, nil,
 		wire.TxWitness{records[0].Signature, walletKey},
 	)
+}
+
+// TestSignPsbtRejectsOutOfRangeInputTweakError verifies that an InputTweaks
+// entry targeting a missing input index fails with ErrInvalidSignParam before
+// any vault key lookup or signing occurs.
+func TestSignPsbtRejectsOutOfRangeInputTweakError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a single-input P2WPKH packet and a tweak targeting
+	// out-of-range index 1 with no vault expectations registered.
+	_, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+	singleTweak, err := NewAddTweak([32]byte{31: 7})
+	require.NoError(t, err)
+
+	packet := testEcdsaSignPacket(
+		t, testP2WPKHScript(t, walletPub), nil, nil, 84,
+	)
+	before := clonePacket(packet)
+	w, mocks := createUnlockedWalletWithMocks(t)
+
+	// Act: Call SignPsbt with the out-of-range input tweak.
+	_, err = w.SignPsbt(t.Context(), &SignPsbtParams{
+		Packet:      packet,
+		InputTweaks: map[int]KeyTweak{1: singleTweak},
+	})
+
+	// Assert: ErrInvalidSignParam is returned before any vault access and
+	// the caller's packet is unchanged.
+	require.ErrorIs(t, err, ErrInvalidSignParam)
+	mocks.vault.AssertNotCalled(
+		t, "PubKey", mock.Anything, mock.Anything,
+	)
+	require.Equal(t, before, clonePacket(packet))
+}
+
+// TestSignPsbtSkipsForeignAndWatchOnlyOriginsSuccess verifies that
+// collaborative multi-derivation BIP32 and Taproot inputs carrying non-BIP44
+// paths, missing accounts, watch-only accounts, and overlapping-path foreign
+// keys alongside one local spendable key sign only the local key without
+// mutating the caller's derivation slices.
+func TestSignPsbtSkipsForeignAndWatchOnlyOriginsSuccess(t *testing.T) {
+	t.Parallel()
+
+	walletPriv, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+	t.Cleanup(walletPriv.Zero)
+
+	foreignKeys := testAuthKeys()
+	foreignPub0 := foreignKeys[0].PubKey()
+	foreignPub1 := foreignKeys[1].PubKey()
+	_, foreignPub2 := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{3}, 32))
+	_, foreignPub3 := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{4}, 32))
+
+	// expectLocalSignOnce enforces exactly one vault PubKey lookup (proving
+	// per-input caching across the foreign and local records sharing
+	// localPath and basePub reuse during signing) and one SignDigest call.
+	expectLocalSignOnce := func(mocks *mockWalletDeps,
+		scope waddrmgr.KeyScope) {
+
+		localKey := signing.DerivedKey{
+			KeyScope: scope,
+		}
+		mocks.vault.On(
+			"PubKey", mock.Anything, localKey,
+		).Return(walletPub, nil).Once()
+		mocks.vault.On(
+			"SignDigest", mock.Anything, mock.MatchedBy(
+				func(req signing.DigestRequest) bool {
+					return req.Key == localKey
+				},
+			),
+		).Return(func(req signing.DigestRequest) (Signature, error) {
+			key, _ := btcec.PrivKeyFromBytes(walletPriv.Serialize())
+			defer key.Zero()
+
+			return keyvault.SignDigestWithKey(key, &req)
+		}).Once()
+	}
+
+	t.Run("collaborative BIP32 multisig", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Build a 2-of-2 P2WSH input with five BIP32 origins:
+		// non-BIP44, missing account, watch-only account, foreign key
+		// on the wallet's own path, and the wallet's spendable key.
+		witnessScript, pkScript := testP2WSHMultisig(
+			t, [2]*btcec.PrivateKey{walletPriv, foreignKeys[0]},
+		)
+		packet := testEcdsaSignPacket(
+			t, pkScript, nil, witnessScript, 84,
+		)
+
+		localPath := testBip32Path(84)
+		missingPath := []uint32{
+			hdkeychain.HardenedKeyStart + 84,
+			hdkeychain.HardenedKeyStart + 1,
+			hdkeychain.HardenedKeyStart + 2, 0, 0,
+		}
+		watchPath := []uint32{
+			hdkeychain.HardenedKeyStart + 84,
+			hdkeychain.HardenedKeyStart + 1,
+			hdkeychain.HardenedKeyStart + 3, 0, 0,
+		}
+
+		packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{
+			{
+				PubKey:    foreignPub0.SerializeCompressed(),
+				Bip32Path: []uint32{1, 2, 3},
+			},
+			{
+				PubKey:    foreignPub1.SerializeCompressed(),
+				Bip32Path: missingPath,
+			},
+			{
+				PubKey:    foreignPub2.SerializeCompressed(),
+				Bip32Path: watchPath,
+			},
+			{
+				PubKey:    foreignPub3.SerializeCompressed(),
+				Bip32Path: localPath,
+			},
+			{
+				PubKey:    walletPub.SerializeCompressed(),
+				Bip32Path: localPath,
+			},
+		}
+		wantDerivs := clonePacket(packet).Inputs[0].Bip32Derivation
+
+		w, mocks := createUnlockedWalletWithMocks(t)
+		scope := waddrmgr.KeyScope{Purpose: 84, Coin: 1}
+		mocks.vault.On(
+			"PubKey", mock.Anything, signing.DerivedKey{
+				KeyScope: scope,
+				DerivationPath: waddrmgr.DerivationPath{
+					InternalAccount: 2,
+					Account:         2,
+				},
+			},
+		).Return(nil, db.ErrAccountNotFound).Once()
+		mocks.vault.On(
+			"PubKey", mock.Anything, signing.DerivedKey{
+				KeyScope: scope,
+				DerivationPath: waddrmgr.DerivationPath{
+					InternalAccount: 3,
+					Account:         3,
+				},
+			},
+		).Return(nil, keyvault.ErrNoPrivateKey).Once()
+		expectLocalSignOnce(mocks, scope)
+
+		// Act: Sign the collaborative multi-origin P2WSH input.
+		result, err := w.SignPsbt(
+			t.Context(), &SignPsbtParams{Packet: packet},
+		)
+
+		// Assert: Only the local key signs, the cached path is looked
+		// up once, and Bip32Derivation stays intact.
+		require.NoError(t, err)
+		require.Equal(t, []uint32{0}, result.SignedInputs)
+		require.Len(t, packet.Inputs[0].PartialSigs, 1)
+		require.Equal(
+			t, walletPub.SerializeCompressed(),
+			packet.Inputs[0].PartialSigs[0].PubKey,
+		)
+		require.Equal(t, wantDerivs, packet.Inputs[0].Bip32Derivation)
+	})
+
+	t.Run("collaborative Taproot script path", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Build a Taproot script-path input carrying five
+		// TaprootBip32Derivation records spanning non-BIP44, missing,
+		// watch-only, foreign-overlapping, and local spendable keys.
+		walletX := schnorr.SerializePubKey(walletPub)
+		utxo, _, leafScript := testOneLeafOutput(
+			t, foreignKeys, txscript.BaseLeafVersion,
+			testScript(t, walletX, txscript.OP_CHECKSIG),
+		)
+		packet := testTaprootSignPacket(t, utxo, leafScript)
+		leafHashes := packet.Inputs[0].TaprootBip32Derivation[0].
+			LeafHashes
+
+		localPath := testBip32Path(86)
+		missingPath := []uint32{
+			hdkeychain.HardenedKeyStart + 86,
+			hdkeychain.HardenedKeyStart + 1,
+			hdkeychain.HardenedKeyStart + 2, 0, 0,
+		}
+		watchPath := []uint32{
+			hdkeychain.HardenedKeyStart + 86,
+			hdkeychain.HardenedKeyStart + 1,
+			hdkeychain.HardenedKeyStart + 3, 0, 0,
+		}
+
+		packet.Inputs[0].TaprootBip32Derivation =
+			[]*psbt.TaprootBip32Derivation{
+				{
+					XOnlyPubKey: schnorr.SerializePubKey(
+						foreignPub0,
+					),
+					LeafHashes: leafHashes,
+					Bip32Path:  []uint32{1, 2, 3},
+				},
+				{
+					XOnlyPubKey: schnorr.SerializePubKey(
+						foreignPub1,
+					),
+					LeafHashes: leafHashes,
+					Bip32Path:  missingPath,
+				},
+				{
+					XOnlyPubKey: schnorr.SerializePubKey(
+						foreignPub2,
+					),
+					LeafHashes: leafHashes,
+					Bip32Path:  watchPath,
+				},
+				{
+					XOnlyPubKey: schnorr.SerializePubKey(
+						foreignPub3,
+					),
+					LeafHashes: leafHashes,
+					Bip32Path:  localPath,
+				},
+				{
+					XOnlyPubKey: walletX,
+					LeafHashes:  leafHashes,
+					Bip32Path:   localPath,
+				},
+			}
+		wantDerivs := clonePacket(packet).Inputs[0].
+			TaprootBip32Derivation
+
+		w, mocks := createUnlockedWalletWithMocks(t)
+		scope := waddrmgr.KeyScope{Purpose: 86, Coin: 1}
+		mocks.vault.On(
+			"PubKey", mock.Anything, signing.DerivedKey{
+				KeyScope: scope,
+				DerivationPath: waddrmgr.DerivationPath{
+					InternalAccount: 2,
+					Account:         2,
+				},
+			},
+		).Return(nil, db.ErrAccountNotFound).Once()
+		mocks.vault.On(
+			"PubKey", mock.Anything, signing.DerivedKey{
+				KeyScope: scope,
+				DerivationPath: waddrmgr.DerivationPath{
+					InternalAccount: 3,
+					Account:         3,
+				},
+			},
+		).Return(nil, keyvault.ErrNoPrivateKey).Once()
+		expectLocalSignOnce(mocks, scope)
+
+		// Act: Sign the collaborative Taproot script-path input.
+		result, err := w.SignPsbt(
+			t.Context(), &SignPsbtParams{Packet: packet},
+		)
+
+		// Assert: Only the local key signs and TaprootBip32Derivation
+		// stays intact.
+		require.NoError(t, err)
+		require.Equal(t, []uint32{0}, result.SignedInputs)
+		require.Len(t, packet.Inputs[0].TaprootScriptSpendSig, 1)
+		require.Equal(
+			t, walletX,
+			packet.Inputs[0].TaprootScriptSpendSig[0].XOnlyPubKey,
+		)
+		require.Equal(
+			t, wantDerivs, packet.Inputs[0].TaprootBip32Derivation,
+		)
+	})
+}
+
+// TestSignPsbtSkipsForeignScriptlessAndTweakedInputsSuccess verifies that
+// SignPsbt skips foreign single-origin inputs with a missing witness script
+// or a supplied input tweak.
+func TestSignPsbtSkipsForeignScriptlessAndTweakedInputsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build foreign P2WSH and P2WPKH inputs to exercise the
+	// missing-script and supplied-tweak paths before ownership is known.
+	_, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+	foreignPub := testAuthKeys()[0].PubKey()
+	singleTweak, err := NewAddTweak([32]byte{31: 7})
+	require.NoError(t, err)
+
+	scriptlessP2WSH := testEcdsaSignPacket(
+		t, testP2WSHScript(t, testScript(t, txscript.OP_TRUE)), nil,
+		nil, 84,
+	)
+	scriptlessP2WSH.Inputs[0].Bip32Derivation[0].PubKey =
+		foreignPub.SerializeCompressed()
+
+	tweakedP2WPKH := testEcdsaSignPacket(
+		t, testP2WPKHScript(t, foreignPub), nil, nil, 84,
+	)
+	tweakedP2WPKH.Inputs[0].Bip32Derivation[0].PubKey =
+		foreignPub.SerializeCompressed()
+
+	tests := []struct {
+		name   string
+		packet *psbt.Packet
+		tweaks map[int]KeyTweak
+	}{
+		{
+			name:   "foreign scriptless P2WSH",
+			packet: scriptlessP2WSH,
+		},
+		{
+			name:   "foreign tweaked P2WPKH",
+			packet: tweakedP2WPKH,
+			tweaks: map[int]KeyTweak{0: singleTweak},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Clone the fixture and expect one vault
+			// PubKey lookup returning the local key so the foreign
+			// origin is filtered out in Pass 2.
+			packet := clonePacket(tc.packet)
+			before := clonePacket(packet)
+			w, mocks := createUnlockedWalletWithMocks(t)
+			mocks.vault.On(
+				"PubKey", mock.Anything, mock.Anything,
+			).Return(walletPub, nil).Once()
+
+			// Act: Submit the foreign input to SignPsbt.
+			result, signErr := w.SignPsbt(
+				t.Context(), &SignPsbtParams{
+					Packet:      packet,
+					InputTweaks: tc.tweaks,
+				},
+			)
+
+			// Assert: The foreign input is skipped without error
+			// or signing and the packet remains unchanged.
+			require.NoError(t, signErr)
+			require.Empty(t, result.SignedInputs)
+			mocks.vault.AssertNotCalled(
+				t, "SignDigest", mock.Anything, mock.Anything,
+			)
+			require.Equal(t, before, clonePacket(packet))
+		})
+	}
+}
+
+// TestSignPsbtMultipleLocalSpendableOriginsError verifies that an input
+// carrying more than one local spendable derivation in either family still
+// fails with ErrUnsupportedMultipleBip32Derivation or
+// ErrUnsupportedMultipleTaprootDerivation before any signing occurs.
+func TestSignPsbtMultipleLocalSpendableOriginsError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive two distinct local wallet keys (indices 0 and 1) and
+	// build one BIP32 packet and one Taproot packet carrying both local
+	// origins on input 0.
+	xprv := testAccountXPrv(t)
+	_, pub0 := deriveLeafKeys(t, xprv, 0, 0)
+	_, pub1 := deriveLeafKeys(t, xprv, 0, 1)
+
+	bipPacket := testEcdsaSignPacket(
+		t, testP2WPKHScript(t, pub0), nil, nil, 84,
+	)
+	bipPath0 := testBip32Path(84)
+	bipPath1 := append([]uint32(nil), bipPath0...)
+	bipPath1[4] = 1
+	bipPacket.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{
+		{
+			PubKey:    pub0.SerializeCompressed(),
+			Bip32Path: bipPath0,
+		},
+		{
+			PubKey:    pub1.SerializeCompressed(),
+			Bip32Path: bipPath1,
+		},
+	}
+
+	tapPacket := testTaprootSignPacket(t, testBip86Output(t, pub0), nil)
+	tapPath0 := testBip32Path(86)
+	tapPath1 := append([]uint32(nil), tapPath0...)
+	tapPath1[4] = 1
+	tapPacket.Inputs[0].TaprootBip32Derivation =
+		[]*psbt.TaprootBip32Derivation{
+			{
+				XOnlyPubKey: schnorr.SerializePubKey(pub0),
+				Bip32Path:   tapPath0,
+			},
+			{
+				XOnlyPubKey: schnorr.SerializePubKey(pub1),
+				Bip32Path:   tapPath1,
+			},
+		}
+
+	tests := []struct {
+		name    string
+		purpose uint32
+		packet  *psbt.Packet
+		wantErr error
+	}{
+		{
+			name:    "multiple local BIP32 origins",
+			purpose: 84,
+			packet:  bipPacket,
+			wantErr: ErrUnsupportedMultipleBip32Derivation,
+		},
+		{
+			name:    "multiple local Taproot origins",
+			purpose: 86,
+			packet:  tapPacket,
+			wantErr: ErrUnsupportedMultipleTaprootDerivation,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Mock vault PubKey for both local indices 0
+			// and 1 so both origins resolve as local spendable.
+			packet := clonePacket(tc.packet)
+			before := clonePacket(packet)
+			w, mocks := createUnlockedWalletWithMocks(t)
+			scope := waddrmgr.KeyScope{Purpose: tc.purpose, Coin: 1}
+			mocks.vault.On(
+				"PubKey", mock.Anything, signing.DerivedKey{
+					KeyScope:       scope,
+					DerivationPath: waddrmgr.DerivationPath{Index: 0},
+				},
+			).Return(pub0, nil).Once()
+			mocks.vault.On(
+				"PubKey", mock.Anything, signing.DerivedKey{
+					KeyScope:       scope,
+					DerivationPath: waddrmgr.DerivationPath{Index: 1},
+				},
+			).Return(pub1, nil).Once()
+
+			// Act: Submit the input with two local origins.
+			result, err := w.SignPsbt(
+				t.Context(), &SignPsbtParams{Packet: packet},
+			)
+
+			// Assert: Duplicate local origins fail before signing
+			// and leave the caller's packet unchanged.
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Nil(t, result)
+			mocks.vault.AssertNotCalled(
+				t, "SignDigest", mock.Anything, mock.Anything,
+			)
+			require.Equal(t, before, clonePacket(packet))
+		})
+	}
 }
