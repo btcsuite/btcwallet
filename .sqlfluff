@@ -10,6 +10,11 @@
 # Standard max line length
 max_line_length = 120
 
+# SQLFluff skips larger files with only a warning, which would leave them
+# unlinted. `make sql-size-check`, run before every SQLFluff target, fails
+# instead, so split a query file or raise this limit when it is reached.
+large_file_skip_byte_limit = 40000
+
 # Use all available CPU cores for better performance
 processes = 0
 

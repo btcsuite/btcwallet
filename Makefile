@@ -265,8 +265,20 @@ tidy-module:
 tidy-module-check: tidy-module
 	if test -n "$$(git status --porcelain)"; then echo "modules not updated, please run `make tidy-module` again!"; git status; exit 1; fi
 
+#? sql-size-check: Fail when a SQL file exceeds the SQLFluff size limit
+sql-size-check:
+	@limit=$$(awk -F '=' '/^large_file_skip_byte_limit[[:space:]]*=/ { gsub(/[[:space:]]/, "", $$2); print $$2 }' .sqlfluff); \
+	if [ -z "$$limit" ]; then echo "large_file_skip_byte_limit is not set in .sqlfluff"; exit 1; fi; \
+	oversized=$$(find $(SQL_DIR) -name '*.sql' -size +$${limit}c); \
+	if [ -n "$$oversized" ]; then \
+		echo "SQLFluff would skip these files over $$limit bytes:"; \
+		echo "$$oversized"; \
+		echo "Split them or raise large_file_skip_byte_limit in .sqlfluff."; \
+		exit 1; \
+	fi
+
 #? sql-parse: Ensures SQL files are syntactically valid
-sql-parse:
+sql-parse: sql-size-check
 	@$(call print, "Validating SQL files (postgres migrations).")
 	$(SQLFLUFF) parse --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS) --format none
 	@$(call print, "Validating SQL files (postgres bootstrap DDL).")
@@ -293,7 +305,7 @@ sqlc-check: sqlc
 	if test -n "$$(git status --porcelain '*.go')"; then echo "SQL models not properly generated!"; git status --porcelain '*.go'; exit 1; fi
 
 #? sql-format: Format SQL migration and query files (like 'make fmt')
-sql-format:
+sql-format: sql-size-check
 	@$(call print, "Formatting SQL files (postgres migrations).")
 	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
 	@$(call print, "Formatting SQL files (postgres bootstrap DDL).")
@@ -315,7 +327,7 @@ sql-format-check: sql-format
 	if test -n "$$(git status --porcelain '$(SQL_DIR)/**/*.sql')"; then echo "SQL files not formatted correctly, please run 'make sql-format' again!"; git status; git diff; exit 1; fi
 
 #? sql-lint: Lint SQL migration and query files and fix issues (like 'make lint')
-sql-lint:
+sql-lint: sql-size-check
 	@$(call print, "Linting SQL files (postgres migrations).")
 	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
 	@$(call print, "Linting SQL files (postgres bootstrap DDL).")
@@ -332,7 +344,7 @@ sql-lint:
 	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_QUERIES)
 
 #? sql-lint-check: Lint SQL files and report errors (like 'make lint-check')
-sql-lint-check:
+sql-lint-check: sql-size-check
 	@$(call print, "Linting SQL files (postgres migrations).")
 	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
 	@$(call print, "Linting SQL files (postgres bootstrap DDL).")
@@ -378,6 +390,7 @@ sql:
 	fmt-check \
 	tidy-module \
 	tidy-module-check \
+	sql-size-check \
 	sql-parse \
 	sql \
 	sqlc \
