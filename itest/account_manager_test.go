@@ -3263,8 +3263,13 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	// Act by importing public material through the existing AccountManager,
 	// then allocating its first external child through the public selector.
 	keys := deterministicImportedAccountKeys(h)
+	require.Equal(
+		h, uint32(*localAccount.AccountNumber)+hdkeychain.HardenedKeyStart,
+		keys.accountKey.ChildIndex(),
+	)
 
-	// Supply the fixture origin explicitly so zero stays present.
+	// The local account occupies this XPub's numeric component, so keep
+	// the inferred import by name. Supply its root fingerprint separately.
 	inputFingerprint := wallet.MasterFingerprint(keys.masterKeyFingerprint)
 	externalAccount, err := w.ImportAccount(
 		ctx, wallet.ImportAccountParams{
@@ -3276,6 +3281,8 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err)
 	require.True(h, externalAccount.IsWatchOnly)
+	require.Nil(h, externalAccount.AccountNumber)
+
 	external, err := w.NewAddress(ctx, wallet.NewAccountSelectorByName(
 		keys.scope, externalAccount.AccountName,
 	), false)
@@ -3292,6 +3299,12 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	require.Equal(h, expectedPubKey, external.PubKey)
 	require.False(h, external.Imported)
 	require.Nil(h, external.Derivation)
+	require.Equal(h, &wallet.AddressChildPath{
+		KeyScope:    keys.scope,
+		AccountName: externalAccount.AccountName,
+		Branch:      waddrmgr.ExternalBranch,
+		Index:       0,
+	}, external.ChildPath)
 
 	// Arrange one confirmed output for each custodian. The miner transaction
 	// supplies independent outpoints, avoiding assumptions about output order.
@@ -3387,6 +3400,19 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 		}
 	}
 
+	// Compare the detailed list to the same funded metadata verified by
+	// point lookup after reopen. Only the point read skipped balances.
+	addresses, err := w.ListAddresses(ctx, wallet.AddressQuery{
+		Scope:          &keys.scope,
+		AccountName:    externalAccount.AccountName,
+		IncludeDetails: true,
+	})
+	require.NoError(h, err)
+
+	wantListed := cases[1].address
+	wantListed.Balance = cases[1].amount
+	require.Equal(h, []wallet.AddressInfo{wantListed}, addresses)
+
 	// Arrange valid signing requests on the reopened wallet. The local path
 	// comes from retained public metadata; the external request targets its
 	// actual funded output, without inventing a numeric account origin.
@@ -3412,19 +3438,11 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	tx := wire.NewMsgTx(2)
 	tx.AddTxIn(wire.NewTxIn(&cases[1].outpoint, nil, nil))
 	tx.AddTxOut(wire.NewTxOut(int64(oneBTC), cases[0].script))
-	fetcher := txscript.NewCannedPrevOutputFetcher(
-		cases[1].script, int64(cases[1].amount),
-	)
 
 	// Act through output-based signing so refusal depends on external custody
 	// rather than a fabricated numeric account path or malformed request.
 	unlocking, err := w.ComputeUnlockingScript(
-		ctx, &wallet.UnlockingScriptParams{
-			Tx:        tx,
-			Output:    outputs[1],
-			SigHashes: txscript.NewTxSigHashes(tx, fetcher),
-			HashType:  txscript.SigHashAll,
-		},
+		ctx, custodyParams(tx, outputs[1]),
 	)
 
 	// Assert ownership never grants local signing authority for external keys.
@@ -3452,25 +3470,31 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 
 	prevOut, numberedTx := createSignerTx(pkScript)
-	numberedFetcher := txscript.NewCannedPrevOutputFetcher(
-		prevOut.PkScript, prevOut.Value,
-	)
 
 	// Act through the same public signer with a known account number and a
 	// valid previous output, so missing private material is the only refusal.
 	unlocking, err = w.ComputeUnlockingScript(
-		ctx, &wallet.UnlockingScriptParams{
-			Tx:        numberedTx,
-			Output:    prevOut,
-			SigHashes: txscript.NewTxSigHashes(numberedTx, numberedFetcher),
-			HashType:  txscript.SigHashAll,
-		},
+		ctx, custodyParams(numberedTx, prevOut),
 	)
 
 	// Assert retaining a supplied path grants no private key: the numbered
 	// account reaches its empty-secret check and produces no unlocking data.
 	require.ErrorIs(h, err, wallet.ErrWatchOnlyAccount)
 	require.Nil(h, unlocking)
+}
+
+// custodyParams binds each signing request to its exact previous output.
+func custodyParams(tx *wire.MsgTx,
+	out *wire.TxOut) *wallet.UnlockingScriptParams {
+
+	fetcher := txscript.NewCannedPrevOutputFetcher(out.PkScript, out.Value)
+
+	return &wallet.UnlockingScriptParams{
+		Tx:        tx,
+		Output:    out,
+		SigHashes: txscript.NewTxSigHashes(tx, fetcher),
+		HashType:  txscript.SigHashAll,
+	}
 }
 
 // testAccountManagerDerivePathBoundAddress preserves imported BIP49 paths,
