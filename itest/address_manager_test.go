@@ -81,7 +81,9 @@ func testAddressManagerRawImportPublicKey(h *bwtest.HarnessTest) {
 	// query before a repeat can reuse its canonical record.
 	require.NoError(h, err)
 
-	stored, err := w.GetAddressInfo(ctx, addr)
+	stored, err := w.GetAddressInfo(
+		ctx, wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	// Act: repeat the public import to exercise canonical reuse and live
@@ -92,7 +94,9 @@ func testAddressManagerRawImportPublicKey(h *bwtest.HarnessTest) {
 	// canonical metadata supplied by the committed import.
 	require.NoError(h, err)
 
-	got, err := w.GetAddressInfo(ctx, addr)
+	got, err := w.GetAddressInfo(
+		ctx, wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 	require.Equal(h, stored, got)
 
@@ -261,7 +265,9 @@ func testAddressManagerRawImportTaprootScript(h *bwtest.HarnessTest) {
 	// the following output-key-only repeat must preserve.
 	require.NoError(h, err)
 
-	stored, err := w.GetAddressInfo(ctx, addr)
+	stored, err := w.GetAddressInfo(
+		ctx, wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	// Act: repeat with an output-key-only representation, which must not
@@ -489,7 +495,9 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 			},
 		}, key)
 
-		info, err := manager.GetAddressInfo(ctx, want.Addr)
+		info, err := manager.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: want.Addr, SkipBalance: true},
+		)
 		require.NoError(h, err)
 		require.Equal(h, want, info)
 		wantInfo = append(wantInfo, want)
@@ -512,7 +520,9 @@ func testAddressManagerAllocateKey(h *bwtest.HarnessTest) {
 	// Assert: the same independently derived address facts and list entries
 	// survive reopening, including the unfunded children's zero balances.
 	for _, want := range wantInfo {
-		info, err := manager.GetAddressInfo(ctx, want.Addr)
+		info, err := manager.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: want.Addr, SkipBalance: true},
+		)
 		require.NoError(h, err)
 		require.Equal(h, want, info)
 	}
@@ -620,7 +630,9 @@ func testAddressManagerAllocateKeyConcurrent(h *bwtest.HarnessTest) {
 	// Assert: custom scopes cannot be selected by ListAddresses' address-type
 	// argument; complete point metadata proves account membership here.
 	for _, want := range wantInfo {
-		info, err := manager.GetAddressInfo(ctx, want.Addr)
+		info, err := manager.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: want.Addr, SkipBalance: true},
+		)
 		require.NoError(h, err)
 		require.Equal(h, want, info)
 	}
@@ -798,7 +810,12 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 				}
 
 				for _, expected := range want[:tc.count] {
-					info, err := w.GetAddressInfo(ctx, expected.Addr)
+					info, err := w.GetAddressInfo(
+						ctx, wallet.GetAddressInfoQuery{
+							Addr:        expected.Addr,
+							SkipBalance: true,
+						},
+					)
 					require.NoError(h, err)
 					require.Equal(h, expected, info)
 				}
@@ -896,7 +913,12 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 			require.Zero(h, before.InternalKeyCount)
 
 			want := createTestAddressInfos(h, before, false, 1)[0]
-			_, err = w.GetAddressInfo(ctx, want.Addr)
+			_, err = w.GetAddressInfo(
+				ctx, wallet.GetAddressInfoQuery{
+					Addr:        want.Addr,
+					SkipBalance: true,
+				},
+			)
 			require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 			listQuery := accountAddrQuery(accountName, waddrmgr.WitnessPubKey)
@@ -922,7 +944,12 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 					w = h.ReloadWallet(w)
 				}
 
-				_, err := w.GetAddressInfo(ctx, want.Addr)
+				_, err := w.GetAddressInfo(
+					ctx, wallet.GetAddressInfoQuery{
+						Addr:        want.Addr,
+						SkipBalance: true,
+					},
+				)
 				require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 				listed, err := w.ListAddresses(ctx, listQuery)
@@ -993,7 +1020,12 @@ func testAddressManagerRejectKVDBBatch(h *bwtest.HarnessTest) {
 			require.Zero(h, before.InternalKeyCount)
 
 			want := createTestAddressInfos(h, before, false, 1)[0]
-			_, err = w.GetAddressInfo(ctx, want.Addr)
+			_, err = w.GetAddressInfo(
+				ctx, wallet.GetAddressInfoQuery{
+					Addr:        want.Addr,
+					SkipBalance: true,
+				},
+			)
 			require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 			listQuery := accountAddrQuery(accountName, waddrmgr.WitnessPubKey)
@@ -1018,7 +1050,12 @@ func testAddressManagerRejectKVDBBatch(h *bwtest.HarnessTest) {
 					w = h.ReloadWallet(w)
 				}
 
-				_, err := w.GetAddressInfo(ctx, want.Addr)
+				_, err := w.GetAddressInfo(
+					ctx, wallet.GetAddressInfoQuery{
+						Addr:        want.Addr,
+						SkipBalance: true,
+					},
+				)
 				require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 				listed, err := w.ListAddresses(ctx, listQuery)
@@ -1436,7 +1473,12 @@ func testAddressManagerListAddresses(h *bwtest.HarnessTest) {
 	sqlWallet := *dbBackend == string(wallet.DBBackendSQLite) ||
 		*dbBackend == string(wallet.DBBackendPostgres)
 	if !sqlWallet {
-		persistedExt, err := w.GetAddressInfo(ctx, external.Addr)
+		persistedExt, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{
+				Addr:        external.Addr,
+				SkipBalance: true,
+			},
+		)
 		require.NoError(h, err)
 
 		extFP := persistedExt.Derivation.MasterKeyFingerprint
@@ -1561,8 +1603,9 @@ func testAddressManagerGetAddressInfo(h *bwtest.HarnessTest) {
 		createTestAddressInfos(h, account, true, 1)[0],
 	}
 	// The external child received the fixture funding output, while the
-	// internal child remains unused.
+	// internal child remains unused and has no balance.
 	wantInfo[0].Used = true
+	wantInfo[0].Balance = oneBTC
 
 	_, err = w.NewAddress(
 		ctx, wallet.NewAccountSelectorByName(
@@ -1579,10 +1622,12 @@ func testAddressManagerGetAddressInfo(h *bwtest.HarnessTest) {
 		}
 
 		for _, want := range wantInfo {
-			// Act: look up one allocated address.
-			info, err := w.GetAddressInfo(ctx, want.Addr)
+			// Act: look up each allocated address with its balance.
+			info, err := w.GetAddressInfo(
+				ctx, wallet.GetAddressInfoQuery{Addr: want.Addr},
+			)
 
-			// Assert: complete metadata derived from the account XPub.
+			// Assert: the derived metadata and expected funding agree.
 			require.NoError(h, err)
 			require.Equal(
 				h, withoutFingerprint(want), withoutFingerprint(info),
@@ -1617,7 +1662,9 @@ func testAddressManagerLookupUnknownAddress(h *bwtest.HarnessTest) {
 
 	for _, addr := range []address.Address{own.Addr, foreign} {
 		// Act: look up the address in the wallet under test.
-		info, err := w.GetAddressInfo(ctx, addr)
+		info, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+		)
 
 		// Assert: the stable miss identity and no partial metadata.
 		require.ErrorIs(h, err, wallet.ErrAddressNotFound)
@@ -1794,7 +1841,9 @@ func testAddressManagerRawImportTracking(h *bwtest.HarnessTest) {
 
 	for i := range cases {
 		tc := &cases[i]
-		info, err := w.GetAddressInfo(ctx, tc.addr)
+		info, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: tc.addr, SkipBalance: true},
+		)
 		require.NoError(h, err)
 		require.True(h, info.Imported)
 		require.Nil(h, info.Derivation)
@@ -1849,7 +1898,9 @@ func testAddressManagerRawImportTracking(h *bwtest.HarnessTest) {
 
 	for i := range cases {
 		tc := &cases[i]
-		info, err := w.GetAddressInfo(ctx, tc.addr)
+		info, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: tc.addr, SkipBalance: true},
+		)
 		require.NoError(h, err)
 		require.Equal(h, tc.info, info)
 		addresses, err := w.ListAddresses(ctx, accountAddrQuery(

@@ -810,7 +810,10 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err, "failed to get the receiving account")
 
-	addrBefore, err := w.GetAddressInfo(h.Context(), receiveAddr.Addr)
+	addrBefore, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: receiveAddr.Addr, SkipBalance: true},
+	)
 	require.NoError(h, err, "failed to get the receiving address")
 
 	utxoQuery := wallet.UtxoQuery{
@@ -938,7 +941,10 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 		"the reopened wallet describes the account differently",
 	)
 
-	addrAfter, err := w.GetAddressInfo(h.Context(), receiveAddr.Addr)
+	addrAfter, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: receiveAddr.Addr, SkipBalance: true},
+	)
 	require.NoError(h, err, "failed to get the address after reopen")
 	require.Equal(
 		h, addrBefore, addrAfter,

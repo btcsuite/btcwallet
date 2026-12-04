@@ -972,7 +972,7 @@ func (w *Wallet) computeUnlockingScript(ctx context.Context,
 			ErrUnableToExtractAddress, params.Output.PkScript)
 	}
 
-	addressInfo, err := w.getAddressInfo(ctx, addr)
+	addressInfo, err := w.getAddressInfo(ctx, addr, false)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get address info for %s: %w",
 			addr.String(), err)
@@ -1571,7 +1571,7 @@ func (w *Wallet) exportPrivateKeyForAddress(ctx context.Context,
 		return nil, fmt.Errorf("pay to addr script: %w", err)
 	}
 
-	info, err := w.getAddressInfoByScript(ctx, scriptPubKey)
+	info, err := w.getAddressInfoByScript(ctx, scriptPubKey, false)
 	if errors.Is(err, ErrAddressNotFound) {
 		return nil, ErrNoAssocPrivateKey
 	}
@@ -1601,7 +1601,7 @@ func (w *Wallet) exportPrivateKeyForAddress(ctx context.Context,
 func (w *Wallet) privKeyForAddress(ctx context.Context,
 	a address.Address) (*btcec.PrivateKey, error) {
 
-	info, err := w.getAddressInfo(ctx, a)
+	info, err := w.getAddressInfo(ctx, a, false)
 	switch {
 	case err == nil && canUseAddressInfoDerivation(info):
 		return w.privKeyForAddressInfo(ctx, info)

@@ -687,7 +687,7 @@ func (w *Wallet) decorateTaprootScriptInput(ctx context.Context,
 
 	addr := extractAddrFromPKScript(utxo.PkScript, w.cfg.ChainParams)
 
-	info, err := w.getAddressInfo(ctx, addr)
+	info, err := w.getAddressInfo(ctx, addr, false)
 	if err != nil {
 		return waddrmgr.SpendTypeUnknown, err
 	}

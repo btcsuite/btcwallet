@@ -3245,7 +3245,9 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	ctx := h.Context()
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	localAddr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	local, err := w.GetAddressInfo(ctx, localAddr)
+	local, err := w.GetAddressInfo(
+		ctx, wallet.GetAddressInfoQuery{Addr: localAddr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 	require.NotNil(h, local.Derivation)
 	localAccount, err := w.GetAccount(
@@ -3368,7 +3370,12 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 			require.Equal(h, tc.watchOnly, account.IsWatchOnly)
 			require.Equal(h, tc.account.AccountNumber, account.AccountNumber)
 			require.Equal(h, tc.account.PublicKey, account.PublicKey)
-			address, err := w.GetAddressInfo(ctx, tc.address.Addr)
+			address, err := w.GetAddressInfo(
+				ctx, wallet.GetAddressInfoQuery{
+					Addr:        tc.address.Addr,
+					SkipBalance: true,
+				},
+			)
 			require.NoError(h, err)
 			require.Equal(h, tc.address, address)
 			utxo, err := w.GetUtxo(ctx, tc.outpoint)
@@ -3622,7 +3629,12 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 	external.Used = true
 
 	for _, info := range []wallet.AddressInfo{external, internal} {
-		stored, err := w.GetAddressInfo(h.Context(), info.Addr)
+		stored, err := w.GetAddressInfo(
+			h.Context(), wallet.GetAddressInfoQuery{
+				Addr:        info.Addr,
+				SkipBalance: true,
+			},
+		)
 		require.NoError(h, err)
 		require.Equal(h, info, stored)
 	}

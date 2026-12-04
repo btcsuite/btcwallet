@@ -257,7 +257,12 @@ func BenchmarkGetAddressInfoAPI(b *testing.B) {
 			b.ResetTimer()
 
 			for b.Loop() {
-				_, err := bw.GetAddressInfo(b.Context(), testAddr)
+				_, err := bw.GetAddressInfo(
+					b.Context(), GetAddressInfoQuery{
+						Addr:        testAddr,
+						SkipBalance: true,
+					},
+				)
 				require.NoError(b, err)
 			}
 		})
@@ -292,7 +297,9 @@ func BenchmarkGetAddressInfoAPI(b *testing.B) {
 				ctx := b.Context()
 
 				return func() error {
-					_, err := w.GetAddressInfo(ctx, addr)
+					_, err := w.GetAddressInfo(
+						ctx, GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+					)
 
 					return err
 				}
@@ -901,7 +908,12 @@ func prepareGetAddressInfo(b *testing.B, w *Wallet,
 
 	// Use the maintained API with its native context and miss sentinel.
 	return func(i int) error {
-			result, err := w.GetAddressInfo(ctx, targets[i].Address)
+			result, err := w.GetAddressInfo(
+				ctx, GetAddressInfoQuery{
+					Addr:        targets[i].Address,
+					SkipBalance: true,
+				},
+			)
 			runtime.KeepAlive(result)
 
 			return err

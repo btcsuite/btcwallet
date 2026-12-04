@@ -129,7 +129,10 @@ func testCreateTransactionSelectCoins(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to extract change address")
 	require.Len(h, changeAddrs, 1, "unexpected change address count")
 
-	changeInfo, err := w.GetAddressInfo(h.Context(), changeAddrs[0])
+	changeInfo, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: changeAddrs[0], SkipBalance: true},
+	)
 	require.NoError(h, err, "change address is unknown to the wallet")
 	require.True(h, changeInfo.Internal, "change address is not internal")
 	require.Equal(
@@ -466,7 +469,10 @@ func testCreateTransactionDefaultAccount(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to extract change address")
 	require.Len(h, changeAddrs, 1, "unexpected change address count")
 
-	changeInfo, err := w.GetAddressInfo(h.Context(), changeAddrs[0])
+	changeInfo, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: changeAddrs[0], SkipBalance: true},
+	)
 	require.NoError(h, err, "change address is unknown to the wallet")
 	require.True(h, changeInfo.Internal, "change address is not internal")
 	require.Equal(
@@ -1422,7 +1428,10 @@ func testFundPsbtCommitChange(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to decode change script")
 	require.Len(h, addrs, 1, "change script has no single address")
 
-	info, err := w.GetAddressInfo(h.Context(), addrs[0])
+	info, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: addrs[0], SkipBalance: true},
+	)
 	require.NoError(h, err, "change address not in wallet")
 	require.True(h, info.Internal, "change pays a non-change address")
 }
@@ -1548,7 +1557,10 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 	// must carry that origin, including the fixture's imported fingerprint.
 	coin, err := w.GetUtxo(h.Context(), funding.WalletOutpoints[0])
 	require.NoError(h, err)
-	info, err := w.GetAddressInfo(h.Context(), coin.Address)
+	info, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: coin.Address, SkipBalance: true},
+	)
 	require.NoError(h, err)
 	require.NotNil(h, info.Derivation)
 
@@ -1620,7 +1632,10 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err)
 	require.Len(h, addrs, 1)
-	changeInfo, err := w.GetAddressInfo(h.Context(), addrs[0])
+	changeInfo, err := w.GetAddressInfo(
+		h.Context(),
+		wallet.GetAddressInfoQuery{Addr: addrs[0], SkipBalance: true},
+	)
 	require.NoError(h, err)
 	require.True(h, changeInfo.Internal)
 }

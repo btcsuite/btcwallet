@@ -103,6 +103,15 @@ type AddressQuery struct {
 	IncludeDetails bool
 }
 
+// GetAddressInfoQuery selects an address and controls its balance lookup.
+type GetAddressInfoQuery struct {
+	// Addr identifies the wallet address to look up.
+	Addr address.Address
+
+	// SkipBalance omits the credit sum and leaves Balance zero.
+	SkipBalance bool
+}
+
 // AddressInfo describes a managed address and any requested balance.
 type AddressInfo struct {
 	// Addr is the bitcoin address itself.
@@ -248,10 +257,10 @@ type AddressManager interface {
 	NewAddress(ctx context.Context, selector AccountSelector,
 		internal bool) (AddressInfo, error)
 
-	// GetAddressInfo returns detailed information about a managed address. If
-	// the address is not known to the wallet, the returned error wraps
-	// ErrAddressNotFound for errors.Is matching.
-	GetAddressInfo(ctx context.Context, a address.Address) (AddressInfo, error)
+	// GetAddressInfo returns metadata and, unless skipped, the balance of a
+	// managed address. An unknown address returns ErrAddressNotFound.
+	GetAddressInfo(ctx context.Context,
+		query GetAddressInfoQuery) (AddressInfo, error)
 
 	// ListAddresses sets Addr for each match. IncludeDetails adds metadata
 	// and balance. If a named non-imported account is absent from the
@@ -371,6 +380,7 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 		Internal:   internal,
 		Compressed: storeAddressPubKeyCompressed(storeAddr.PubKey),
 		Used:       storeAddr.IsUsed,
+		Balance:    storeAddr.Balance,
 	}
 
 	if len(storeAddr.PubKey) == 0 {
@@ -606,7 +616,7 @@ type newAddressReq struct {
 type getAddressInfoReq struct {
 	reqCtx
 
-	addr     address.Address
+	query    GetAddressInfoQuery
 	respChan chan addressInfoResp
 }
 
@@ -1138,11 +1148,10 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 	return info, nil
 }
 
-// GetAddressInfo returns detailed information regarding a wallet address. If
-// the address is not known to the wallet, the returned error wraps
-// ErrAddressNotFound for errors.Is matching.
-func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
-	AddressInfo, error) {
+// GetAddressInfo returns a managed address's metadata and, unless skipped,
+// balance. An unknown address returns an error wrapping ErrAddressNotFound.
+func (w *Wallet) GetAddressInfo(ctx context.Context,
+	query GetAddressInfoQuery) (AddressInfo, error) {
 
 	err := w.state.validateStarted()
 	if err != nil {
@@ -1152,7 +1161,7 @@ func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := getAddressInfoReq{
 		reqCtx:   reqCtx{ctx: ctx},
-		addr:     a,
+		query:    query,
 		respChan: make(chan addressInfoResp, 1),
 	}
 
@@ -1169,21 +1178,20 @@ func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
 
 // handleGetAddressInfo delivers the result of an accepted component request.
 func (w *Wallet) handleGetAddressInfo(r getAddressInfoReq) {
-	// Reuse metadata lookup shared with nested signing and script queries.
-	info, err := w.getAddressInfo(r.ctx, r.addr)
+	info, err := w.getAddressInfo(r.ctx, r.query.Addr, !r.query.SkipBalance)
 	r.respChan <- addressInfoResp{info: info, err: err}
 }
 
-// getAddressInfo resolves metadata while its outer request owns Store access.
-func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
-	AddressInfo, error) {
+// getAddressInfo resolves the address within the admitted Store request.
+func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address,
+	includeBalance bool) (AddressInfo, error) {
 
 	scriptPubKey, err := txscript.PayToAddrScript(a)
 	if err != nil {
 		return AddressInfo{}, fmt.Errorf("pay to addr script: %w", err)
 	}
 
-	info, err := w.getAddressInfoByScript(ctx, scriptPubKey)
+	info, err := w.getAddressInfoByScript(ctx, scriptPubKey, includeBalance)
 	if errors.Is(err, ErrAddressNotFound) {
 		return AddressInfo{}, fmt.Errorf("%w: addr=%v",
 			ErrAddressNotFound, a)
@@ -1192,16 +1200,16 @@ func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
 	return info, err
 }
 
-// getAddressInfoByScript resolves the metadata of the wallet address paid by
-// scriptPubKey while its outer request owns Store access. A Store miss returns
-// ErrAddressNotFound.
+// getAddressInfoByScript resolves a wallet address by script while its outer
+// request owns Store access. A Store miss returns ErrAddressNotFound.
 func (w *Wallet) getAddressInfoByScript(ctx context.Context,
-	scriptPubKey []byte) (AddressInfo, error) {
+	scriptPubKey []byte, includeBalance bool) (AddressInfo, error) {
 
 	storeAddr, err := w.store.GetAddress(
 		ctx, db.GetAddressQuery{
-			WalletID:     w.id,
-			ScriptPubKey: scriptPubKey,
+			WalletID:       w.id,
+			ScriptPubKey:   scriptPubKey,
+			IncludeBalance: includeBalance,
 		},
 	)
 	if err != nil {
@@ -1816,7 +1824,7 @@ func (w *Wallet) scriptForOutput(ctx context.Context, output wire.TxOut) (
 			ErrUnableToExtractAddress, output.PkScript)
 	}
 
-	addressInfo, err := w.getAddressInfo(ctx, addr)
+	addressInfo, err := w.getAddressInfo(ctx, addr, false)
 	if err != nil {
 		return OutputScriptInfo{}, fmt.Errorf("unable to get address info "+
 			"for %s: %w", addr.String(), err)
@@ -1938,7 +1946,7 @@ func (w *Wallet) GetDerivationInfo(ctx context.Context,
 // The admitted caller waits for this result before reusing its inputs.
 func (w *Wallet) handleGetDerivationInfo(r getDerivationInfoReq) {
 	// We'll use the address to look up the derivation path.
-	addressInfo, err := w.getAddressInfo(r.ctx, r.addr)
+	addressInfo, err := w.getAddressInfo(r.ctx, r.addr, false)
 	if err != nil {
 		r.respChan <- derivationInfoResp{err: err}
 
