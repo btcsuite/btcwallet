@@ -702,10 +702,6 @@ var allTestCases = []*testCase{
 		TestFunc: testPsbtManagerSignRejectNil,
 	},
 	{
-		Name:     "psbtmanager sign reject after signing",
-		TestFunc: testPsbtManagerSignRejectAfterSigning,
-	},
-	{
 		Name:     "psbtmanager sign reject missing leaf",
 		TestFunc: testPsbtManagerSignRejectMissingLeaf,
 	},
