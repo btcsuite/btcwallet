@@ -1580,6 +1580,148 @@ func testAddressManagerListAddressesAccountMiss(h *bwtest.HarnessTest) {
 	}
 }
 
+// testAddressManagerListAddressesQuery proves AddressQuery supports custom
+// purpose-1017 NoChainSync scopes with full AddressInfo metadata, AddrType
+// filtering, and cross-account listings consistently across backends before
+// and after wallet reload.
+func testAddressManagerListAddressesQuery(h *bwtest.HarnessTest) {
+	// Arrange: Create a funded BIP-0084 default wallet, allocate a BIP-0086
+	// taproot address, create a custom purpose-1017 NoChainSync account
+	// with external and internal keys, and import a raw taproot public key.
+	ctx := h.Context()
+	bip84Scope := waddrmgr.KeyScopeBIP0084
+	bip86Scope := waddrmgr.KeyScopeBIP0086
+	customScope := waddrmgr.KeyScope{
+		Purpose: 1017,
+		Coin:    h.NetParams().HDCoinType,
+	}
+
+	w, _ := h.NewWallet(bwtest.WalletFixture{
+		AddrType: waddrmgr.WitnessPubKey,
+		Amounts:  []btcutil.Amount{oneBTC},
+		Unlocked: true,
+	})
+
+	bip84Acct, err := w.GetAccount(
+		ctx, bip84Scope, waddrmgr.DefaultAccountName,
+	)
+	require.NoError(h, err)
+
+	fundedAddr := createTestAddressInfo(h, bip84Acct, 0, 0).Addr
+
+	tapAddrInfo, err := w.NewAddress(
+		ctx, wallet.NewAccountSelectorByName(
+			bip86Scope, waddrmgr.DefaultAccountName,
+		), false,
+	)
+	require.NoError(h, err)
+
+	const customName = "lnd-custom-1017"
+
+	customNum := wallet.AccountNumber(7)
+	customAcct, err := w.NewAccount(ctx, wallet.NewAccountParams{
+		Scope: customScope,
+		AddrSchema: &waddrmgr.ScopeAddrSchema{
+			ExternalAddrType: waddrmgr.WitnessPubKey,
+			InternalAddrType: waddrmgr.WitnessPubKey,
+		},
+		Name:          customName,
+		AccountNumber: &customNum,
+		NoChainSync:   true,
+	})
+	require.NoError(h, err)
+
+	customSel := wallet.NewAccountSelectorByNumber(customScope, customNum)
+	_, err = w.AllocateNextKey(ctx, customSel, false)
+	require.NoError(h, err)
+
+	_, err = w.AllocateNextKey(ctx, customSel, true)
+	require.NoError(h, err)
+
+	customExt := createTestAddressInfo(h, customAcct, 0, 0)
+	customInt := createTestAddressInfo(h, customAcct, 1, 0)
+
+	rawPriv, err := btcec.NewPrivateKey()
+	require.NoError(h, err)
+
+	err = w.ImportPublicKey(ctx, rawPriv.PubKey(), waddrmgr.TaprootPubKey)
+	require.NoError(h, err)
+
+	rawAddr, err := waddrmgr.TaprootPubKey.AddrFromPubKeyBytes(
+		rawPriv.PubKey().SerializeCompressed(), h.NetParams(),
+	)
+	require.NoError(h, err)
+
+	rawInfo, err := w.GetAddressInfo(
+		ctx, wallet.GetAddressInfoQuery{Addr: rawAddr, SkipBalance: true},
+	)
+	require.NoError(h, err)
+
+	wantCustom := []wallet.AddressInfo{customExt, customInt}
+	wantTaproot := []wallet.AddressInfo{tapAddrInfo, rawInfo}
+
+	// The default query lists every matching address, including the funded
+	// member, with the remaining AddressInfo fields zeroed.
+	wantAll := []wallet.AddressInfo{
+		{
+			Addr: fundedAddr,
+		},
+		{
+			Addr: tapAddrInfo.Addr,
+		},
+		{
+			Addr: customExt.Addr,
+		},
+		{
+			Addr: customInt.Addr,
+		},
+		{
+			Addr: rawInfo.Addr,
+		},
+	}
+	tapType := waddrmgr.TaprootPubKey
+
+	// Query each AddressQuery filter mode on the live wallet and again
+	// after reopening from durable storage to verify full metadata and
+	// filtering consistency across cache and persistence.
+	for _, reopen := range []bool{false, true} {
+		if reopen {
+			w = h.ReloadWallet(w)
+		}
+
+		// Act: Request details for the scoped and type-filtered lists,
+		// then use the default projection for the entire inventory.
+		byCustom, err := w.ListAddresses(ctx, wallet.AddressQuery{
+			Scope:          &customScope,
+			AccountName:    customName,
+			IncludeDetails: true,
+		})
+		require.NoError(h, err)
+
+		byScope, err := w.ListAddresses(ctx, wallet.AddressQuery{
+			Scope:          &customScope,
+			IncludeDetails: true,
+		})
+		require.NoError(h, err)
+
+		byType, err := w.ListAddresses(ctx, wallet.AddressQuery{
+			AddrType:       &tapType,
+			IncludeDetails: true,
+		})
+		require.NoError(h, err)
+
+		allAddrs, err := w.ListAddresses(ctx, wallet.AddressQuery{})
+		require.NoError(h, err)
+
+		// Assert: The filtered lists preserve matching metadata and
+		// balances, and the default list returns only the addresses.
+		require.ElementsMatch(h, wantCustom, byCustom)
+		require.ElementsMatch(h, wantCustom, byScope)
+		require.ElementsMatch(h, wantTaproot, byType)
+		require.ElementsMatch(h, wantAll, allAddrs)
+	}
+}
+
 // testAddressManagerGetAddressInfo proves point lookups return complete
 // metadata for allocated addresses on both branches, before and after
 // reopening the wallet.
