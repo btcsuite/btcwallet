@@ -900,3 +900,57 @@ func TestWatchOutputFromRowIndexAboveMaxInt32(t *testing.T) {
 	_, err := WatchOutputFromRow(hash[:], math.MaxInt32+1, buf.Bytes())
 	require.ErrorIs(t, err, ErrInvalidParam)
 }
+
+// TestDecodeSyncedHeight verifies that nullable SQL synced heights map NULL
+// and unrepresentable SQLite uint32 checkpoints to -1 while preserving valid
+// int32 checkpoints.
+func TestDecodeSyncedHeight(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Define table cases covering SQL NULL, genesis, positive tip,
+	// and the SQLite uint32 boundary exceeding math.MaxInt32.
+	testCases := []struct {
+		name     string
+		valid    bool
+		height   int64
+		expected int32
+	}{
+		{
+			name:     "null synced height",
+			valid:    false,
+			height:   0,
+			expected: -1,
+		},
+		{
+			name:     "genesis block height",
+			valid:    true,
+			height:   0,
+			expected: 0,
+		},
+		{
+			name:     "synced positive height",
+			valid:    true,
+			height:   100,
+			expected: 100,
+		},
+		{
+			name:     "above max int32",
+			valid:    true,
+			height:   int64(uint32(1 << 31)),
+			expected: -1,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Decode the nullable SQL synced height value.
+			actual := DecodeSyncedHeight(tc.valid, tc.height)
+
+			// Assert: Decoded height matches the wallet tip sentinel
+			// or int32 checkpoint exactly.
+			require.Equal(t, tc.expected, actual)
+		})
+	}
+}

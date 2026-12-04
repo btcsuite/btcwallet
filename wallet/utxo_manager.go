@@ -276,10 +276,12 @@ func (w *Wallet) ListUnspent(ctx context.Context,
 func (w *Wallet) handleListUnspent(r listUnspentReq) {
 	log.Debugf("ListUnspent using query: %v", r.query)
 
-	currentHeight := w.SyncedTo().Height
 	minConfs := r.query.MinConfs
 	maxConfs := r.query.MaxConfs
 
+	// Query the store before resolving the tip so errors and empty results
+	// skip extra wallet lookups and SQL wallets reuse the synced height
+	// returned in the same query snapshot.
 	infos, err := w.store.ListUTXOs(
 		r.ctx, db.ListUtxosQuery{
 			WalletID: w.id,
@@ -291,6 +293,20 @@ func (w *Wallet) handleListUnspent(r listUnspentReq) {
 		r.respChan <- utxosResp{err: fmt.Errorf("list utxos: %w", err)}
 
 		return
+	}
+
+	if len(infos) == 0 {
+		r.respChan <- utxosResp{utxos: []*Utxo{}}
+
+		return
+	}
+
+	// SQL stores populate SyncedHeight on every returned row from one
+	// wallet_sync_states snapshot; KVDB wallets keep reading their
+	// in-memory address store.
+	currentHeight := infos[0].SyncedHeight
+	if w.addrStore != nil {
+		currentHeight = w.addrStore.SyncedTo().Height
 	}
 
 	utxos := make([]*Utxo, 0, len(infos))
@@ -442,8 +458,8 @@ func (w *Wallet) GetUtxo(ctx context.Context,
 // handleGetUtxo resolves the output and tip within its accepted request.
 // The admitted caller waits for this result before reusing its inputs.
 func (w *Wallet) handleGetUtxo(r getUtxoReq) {
-	currentHeight := w.SyncedTo().Height
-
+	// Query the store before resolving the tip so misses return without an
+	// extra wallet lookup and SQL hits reuse the inline synced height.
 	info, err := w.store.GetUtxo(r.ctx, db.GetUtxoQuery{
 		WalletID: w.id,
 		OutPoint: r.prevOut,
@@ -461,6 +477,13 @@ func (w *Wallet) handleGetUtxo(r getUtxoReq) {
 		r.respChan <- utxoResp{err: fmt.Errorf("get utxo: %w", err)}
 
 		return
+	}
+
+	// SQL stores populate SyncedHeight from wallet_sync_states in the same
+	// snapshot; KVDB wallets keep reading their in-memory address store.
+	currentHeight := info.SyncedHeight
+	if w.addrStore != nil {
+		currentHeight = w.addrStore.SyncedTo().Height
 	}
 
 	utxo, err := w.buildWalletUtxoFromStore(
