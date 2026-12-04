@@ -1654,6 +1654,10 @@ type psbtSignPlan struct {
 	// derived and tweaked key must be.
 	signer []byte
 
+	// basePub optionally caches the untweaked vault public key resolved
+	// during planning so signing does not repeat a vault PubKey lookup.
+	basePub *btcec.PublicKey
+
 	// apply adds the produced signature to the planned input.
 	apply func(pInput *psbt.PInput, sig RawSignature)
 
@@ -1983,6 +1987,18 @@ func shouldSkipSigningError(err error, idx int) bool {
 	return false
 }
 
+// originsAgree reports whether a BIP32 derivation record and a Taproot BIP32
+// derivation record describe the exact same compressed key, BIP32 path, and
+// master key fingerprint.
+func originsAgree(bip *psbt.Bip32Derivation,
+	tap *psbt.TaprootBip32Derivation) bool {
+
+	return len(bip.PubKey) == btcec.PubKeyBytesLenCompressed &&
+		bytes.Equal(bip.PubKey[1:], tap.XOnlyPubKey) &&
+		slices.Equal(bip.Bip32Path, tap.Bip32Path) &&
+		bip.MasterKeyFingerprint == tap.MasterKeyFingerprint
+}
+
 // validateDerivation inspects the derivation information for the input and
 // ensures it conforms to the supported signing modes.
 //
@@ -2014,11 +2030,7 @@ func validateDerivation(pInput *psbt.PInput, idx int) (bool, error) {
 		tap := pInput.TaprootBip32Derivation[0]
 		bip := pInput.Bip32Derivation[0]
 
-		if len(bip.PubKey) != btcec.PubKeyBytesLenCompressed ||
-			!bytes.Equal(bip.PubKey[1:], tap.XOnlyPubKey) ||
-			!slices.Equal(bip.Bip32Path, tap.Bip32Path) ||
-			bip.MasterKeyFingerprint != tap.MasterKeyFingerprint {
-
+		if !originsAgree(bip, tap) {
 			return false, fmt.Errorf("input %d: %w", idx,
 				ErrAmbiguousDerivation)
 		}
@@ -2279,39 +2291,66 @@ func (w *Wallet) planTaprootPsbtInput(ctx context.Context,
 		return nil, err
 	}
 
-	// It is safe to access packet.Inputs[idx] directly here because
-	// SignPsbt calls psbt.InputsReadyToSign before this method, which
-	// ensures that the Inputs slice corresponds to the UnsignedTx inputs.
-	pInput := &packet.Inputs[idx]
-
 	// Fetch the UTXO (Witness or NonWitness) needed for signing.
 	utxo, err := fetchPsbtUtxo(packet, idx)
 	if err != nil {
 		return nil, err
 	}
 
-	tapDerivation := pInput.TaprootBip32Derivation[0]
+	tapDerivation := packet.Inputs[idx].TaprootBip32Derivation[0]
 
 	// Parse and validate the BIP32 derivation path.
 	path, err := w.parseBip32Path(tapDerivation.Bip32Path)
 	if err != nil {
-		// If the derivation path is invalid, we can't sign.
 		return nil, fmt.Errorf("invalid derivation path: %w", err)
 	}
+
+	return w.planTaprootOrigin(
+		ctx, packet, idx, utxo, sigHashes, tapDerivation, path, nil,
+		tweak,
+	)
+}
+
+// planTaprootOrigin validates and constructs a Taproot signing plan for a
+// single resolved origin. When basePub is non-nil, tweaked-key planning and
+// subsequent vault signing reuse it without a redundant PubKey lookup.
+func (w *Wallet) planTaprootOrigin(ctx context.Context,
+	packet *psbt.Packet, idx int, utxo *wire.TxOut,
+	sigHashes *txscript.TxSigHashes,
+	tapDerivation *psbt.TaprootBip32Derivation, path BIP32Path,
+	basePub *btcec.PublicKey, tweak KeyTweak) (*psbtSignPlan, error) {
+
+	// Strict planning has already rejected unsafe sighashes. When SignPsbt
+	// supplies the base key, it may have filtered out every BIP32 record
+	// from a mixed input whose raw records were prechecked as ECDSA.
+	if basePub != nil {
+		err := refuseSingleWithoutOutput(packet, idx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pInput := &packet.Inputs[idx]
 
 	// The record names only an x-only key, so a tweaked key needs the
 	// parity of the key the wallet derives.
 	signer := tapDerivation.XOnlyPubKey
 	if tweak != (KeyTweak{}) {
-		// Signing asks the vault for the same key, so a missing or
-		// watch-only account is skipped here as another signer's.
-		base, err := w.signingPubKey(ctx, path)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errComputeRawSig, err)
+		var err error
+
+		if basePub == nil {
+			// Signing asks the vault for the same key, so a missing
+			// or watch-only account is skipped as another signer's.
+			basePub, err = w.signingPubKey(ctx, path)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"%w: %w", errComputeRawSig, err,
+				)
+			}
 		}
 
 		signer, err = taprootSignerKey(
-			tapDerivation.XOnlyPubKey, base, tweak,
+			tapDerivation.XOnlyPubKey, basePub, tweak,
 		)
 		if err != nil {
 			return nil, err
@@ -2346,9 +2385,10 @@ func (w *Wallet) planTaprootPsbtInput(ctx context.Context,
 	}
 
 	return &psbtSignPlan{
-		idx:    idx,
-		params: params,
-		signer: signer,
+		idx:     idx,
+		params:  params,
+		signer:  signer,
+		basePub: basePub,
 		apply: func(pInput *psbt.PInput, sig RawSignature) {
 			addTaprootSigToPInput(
 				pInput, sig, params.HashType, details, signer,
@@ -2392,24 +2432,34 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 	sigHashes *txscript.TxSigHashes,
 	tweak KeyTweak) (*psbtSignPlan, error) {
 
-	// It is safe to access packet.Inputs[idx] directly here because
-	// SignPsbt calls psbt.InputsReadyToSign before this method, which
-	// ensures that the Inputs slice corresponds to the UnsignedTx inputs.
-	pInput := &packet.Inputs[idx]
-
 	// Fetch the UTXO (Witness or NonWitness) needed for signing.
 	utxo, err := fetchPsbtUtxo(packet, idx)
 	if err != nil {
 		return nil, err
 	}
 
-	derivation := pInput.Bip32Derivation[0]
+	derivation := packet.Inputs[idx].Bip32Derivation[0]
 
 	// Parse and validate the BIP32 derivation path.
 	path, err := w.parseBip32Path(derivation.Bip32Path)
 	if err != nil {
 		return nil, fmt.Errorf("invalid derivation path: %w", err)
 	}
+
+	return w.planBip32Origin(
+		packet, idx, utxo, sigHashes, derivation, path, nil, tweak,
+	)
+}
+
+// planBip32Origin validates and constructs a Legacy/SegWit v0 signing plan for
+// a single resolved BIP32 origin. When basePub is non-nil, subsequent vault
+// signing reuses it without a redundant PubKey lookup.
+func (w *Wallet) planBip32Origin(packet *psbt.Packet, idx int,
+	utxo *wire.TxOut, sigHashes *txscript.TxSigHashes,
+	derivation *psbt.Bip32Derivation, path BIP32Path,
+	basePub *btcec.PublicKey, tweak KeyTweak) (*psbtSignPlan, error) {
+
+	pInput := &packet.Inputs[idx]
 
 	signer, err := ecdsaSignerKey(derivation.PubKey, tweak)
 	if err != nil {
@@ -2455,9 +2505,10 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 	}
 
 	return &psbtSignPlan{
-		idx:    idx,
-		params: params,
-		signer: signer,
+		idx:     idx,
+		params:  params,
+		signer:  signer,
+		basePub: basePub,
 		apply: func(pInput *psbt.PInput, sig RawSignature) {
 			addBip32SigToPInput(
 				pInput, sig, params.HashType, signer,
@@ -2474,7 +2525,9 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 func (w *Wallet) signPlannedInput(ctx context.Context, packet *psbt.Packet,
 	plan *psbtSignPlan) (bool, error) {
 
-	sig, err := w.computeRawSigInVault(ctx, plan.params, plan.signer)
+	sig, err := w.computeRawSigInVault(
+		ctx, plan.params, plan.signer, plan.basePub,
+	)
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errComputeRawSig, err)
 		if shouldSkipSigningError(err, plan.idx) {
