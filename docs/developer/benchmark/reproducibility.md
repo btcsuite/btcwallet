@@ -100,13 +100,15 @@ The read reports use the pinned Docker environment above. Both kvdb
 implementations use fixture version 2. Each sample restores a private copy of
 its saved snapshot.
 
-Each result is the median of eight serial samples per backend except for the
-large-node ListAddresses diagnostic. Repeated-item and List methods use a
-three-second target by default. Different-item and not-found groups use 50
-measured calls and a separate untimed first call. The ListAddresses diagnostic
-uses one measured call per backend and one untimed first call.
+Repeated results use the median of eight serial samples per backend by
+default. Repeated-item and List methods use a three-second target by
+default. Different-item and not-found groups use 50 measured calls and
+a separate untimed first call.
 
-Medium-node `ListAddresses` uses five measured calls per sample.
+`ListAddresses` uses eight samples for small-node, four for medium-node,
+and one diagnostic sample for large-node. The
+[listing schedule](#listaddresses-collection) gives the call counts and
+run order.
 
 ## Run and repeat
 
@@ -239,6 +241,33 @@ Smoke defaults to `1x`; full reads default to a `3s` target. A duration is not
 a hard timeout or a guarantee of multiple calls. Inspect actual N and keep
 fixed-count policies and single-call diagnostics identifiable in evidence and
 API Notes. Follow the [template](template.md) when aggregating accepted groups.
+
+### ListAddresses collection
+
+Use `make bench method=list-addresses db=all case=small-node duration=3s`
+for the eight small-node passes.
+
+For medium-node, run one scalar invocation per backend in each of the
+first four serial orders (`LKPS KPSL PSLK SLKP`). Each backend occupies
+each position once. Four passes reduce the runtime of the medium-node
+collection. Run each invocation with
+`make bench method=list-addresses db=<backend> case=medium-node duration=5x`.
+
+For the large-node diagnostic, use `LKPS` once with one untimed warmup
+and one measured call per backend. From the repository root, copy the
+runner and extend only its test watchdog so it can complete slow reads.
+
+```sh
+# Preserve the runner and the benchmark source used for the measurement.
+large_runner=$(mktemp)
+sed 's/-test.timeout=20m/-test.timeout=2h/' scripts/benchmark.sh > "$large_runner"
+mkdir -p /tmp/btcwallet-bench/list-addresses-large
+for backend in legacy kvdb postgres sqlite; do
+  bash "$large_runner" list-addresses "$backend" large-node '' 1x \
+    /tmp/btcwallet-bench/list-addresses-large
+done
+rm "$large_runner"
+```
 
 ## Persisted fixture reuse
 
