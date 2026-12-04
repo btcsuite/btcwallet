@@ -4,6 +4,7 @@ package itest
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strconv"
 	"sync"
@@ -645,16 +646,112 @@ func TestCreateDerivedAccountExactRollback(t *testing.T) {
 	}
 }
 
-// TestCreateDerivedAccountExactInvalidChildRollback verifies that derivation
-// failure preserves both stored key material and the pre-request cursor.
-func TestCreateDerivedAccountExactInvalidChildRollback(t *testing.T) {
+// TestCreateDerivedAccountInvalidChildRollback verifies the derivation
+// failures the workflow must not skip: an unavailable child for an exact
+// request, and an unmarked invalid child for a sequential one. Each request
+// derives once, returns the callback error, and preserves both stored key
+// material and the pre-request cursor.
+func TestCreateDerivedAccountInvalidChildRollback(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: account zero fixes the durable cursor at one before an exact
-	// request would speculatively advance it beyond a failed child at seven.
+	exact := uint32(7)
+
+	tests := []struct {
+		name       string
+		number     *uint32
+		failNumber uint32
+		deriveErr  error
+	}{
+		{
+			name:       "exact unavailable child",
+			number:     &exact,
+			failNumber: exact,
+			deriveErr: fmt.Errorf("%w: %w", db.ErrAccountChildUnavailable,
+				hdkeychain.ErrInvalidChild),
+		},
+		{
+			name:       "sequential unmarked child",
+			failNumber: 1,
+			deriveErr:  hdkeychain.ErrInvalidChild,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: account zero fixes the durable cursor at one before
+			// the request would advance it past the failed child.
+			store := NewTestStore(t)
+			params := db.CreateDerivedAccountParams{
+				WalletID: newWallet(t, store, "invalid-child"),
+				Scope:    db.KeyScopeBIP0084,
+				Name:     "existing",
+			}
+			_, err := store.CreateDerivedAccount(
+				t.Context(), params, SpendableDeriveFn(),
+			)
+			require.NoError(t, err)
+
+			params.Name = "invalid child"
+			params.AccountNumber = test.number
+
+			// Only the requested or next number fails. Any later number
+			// derives valid material, so a skip would succeed instead of
+			// returning the error, and a retry would raise the call count.
+			valid := SpendableDeriveFn()
+
+			var calls int
+
+			deriveFn := func(ctx context.Context, scope db.KeyScope,
+				number uint32, watchOnly bool) (*db.DerivedAccountData, error) {
+
+				calls++
+
+				if number == test.failNumber {
+					return nil, test.deriveErr
+				}
+
+				return valid(ctx, scope, number, watchOnly)
+			}
+
+			// Act: fail derivation after allocation so rollback must undo
+			// the cursor update as well as avoid a partial account.
+			info, err := store.CreateDerivedAccount(
+				t.Context(), params, deriveFn,
+			)
+
+			// Assert: derive once, preserve the callback error, and return
+			// no account. Physical counts and cursor reads expose partial
+			// writes hidden by account reads.
+			require.ErrorIs(t, err, hdkeychain.ErrInvalidChild)
+			require.Nil(t, info)
+			require.Equal(t, 1, calls)
+
+			var accounts, secrets, next int
+
+			err = store.DB().QueryRowContext(t.Context(), `
+				SELECT (SELECT count(*) FROM accounts),
+				       (SELECT count(*) FROM account_secrets),
+				       (SELECT next_account_number FROM key_scopes)
+			`).Scan(&accounts, &secrets, &next)
+			require.NoError(t, err)
+			require.Equal(t, 1, accounts)
+			require.Equal(t, 1, secrets)
+			require.Equal(t, 1, next)
+		})
+	}
+}
+
+// TestCreateDerivedAccountSkipsUnavailableChild verifies that sequential
+// creation moves past an unavailable account child and keeps that number
+// consumed, so the scope never offers it again.
+func TestCreateDerivedAccountSkipsUnavailableChild(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: account zero exists, and derivation rejects account one.
 	store := NewTestStore(t)
 	params := db.CreateDerivedAccountParams{
-		WalletID: newWallet(t, store, "invalid-child"),
+		WalletID: newWallet(t, store, "skip-child"),
 		Scope:    db.KeyScopeBIP0084,
 		Name:     "existing",
 	}
@@ -663,37 +760,141 @@ func TestCreateDerivedAccountExactInvalidChildRollback(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	number := uint32(7)
-	params.Name = "invalid child"
-	params.AccountNumber = &number
+	deriveFn := unavailableAccountChildFn(1)
 
-	// Act: fail derivation after allocation so rollback must undo the cursor
-	// update as well as avoid persisting a partial derived account.
+	// Act: create the next sequential account.
+	params.Name = "after skip"
+	info, err := store.CreateDerivedAccount(t.Context(), params, deriveFn)
+
+	// Assert: the account takes number two, and a later sequential request
+	// continues after it instead of returning to the skipped number.
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), accountNumberNotNil(t, info.AccountNumber))
+
+	params.Name = "next"
+	next, err := store.CreateDerivedAccount(t.Context(), params, deriveFn)
+	require.NoError(t, err)
+	require.Equal(t, uint32(3), accountNumberNotNil(t, next.AccountNumber))
+
+	_, err = store.GetAccount(
+		t.Context(), getAccountQueryByNumber(params.WalletID, params.Scope, 1),
+	)
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
+}
+
+// TestCreateDerivedAccountUnavailableChildBound verifies that sequential
+// creation stops after a bounded number of unavailable account children,
+// because repeated invalid children indicate a broken derivation source, and
+// that the failure rolls back every number it tried.
+func TestCreateDerivedAccountUnavailableChildBound(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: account zero exists, and derivation rejects every later
+	// account child.
+	store := NewTestStore(t)
+	params := db.CreateDerivedAccountParams{
+		WalletID: newWallet(t, store, "skip-bound"),
+		Scope:    db.KeyScopeBIP0084,
+		Name:     "existing",
+	}
+	_, err := store.CreateDerivedAccount(
+		t.Context(), params, SpendableDeriveFn(),
+	)
+	require.NoError(t, err)
+
+	var attempts int
+
+	alwaysUnavailable := func(context.Context, db.KeyScope, uint32,
+		bool) (*db.DerivedAccountData, error) {
+
+		attempts++
+
+		return nil, fmt.Errorf("%w: %w", db.ErrAccountChildUnavailable,
+			hdkeychain.ErrInvalidChild)
+	}
+
+	// Act: request the next sequential account.
+	params.Name = "never derivable"
 	info, err := store.CreateDerivedAccount(
-		t.Context(), params,
-		func(context.Context, db.KeyScope, uint32,
-			bool) (*db.DerivedAccountData, error) {
-
-			return nil, hdkeychain.ErrInvalidChild
-		},
+		t.Context(), params, alwaysUnavailable,
 	)
 
-	// Assert: preserve the callback error and return no account. Physical
-	// counts and cursor reads expose partial writes hidden by account reads.
-	require.ErrorIs(t, err, hdkeychain.ErrInvalidChild)
+	// Assert: the request gives up after three numbers and returns no
+	// account. A later valid request still receives account one, so the
+	// failed request consumed none of the numbers it tried.
+	require.ErrorIs(t, err, db.ErrAccountChildUnavailable)
+	require.Nil(t, info)
+	require.Equal(t, 3, attempts)
+
+	params.Name = "after failure"
+	next, err := store.CreateDerivedAccount(
+		t.Context(), params, SpendableDeriveFn(),
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), accountNumberNotNil(t, next.AccountNumber))
+}
+
+// TestCreateDerivedAccountSkipExhaustion verifies that skipping the last
+// valid account number reports the existing exhaustion identity and rolls
+// back the skip instead of consuming the maximum.
+func TestCreateDerivedAccountSkipExhaustion(t *testing.T) {
+	t.Parallel()
+
+	store := NewTestStore(t)
+	queries := store.Queries()
+	walletID := newWallet(t, store, "skip-exhaustion")
+
+	// Arrange: seed the scope so the next sequential number is the maximum.
+	createDerivedAccount(
+		t, store, walletID, db.KeyScopeBIP0084, "seed-derived-account",
+	)
+	scopeID := GetKeyScopeID(t, queries, walletID, db.KeyScopeBIP0084)
+	CreateAccountWithNumber(
+		t, queries, scopeID, db.MaxAccountNumber-1, "account-max-minus-one",
+	)
+	UpdateKeyScopeNextAccountNumber(t, store.DB(), scopeID, db.MaxAccountNumber)
+
+	params := db.CreateDerivedAccountParams{
+		WalletID: walletID,
+		Scope:    db.KeyScopeBIP0084,
+		Name:     "account-max",
+	}
+
+	// Act: derivation rejects the last valid account number.
+	info, err := store.CreateDerivedAccount(
+		t.Context(), params, unavailableAccountChildFn(db.MaxAccountNumber),
+	)
+
+	// Assert: the skip ends at the existing exhaustion boundary. The
+	// rollback is observed by allocating the maximum with a fresh source.
+	require.ErrorIs(t, err, db.ErrMaxAccountNumberReached)
 	require.Nil(t, info)
 
-	var accounts, secrets, next int
-
-	err = store.DB().QueryRowContext(t.Context(), `
-		SELECT (SELECT count(*) FROM accounts),
-		       (SELECT count(*) FROM account_secrets),
-		       (SELECT next_account_number FROM key_scopes)
-	`).Scan(&accounts, &secrets, &next)
+	info, err = store.CreateDerivedAccount(
+		t.Context(), params, SpendableDeriveFn(),
+	)
 	require.NoError(t, err)
-	require.Equal(t, 1, accounts)
-	require.Equal(t, 1, secrets)
-	require.Equal(t, 1, next)
+	require.Equal(
+		t, db.MaxAccountNumber, accountNumberNotNil(t, info.AccountNumber),
+	)
+}
+
+// unavailableAccountChildFn returns spendable account material for every
+// account number except unavailable, which it reports as an invalid account
+// child the way the SQL key vault does.
+func unavailableAccountChildFn(unavailable uint32) db.AccountDerivationFunc {
+	valid := SpendableDeriveFn()
+
+	return func(ctx context.Context, scope db.KeyScope, number uint32,
+		watchOnly bool) (*db.DerivedAccountData, error) {
+
+		if number == unavailable {
+			return nil, fmt.Errorf("%w: %w", db.ErrAccountChildUnavailable,
+				hdkeychain.ErrInvalidChild)
+		}
+
+		return valid(ctx, scope, number, watchOnly)
+	}
 }
 
 // TestCreateDerivedAccountExactMaxNumber checks the last accepted account.
