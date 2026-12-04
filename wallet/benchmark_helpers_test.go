@@ -1044,17 +1044,22 @@ func accountResultToInfo(w *Wallet, account AccountResult) db.AccountInfo {
 	)
 }
 
-// listAddressesDeprecated mirrors lnd's legacy wallet reads for one account
-// and returns the address and current balance fields used by ListAddresses.
-func listAddressesDeprecated(w *Wallet, scope waddrmgr.KeyScope,
-	accountID uint32) ([]AddressProperty, error) {
+// legacyAddressProperty pairs a managed address with its current balance.
+type legacyAddressProperty struct {
+	ManagedAddress waddrmgr.ManagedAddress
+	Balance        btcutil.Amount
+}
 
-	// lnd reads unspent outputs wallet-wide once before listing addresses
-	// for its selected accounts. Group those credits by address so each
-	// listed address can get its current balance without another read.
+// listAddressesDeprecated lists the managed addresses for one account and
+// pairs them with their current balances from the wallet's unspent outputs.
+func listAddressesDeprecated(w *Wallet, scope waddrmgr.KeyScope,
+	accountID uint32) ([]legacyAddressProperty, error) {
+
+	// Group the wallet-wide unspent results by address so assigning the
+	// current balances to this account requires only one unspent read.
 	outputs, err := w.ListUnspentDeprecated(0, math.MaxInt32, "")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list wallet unspent outputs: %w", err)
 	}
 
 	balances := make(map[string]btcutil.Amount)
@@ -1069,17 +1074,17 @@ func listAddressesDeprecated(w *Wallet, scope waddrmgr.KeyScope,
 
 	addresses, err := w.AccountManagedAddresses(scope, accountID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list scoped managed addresses: %w", err)
 	}
 
-	// Keep the comparison at the wallet's address-and-balance boundary.
-	allProperties := make([]AddressProperty, 0, len(addresses))
-	for _, managedAddr := range addresses {
-		addr := managedAddr.Address()
-		allProperties = append(allProperties, AddressProperty{
-			Address: addr,
-			Balance: balances[addr.String()],
-		})
+	// Keep the managed objects intact so callers can access their existing
+	// metadata alongside the current balance.
+	allProperties := make([]legacyAddressProperty, len(addresses))
+	for i, managedAddr := range addresses {
+		allProperties[i] = legacyAddressProperty{
+			ManagedAddress: managedAddr,
+			Balance:        balances[managedAddr.Address().String()],
+		}
 	}
 
 	return allProperties, nil

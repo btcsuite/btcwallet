@@ -11,6 +11,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestListAddressesDeprecatedManagedAddress verifies that the legacy result
+// preserves the managed address and its key interface.
+func TestListAddressesDeprecatedManagedAddress(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a BIP86 receiving address in the default account.
+	// This gives the listing one address with a managed public key.
+	w := testWallet(t)
+	scope := waddrmgr.KeyScopeBIP0086
+	account := uint32(waddrmgr.DefaultAccountNum)
+	addr, err := w.NewAddressDeprecated(account, scope)
+	require.NoError(t, err)
+
+	// Act: Read the scoped account through the timed legacy operation.
+	listing, err := listAddressesDeprecated(w, scope, account)
+	require.NoError(t, err)
+
+	// Assert: Match the receiving address and verify its concrete type
+	// still exposes the public-key metadata.
+	require.Len(t, listing, 1)
+	managedAddr := listing[0].ManagedAddress
+	require.Implements(t, (*waddrmgr.ManagedPubKeyAddress)(nil), managedAddr)
+	require.Equal(t, addr.String(), managedAddr.Address().String())
+}
+
 // BenchmarkListAddressesAPI benchmarks ListAddresses API and a deprecated
 // variant of it using same key scope and identical test data across multiple
 // dataset sizes. Test names start with dataset size to group API comparisons
@@ -83,9 +108,11 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 			b.ResetTimer()
 
 			for b.Loop() {
-				_, err := listAddressesDeprecated(
+				result, err := listAddressesDeprecated(
 					bw.Wallet, scopes[0], accountNumber,
 				)
+				// Retain the result without inspecting its contents.
+				runtime.KeepAlive(result)
 				require.NoError(b, err)
 			}
 		})
