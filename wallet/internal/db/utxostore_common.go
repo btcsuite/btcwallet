@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -45,15 +46,39 @@ var (
 	)
 )
 
+const (
+	// UtxoClaimNone means no pending or published input claims the output.
+	UtxoClaimNone = 0
+
+	// UtxoClaimUnconfirmed means only unconfirmed live input(s) claim it.
+	UtxoClaimUnconfirmed = 1
+
+	// UtxoClaimConfirmed means a confirmed tx claims the output.
+	UtxoClaimConfirmed = 2
+)
+
+// DecodeSyncedHeight converts a nullable SQL synced_height column to an int32
+// tip height, mapping SQL NULL and heights above math.MaxInt32 to -1 to match
+// Wallet.SyncedTo(). The wallet_blocks foreign key guarantees height >= 0.
+func DecodeSyncedHeight(valid bool, height int64) int32 {
+	if !valid || height > math.MaxInt32 {
+		return -1
+	}
+
+	return int32(height)
+}
+
 // buildOutPoint converts database tx-hash and output-index fields into a
-// wire.OutPoint.
+// wire.OutPoint without heap-allocating an intermediate chainhash.Hash.
 func buildOutPoint(hash []byte, outputIndex uint32) (wire.OutPoint, error) {
-	txHash, err := chainhash.NewHash(hash)
+	var txHash chainhash.Hash
+
+	err := txHash.SetBytes(hash)
 	if err != nil {
 		return wire.OutPoint{}, fmt.Errorf("utxo hash: %w", err)
 	}
 
-	return wire.OutPoint{Hash: *txHash, Index: outputIndex}, nil
+	return wire.OutPoint{Hash: txHash, Index: outputIndex}, nil
 }
 
 // KeyScopeFromIDs builds a KeyScope from the raw purpose / coin_type columns
@@ -177,16 +202,16 @@ func ValidateUtxoAddressShape(shape UtxoAddressShape) error {
 }
 
 // BuildUtxoInfo converts the normalized base SQL result fields into the public
-// UtxoInfo shape. Backends set the per-row enrichment fields (AccountName,
-// AddrType, HasScript, IsLocked, KeyScope) directly on the returned value after
-// this call.
+// UtxoInfo shape by value so callers decoding slices avoid per-row heap
+// allocations. Backends set per-row enrichment fields (AccountName, AddrType,
+// HasScript, IsLocked, KeyScope, SyncedHeight) directly on the returned value.
 func BuildUtxoInfo(hash []byte, outputIndex uint32, amount int64,
 	pkScript []byte, received time.Time, isCoinbase bool,
-	blockHeight *uint32) (*UtxoInfo, error) {
+	blockHeight *uint32) (UtxoInfo, error) {
 
 	outPoint, err := buildOutPoint(hash, outputIndex)
 	if err != nil {
-		return nil, err
+		return UtxoInfo{}, err
 	}
 
 	height := UnminedHeight
@@ -194,7 +219,7 @@ func BuildUtxoInfo(hash []byte, outputIndex uint32, amount int64,
 		height = *blockHeight
 	}
 
-	return &UtxoInfo{
+	return UtxoInfo{
 		OutPoint:     outPoint,
 		Amount:       btcutil.Amount(amount),
 		PkScript:     pkScript,
