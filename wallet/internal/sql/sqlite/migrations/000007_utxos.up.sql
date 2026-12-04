@@ -33,8 +33,11 @@ CREATE TABLE utxos (
 -- Cover credit amounts without persisting a second owner for input claims.
 CREATE INDEX idx_utxos_amount ON utxos (tx_id, amount, output_index);
 
--- Optimization for listing all UTXOs for an address (including spent).
-CREATE INDEX idx_utxos_by_address ON utxos (address_id);
+-- Optimization for listing all UTXOs for an address (including spent). The
+-- trailing columns cover the outpoint and amount, so balance reads that walk
+-- an account's addresses never fetch the credit row.
+CREATE INDEX idx_utxos_by_address
+ON utxos (address_id, tx_id, output_index, amount);
 
 -- Optimization for listing all outputs of a transaction.
 CREATE INDEX idx_utxos_by_tx ON utxos (tx_id);
