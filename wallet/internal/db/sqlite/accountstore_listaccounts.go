@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
@@ -135,7 +136,7 @@ func (s accountListQueries) AttachAccountBalances(ctx context.Context,
 			rows, err := s.q.AccountBalancesByIDs(
 				ctx, sqlc.AccountBalancesByIDsParams{
 					WalletID:   int64(walletID),
-					AccountIds: ids,
+					AccountIds: accountIDsJSON(ids),
 				},
 			)
 			if err != nil {
@@ -154,4 +155,32 @@ func (s accountListQueries) AttachAccountBalances(ctx context.Context,
 			return balances, nil
 		},
 	)
+}
+
+// accountIDsJSON encodes account row IDs as the JSON array that
+// AccountBalancesByIDs expands with json_each. Passing one text argument keeps
+// the statement text fixed, so SQLite reuses its prepared statement instead of
+// compiling a statement with one placeholder per account on every call.
+func accountIDsJSON(ids []int64) string {
+	const (
+		// maxIDBytes covers a signed 64-bit ID and its separator.
+		maxIDBytes = 21
+
+		decimal = 10
+	)
+
+	buf := make([]byte, 0, len("[]")+len(ids)*maxIDBytes)
+	buf = append(buf, '[')
+
+	for i, id := range ids {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+
+		buf = strconv.AppendInt(buf, id, decimal)
+	}
+
+	buf = append(buf, ']')
+
+	return string(buf)
 }

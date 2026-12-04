@@ -20,8 +20,8 @@ type Querier interface {
 	//   claimant.
 	AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error)
 	// AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
-	// account in account_ids that has well-formed funded UTXOs, grouped by
-	// account_id.
+	// account in account_ids, a JSON array of account row IDs, that has
+	// well-formed funded UTXOs, grouped by account_id.
 	//
 	// Performance:
 	// - Confirmed transactions are always eligible and never conflict-affected,
