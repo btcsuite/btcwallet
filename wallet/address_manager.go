@@ -144,6 +144,11 @@ type AddressInfo struct {
 	// so a complete BIP32 origin can be reported without guessing metadata.
 	Derivation *AddressDerivation
 
+	// ChildPath locates an imported XPub's child when its complete BIP32
+	// origin is unavailable. When Derivation is set, it carries the child
+	// coordinates instead.
+	ChildPath *AddressChildPath
+
 	// Balance sums the address's listed unspent outputs, excluding
 	// outputs affected by conflicting transactions. It is zero when
 	// the caller omits balance calculation.
@@ -167,6 +172,21 @@ type AddressDerivation struct {
 	// MasterKeyFingerprint is the root fingerprint used by
 	// hardware-wallet-aware flows.
 	MasterKeyFingerprint uint32
+}
+
+// AddressChildPath locates an HD child relative to its named wallet account.
+// It omits root origin metadata that public derivation from the XPub does not
+// require.
+type AddressChildPath struct {
+	// KeyScope and AccountName select the owning account.
+	KeyScope    waddrmgr.KeyScope
+	AccountName string
+
+	// Branch selects the receiving or change chain.
+	Branch uint32
+
+	// Index selects the child within Branch.
+	Index uint32
 }
 
 // KeyOrigin records a known fingerprint and derived or declared account path.
@@ -394,17 +414,24 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 
 	info.PubKey = pubKey
 
-	// A complete origin needs both account number and fingerprint. Keep the
-	// public key without inventing root metadata when either is unknown.
+	// An imported HD child can be derived from its named account XPub even
+	// when the wallet cannot report a complete origin. Raw keys have no path.
+	keyScope := waddrmgr.KeyScope(storeAddr.KeyScope)
 	if storeAddr.AccountNumber == nil || storeAddr.MasterKeyFingerprint == nil {
+		if storeAddr.IsImported && storeAddr.HasDerivationPath {
+			info.ChildPath = &AddressChildPath{
+				KeyScope:    keyScope,
+				AccountName: storeAddr.AccountName,
+				Branch:      storeAddr.Branch,
+				Index:       storeAddr.Index,
+			}
+		}
+
 		return info, nil
 	}
 
 	info.Derivation = &AddressDerivation{
-		KeyScope: waddrmgr.KeyScope{
-			Purpose: storeAddr.KeyScope.Purpose,
-			Coin:    storeAddr.KeyScope.Coin,
-		},
+		KeyScope:             keyScope,
 		Account:              *storeAddr.AccountNumber,
 		Branch:               storeAddr.Branch,
 		Index:                storeAddr.Index,

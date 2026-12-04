@@ -1573,6 +1573,18 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 		),
 	)
 
+	// Derive the expected change key from the imported XPub and current
+	// internal cursor so the packet cannot supply its own expected origin.
+	changeAccount, err := w.GetAccount(
+		h.Context(), keys.scope, waddrmgr.DefaultAccountName,
+	)
+	require.NoError(h, err)
+
+	wantChange := createTestAddressInfo(
+		h, changeAccount, waddrmgr.InternalBranch,
+		changeAccount.InternalKeyCount,
+	)
+
 	// Act: Fund the explicitly selected input with public material alone;
 	// no signing or unlock operation participates in this acceptance case.
 	result, err := w.FundPsbt(
@@ -1638,4 +1650,22 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err)
 	require.True(h, changeInfo.Internal)
+
+	// The change record carries the imported root and exact internal
+	// child, allowing an external signer to recognize the destination.
+	wantOrigin := &psbt.Bip32Derivation{
+		PubKey:               wantChange.PubKey.SerializeCompressed(),
+		MasterKeyFingerprint: keys.masterKeyFingerprint,
+		Bip32Path: []uint32{
+			hdkeychain.HardenedKeyStart + keys.scope.Purpose,
+			hdkeychain.HardenedKeyStart + keys.scope.Coin,
+			keys.accountKey.ChildIndex(),
+			waddrmgr.InternalBranch,
+			changeAccount.InternalKeyCount,
+		},
+	}
+	require.Equal(
+		h, []*psbt.Bip32Derivation{wantOrigin},
+		result.Packet.Outputs[result.ChangeIndex].Bip32Derivation,
+	)
 }

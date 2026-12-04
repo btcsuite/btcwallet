@@ -72,10 +72,8 @@ func TestAddressInfoFromManagedAddressPubKey(t *testing.T) {
 	require.Equal(t, uint32(99), info.Derivation.MasterKeyFingerprint)
 }
 
-// TestAddressInfoFromStoreAddress verifies that the store-backed mapper keeps
-// address shape separate from imported key provenance. Imported-xpub children
-// are HD-shaped but expose no wallet BIP44 derivation, because the store masks
-// an imported account's number onto the wallet's own default account.
+// TestAddressInfoFromStoreAddress verifies the mapper's distinct path shapes
+// for incomplete XPub origins, complete origins, and raw imports.
 func TestAddressInfoFromStoreAddress(t *testing.T) {
 	t.Parallel()
 
@@ -120,15 +118,13 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 		wantImported bool
 		wantInternal bool
 		wantDeriv    bool
+		wantChild    bool
 		wantBranch   uint32
 		wantIndex    uint32
 		wantAccount  uint32
 	}{
 		{
-			// An imported-xpub child with no account identity at
-			// all cannot key any derivation, so its derivation
-			// shape is absent.
-			name: "imported-xpub HD external no number",
+			name: "imported-xpub HD external by name",
 			mutate: func(info *db.AddressInfo) {
 				info.IsImported = true
 				info.HasDerivationPath = true
@@ -139,16 +135,12 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			wantImported: false,
 			wantInternal: false,
 			wantDeriv:    false,
+			wantChild:    true,
 			wantBranch:   waddrmgr.ExternalBranch,
 			wantIndex:    5,
 		},
 		{
-			// An imported-xpub external child has no wallet-derived
-			// account number, so it exposes no derivation at all:
-			// the store masks an imported account's number onto the
-			// wallet's own default account, and signing refuses the
-			// address before any secret lookup.
-			name: "imported-xpub HD external",
+			name: "imported-xpub HD external with row ID",
 			mutate: func(info *db.AddressInfo) {
 				info.IsImported = true
 				info.HasDerivationPath = true
@@ -160,10 +152,11 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			wantImported: false,
 			wantInternal: false,
 			wantDeriv:    false,
+			wantChild:    true,
+			wantBranch:   waddrmgr.ExternalBranch,
+			wantIndex:    5,
 		},
 		{
-			// An imported-xpub internal child is classified by
-			// branch but still exposes no derivation.
 			name: "imported-xpub HD internal",
 			mutate: func(info *db.AddressInfo) {
 				info.IsImported = true
@@ -176,6 +169,9 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			wantImported: false,
 			wantInternal: true,
 			wantDeriv:    false,
+			wantChild:    true,
+			wantBranch:   waddrmgr.InternalBranch,
+			wantIndex:    8,
 		},
 		{
 			// A raw single import has no chain position, so it carries no
@@ -218,20 +214,33 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: Build the store address for this case.
+			// Arrange: Build a valid key/script pair and attach the
+			// Store metadata for this account or raw import.
 			addr := storeAddr(t, tc.mutate)
 
-			// Act: Convert it into wallet-owned metadata.
+			// Act: Map the Store row through the shared address
+			// converter used by both point and detailed list reads.
 			info, err := addressInfoFromStoreAddress(
 				addr, &chainParams,
 			)
 			require.NoError(t, err)
 
-			// Assert: Classification matches HD vs raw-import
-			// expectations, and derivation info is populated only
-			// when a wallet-derived account number is available.
+			// Assert: Check the expected address classification
+			// and that each path shape appears only when the
+			// Store has the information it represents.
 			require.Equal(t, tc.wantImported, info.Imported)
 			require.Equal(t, tc.wantInternal, info.Internal)
+
+			if tc.wantChild {
+				require.Equal(t, &AddressChildPath{
+					KeyScope:    waddrmgr.KeyScopeBIP0084,
+					AccountName: watchOnlyAccount,
+					Branch:      tc.wantBranch,
+					Index:       tc.wantIndex,
+				}, info.ChildPath)
+			} else {
+				require.Nil(t, info.ChildPath)
+			}
 
 			if !tc.wantDeriv {
 				require.Nil(t, info.Derivation)
