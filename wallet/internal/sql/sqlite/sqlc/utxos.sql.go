@@ -229,6 +229,7 @@ SELECT
     t.received_time,
     t.is_coinbase,
     t.block_height,
+    s.synced_height,
     -- Enrichment columns derived from the ownership joins below.
     a.is_derived AS address_is_derived,
     da.address_id AS derived_address_id,
@@ -266,7 +267,10 @@ SELECT
                 OR l.expires_at > ?1
             ) THEN 1
         ELSE 0
-    END AS is_locked
+    END AS is_locked,
+    -- Placeholder matching GetUtxoFastByOutpointRow for direct Go conversion;
+    -- callers must only inspect claim_state on the fast-path probe result.
+    cast(0 AS INTEGER) AS claim_state
 FROM transactions AS t
 INNER JOIN utxos AS u ON t.id = u.tx_id -- INNER joins enforce wallet ownership
 INNER JOIN addresses AS a ON u.address_id = a.id
@@ -275,6 +279,7 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
 LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id -- LEFT joins: optional enrichment
 LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
 WHERE
     t.wallet_id = ?2
     AND a.wallet_id = ?2
@@ -310,6 +315,7 @@ type GetUtxoByOutpointRow struct {
 	ReceivedTime     time.Time
 	IsCoinbase       bool
 	BlockHeight      sql.NullInt64
+	SyncedHeight     sql.NullInt64
 	AddressIsDerived bool
 	DerivedAddressID sql.NullInt64
 	AccountID        sql.NullInt64
@@ -323,6 +329,7 @@ type GetUtxoByOutpointRow struct {
 	HasConflictingTx bool
 	HasScript        bool
 	IsLocked         int64
+	ClaimState       int64
 }
 
 // Retrieves a single unspent UTXO by its outpoint.
@@ -356,6 +363,7 @@ func (q *Queries) GetUtxoByOutpoint(ctx context.Context, arg GetUtxoByOutpointPa
 		&i.ReceivedTime,
 		&i.IsCoinbase,
 		&i.BlockHeight,
+		&i.SyncedHeight,
 		&i.AddressIsDerived,
 		&i.DerivedAddressID,
 		&i.AccountID,
@@ -369,6 +377,153 @@ func (q *Queries) GetUtxoByOutpoint(ctx context.Context, arg GetUtxoByOutpointPa
 		&i.HasConflictingTx,
 		&i.HasScript,
 		&i.IsLocked,
+		&i.ClaimState,
+	)
+	return i, err
+}
+
+const GetUtxoFastByOutpoint = `-- name: GetUtxoFastByOutpoint :one
+SELECT
+    t.tx_hash,
+    u.output_index,
+    u.amount,
+    a.script_pub_key,
+    t.received_time,
+    t.is_coinbase,
+    t.block_height,
+    s.synced_height,
+    a.is_derived AS address_is_derived,
+    da.address_id AS derived_address_id,
+    da.account_id,
+    acc.is_derived AS account_is_derived,
+    acc.account_number,
+    a.script_type_id AS type_id,
+    ks.purpose,
+    ks.coin_type,
+    acc.account_name,
+    cast(
+        NOT a.is_derived
+        AND coalesce(length(asec.encrypted_priv_key), 0) = 0
+        AS BOOLEAN
+    ) AS raw_is_watch_only,
+    cast(FALSE AS BOOLEAN) AS has_conflicting_tx,
+    asec.encrypted_script IS NOT NULL AS has_script,
+    CASE
+        WHEN
+            l.utxo_id IS NOT NULL
+            AND (
+                l.expires_at IS NULL
+                OR l.expires_at > ?1
+            ) THEN 1
+        ELSE 0
+    END AS is_locked,
+    -- Classify live claims in one indexed probe (0=none, 1=unconfirmed,
+    -- 2=confirmed) so callers can resolve confirmed credits without views.
+    cast(coalesce((
+        SELECT
+            max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
+        FROM tx_inputs AS claim
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+            AND spender.tx_status IN (0, 1)
+    ), 0) AS INTEGER) AS claim_state
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
+LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id
+LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
+WHERE
+    t.wallet_id = ?2
+    AND a.wallet_id = ?2
+    AND t.tx_hash = ?3
+    AND u.output_index = ?4
+    AND t.tx_status IN (0, 1)
+`
+
+type GetUtxoFastByOutpointParams struct {
+	NowUtc      sql.NullTime
+	WalletID    int64
+	TxHash      []byte
+	OutputIndex int64
+}
+
+type GetUtxoFastByOutpointRow struct {
+	TxHash           []byte
+	OutputIndex      int64
+	Amount           int64
+	ScriptPubKey     []byte
+	ReceivedTime     time.Time
+	IsCoinbase       bool
+	BlockHeight      sql.NullInt64
+	SyncedHeight     sql.NullInt64
+	AddressIsDerived bool
+	DerivedAddressID sql.NullInt64
+	AccountID        sql.NullInt64
+	AccountIsDerived sql.NullBool
+	AccountNumber    sql.NullInt64
+	TypeID           int64
+	Purpose          sql.NullInt64
+	CoinType         sql.NullInt64
+	AccountName      sql.NullString
+	RawIsWatchOnly   bool
+	HasConflictingTx bool
+	HasScript        bool
+	IsLocked         int64
+	ClaimState       int64
+}
+
+// Retrieves one candidate UTXO without expanding recursive eligibility views.
+//
+// How:
+//   - Resolves the outpoint via wallet-scoped tx hash and unique outpoint index,
+//     selecting wallet_sync_states.synced_height inline for confirmation math.
+//   - Probes tx_inputs once to classify live claims: 0 = no live claim, 1 =
+//     unconfirmed live claim only, 2 = confirmed claim.
+//   - Callers return directly for confirmed unspent credits (claim_state = 0),
+//     return not-found for confirmed spends (claim_state = 2), and fall back to
+//     GetUtxoByOutpoint for unconfirmed creators or live unconfirmed claims.
+//
+// Performance:
+// - Avoids recursive-CTE cursor overhead on misses and confirmed lookups.
+func (q *Queries) GetUtxoFastByOutpoint(ctx context.Context, arg GetUtxoFastByOutpointParams) (GetUtxoFastByOutpointRow, error) {
+	row := q.queryRow(ctx, q.getUtxoFastByOutpointStmt, GetUtxoFastByOutpoint,
+		arg.NowUtc,
+		arg.WalletID,
+		arg.TxHash,
+		arg.OutputIndex,
+	)
+	var i GetUtxoFastByOutpointRow
+	err := row.Scan(
+		&i.TxHash,
+		&i.OutputIndex,
+		&i.Amount,
+		&i.ScriptPubKey,
+		&i.ReceivedTime,
+		&i.IsCoinbase,
+		&i.BlockHeight,
+		&i.SyncedHeight,
+		&i.AddressIsDerived,
+		&i.DerivedAddressID,
+		&i.AccountID,
+		&i.AccountIsDerived,
+		&i.AccountNumber,
+		&i.TypeID,
+		&i.Purpose,
+		&i.CoinType,
+		&i.AccountName,
+		&i.RawIsWatchOnly,
+		&i.HasConflictingTx,
+		&i.HasScript,
+		&i.IsLocked,
+		&i.ClaimState,
 	)
 	return i, err
 }
@@ -534,6 +689,7 @@ SELECT
     t.received_time,
     t.is_coinbase,
     t.block_height,
+    s.synced_height,
     -- Enrichment columns derived from the ownership joins below.
     a.is_derived AS address_is_derived,
     da.address_id AS derived_address_id,
@@ -541,20 +697,23 @@ SELECT
     acc.is_derived AS account_is_derived,
     acc.account_number,
     a.script_type_id AS type_id,
-    ks.purpose, -- script type, used for coin selection
-    ks.coin_type, -- BIP-43 key scope purpose
-    acc.account_name, -- BIP-43 key scope coin type
+    ks.purpose,
+    ks.coin_type,
+    acc.account_name,
     -- Raw custody depends on address key material; HD custody is resolved in Go.
     cast(
         NOT a.is_derived
         AND coalesce(length(asec.encrypted_priv_key), 0) = 0
         AS BOOLEAN
     ) AS raw_is_watch_only,
-    -- Report competing transactions affecting the creator or unconfirmed ancestors.
-    cast(EXISTS (
-        SELECT 1 FROM conflict_affected_transactions AS affected
-        WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
-    ) AS BOOLEAN) AS has_conflicting_tx,
+    -- Confirmed creators are never conflict-affected, so skip the view for them.
+    cast(
+        t.block_height IS NULL
+        AND EXISTS (
+            SELECT 1 FROM conflict_affected_transactions AS affected
+            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+        ) AS BOOLEAN
+    ) AS has_conflicting_tx,
     -- has_script: the credited address has a persisted encrypted script (e.g. a
     -- P2WSH script-only import). LEFT JOIN, so addresses with no secret report
     -- FALSE instead of being dropped.
@@ -572,13 +731,13 @@ SELECT
             ) THEN 1
         ELSE 0
     END AS is_locked
-FROM transactions AS t
-INNER JOIN utxos AS u ON t.id = u.tx_id -- INNER joins enforce wallet ownership
+FROM utxos AS u
+INNER JOIN transactions AS t ON t.id = u.tx_id
 INNER JOIN addresses AS a ON u.address_id = a.id
 LEFT JOIN derived_addresses AS da ON a.id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
 LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
-LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id -- LEFT joins: optional enrichment
+LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id
 LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
 LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
 WHERE
@@ -586,18 +745,33 @@ WHERE
     AND a.wallet_id = ?2
     -- Pending credits support explicit chaining without entering discovery.
     AND t.tx_status = 1
-    AND EXISTS (
-        SELECT 1 FROM eligible_transactions AS eligible
-        WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+    -- Confirmed rows are unconditionally eligible; only check views for unmined.
+    AND (
+        t.block_height IS NOT NULL
+        OR EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
     )
     -- All eligible claimants reserve the credit, even without prior ownership.
     AND NOT EXISTS (
         SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
-            ON claim.wallet_id = claimant.wallet_id AND claim.tx_id = claimant.id
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
         WHERE
-            claim.wallet_id = t.wallet_id AND claim.prev_tx_hash = t.tx_hash
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
             AND claim.prev_output_index = u.output_index
+            AND spender.tx_status IN (0, 1)
+            AND (
+                spender.block_height IS NOT NULL
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS claimant
+                    WHERE
+                        claimant.wallet_id = claim.wallet_id
+                        AND claimant.id = claim.tx_id
+                )
+            )
     )
     AND (
         cast(?3 AS INTEGER) IS NULL
@@ -664,6 +838,7 @@ type ListUtxosRow struct {
 	ReceivedTime     time.Time
 	IsCoinbase       bool
 	BlockHeight      sql.NullInt64
+	SyncedHeight     sql.NullInt64
 	AddressIsDerived bool
 	DerivedAddressID sql.NullInt64
 	AccountID        sql.NullInt64
@@ -682,22 +857,17 @@ type ListUtxosRow struct {
 // Lists unspent UTXOs that match the provided filters.
 //
 // How:
-//   - Starts from utxos and joins transactions for tx metadata plus
-//     wallet_sync_states for confirmation math.
-//   - Joins addresses to return the required script_pub_key and wallet ownership,
-//     then uses derived_addresses/accounts for optional account filters.
+//   - Lets SQLite search the requested wallet's transactions and look up
+//     their credits by transaction ID using the existing indexes.
+//   - Selects wallet_sync_states.synced_height inline for confirmation math.
+//   - Short-circuits eligible_transactions and conflict_affected_transactions
+//     for confirmed rows (block_height IS NOT NULL) because check_confirmed_published
+//     guarantees they are published, eligible, and conflict-free.
 //   - Returns leased outputs too because the API models leases separately from
 //     UTXO existence.
 //   - Lists published creators; pending credits remain available to point reads.
 //   - Intentionally does not enforce coinbase maturity because this query models
 //     wallet-owned UTXO existence rather than a strictly spendable subset.
-//
-// Performance:
-//   - Restricts first by wallet, spend state, and transaction status.
-//   - Uses the address/account/scope joins to keep ownership validation and
-//     account filtering in one pass.
-//   - Treats min/max confirmations as optional filters so callers can
-//     distinguish "not set" from an explicit zero-conf request.
 func (q *Queries) ListUtxos(ctx context.Context, arg ListUtxosParams) ([]ListUtxosRow, error) {
 	rows, err := q.query(ctx, q.listUtxosStmt, ListUtxos,
 		arg.NowUtc,
@@ -724,6 +894,7 @@ func (q *Queries) ListUtxos(ctx context.Context, arg ListUtxosParams) ([]ListUtx
 			&i.ReceivedTime,
 			&i.IsCoinbase,
 			&i.BlockHeight,
+			&i.SyncedHeight,
 			&i.AddressIsDerived,
 			&i.DerivedAddressID,
 			&i.AccountID,

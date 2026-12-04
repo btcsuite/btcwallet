@@ -255,6 +255,19 @@ type Querier interface {
 	// - The wallet-scoped tx hash lookup and unique outpoint constraint keep the
 	//   join fanout to at most one candidate output.
 	GetUtxoByOutpoint(ctx context.Context, arg GetUtxoByOutpointParams) (GetUtxoByOutpointRow, error)
+	// Retrieves one candidate UTXO without expanding recursive eligibility views.
+	//
+	// How:
+	// - Resolves the outpoint via wallet-scoped tx hash and unique outpoint index,
+	//   selecting wallet_sync_states.synced_height inline for confirmation math.
+	// - Probes tx_inputs once to classify live claims: 0 = no live claim, 1 =
+	//   unconfirmed live claim only, 2 = confirmed claim.
+	// - Callers return directly for confirmed unspent credits (claim_state = 0),
+	//   return not-found for confirmed spends (claim_state = 2), and fall back to
+	//   GetUtxoByOutpoint for unconfirmed creators or live unconfirmed claims.
+	// Performance:
+	// - Avoids recursive-CTE cursor overhead on misses and confirmed lookups.
+	GetUtxoFastByOutpoint(ctx context.Context, arg GetUtxoFastByOutpointParams) (GetUtxoFastByOutpointRow, error)
 	// Retrieves the database ID for a current UTXO by its outpoint.
 	//
 	// How:
@@ -530,21 +543,17 @@ type Querier interface {
 	// Lists unspent UTXOs that match the provided filters.
 	//
 	// How:
-	// - Starts from utxos and joins transactions for tx metadata plus
-	//   wallet_sync_states for confirmation math.
-	// - Joins addresses to return the required script_pub_key and wallet ownership,
-	//   then uses derived_addresses/accounts for optional account filters.
+	// - Lets SQLite search the requested wallet's transactions and look up
+	//   their credits by transaction ID using the existing indexes.
+	// - Selects wallet_sync_states.synced_height inline for confirmation math.
+	// - Short-circuits eligible_transactions and conflict_affected_transactions
+	//   for confirmed rows (block_height IS NOT NULL) because check_confirmed_published
+	//   guarantees they are published, eligible, and conflict-free.
 	// - Returns leased outputs too because the API models leases separately from
 	//   UTXO existence.
 	// - Lists published creators; pending credits remain available to point reads.
 	// - Intentionally does not enforce coinbase maturity because this query models
 	//   wallet-owned UTXO existence rather than a strictly spendable subset.
-	// Performance:
-	// - Restricts first by wallet, spend state, and transaction status.
-	// - Uses the address/account/scope joins to keep ownership validation and
-	//   account filtering in one pass.
-	// - Treats min/max confirmations as optional filters so callers can
-	//   distinguish "not set" from an explicit zero-conf request.
 	ListUtxos(ctx context.Context, arg ListUtxosParams) ([]ListUtxosRow, error)
 	// Lists wallets using cursor-based pagination. If cursor_id is NULL, starts
 	// from the beginning; otherwise returns wallets with id > cursor_id. Returns up

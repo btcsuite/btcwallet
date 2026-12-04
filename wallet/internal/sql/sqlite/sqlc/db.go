@@ -168,6 +168,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getUtxoByOutpointStmt, err = db.PrepareContext(ctx, GetUtxoByOutpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query GetUtxoByOutpoint: %w", err)
 	}
+	if q.getUtxoFastByOutpointStmt, err = db.PrepareContext(ctx, GetUtxoFastByOutpoint); err != nil {
+		return nil, fmt.Errorf("error preparing query GetUtxoFastByOutpoint: %w", err)
+	}
 	if q.getUtxoIDByOutpointStmt, err = db.PrepareContext(ctx, GetUtxoIDByOutpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query GetUtxoIDByOutpoint: %w", err)
 	}
@@ -572,6 +575,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getUtxoByOutpointStmt: %w", cerr)
 		}
 	}
+	if q.getUtxoFastByOutpointStmt != nil {
+		if cerr := q.getUtxoFastByOutpointStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getUtxoFastByOutpointStmt: %w", cerr)
+		}
+	}
 	if q.getUtxoIDByOutpointStmt != nil {
 		if cerr := q.getUtxoIDByOutpointStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getUtxoIDByOutpointStmt: %w", cerr)
@@ -924,6 +932,7 @@ type Queries struct {
 	getTransactionMetaByHashStmt                  *sql.Stmt
 	getTxInputValidityStmt                        *sql.Stmt
 	getUtxoByOutpointStmt                         *sql.Stmt
+	getUtxoFastByOutpointStmt                     *sql.Stmt
 	getUtxoIDByOutpointStmt                       *sql.Stmt
 	getWalletBlockByHeightStmt                    *sql.Stmt
 	getWalletBlocksInRangeStmt                    *sql.Stmt
@@ -1031,6 +1040,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getTransactionMetaByHashStmt:                  q.getTransactionMetaByHashStmt,
 		getTxInputValidityStmt:                        q.getTxInputValidityStmt,
 		getUtxoByOutpointStmt:                         q.getUtxoByOutpointStmt,
+		getUtxoFastByOutpointStmt:                     q.getUtxoFastByOutpointStmt,
 		getUtxoIDByOutpointStmt:                       q.getUtxoIDByOutpointStmt,
 		getWalletBlockByHeightStmt:                    q.getWalletBlockByHeightStmt,
 		getWalletBlocksInRangeStmt:                    q.getWalletBlocksInRangeStmt,
