@@ -322,14 +322,16 @@ func keyPathTweak(tweak KeyTweak, base *btcec.PublicKey,
 // computeRawSigInVault signs a raw input signature through the vault. The
 // signature hash is computed before any key lookup, so a malformed request
 // fails without touching a secret. Only a Taproot key path or a recordKey
-// reads the key's public key.
+// needs the key's public key; when basePub is non-nil, the caller has already
+// resolved that untweaked vault key and no second PubKey lookup is made.
 //
 // recordKey is the tweaked key a PSBT record names, serialized as the record
 // does; SignPsbt passes it and ComputeRawSig passes nil. When set, the vault's
 // key under params.Tweak must be recordKey before signing, and the signature
 // must verify under it, or ErrSigningKeyMismatch is returned.
 func (w *Wallet) computeRawSigInVault(ctx context.Context,
-	params *RawSigParams, recordKey []byte) (RawSignature, error) {
+	params *RawSigParams, recordKey []byte,
+	basePub *btcec.PublicKey) (RawSignature, error) {
 
 	sigHash, err := params.Details.inputSigHash(params)
 	if err != nil {
@@ -339,10 +341,13 @@ func (w *Wallet) computeRawSigInVault(ctx context.Context,
 	signer := &vaultInputSigner{
 		vault:  w.keyVault,
 		key:    signing.DerivedKey(params.Path),
+		pubKey: basePub,
 		mapErr: mapDerivedSignErr,
 	}
 
-	if sigHash.taprootKeyPath || recordKey != nil {
+	// Reuse a pre-resolved base public key from PSBT planning to avoid a
+	// redundant vault lookup while preserving lazy lookup for ComputeRawSig.
+	if signer.pubKey == nil && (sigHash.taprootKeyPath || recordKey != nil) {
 		signer.pubKey, err = w.signingPubKey(ctx, params.Path)
 		if err != nil {
 			return nil, err

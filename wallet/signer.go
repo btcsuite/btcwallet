@@ -1459,7 +1459,7 @@ func (w *Wallet) ComputeRawSig(ctx context.Context, params *RawSigParams) (
 // handleComputeRawSig delivers the result of an accepted component request.
 func (w *Wallet) handleComputeRawSig(r rawSigReq) {
 	// Without a signer record, raw signing runs in the vault.
-	signature, err := w.computeRawSigInVault(r.ctx, r.params, nil)
+	signature, err := w.computeRawSigInVault(r.ctx, r.params, nil, nil)
 	r.respChan <- rawSigResp{signature: signature, err: err}
 }
 
