@@ -525,41 +525,39 @@ func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 func (s *Store) ListAddresses(ctx context.Context,
 	query db.ListAddressesQuery) (page.Result[db.AddressInfo, uint32], error) {
 
-	err := ctx.Err()
+	items, err := s.readAddressItems(ctx, query)
 	if err != nil {
 		return page.Result[db.AddressInfo, uint32]{}, err
 	}
 
-	if query.Page.Limit() == 0 {
-		return page.Result[db.AddressInfo, uint32]{}, db.ErrInvalidPageLimit
-	}
-
-	addrMgr := s.addrStore
-
-	items, err := listAddressItems(s.db, addrMgr, query)
-	if err != nil {
-		return page.Result[db.AddressInfo, uint32]{},
-			fmt.Errorf("ListAddresses: %w", err)
-	}
-
-	result := page.BuildResult(
-		query.Page, items,
-		func(item db.AddressInfo) uint32 {
-			return item.ID
-		},
-	)
-
-	return result, nil
+	return addressPage(items, query), nil
 }
 
-// IterAddresses returns an iterator over paginated legacy address-manager
-// results.
+// IterAddresses yields legacy addresses in cursor order from one read per
+// traversal.
 func (s *Store) IterAddresses(ctx context.Context,
 	query db.ListAddressesQuery) iter.Seq2[db.AddressInfo, error] {
 
-	return page.Iter(
-		ctx, query, s.ListAddresses, db.NextListAddressesQuery,
-	)
+	return func(yield func(db.AddressInfo, error) bool) {
+		// Close the read view before invoking the consumer, and reuse
+		// the sorted rows so each page avoids another account scan.
+		items, err := s.readAddressItems(ctx, query)
+		if err != nil {
+			yield(db.AddressInfo{}, err)
+
+			return
+		}
+
+		// Keep cursor advancement and cancellation in the shared
+		// iterator while serving pages from the captured rows.
+		fetch := func(_ context.Context, q db.ListAddressesQuery) (
+			page.Result[db.AddressInfo, uint32], error) {
+
+			return addressPage(items, q), nil
+		}
+
+		page.Iter(ctx, query, fetch, db.NextListAddressesQuery)(yield)
+	}
 }
 
 // OldestUnusedOrNewAddress is unsupported because legacy kvdb wallets always
@@ -1023,13 +1021,35 @@ func importTaprootScriptAddress(ns walletdb.ReadWriteBucket,
 	return managedAddr, nil
 }
 
-// listAddressItems loads, filters, and paginates account addresses from one
-// legacy scoped manager.
+// readAddressItems validates the page request before reading and sorting the
+// selected addresses. Both listing entry points use the same read errors.
+func (s *Store) readAddressItems(ctx context.Context,
+	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
+
+	// A walletdb view cannot take a context, so check before starting it.
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	if query.Page.Limit() == 0 {
+		return nil, db.ErrInvalidPageLimit
+	}
+
+	items, err := listAddressItems(s.db, s.addrStore, query)
+	if err != nil {
+		return nil, fmt.Errorf("ListAddresses: %w", err)
+	}
+
+	return items, nil
+}
+
+// listAddressItems loads all matching legacy addresses in cursor order.
 func listAddressItems(dbConn walletdb.DB, addrMgr waddrmgr.AddrStore,
 	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
 
 	if query.Scope == nil && query.AccountName == nil {
-		return listRawImportedAddressItems(dbConn, addrMgr, query)
+		return listRawImportedAddressItems(dbConn, addrMgr)
 	}
 
 	if query.Scope == nil || query.AccountName == nil {
@@ -1044,14 +1064,14 @@ func listAddressItems(dbConn walletdb.DB, addrMgr waddrmgr.AddrStore,
 	}
 
 	return listAccountAddressItems(
-		dbConn, manager, addrMgr.WatchOnly(), *query.AccountName, query,
+		dbConn, manager, addrMgr.WatchOnly(), *query.AccountName,
 	)
 }
 
-// listAccountAddressItems loads and paginates addresses for one legacy account.
+// listAccountAddressItems loads all addresses for one legacy account.
 func listAccountAddressItems(dbConn walletdb.DB,
-	manager waddrmgr.AccountStore, walletIsWatchOnly bool, accountName string,
-	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
+	manager waddrmgr.AccountStore, walletIsWatchOnly bool,
+	accountName string) ([]db.AddressInfo, error) {
 
 	var items []db.AddressInfo
 
@@ -1080,14 +1100,13 @@ func listAccountAddressItems(dbConn walletdb.DB,
 		return nil, fmt.Errorf("list address items: %w", err)
 	}
 
-	return addressPageItems(items, query), nil
+	return items, nil
 }
 
 // listRawImportedAddressItems loads raw imported addresses from every active
-// legacy scoped manager's imported account and applies a single global page.
+// legacy scoped manager's imported account in global cursor order.
 func listRawImportedAddressItems(dbConn walletdb.DB,
-	addrMgr waddrmgr.AddrStore,
-	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
+	addrMgr waddrmgr.AddrStore) ([]db.AddressInfo, error) {
 
 	var items []db.AddressInfo
 
@@ -1140,7 +1159,7 @@ func listRawImportedAddressItems(dbConn walletdb.DB,
 		return nil, err
 	}
 
-	return addressPageItems(items, query), nil
+	return items, nil
 }
 
 // accountAddressInfos loads all addresses for a legacy account and assigns
@@ -1221,9 +1240,9 @@ func addressLess(a, b db.AddressInfo) bool {
 	return bytes.Compare(a.ScriptPubKey, b.ScriptPubKey) < 0
 }
 
-// addressPageItems applies cursor pagination to already sorted address items.
-func addressPageItems(items []db.AddressInfo,
-	query db.ListAddressesQuery) []db.AddressInfo {
+// addressPage slices a sorted address view and builds its next cursor.
+func addressPage(items []db.AddressInfo,
+	query db.ListAddressesQuery) page.Result[db.AddressInfo, uint32] {
 
 	start := 0
 	if query.Page.After != nil {
@@ -1237,7 +1256,12 @@ func addressPageItems(items []db.AddressInfo,
 		limit = len(items)
 	}
 
-	return items[start:limit]
+	return page.BuildResult(
+		query.Page, items[start:limit],
+		func(item db.AddressInfo) uint32 {
+			return item.ID
+		},
+	)
 }
 
 // managedAddressInfo adapts one legacy managed address into the db address view
