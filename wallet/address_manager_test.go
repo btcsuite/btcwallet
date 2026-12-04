@@ -1137,11 +1137,13 @@ func TestNewAddressBlockedWatch(t *testing.T) {
 	require.Zero(t, result.info)
 }
 
-// TestGetAddressInfo tests the GetAddressInfo method to ensure it returns
-// information for both internal and external addresses.
+// TestGetAddressInfo verifies metadata for both branches and whether
+// GetAddressInfo asks the Store to calculate balance.
 func TestGetAddressInfo(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: A metadata-only external read and a funded internal read
+	// expect different balance flags on their Store requests.
 	w, deps := createStartedWalletWithMocks(t)
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -1156,16 +1158,6 @@ func TestGetAddressInfo(t *testing.T) {
 		false, 0, 0, pubKey,
 	))
 
-	extInfo, err := w.GetAddressInfo(t.Context(), extAddr)
-	require.NoError(t, err)
-
-	require.Equal(t, extAddr.String(), extInfo.Addr.String())
-	require.False(t, extInfo.Internal)
-	require.True(t, extInfo.Compressed)
-	require.False(t, extInfo.Imported)
-	require.False(t, extInfo.Used)
-	require.Equal(t, waddrmgr.WitnessPubKey, extInfo.AddrType)
-
 	intAddr, _ := address.NewAddressWitnessPubKeyHash(
 		make([]byte, 20), w.cfg.ChainParams,
 	)
@@ -1174,10 +1166,36 @@ func TestGetAddressInfo(t *testing.T) {
 		true, 0, 0, pubKey,
 	)
 	intStoreAddr.IsUsed = true
-	expectStoreAddressInfo(t, w, deps, intAddr, intStoreAddr)
+	intStoreAddr.Balance = 1234
+	deps.store.On(
+		"GetAddress", mock.Anything, db.GetAddressQuery{
+			WalletID:       w.id,
+			ScriptPubKey:   intStoreAddr.ScriptPubKey,
+			IncludeBalance: true,
+		},
+	).Return(intStoreAddr, nil).Once()
 
-	intInfo, err := w.GetAddressInfo(t.Context(), intAddr)
+	// Act: Omit balance for the external address and rely on the default
+	// balance calculation for the internal address.
+	extInfo, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: extAddr, SkipBalance: true},
+	)
 	require.NoError(t, err)
+
+	intInfo, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: intAddr},
+	)
+	require.NoError(t, err)
+
+	// Assert: Both lookups preserve branch metadata. Only the internal
+	// lookup returns the credit sum provided by the Store.
+	require.Equal(t, extAddr.String(), extInfo.Addr.String())
+	require.False(t, extInfo.Internal)
+	require.True(t, extInfo.Compressed)
+	require.False(t, extInfo.Imported)
+	require.False(t, extInfo.Used)
+	require.Equal(t, waddrmgr.WitnessPubKey, extInfo.AddrType)
+	require.Zero(t, extInfo.Balance)
 
 	require.Equal(t, intAddr.String(), intInfo.Addr.String())
 	require.True(t, intInfo.Internal)
@@ -1185,6 +1203,7 @@ func TestGetAddressInfo(t *testing.T) {
 	require.False(t, intInfo.Imported)
 	require.True(t, intInfo.Used)
 	require.Equal(t, waddrmgr.WitnessPubKey, intInfo.AddrType)
+	require.Equal(t, intStoreAddr.Balance, intInfo.Balance)
 }
 
 // TestGetAddressInfoMapsNotFound verifies that a Store address miss exposes
@@ -1210,7 +1229,9 @@ func TestGetAddressInfoMapsNotFound(t *testing.T) {
 
 	// Act: look up the unknown address through the wallet-owned API
 	// boundary.
-	_, err = w.GetAddressInfo(t.Context(), addr)
+	_, err = w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: callers see the wallet sentinel and address context without
 	// inheriting the Store sentinel.
@@ -1242,7 +1263,9 @@ func TestGetAddressInfoPreservesStoreError(t *testing.T) {
 	}).Return((*db.AddressInfo)(nil), errDBMock).Once()
 
 	// Act: pass the Store failure through the address lookup boundary.
-	_, err = w.GetAddressInfo(t.Context(), addr)
+	_, err = w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: the original error remains discoverable and is not
 	// reclassified as an address miss.
@@ -1263,7 +1286,9 @@ func TestGetAddressInfoRejectsInvalidAddress(t *testing.T) {
 	var addr *address.AddressPubKeyHash
 
 	// Act: attempt the lookup before any Store query can be built.
-	_, err := w.GetAddressInfo(t.Context(), addr)
+	_, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: the script-conversion error remains distinct from a wallet
 	// miss, and the Store was never queried.
@@ -2135,7 +2160,9 @@ func TestImportPublicKey(t *testing.T) {
 		t, addr, waddrmgr.KeyScopeBIP0084, pubKey,
 	))
 
-	info, err := w.GetAddressInfo(t.Context(), addr)
+	info, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(t, err)
 	require.NotNil(t, info)
 }
@@ -3550,7 +3577,9 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 				&chainParams,
 			)
 			require.NoError(t, err)
-			info, err := w.GetAddressInfo(t.Context(), addr)
+			info, err := w.GetAddressInfo(
+				t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+			)
 			require.NoError(t, err)
 			require.True(t, result.key.PubKey.IsEqual(info.PubKey))
 			require.Equal(t, &AddressDerivation{

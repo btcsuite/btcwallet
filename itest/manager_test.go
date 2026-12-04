@@ -4,6 +4,7 @@ package itest
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -868,9 +869,9 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	)
 
 	// Neither Wallet resolves the other's named-account address.
-	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, secondSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 	// Each Wallet lists only its four canonical default accounts plus its
@@ -894,7 +895,7 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 		IncludeDetails: true,
 	}
 
-	firstInfo, err := first.GetAddressInfo(ctx, firstFunded[0])
+	firstInfo, err := getAddressMetadata(ctx, first, firstFunded[0])
 	require.NoError(h, err)
 
 	firstDefault, err := first.ListAddresses(ctx, defaultQuery)
@@ -903,10 +904,10 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 		h, []wallet.AddressInfo{firstInfo}, firstDefault,
 	)
 
-	secondFundedInfo, err := second.GetAddressInfo(ctx, secondFunded[0])
+	secondFundedInfo, err := getAddressMetadata(ctx, second, secondFunded[0])
 	require.NoError(h, err)
 
-	receivingInfo, err := second.GetAddressInfo(ctx, receiving)
+	receivingInfo, err := getAddressMetadata(ctx, second, receiving)
 	require.NoError(h, err)
 
 	secondDefault, err := second.ListAddresses(ctx, defaultQuery)
@@ -976,14 +977,25 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 
 	// Each reopened Wallet still resolves its own named-account address, so
 	// the other Wallet's refusal reflects isolation rather than a lost row.
-	_, err = first.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, firstSavings.Addr)
 	require.NoError(h, err)
-	_, err = second.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, secondSavings.Addr)
 	require.NoError(h, err)
-	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, secondSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
+}
+
+// getAddressMetadata reads one address without using the balance calculation
+// that the isolation case checks through ListAddresses.
+func getAddressMetadata(ctx context.Context, w *wallet.Wallet,
+	addr address.Address) (wallet.AddressInfo, error) {
+
+	return w.GetAddressInfo(ctx, wallet.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
 }
 
 // testManagerMultiWalletRescanIsolation verifies a historical Rescan in one
