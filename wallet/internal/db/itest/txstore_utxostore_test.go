@@ -2372,6 +2372,123 @@ func TestGetUtxoNotFound(t *testing.T) {
 	require.ErrorIs(t, err, db.ErrUtxoNotFound)
 }
 
+// TestGetUtxoConfirmedFastPathAndFallback exercises both the view-free fast
+// path (unsynced/synced confirmed unspent credits and confirmed spends) and
+// the view fallback (unconfirmed credits and confirmed credits reserved by a
+// live unconfirmed spender).
+func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create two confirmed credits in block 100 while the wallet sync
+	// tip is NULL so the initial fast-path read observes SyncedHeight -1.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-get-utxo-fast-fallback")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+
+	block100 := CreateBlockFixture(t, store.Queries(), walletID, 100)
+	block101 := CreateBlockFixture(t, store.Queries(), walletID, 101)
+	funding := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 15000, PkScript: addr.ScriptPubKey},
+			{Value: 25000, PkScript: addr.ScriptPubKey},
+		},
+	)
+	err := store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: funding,
+			Received: time.Unix(1710002000, 0), Block: &block100,
+			Status:  db.TxStatusPublished,
+			Credits: map[uint32]address.Address{0: nil, 1: nil},
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Read the confirmed credit before the wallet has synced any block.
+	op0 := wire.OutPoint{Hash: funding.TxHash(), Index: 0}
+	op1 := wire.OutPoint{Hash: funding.TxHash(), Index: 1}
+	utxo, err := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
+	)
+
+	// Assert: The fast path reports the unsynced sentinel and mined height.
+	require.NoError(t, err)
+	require.Equal(t, int32(-1), utxo.SyncedHeight)
+	require.Equal(t, uint32(100), utxo.Height)
+
+	// Arrange: Advance the wallet synced tip to block 101.
+	err = store.UpdateWallet(
+		t.Context(), db.UpdateWalletParams{
+			WalletID: walletID, SyncedTo: &block101,
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Re-read the confirmed credit after advancing the synced tip.
+	utxo, err = store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
+	)
+
+	// Assert: The fast path now reports the synced tip height.
+	require.NoError(t, err)
+	require.Equal(t, int32(101), utxo.SyncedHeight)
+
+	// Arrange: Spend op0 with an unconfirmed published tx (claim_state=1
+	// fallback) and op1 in block 101 (claim_state=2 fast-path spend).
+	unconfSpend := newRegularTx(
+		[]wire.OutPoint{op0},
+		[]*wire.TxOut{{Value: 14000, PkScript: addr.ScriptPubKey}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: unconfSpend,
+			Received: time.Unix(1710002010, 0),
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		},
+	)
+	require.NoError(t, err)
+
+	confSpend := newRegularTx(
+		[]wire.OutPoint{op1},
+		[]*wire.TxOut{{Value: 24000, PkScript: []byte{txscript.OP_TRUE}}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: confSpend,
+			Received: time.Unix(1710002020, 0), Block: &block101,
+			Status: db.TxStatusPublished,
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Query all three outputs to exercise live-unconfirmed fallback,
+	// confirmed-spend fast rejection, and unconfirmed-creator fallback.
+	_, errUnconfSpent := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
+	)
+	_, errConfSpent := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op1},
+	)
+	change, err := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{
+			WalletID: walletID,
+			OutPoint: wire.OutPoint{Hash: unconfSpend.TxHash(), Index: 0},
+		},
+	)
+
+	// Assert: Both spent outputs return ErrUtxoNotFound and the unconfirmed
+	// change output returns the synced tip height from the fallback query.
+	require.ErrorIs(t, errUnconfSpent, db.ErrUtxoNotFound)
+	require.ErrorIs(t, errConfSpent, db.ErrUtxoNotFound)
+	require.NoError(t, err)
+	require.Equal(t, db.UnminedHeight, change.Height)
+	require.Equal(t, int32(101), change.SyncedHeight)
+}
+
 // TestListUTXOsReturnsCurrentWalletOutputs verifies publication controls
 // discovery while pending inputs reserve funding and permit explicit chaining.
 func TestListUTXOsReturnsCurrentWalletOutputs(t *testing.T) {
