@@ -521,15 +521,21 @@ WHERE
 
 -- name: AccountBalancesByIDs :many
 -- AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
--- account in account_ids that has well-formed funded UTXOs, grouped by
--- account_id.
+-- account in account_ids, a JSON array of account row IDs, that has
+-- well-formed funded UTXOs, grouped by account_id.
 --
 -- Performance:
 -- - Confirmed transactions are always eligible and never conflict-affected,
 --   so the recursive eligibility and conflict views run once per statement
 --   over the wallet's unconfirmed transactions instead of once per credit and
 --   claimant.
-WITH unconfirmed_eligible AS (
+WITH requested_accounts AS (
+    -- A JSON array keeps the statement text fixed, so the prepared statement
+    -- is reused; sqlc.slice rewrote the text and SQLite compiled it per call.
+    SELECT cast(sqlc.arg('account_ids') AS TEXT) AS account_ids
+),
+
+unconfirmed_eligible AS (
     -- Only unmined rows need the recursive eligibility view; reading them via
     -- the unconfirmed index evaluates it once per statement, not per credit.
     SELECT
@@ -581,7 +587,11 @@ WHERE
     AND a.wallet_id = sqlc.arg('wallet_id')
     AND da.wallet_id = sqlc.arg('wallet_id')
     AND acc.wallet_id = sqlc.arg('wallet_id')
-    AND da.account_id IN (sqlc.slice('account_ids'))
+    AND da.account_id IN (
+        SELECT ids.value
+        FROM requested_accounts AS requested
+        CROSS JOIN json_each(requested.account_ids) AS ids
+    )
     -- Confirmed creators are eligible and never conflict-affected; unconfirmed
     -- creators must be eligible and outside every conflicting branch.
     AND t.tx_status IN (0, 1)
