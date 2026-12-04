@@ -132,6 +132,13 @@ var (
 	// Other derivation or database errors must roll back the allocation.
 	ErrAddressChildUnavailable = errors.New("address child unavailable")
 
+	// ErrAccountChildUnavailable marks an account number whose hardened
+	// account child was rejected by HD derivation. Sequential creation moves
+	// to the next number, up to a small bound, and the skipped number stays
+	// consumed once a later one commits; an exact request fails. Other
+	// derivation or database errors must roll back the allocation.
+	ErrAccountChildUnavailable = errors.New("account child unavailable")
+
 	// ErrTxNotFound is returned when a transaction is not found in the
 	// database.
 	ErrTxNotFound = errors.New("tx not found")
@@ -330,6 +337,9 @@ type AddressDerivationFunc func(ctx context.Context,
 // ops.PrepareWalletForAccountCreation. It MUST NOT call db.Store methods or
 // open a walletdb transaction: the store is already inside a write tx and
 // nested access can deadlock (SQLite) or break tx semantics.
+//
+// Return an error matching ErrAccountChildUnavailable only when the account
+// child itself is invalid, so sequential creation can move past it.
 type AccountDerivationFunc func(ctx context.Context, scope KeyScope,
 	accountNumber uint32,
 	walletIsWatchOnly bool) (*DerivedAccountData, error)

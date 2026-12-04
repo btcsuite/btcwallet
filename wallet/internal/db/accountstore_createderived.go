@@ -135,6 +135,8 @@ type CreateDerivedAccountOps interface {
 	// AllocateAccountNumber reserves the next or requested account number
 	// and advances the scope cursor without consuming lower holes. A nil
 	// selector requests the next account; a value requests that exact number.
+	// Repeated nil-selector calls in one transaction return increasing
+	// numbers, which lets the workflow skip unavailable account children.
 	AllocateAccountNumber(ctx context.Context, scopeID int64,
 		accountNumber *uint32) (int64, error)
 
@@ -224,6 +226,65 @@ func allocateAndPreviewAccountNumber(ctx context.Context,
 	return allocated, accNumPreview, nil
 }
 
+// maxAccountDeriveAttempts bounds how many account numbers one sequential
+// request may try. A hardened account child is invalid with probability below
+// 1 in 2^127, so a single skip is already implausible; allowing two in a row
+// leaves margin without treating chance as the explanation for more. Reaching
+// this bound means the derivation source is broken, and the request fails
+// instead of walking the rest of the account range.
+const maxAccountDeriveAttempts = 3
+
+// allocateAndDeriveAccount allocates an account number and derives its
+// material in the caller's write transaction.
+//
+// A sequential request moves past numbers whose account child is unavailable,
+// up to maxAccountDeriveAttempts numbers in total. Each skipped number stays
+// consumed by the scope cursor when the account commits, so no later request
+// retries it. ErrMaxAccountNumberReached still ends the request at the top of
+// the range. An exact request never substitutes another number, and any other
+// failure, including reaching the attempt bound, rolls back the allocation.
+func allocateAndDeriveAccount(ctx context.Context,
+	params CreateDerivedAccountParams, ops CreateDerivedAccountOps,
+	scopeID int64, walletIsWatchOnly bool,
+	deriveFn AccountDerivationFunc) (int64, *DerivedAccountData, error) {
+
+	var unavailableErr error
+	for range maxAccountDeriveAttempts {
+		allocated, accNum, err := allocateAndPreviewAccountNumber(
+			ctx, ops, scopeID, params.AccountNumber,
+		)
+		if err != nil {
+			return 0, nil, err
+		}
+
+		derived, err := deriveAndValidate(
+			ctx, params.Scope, accNum, walletIsWatchOnly, deriveFn,
+		)
+
+		// BIP32 says to proceed with the next index when a child is
+		// invalid. Only a sequential request has a next index: its caller
+		// did not choose the number. An exact request allocates the same
+		// number on every attempt, so retrying cannot succeed and the error
+		// is returned at once.
+		if params.AccountNumber == nil &&
+			errors.Is(err, ErrAccountChildUnavailable) {
+
+			unavailableErr = err
+
+			continue
+		}
+
+		if err != nil {
+			return 0, nil, err
+		}
+
+		return allocated, derived, nil
+	}
+
+	return 0, nil, fmt.Errorf("%d consecutive unavailable account "+
+		"children: %w", maxAccountDeriveAttempts, unavailableErr)
+}
+
 // derivedAccountNumber converts a wallet-derived account's persisted account
 // number, which must always be present, into its uint32 form.
 func derivedAccountNumber(accountNumber sql.NullInt64) (uint32, error) {
@@ -278,15 +339,8 @@ func CreateDerivedAccountWithOps(ctx context.Context,
 		return nil, err
 	}
 
-	allocated, accNumPreview, err := allocateAndPreviewAccountNumber(
-		ctx, ops, scopeID, params.AccountNumber,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	derived, err := deriveAndValidate(
-		ctx, params.Scope, accNumPreview, walletIsWatchOnly, deriveFn,
+	allocated, derived, err := allocateAndDeriveAccount(
+		ctx, params, ops, scopeID, walletIsWatchOnly, deriveFn,
 	)
 	if err != nil {
 		return nil, err
