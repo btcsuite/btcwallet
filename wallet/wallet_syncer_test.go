@@ -7096,86 +7096,83 @@ func TestRunSyncStep_Success(t *testing.T) {
 	mockChain.AssertExpectations(t)
 }
 
-// TestScanBatchWithCFilters_HorizonExpansion verifies the re-matching logic
-// when a horizon is expanded.
-func TestScanBatchWithCFilters_HorizonExpansion(t *testing.T) {
+// TestScanBatchWithCFiltersHorizonExpansion verifies that a new witness
+// watch makes a later block eligible for download within the same batch.
+func TestScanBatchWithCFiltersHorizonExpansion(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Setup a complex mock scenario where finding an address
-	// triggers a horizon expansion, requiring a re-match of the block
-	// batch.
+	// Arrange: Seed one child per branch with the native Store deriver.
+	// Each block pays the next external child, so initially only block 1
+	// can match the watch set.
 	mockChain := &bwmock.Chain{}
-	addrStore := &bwmock.AddrStore{}
-	accountStore := &bwmock.AccountStore{}
-
-	db, cleanup := setupTestDB(t)
-	defer cleanup()
+	t.Cleanup(func() { mockChain.AssertExpectations(t) })
 
 	s := newTestSyncer(
-		Config{Chain: mockChain, DB: db}, addrStore, nil, nil,
+		Config{Chain: mockChain}, nil, nil, nil,
 		&walletmock.Store{}, 0,
 	)
 
-	hashes := []chainhash.Hash{{0x01}, {0x02}}
-
-	mockChain.On("GetCFilters", hashes, wire.GCSFilterRegular).Return(
-		[]*gcs.Filter{nil, nil}, nil).Once()
-	mockChain.On("GetBlockHeaders", hashes).Return(
-		[]*wire.BlockHeader{{}, {}}, nil).Once()
-
-	block1 := wire.NewMsgBlock(&wire.BlockHeader{})
-	block2 := wire.NewMsgBlock(&wire.BlockHeader{})
-	mockChain.On("GetBlocks", mock.MatchedBy(func(h []chainhash.Hash) bool {
-		return len(h) == 2
-	})).Return([]*wire.MsgBlock{block1, block2}, nil).Once()
-
-	scanState := NewRecoveryState(1, &chainParams, addrStore)
-
-	scanState.addrFilters = make(map[string]AddrEntry)
-	scanState.outpoints = make(map[wire.OutPoint][]byte)
-
-	bs := waddrmgr.BranchScope{}
-	scanState.branchStates[bs] = NewBranchRecoveryState(1, accountStore)
-
-	// Found address in block 1.
-	addr, err := address.NewAddressPubKeyHash(
-		make([]byte, 20), &chainParams,
-	)
-	require.NoError(t, err)
-
-	scanState.addrFilters[addr.EncodeAddress()] = AddrEntry{
-		Address:     addr,
-		IsLookahead: true,
-		addrScope:   waddrmgr.AddrScope{Index: 0},
+	scope := waddrmgr.KeyScopeBIP0084
+	schema := waddrmgr.ScopeAddrMap[scope]
+	props := &waddrmgr.AccountProperties{
+		AccountPubKey: storeDerivationAccountPubKey(t),
+		KeyScope:      scope,
+		AddrSchema:    &schema,
 	}
-	pkScript, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.setStoreAccount(props, nil, nil))
+	require.NoError(t, scanState.Initialize(
+		[]*waddrmgr.AccountProperties{props}, nil, nil,
+	))
 
-	tx1 := wire.NewMsgTx(1)
-	tx1.AddTxOut(wire.NewTxOut(100, pkScript))
-	require.NoError(t, block1.AddTransaction(tx1))
+	// Give each filter only its block's script and use the corresponding
+	// block hash as its key so the second fetch depends on a real rematch.
+	hashes, headers := linkedDisconnectHeaders(*chainParams.GenesisHash, 2, 1)
+	blocks := make([]*wire.MsgBlock, len(hashes))
 
-	// Mock DeriveAddr and ExtendAddresses for expansion.
-	expAddr, err := address.NewAddressPubKeyHash(
-		append([]byte{1}, make([]byte, 19)...), &chainParams,
+	filters := make([]*gcs.Filter, len(hashes))
+	for i := range hashes {
+		_, script, _ := expectedStoreAddress(
+			t, props.AccountPubKey, db.WitnessPubKey,
+			waddrmgr.ExternalBranch, uint32(i),
+		)
+		blocks[i] = wire.NewMsgBlock(headers[i])
+		err := blocks[i].AddTransaction(subscriptionTx(script, uint32(i)))
+		require.NoError(t, err)
+
+		filter, err := gcs.BuildGCSFilter(
+			builder.DefaultP, builder.DefaultM,
+			builder.DeriveKey(&hashes[i]), [][]byte{script},
+		)
+		require.NoError(t, err)
+
+		filters[i] = filter
+	}
+
+	// The block source should fetch the original hit and then the newly
+	// matched block, never both before the watch set grows.
+	mockChain.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	mockChain.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+	mock.InOrder(
+		mockChain.On("GetBlocks", hashes[:1]).Return(blocks[:1], nil).Once(),
+		mockChain.On("GetBlocks", hashes[1:]).Return(blocks[1:], nil).Once(),
 	)
-	require.NoError(t, err)
 
-	accountStore.On("DeriveAddr", mock.Anything, mock.Anything,
-		mock.Anything).Return(expAddr, []byte{}, nil).Maybe()
-	accountStore.On("ExtendAddresses", mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything).Return(
-		[]address.Address{expAddr}, [][]byte{make([]byte, 20)}, nil,
-	).Once()
-
-	// Act: Perform a batch scan with CFilters.
+	// Act: Scan both filters in a single batch from the initial watch set.
 	results, err := s.scanBatchWithCFilters(
-		t.Context(), scanState, 100, hashes,
+		t.Context(), scanState, 1, hashes,
 	)
 
-	// Assert: Verify that both blocks were returned after expansion.
+	// Assert: The rematched block contains the second child's payment in
+	// the batch result, ready for the caller's existing Store commit.
 	require.NoError(t, err)
 	require.Len(t, results, 2)
+	require.Len(t, results[1].RelevantTxs, 1)
+	require.Equal(
+		t, blocks[1].Transactions[0].TxHash(),
+		*results[1].RelevantTxs[0].Hash(),
+	)
 }
 
 // TestRunSyncStep_AdvanceError verifies that runSyncStep returns errors
@@ -12063,17 +12060,19 @@ func TestFilterUnscannedWatchAddrs(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	scanState := &RecoveryState{
-		addrFilters: map[string]AddrEntry{
-			persistedAddr.EncodeAddress(): {
-				Address:     persistedAddr,
-				IsLookahead: false,
-			},
-			lookaheadAddr.EncodeAddress(): {
-				Address:     lookaheadAddr,
-				IsLookahead: true,
-			},
-		},
+	// Seed the persisted address through Initialize and install the
+	// lookahead entry as it would appear after derivation.
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(
+		nil, []address.Address{persistedAddr}, nil,
+	))
+
+	lookaheadScript, err := txscript.PayToAddrScript(lookaheadAddr)
+	require.NoError(t, err)
+
+	scanState.addrFilters[string(lookaheadScript)] = AddrEntry{
+		Address:     lookaheadAddr,
+		IsLookahead: true,
 	}
 	addrs := []address.Address{persistedAddr, lookaheadAddr, unknownAddr}
 

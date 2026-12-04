@@ -2324,7 +2324,7 @@ func filterUnscannedWatchAddrs(scanState *RecoveryState,
 
 	extra := make([]address.Address, 0, len(addrs))
 	for _, addr := range addrs {
-		entry, ok := scanState.addrFilters[addr.EncodeAddress()]
+		entry, ok := scanState.addrFilters[scanState.addrFilterKey(addr)]
 		if ok && (!entry.IsLookahead || !expanded) {
 			continue
 		}

@@ -97,6 +97,8 @@ func TestRecoveryAddrTypeMapsScopeSchema(t *testing.T) {
 func TestInitializeUsesStoreRecoveryDeriver(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Give the Store-only account a native witness external
+	// branch and a nested witness internal branch so both enter the scan.
 	accountPubKey := storeDerivationAccountPubKey(t)
 	addrSchema := &waddrmgr.ScopeAddrSchema{
 		ExternalAddrType: waddrmgr.WitnessPubKey,
@@ -121,11 +123,14 @@ func TestInitializeUsesStoreRecoveryDeriver(t *testing.T) {
 	rs := NewRecoveryState(1, &chainParams, nil)
 	id, number := storeID, accountNumber
 	require.NoError(t, rs.setStoreAccount(props, &id, &number))
+
+	// Act: Seed a one-address lookahead on each branch through Initialize.
 	err := rs.Initialize([]*waddrmgr.AccountProperties{props}, nil, nil)
+
+	// Assert: The deriver preserves the real account number, and both
+	// branch addresses are indexed by their respective matching keys.
 	require.NoError(t, err)
 
-	// The store-native deriver keeps the real account number apart from the
-	// recovery key it is indexed by.
 	deriver, ok := rs.accountDerivers[waddrmgr.AccountScope{
 		Scope:   props.KeyScope,
 		Account: storeID,
@@ -136,7 +141,7 @@ func TestInitializeUsesStoreRecoveryDeriver(t *testing.T) {
 	require.NotNil(t, storeDeriver.derivedAccountNumber)
 	require.Equal(t, accountNumber, *storeDeriver.derivedAccountNumber)
 
-	wantExternal, _, _ := expectedStoreAddress(
+	_, wantExternalScript, _ := expectedStoreAddress(
 		t, accountPubKey, db.WitnessPubKey, waddrmgr.ExternalBranch, 0,
 	)
 	wantInternal, _, _ := expectedStoreAddress(
@@ -144,7 +149,7 @@ func TestInitializeUsesStoreRecoveryDeriver(t *testing.T) {
 	)
 
 	require.Len(t, rs.addrFilters, 2)
-	require.Contains(t, rs.addrFilters, wantExternal.EncodeAddress())
+	require.Contains(t, rs.addrFilters, string(wantExternalScript))
 	require.Contains(t, rs.addrFilters, wantInternal.EncodeAddress())
 }
 
@@ -538,6 +543,9 @@ func TestInitialize(t *testing.T) {
 func TestProcessBlock(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Derive native witness watches for both branches and place
+	// two payments and a child spend in one block. The second payment is
+	// beyond the initial window and needs the first payment to extend it.
 	addrMgr := &bwmock.AddrStore{}
 	defer addrMgr.AssertExpectations(t)
 
@@ -556,7 +564,7 @@ func TestProcessBlock(t *testing.T) {
 
 	addrMgr.On("FetchScopedKeyManager", scope).Return(
 		accountStore, nil,
-	).Maybe() // Called by GetBranchState within Initialize/ProcessBlock
+	).Twice()
 
 	// Store generated addresses to construct block data.
 	addrs := make(map[int]address.Address)
@@ -565,20 +573,23 @@ func TestProcessBlock(t *testing.T) {
 	setupDerive := func(branch, idx uint32) {
 		id := int(branch)*1000 + int(idx)
 
-		// Create a valid P2PKH address for deterministic scripts.
+		// Give each child a distinct witness program with a stable index.
 		hash := make([]byte, 20)
 		hash[0] = byte(id >> 8)
 		hash[1] = byte(id)
-		addr, _ := address.NewAddressPubKeyHash(
+		addr, err := address.NewAddressWitnessPubKeyHash(
 			hash, &chainParams,
 		)
+		require.NoError(t, err)
+
 		addrs[id] = addr
 
-		// Set up mock expectation for DeriveAddr.
-		script, _ := txscript.PayToAddrScript(addr)
+		// Each child is derived once as the existing horizon advances.
+		script, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
 		accountStore.On(
 			"DeriveAddr", uint32(0), branch, idx,
-		).Return(addr, script, nil).Maybe()
+		).Return(addr, script, nil).Once()
 	}
 
 	// 1. Initialize RecoveryState (derives initial lookahead 0-9 for both
@@ -630,20 +641,85 @@ func TestProcessBlock(t *testing.T) {
 	tx2.AddTxOut(wire.NewTxOut(2000, script12))
 	_ = block.AddTransaction(tx2)
 
-	// 4. Process the block and verify results.
+	// Spending the second payment detects whether the scanner watches its
+	// outpoint immediately on the rerun that first recognizes the payment.
+	outpoint := wire.OutPoint{Hash: tx2.TxHash(), Index: 0}
+	spend := wire.NewMsgTx(2)
+	spend.AddTxIn(wire.NewTxIn(&outpoint, nil, nil))
+	spend.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	require.NoError(t, block.AddTransaction(spend))
+
+	// Act: Let the block scanner rerun until the horizon stops expanding.
 	res, err := rs.ProcessBlock(block)
+
+	// Assert: Both credits and the spend survive in block order, and the
+	// newly discovered credit sets the final external horizon.
 	require.NoError(t, err)
-
-	// Expect expansion occurred due to finding index 12.
 	require.True(t, res.Expanded)
-
-	// Expect both transactions to be identified as relevant.
-	require.Len(t, res.RelevantTxs, 2)
+	require.Len(t, res.RelevantTxs, 3)
+	require.Equal(t, spend.TxHash(), *res.RelevantTxs[2].Hash())
 
 	// Verify the maximum index found for Branch 0 (External) is 12.
 	bs := waddrmgr.BranchScope{Scope: scope, Account: 0, Branch: 0}
 	require.Contains(t, res.FoundHorizons, bs)
 	require.Equal(t, uint32(12), res.FoundHorizons[bs])
+}
+
+// TestProcessBlockMatchesCanonicalWitnessScripts verifies that the public
+// scanner credits only exact canonical outputs to its witness watch set.
+func TestProcessBlockMatchesCanonicalWitnessScripts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Watch all three canonical witness types. Share the 32-byte
+	// payload across P2WSH and P2TR to exercise version discrimination.
+	pubKeyHash := make([]byte, 20)
+	program := make([]byte, 32)
+	wpkh, err := address.NewAddressWitnessPubKeyHash(pubKeyHash, &chainParams)
+	require.NoError(t, err)
+	wsh, err := address.NewAddressWitnessScriptHash(program, &chainParams)
+	require.NoError(t, err)
+	tr, err := address.NewAddressTaproot(program, &chainParams)
+	require.NoError(t, err)
+
+	watches := []address.Address{wpkh, wsh, tr}
+	rs := NewRecoveryState(0, &chainParams, nil)
+	require.NoError(t, rs.Initialize(nil, watches, nil))
+
+	// Alternate foreign and owned outputs to check both the credit index
+	// and the address matched by each distinct canonical template.
+	tx := wire.NewMsgTx(2)
+	for _, addr := range watches {
+		script, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
+
+		foreign := append([]byte(nil), script...)
+		foreign[len(foreign)-1] ^= 0xff
+		tx.AddTxOut(wire.NewTxOut(1000, foreign))
+		tx.AddTxOut(wire.NewTxOut(1000, script))
+	}
+
+	// The watched P2WPKH payload with a noncanonical push must not credit.
+	noncanonical := append([]byte{
+		txscript.OP_0, txscript.OP_PUSHDATA1, txscript.OP_DATA_20,
+	}, pubKeyHash...)
+	tx.AddTxOut(wire.NewTxOut(1000, noncanonical))
+	block := wire.NewMsgBlock(&wire.BlockHeader{})
+	require.NoError(t, block.AddTransaction(tx))
+
+	// Act: Scan the block with the initialized persisted watches.
+	result, err := rs.ProcessBlock(block)
+
+	// Assert: Each canonical wallet output credits its own watched address
+	// and output position, leaving out the foreign and noncanonical outputs.
+	require.NoError(t, err)
+	require.Len(t, result.RelevantOutputs, 1)
+	credits := result.RelevantOutputs[0].Entries
+	require.Len(t, credits, len(watches))
+
+	for i, credit := range credits {
+		require.Equal(t, watches[i], credit.Address)
+		require.EqualValues(t, 2*i+1, credit.Credit.Index)
+	}
 }
 
 // TestProcessBlockKeepsSameBlockSpendOnExpansion verifies that a spend-only

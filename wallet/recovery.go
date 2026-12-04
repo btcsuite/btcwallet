@@ -3,6 +3,7 @@ package wallet
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -167,10 +168,8 @@ type RecoveryState struct {
 	// at the end to manage memory.
 	outpoints map[wire.OutPoint][]byte
 
-	// addrFilters maps encoded addresses to their derivation info for
-	// identifying incoming payments. This map is transient, initialized by
-	// InitScanState at the beginning of a batch scan and pruned by Prune()
-	// at the end to manage memory.
+	// addrFilters maps canonical witness scripts and other encoded addresses
+	// to their derivation info. Initialize prepares it for a batch scan.
 	addrFilters map[string]AddrEntry
 }
 
@@ -364,6 +363,42 @@ type AddrEntry struct {
 	addrScope waddrmgr.AddrScope
 }
 
+// addrFilterKey encodes the three canonical witness templates once when the
+// watch set changes. Other addresses keep their existing lookup identity.
+func (rs *RecoveryState) addrFilterKey(addr address.Address) string {
+	var witness *address.AddressSegWit
+
+	opcode := byte(txscript.OP_0)
+
+	// Only these address types have a corresponding exact output fast path.
+	switch a := addr.(type) {
+	case *address.AddressWitnessPubKeyHash:
+		witness = &a.AddressSegWit
+
+	case *address.AddressWitnessScriptHash:
+		witness = &a.AddressSegWit
+
+	case *address.AddressTaproot:
+		witness = &a.AddressSegWit
+		opcode = txscript.OP_1
+
+	default:
+		return addr.EncodeAddress()
+	}
+
+	// Preserve network identity for addresses supplied to Initialize.
+	if !strings.EqualFold(witness.Hrp(), rs.chainParams.Bech32HRPSegwit) {
+		return addr.EncodeAddress()
+	}
+
+	// The address type fixes the program length. OP_0 and the OP_1 direct
+	// push of 32 bytes produce keys outside the encoded address alphabet.
+	program := witness.WitnessProgram()
+	script := append([]byte{opcode, byte(len(program))}, program...)
+
+	return string(script)
+}
+
 // Initialize prepares the recovery state for a new batch scan by syncing
 // horizons, populating history/UTXOs, and expanding the lookahead window.
 //
@@ -393,13 +428,11 @@ func (rs *RecoveryState) Initialize(accounts []*waddrmgr.AccountProperties,
 	// active/used in the wallet database. We monitor these to detect any
 	// new payments to existing keys.
 	for _, addr := range initialAddrs {
-		addrStr := addr.EncodeAddress()
-
 		entry := AddrEntry{
 			Address:     addr,
 			IsLookahead: false,
 		}
-		rs.addrFilters[addrStr] = entry
+		rs.addrFilters[rs.addrFilterKey(addr)] = entry
 	}
 
 	// 3. Populate the set of unspent outputs (UTXOs) to watch. We monitor
@@ -587,7 +620,7 @@ func (rs *RecoveryState) initAccountState(
 		}
 
 		for _, entry := range entries {
-			rs.addrFilters[entry.Address.EncodeAddress()] = entry
+			rs.addrFilters[rs.addrFilterKey(entry.Address)] = entry
 		}
 
 		return nil
@@ -748,22 +781,7 @@ func (rs *RecoveryState) filterTx(tx *wire.MsgTx,
 	// Check if the transaction pays to any of our watched addresses. If
 	// so, it's relevant (a credit).
 	for i, txOut := range tx.TxOut {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			txOut.PkScript, rs.chainParams,
-		)
-		if err != nil {
-			log.Debugf("Could not extract addresses from script "+
-				"%x: %v", txOut.PkScript, err)
-
-			continue
-		}
-
-		for _, a := range addrs {
-			entry, ok := rs.addrFilters[a.EncodeAddress()]
-			if !ok {
-				continue
-			}
-
+		for _, entry := range rs.matchingOutputEntries(txOut.PkScript) {
 			isRelevant = true
 
 			if entry.IsLookahead {
@@ -785,6 +803,42 @@ func (rs *RecoveryState) filterTx(tx *wire.MsgTx,
 	}
 
 	return isRelevant, entries
+}
+
+// matchingOutputEntries returns the watched addresses paid by pkScript, in
+// the same order as address extraction for scripts with multiple addresses.
+func (rs *RecoveryState) matchingOutputEntries(pkScript []byte) []AddrEntry {
+	// These exact templates each pay to one witness program. Misses can
+	// skip extraction and address encoding as well as hits.
+	if txscript.IsPayToWitnessPubKeyHash(pkScript) ||
+		txscript.IsPayToWitnessScriptHash(pkScript) ||
+		txscript.IsPayToTaproot(pkScript) {
+
+		if entry, ok := rs.addrFilters[string(pkScript)]; ok {
+			return []AddrEntry{entry}
+		}
+
+		return nil
+	}
+
+	// Legacy output scripts may match through an extracted address even
+	// when they differ from the script for a single watched address.
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, rs.chainParams)
+	if err != nil {
+		log.Debugf("Could not extract addresses from script %x: %v",
+			pkScript, err)
+
+		return nil
+	}
+
+	var matches []AddrEntry
+	for _, addr := range addrs {
+		if entry, ok := rs.addrFilters[addr.EncodeAddress()]; ok {
+			matches = append(matches, entry)
+		}
+	}
+
+	return matches
 }
 
 // expandHorizons ensures that the recovery state's lookahead horizon is
@@ -812,8 +866,8 @@ func (rs *RecoveryState) expandHorizons() (bool, error) {
 			expanded = true
 
 			for _, entry := range newEntries {
-				rs.addrFilters[entry.Address.EncodeAddress()] =
-					entry
+				key := rs.addrFilterKey(entry.Address)
+				rs.addrFilters[key] = entry
 			}
 		}
 	}
