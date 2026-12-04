@@ -2728,6 +2728,144 @@ func TestUTXOEnrichmentFields(t *testing.T) {
 	require.False(t, *got.Spendable)
 }
 
+// TestListUTXOsSyncedHeightAndFilters verifies that rewritten ListUtxos queries
+// populate SyncedHeight (-1 unsynced and real synced tip), exclude outputs
+// claimed by confirmed or unconfirmed live spenders, and preserve confirmation
+// range filtering.
+func TestListUTXOsSyncedHeightAndFilters(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create three confirmed credits in block 100 and one unconfirmed
+	// published credit before the wallet syncs any block.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-list-utxos-synced-filters")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+
+	block100 := CreateBlockFixture(t, store.Queries(), walletID, 100)
+	block101 := CreateBlockFixture(t, store.Queries(), walletID, 101)
+	funding := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 10000, PkScript: addr.ScriptPubKey},
+			{Value: 20000, PkScript: addr.ScriptPubKey},
+			{Value: 30000, PkScript: addr.ScriptPubKey},
+		},
+	)
+	err := store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: funding,
+			Received: time.Unix(1710002100, 0), Block: &block100,
+			Status:  db.TxStatusPublished,
+			Credits: map[uint32]address.Address{0: nil, 1: nil, 2: nil},
+		},
+	)
+	require.NoError(t, err)
+
+	unconf := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 5000, PkScript: addr.ScriptPubKey}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: unconf,
+			Received: time.Unix(1710002105, 0),
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: List outputs while wallet_sync_states.synced_height is NULL.
+	unsynced, err := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{WalletID: walletID},
+	)
+
+	// Assert: Every row carries the -1 unsynced height sentinel.
+	require.NoError(t, err)
+	require.Len(t, unsynced, 4)
+
+	for _, u := range unsynced {
+		require.Equal(t, int32(-1), u.SyncedHeight)
+	}
+
+	// Arrange: Advance the synced tip to block 101, spend output 1 via a
+	// confirmed tx, and spend output 2 via an unconfirmed published tx.
+	err = store.UpdateWallet(
+		t.Context(), db.UpdateWalletParams{
+			WalletID: walletID, SyncedTo: &block101,
+		},
+	)
+	require.NoError(t, err)
+
+	confSpend := newRegularTx(
+		[]wire.OutPoint{{Hash: funding.TxHash(), Index: 1}},
+		[]*wire.TxOut{{Value: 19000, PkScript: []byte{txscript.OP_TRUE}}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: confSpend,
+			Received: time.Unix(1710002110, 0), Block: &block101,
+			Status: db.TxStatusPublished,
+		},
+	)
+	require.NoError(t, err)
+
+	unconfSpend := newRegularTx(
+		[]wire.OutPoint{{Hash: funding.TxHash(), Index: 2}},
+		[]*wire.TxOut{{Value: 29000, PkScript: []byte{txscript.OP_TRUE}}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: unconfSpend,
+			Received: time.Unix(1710002115, 0),
+			Status:   db.TxStatusPublished,
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Query unfiltered, confirmed-only (2 confs), and zero-conf slices.
+	all, err := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{WalletID: walletID},
+	)
+	require.NoError(t, err)
+
+	twoConfs := int32(2)
+	confOnly, err := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID: walletID, MinConfs: &twoConfs, MaxConfs: &twoConfs,
+		},
+	)
+	require.NoError(t, err)
+
+	zeroConfs := int32(0)
+	unconfOnly, err := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID: walletID, MaxConfs: &zeroConfs,
+		},
+	)
+	require.NoError(t, err)
+
+	// Assert: Both spent outputs are excluded, synced tip height is populated,
+	// amount ordering holds, and confirmation filters select exact subsets.
+	require.Len(t, all, 2)
+	require.Equal(t, unconf.TxHash(), all[0].OutPoint.Hash)
+	require.Equal(t, funding.TxHash(), all[1].OutPoint.Hash)
+	require.Equal(t, uint32(0), all[1].OutPoint.Index)
+	require.Equal(t, int32(101), all[0].SyncedHeight)
+	require.Equal(t, int32(101), all[1].SyncedHeight)
+
+	require.Len(t, confOnly, 1)
+	require.Equal(t, funding.TxHash(), confOnly[0].OutPoint.Hash)
+	require.Equal(t, int32(101), confOnly[0].SyncedHeight)
+
+	require.Len(t, unconfOnly, 1)
+	require.Equal(t, unconf.TxHash(), unconfOnly[0].OutPoint.Hash)
+	require.Equal(t, int32(101), unconfOnly[0].SyncedHeight)
+}
+
 // TestListUTXOsFiltersByAccount verifies that ListUTXOs applies the optional
 // account filter without affecting the underlying wallet ownership checks.
 func TestListUTXOsFiltersByAccount(t *testing.T) {
