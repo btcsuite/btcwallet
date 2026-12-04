@@ -6,15 +6,14 @@ Measured source: `6fb766de4e5b104a42342b16791f5517e086bb74`.
 
 ## Summary
 
-Median latency for repeated samples and measured latency for the
-single-call diagnostic.
+Speed ratios use **Legacy kvdb** as the baseline.
 
-- For **small-node**, legacy kvdb took 341 ms and maintained kvdb
-  took 341 ms. PostgreSQL took 3.66 ms and SQLite took 1.86 ms.
-- For **medium-node**, legacy kvdb took 3.48 s and maintained kvdb
-  took 17.3 s. PostgreSQL took 25.3 ms and SQLite took 18.0 ms.
-- For the **large-node diagnostic**, legacy kvdb took 37.0 s and maintained
-  kvdb took 1,410 s. PostgreSQL took 169 ms and SQLite took 200 ms.
+- On **small-node**, maintained kvdb is within 1% of legacy kvdb,
+  PostgreSQL is 93.1× faster, and SQLite is 183× faster.
+- On **medium-node**, maintained kvdb is 4.98× slower, PostgreSQL is
+  138× faster, and SQLite is 193× faster.
+- In the **large-node single-call diagnostic**, maintained kvdb is
+  38.1× slower, PostgreSQL is 220× faster, and SQLite is 185× faster.
 
 ## Benchmark Results
 
