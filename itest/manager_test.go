@@ -888,12 +888,16 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	// The shared default name lists exactly each Wallet's own addresses and
 	// balances: the first Wallet's spent funding address, and the second
 	// Wallet's funding and receiving addresses.
+	defaultQuery := wallet.AddressQuery{
+		AccountName:    waddrmgr.DefaultAccountName,
+		AddrType:       &addrType,
+		IncludeDetails: true,
+	}
+
 	firstInfo, err := first.GetAddressInfo(ctx, firstFunded[0])
 	require.NoError(h, err)
 
-	firstDefault, err := first.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	firstDefault, err := first.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(
 		h, []wallet.AddressInfo{firstInfo}, firstDefault,
@@ -905,9 +909,7 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	receivingInfo, err := second.GetAddressInfo(ctx, receiving)
 	require.NoError(h, err)
 
-	secondDefault, err := second.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	secondDefault, err := second.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 
 	secondFundedInfo.Balance = oneBTC
@@ -965,14 +967,10 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, secondAccounts, reopenedAccounts)
 
-	reopenedAddresses, err := first.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	reopenedAddresses, err := first.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(h, firstDefault, reopenedAddresses)
-	reopenedAddresses, err = second.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	reopenedAddresses, err = second.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(h, secondDefault, reopenedAddresses)
 

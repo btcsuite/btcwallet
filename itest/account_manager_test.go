@@ -949,9 +949,11 @@ func testAccountManagerCreateExactAccount(h *bwtest.HarnessTest) {
 	require.Zero(h, created.InternalKeyCount)
 
 	// Account creation alone must leave child addresses unallocated.
-	addresses, err := w.ListAddresses(
-		h.Context(), params.Name, waddrmgr.WitnessPubKey,
-	)
+	witnessType := waddrmgr.WitnessPubKey
+	addresses, err := w.ListAddresses(h.Context(), wallet.AddressQuery{
+		AccountName: params.Name,
+		AddrType:    &witnessType,
+	})
 	require.NoError(h, err)
 	require.Empty(h, addresses)
 
@@ -3625,9 +3627,12 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 		require.Equal(h, info, stored)
 	}
 
-	listed, err := w.ListAddresses(
-		h.Context(), params.Name, waddrmgr.NestedWitnessPubKey,
-	)
+	nestedType := waddrmgr.NestedWitnessPubKey
+	listed, err := w.ListAddresses(h.Context(), wallet.AddressQuery{
+		AccountName:    params.Name,
+		AddrType:       &nestedType,
+		IncludeDetails: true,
+	})
 	require.NoError(h, err)
 
 	external.Balance = amount

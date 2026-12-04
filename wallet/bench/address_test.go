@@ -75,11 +75,15 @@ func BenchmarkListAddresses(b *testing.B) {
 			// Resolve request inputs before timing;
 			// repeat only the native API operation.
 			ctx := b.Context()
+			taprootType := waddrmgr.TaprootPubKey
+			listQuery := wallet.AddressQuery{
+				AccountName:    "default",
+				AddrType:       &taprootType,
+				IncludeDetails: true,
+			}
 
 			return func() error {
-				_, err := w.ListAddresses(
-					ctx, "default", waddrmgr.TaprootPubKey,
-				)
+				_, err := w.ListAddresses(ctx, listQuery)
 
 				return err
 			}
