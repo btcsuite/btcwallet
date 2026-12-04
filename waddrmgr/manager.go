@@ -5,10 +5,12 @@
 package waddrmgr
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha512"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -437,6 +439,41 @@ func (m *Manager) IsWatchOnlyAccount(ns walletdb.ReadBucket, keyScope KeyScope,
 	return scopedMgr.IsWatchOnlyAccount(ns, account)
 }
 
+// lockScopedManagers snapshots and locks every scoped key manager in
+// deterministic scope order while m.mtx is held for writes.
+func (m *Manager) lockScopedManagers() []*ScopedKeyManager {
+	// Collect registered managers once and sort by their immutable
+	// (Purpose, Coin) scope so every all-scope acquisition takes scoped
+	// mutexes in one total order under m.mtx.
+	managers := make([]*ScopedKeyManager, 0, len(m.scopedManagers))
+	for _, mgr := range m.scopedManagers {
+		managers = append(managers, mgr)
+	}
+
+	slices.SortFunc(managers, func(a, b *ScopedKeyManager) int {
+		if a.scope.Purpose != b.scope.Purpose {
+			return cmp.Compare(a.scope.Purpose, b.scope.Purpose)
+		}
+
+		return cmp.Compare(a.scope.Coin, b.scope.Coin)
+	})
+
+	for _, mgr := range managers {
+		mgr.mtx.Lock()
+	}
+
+	return managers
+}
+
+// unlockScopedManagers releases scoped key manager locks in reverse order of
+// acquisition.
+func unlockScopedManagers(managers []*ScopedKeyManager) {
+	// Release in LIFO order to mirror lockScopedManagers acquisition.
+	for i := len(managers) - 1; i >= 0; i-- {
+		managers[i].mtx.Unlock()
+	}
+}
+
 // lock performs a best try effort to remove and zero all secret keys associated
 // with the address manager.
 //
@@ -444,9 +481,23 @@ func (m *Manager) IsWatchOnlyAccount(ns walletdb.ReadBucket, keyScope KeyScope,
 //
 // TODO(yy): Rename this to wipe memory for priv keys.
 func (m *Manager) lock() {
-	for _, manager := range m.scopedManagers {
-		manager.mtx.Lock()
+	// Hold every scoped manager lock across the locked transition and
+	// cryptoKeyPriv zeroing so concurrent scoped readers never observe
+	// IsLocked() == false while secret keys are being cleared.
+	scopedMgrs := m.lockScopedManagers()
+	defer unlockScopedManagers(scopedMgrs)
 
+	m.lockWithScopes(scopedMgrs)
+}
+
+// lockWithScopes marks the manager locked and wipes all scoped and root secret
+// keys while m.mtx and every scopedMgrs mutex are already held for writes.
+func (m *Manager) lockWithScopes(scopedMgrs []*ScopedKeyManager) {
+	// Publish locked state before wiping scoped and root secrets so any
+	// reader waiting on s.mtx sees IsLocked() == true immediately on wake.
+	m.locked.Store(true)
+
+	for _, manager := range scopedMgrs {
 		// Clear all of the account private keys.
 		for _, acctInfo := range manager.acctInfo {
 			if acctInfo.acctKeyPriv != nil {
@@ -454,9 +505,10 @@ func (m *Manager) lock() {
 			}
 			acctInfo.acctKeyPriv = nil
 
-			// loadAccountInfo warms the last external/internal addresses while
-			// unlocked, so those managed-address instances may also hold
-			// cleartext private key bytes outside the LRU cache.
+			// loadAccountInfo warms the last external/internal
+			// addresses while unlocked, so those managed-address
+			// instances may also hold cleartext private key bytes
+			// outside the LRU cache.
 			wipeAddressSecret(acctInfo.lastExternalAddr)
 			wipeAddressSecret(acctInfo.lastInternalAddr)
 		}
@@ -468,8 +520,6 @@ func (m *Manager) lock() {
 
 			return true
 		})
-
-		manager.mtx.Unlock()
 	}
 
 	// Remove clear text private master and crypto keys from memory.
@@ -484,8 +534,6 @@ func (m *Manager) lock() {
 	// manager needs to be able to continue to read and decrypt public data
 	// which uses a separate derived key from the database even when it is
 	// locked.
-
-	m.locked.Store(true)
 }
 
 // Close cleanly shuts down the manager.  It makes a best try effort to remove
@@ -1343,8 +1391,13 @@ func (m *Manager) ConvertToWatchingOnly(ns walletdb.ReadWriteBucket) error {
 		manager.addrs.Range(func(_ addrKey, cachedAddr *cachedAddr) bool {
 			switch addr := cachedAddr.addr.(type) {
 			case *managedAddress:
+				// Guard privKeyEncrypted mutation under
+				// privKeyMutex so concurrent public address
+				// readers never race with zeroing.
+				addr.privKeyMutex.Lock()
 				zero.Bytes(addr.privKeyEncrypted)
 				addr.privKeyEncrypted = nil
+				addr.privKeyMutex.Unlock()
 			case *scriptAddress:
 				zero.Bytes(addr.scriptEncrypted)
 				addr.scriptEncrypted = nil
@@ -1459,30 +1512,48 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 	m.cryptoKeyPriv.CopyBytes(decryptedKey)
 	zero.Bytes(decryptedKey)
 
+	// Hold every scoped manager lock alongside m.mtx across key
+	// restoration, pending deriveOnUnlock derivation, and the m.locked
+	// transition so concurrent walletdb.View readers never race on acctInfo
+	// or observe IsLocked() == false before acctKeyPriv is populated.
+	scopedMgrs := m.lockScopedManagers()
+	defer unlockScopedManagers(scopedMgrs)
+
 	// Use the crypto private key to decrypt all of the account private
 	// extended keys.
-	for _, manager := range m.scopedManagers {
+	for _, manager := range scopedMgrs {
 		for account, acctInfo := range manager.acctInfo {
-			// Imported accounts have no local private ciphertext to restore.
-			// Keep local-account decryption and its corruption checks intact.
+			// Imported accounts have no local private ciphertext to
+			// restore. Keep local-account decryption and its
+			// corruption checks intact.
 			if acctInfo.acctType == accountWatchOnly {
 				continue
 			}
 
-			decrypted, err := m.cryptoKeyPriv.Decrypt(acctInfo.acctKeyEncrypted)
+			decrypted, err := m.cryptoKeyPriv.Decrypt(
+				acctInfo.acctKeyEncrypted,
+			)
 			if err != nil {
-				m.lock()
-				str := fmt.Sprintf("failed to decrypt account %d "+
-					"private key", account)
+				// Wipe secrets without dropping scoped locks so
+				// no reader observes partially restored state.
+				m.lockWithScopes(scopedMgrs)
+
+				str := fmt.Sprintf("failed to decrypt account "+
+					"%d private key", account)
+
 				return managerError(ErrCrypto, str, err)
 			}
 
-			acctKeyPriv, err := hdkeychain.NewKeyFromString(string(decrypted))
+			acctKeyPriv, err := hdkeychain.NewKeyFromString(
+				string(decrypted),
+			)
 			zero.Bytes(decrypted)
 			if err != nil {
-				m.lock()
-				str := fmt.Sprintf("failed to regenerate account %d "+
-					"extended key", account)
+				m.lockWithScopes(scopedMgrs)
+
+				str := fmt.Sprintf("failed to regenerate "+
+					"account %d extended key", account)
+
 				return managerError(ErrKeyChain, str, err)
 			}
 			acctInfo.acctKeyPriv = acctKeyPriv
@@ -1496,7 +1567,8 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 				info.branch, info.index, true,
 			)
 			if err != nil {
-				m.lock()
+				m.lockWithScopes(scopedMgrs)
+
 				return err
 			}
 
@@ -1507,19 +1579,29 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 			addressKey.Zero()
 
 			privKeyBytes := privKey.Serialize()
-			privKeyEncrypted, err := m.cryptoKeyPriv.Encrypt(privKeyBytes)
+			privKeyEncrypted, err := m.cryptoKeyPriv.Encrypt(
+				privKeyBytes,
+			)
 			privKey.Zero()
 			if err != nil {
-				m.lock()
-				str := fmt.Sprintf("failed to encrypt private key for "+
-					"address %s", info.managedAddr.Address())
+				m.lockWithScopes(scopedMgrs)
+
+				str := fmt.Sprintf("failed to encrypt private "+
+					"key for address %s",
+					info.managedAddr.Address())
+
 				return managerError(ErrCrypto, str, err)
 			}
 
 			switch a := info.managedAddr.(type) {
 			case *managedAddress:
+				// Protect address private-key slices with
+				// privKeyMutex so concurrent public address
+				// readers never race with deriveOnUnlock.
+				a.privKeyMutex.Lock()
 				a.privKeyEncrypted = privKeyEncrypted
 				a.privKeyCT = privKeyBytes
+				a.privKeyMutex.Unlock()
 			case *scriptAddress:
 			}
 
