@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -3532,4 +3533,107 @@ func TestNewScopedKeyManagerCommit(t *testing.T) {
 				mgr.ScopesForInternalAddrTypes(schema.InternalAddrType), scope)
 		})
 	}
+}
+
+// TestManagerImportConcurrentLockSuccess verifies that importing public keys
+// with earlier start blocks concurrently with Manager Lock and Unlock cycles
+// never deadlocks on s.mtx -> m.mtx lock inversions or races on startBlock.
+func TestManagerImportConcurrentLockSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a manager with a non-zero initial start block height
+	// and pre-generate distinct public keys so every ImportPublicKey call
+	// rewinds startBlock and exercises maybeUpdateStartBlock.
+	cleanup, db, mgr := setupManager(t)
+	t.Cleanup(cleanup)
+
+	const iterations = 25
+
+	mgr.mtx.Lock()
+	mgr.syncState.startBlock = BlockStamp{Height: iterations + 10}
+	mgr.mtx.Unlock()
+
+	scoped, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	pubKeys := make([]*btcec.PublicKey, iterations)
+	for i := range iterations {
+		privKey, genErr := btcec.NewPrivateKey()
+		require.NoError(t, genErr)
+
+		pubKeys[i] = privKey.PubKey()
+	}
+
+	var wg sync.WaitGroup
+
+	errCh := make(chan error, 2)
+
+	// Act: Import distinct public keys at strictly decreasing block heights
+	// concurrently with repeated Unlock and Lock cycles.
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for i, pubKey := range pubKeys {
+			bs := &BlockStamp{Height: int32(iterations - i)}
+
+			importErr := walletdb.Update(db, func(
+				tx walletdb.ReadWriteTx) error {
+
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+				_, err := scoped.ImportPublicKey(ns, pubKey, bs)
+
+				return err
+			})
+			if importErr != nil {
+				errCh <- importErr
+
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for range iterations {
+			unlockErr := walletdb.View(db, func(
+				tx walletdb.ReadTx) error {
+
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+				return mgr.Unlock(ns, privPassphrase)
+			})
+			if unlockErr != nil {
+				errCh <- unlockErr
+
+				return
+			}
+
+			lockErr := mgr.Lock()
+			if lockErr != nil {
+				errCh <- lockErr
+
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+
+	// Assert: Every concurrent import and Lock/Unlock cycle completed
+	// without error or deadlock, and startBlock rewound to the earliest
+	// imported height.
+	for loopErr := range errCh {
+		require.NoError(t, loopErr)
+	}
+
+	mgr.mtx.RLock()
+	gotHeight := mgr.syncState.startBlock.Height
+	mgr.mtx.RUnlock()
+	require.Equal(t, int32(1), gotHeight)
 }
