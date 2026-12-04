@@ -239,119 +239,168 @@ WHERE
 -- Lists unspent UTXOs that match the provided filters.
 --
 -- How:
--- - Starts from utxos and joins transactions for tx metadata plus
---   wallet_sync_states for confirmation math.
--- - Joins addresses to return the required script_pub_key and wallet ownership,
---   then uses derived_addresses/accounts for optional account filters.
--- - Returns leased outputs too because the API models leases separately from
---   UTXO existence.
--- - Lists published creators; pending credits remain available to point reads.
--- - Intentionally does not enforce coinbase maturity because this query models
---   wallet-owned UTXO existence rather than a strictly spendable subset.
--- Performance:
--- - Restricts first by wallet, spend state, and transaction status.
--- - Uses the address/account/scope joins to keep ownership validation and
---   account filtering in one pass.
--- - Treats min/max confirmations as optional filters so callers can
---   distinguish "not set" from an explicit zero-conf request.
-SELECT
-    t.tx_hash,
-    u.output_index,
-    u.amount,
-    a.script_pub_key,
-    t.received_time,
-    t.is_coinbase,
-    t.block_height,
-    -- Enrichment columns derived from the ownership joins below.
-    a.is_derived AS address_is_derived,
-    da.address_id AS derived_address_id,
-    da.account_id,
-    acc.is_derived AS account_is_derived,
-    acc.account_number,
-    a.script_type_id AS type_id,
-    ks.purpose, -- script type, used for coin selection
-    ks.coin_type, -- BIP-43 key scope purpose
-    acc.account_name, -- BIP-43 key scope coin type
-    -- has_script: the credited address has a persisted encrypted script (e.g. a
-    -- P2WSH script-only import). LEFT JOIN, so addresses with no secret report
-    -- FALSE instead of being dropped.
-    (asec.encrypted_script IS NOT NULL)::BOOLEAN AS has_script,
-    -- Raw custody depends on address key material; HD custody is resolved in Go.
-    (
-        NOT a.is_derived
-        AND coalesce(octet_length(asec.encrypted_priv_key), 0) = 0
-    )::BOOLEAN AS raw_is_watch_only,
-    -- is_locked: TRUE when an active (non-expired) lease exists for this output.
-    -- now_utc is a caller-supplied current UTC timestamp used for the lease
-    -- expiry comparison; passed in rather than read from the DB clock so results
-    -- are deterministic/testable and consistent with the Balance/lease queries.
-    coalesce(
-        l.utxo_id IS NOT NULL
+-- - Evaluates eligibility once for unconfirmed creators and spenders.
+--   Confirmed transactions satisfy check_confirmed_published and skip
+--   eligibility and recursive conflict checks.
+-- - Anti-joins live claims, then materializes enrichment and synced height.
+--   Applying optional filters afterward preserves PostgreSQL generic hash joins.
+-- - Lists published credits, including leased and immature coinbase outputs.
+--   Pending credits stay out of discovery but remain available to point reads.
+WITH unconfirmed_eligible AS MATERIALIZED (
+    SELECT t.id
+    FROM transactions AS t
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        AND t.block_height IS NULL
+        AND t.tx_status IN (0, 1)
+        AND EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
+),
+unspent AS (
+    SELECT
+        t.id AS tx_id,
+        t.tx_hash,
+        u.id AS utxo_id,
+        u.output_index,
+        u.amount,
+        u.address_id,
+        t.received_time,
+        t.is_coinbase,
+        t.block_height
+    FROM transactions AS t
+    INNER JOIN utxos AS u ON t.id = u.tx_id
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        -- Pending credits support explicit chaining without entering discovery.
+        AND t.tx_status = 1
         AND (
-            l.expires_at IS NULL
-            OR l.expires_at > sqlc.arg('now_utc')::TIMESTAMP
-        ), FALSE
-    )::BOOLEAN AS is_locked,
-    -- Report competing transactions affecting the creator or unconfirmed ancestors.
-    (EXISTS (
-        SELECT 1 FROM conflict_affected_transactions AS affected
-        WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
-    ))::BOOLEAN AS has_conflicting_tx
-FROM transactions AS t
-INNER JOIN utxos AS u ON t.id = u.tx_id -- INNER joins enforce wallet ownership
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
-LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id -- LEFT joins: optional enrichment
-LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
-LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
+            t.block_height IS NOT NULL
+            OR t.id IN (SELECT ue.id FROM unconfirmed_eligible AS ue)
+        )
+        -- All eligible claimants reserve the credit, even without prior
+        -- ownership.
+        AND NOT EXISTS (
+            SELECT 1 FROM tx_inputs AS claim
+            INNER JOIN transactions AS spender
+                ON claim.wallet_id = spender.wallet_id
+                AND claim.tx_id = spender.id
+            WHERE
+                claim.wallet_id = sqlc.arg('wallet_id')
+                AND claim.prev_tx_hash = t.tx_hash
+                AND claim.prev_output_index = u.output_index
+                AND (
+                    spender.block_height IS NOT NULL
+                    OR (
+                        spender.tx_status IN (0, 1)
+                        AND spender.id IN (
+                            SELECT ue.id FROM unconfirmed_eligible AS ue
+                        )
+                    )
+                )
+        )
+),
+enriched AS MATERIALIZED (
+    SELECT
+        u.tx_hash,
+        u.output_index,
+        u.amount,
+        a.script_pub_key,
+        u.received_time,
+        u.is_coinbase,
+        u.block_height,
+        s.synced_height,
+        a.is_derived AS address_is_derived,
+        da.address_id AS derived_address_id,
+        da.account_id,
+        acc.is_derived AS account_is_derived,
+        acc.account_number,
+        a.script_type_id AS type_id,
+        ks.purpose,
+        ks.coin_type,
+        acc.account_name,
+        (asec.encrypted_script IS NOT NULL)::BOOLEAN AS has_script,
+        (
+            NOT a.is_derived
+            AND coalesce(octet_length(asec.encrypted_priv_key), 0) = 0
+        )::BOOLEAN AS raw_is_watch_only,
+        coalesce(
+            l.utxo_id IS NOT NULL
+            AND (
+                l.expires_at IS NULL
+                OR l.expires_at > sqlc.arg('now_utc')::TIMESTAMP
+            ), FALSE
+        )::BOOLEAN AS is_locked,
+        (
+            u.block_height IS NULL
+            AND EXISTS (
+                SELECT 1 FROM conflict_affected_transactions AS affected
+                WHERE
+                    affected.wallet_id = sqlc.arg('wallet_id')
+                    AND affected.id = u.tx_id
+            )
+        )::BOOLEAN AS has_conflicting_tx
+    FROM unspent AS u
+    INNER JOIN addresses AS a ON u.address_id = a.id
+    LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+    LEFT JOIN accounts AS acc ON da.account_id = acc.id
+    LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
+    LEFT JOIN utxo_leases AS l ON u.utxo_id = l.utxo_id
+    LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+    LEFT JOIN wallet_sync_states AS s ON s.wallet_id = sqlc.arg('wallet_id')
+    WHERE a.wallet_id = sqlc.arg('wallet_id')
+)
+SELECT
+    e.tx_hash,
+    e.output_index,
+    e.amount,
+    e.script_pub_key,
+    e.received_time,
+    e.is_coinbase,
+    e.block_height,
+    -- Cast non-null BIGINT so database/sql scans int64 without string formatting.
+    coalesce(e.synced_height, -1)::BIGINT AS synced_height,
+    e.address_is_derived,
+    e.derived_address_id,
+    e.account_id,
+    e.account_is_derived,
+    e.account_number,
+    e.type_id,
+    e.purpose,
+    e.coin_type,
+    e.account_name,
+    e.has_script,
+    e.raw_is_watch_only,
+    e.is_locked,
+    e.has_conflicting_tx
+FROM enriched AS e
 WHERE
-    t.wallet_id = sqlc.arg('wallet_id')
-    AND a.wallet_id = sqlc.arg('wallet_id')
-    -- Pending credits support explicit chaining without entering discovery.
-    AND t.tx_status = 1
-    AND EXISTS (
-        SELECT 1 FROM eligible_transactions AS eligible
-        WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
-    )
-    -- All eligible claimants reserve the credit, even without prior ownership.
-    AND NOT EXISTS (
-        SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
-            ON claim.wallet_id = claimant.wallet_id AND claim.tx_id = claimant.id
-        WHERE
-            claim.wallet_id = t.wallet_id AND claim.prev_tx_hash = t.tx_hash
-            AND claim.prev_output_index = u.output_index
-    )
-    AND (
+    (
         sqlc.narg('purpose')::BIGINT IS NULL
-        OR ks.purpose = sqlc.narg('purpose')::BIGINT
+        OR e.purpose = sqlc.narg('purpose')::BIGINT
     )
     AND (
         sqlc.narg('coin_type')::BIGINT IS NULL
-        OR ks.coin_type = sqlc.narg('coin_type')::BIGINT
+        OR e.coin_type = sqlc.narg('coin_type')::BIGINT
     )
     AND (
         sqlc.narg('account_number')::BIGINT IS NULL
-        OR (
-            -- Select imported accounts too when their account number matches.
-            acc.account_number = sqlc.narg('account_number')::BIGINT
-        )
+        OR e.account_number = sqlc.narg('account_number')::BIGINT
     )
     AND (
         sqlc.narg('account_name')::TEXT IS NULL
-        OR acc.account_name = sqlc.narg('account_name')::TEXT
+        OR e.account_name = sqlc.narg('account_name')::TEXT
     )
     AND (
         sqlc.narg('min_confirms')::INTEGER IS NULL
         OR sqlc.narg('min_confirms')::INTEGER = 0
         OR (
             CASE
-                WHEN t.block_height IS NULL THEN 0
-                WHEN s.synced_height IS NULL THEN NULL
-                WHEN t.block_height > s.synced_height THEN NULL
-                ELSE s.synced_height - t.block_height + 1
+                WHEN e.block_height IS NULL THEN 0
+                WHEN e.synced_height IS NULL THEN NULL
+                WHEN e.block_height > e.synced_height THEN NULL
+                ELSE e.synced_height - e.block_height + 1
             END
         ) >= sqlc.narg('min_confirms')::INTEGER
     )
@@ -359,14 +408,14 @@ WHERE
         sqlc.narg('max_confirms')::INTEGER IS NULL
         OR (
             CASE
-                WHEN t.block_height IS NULL THEN 0
-                WHEN s.synced_height IS NULL THEN NULL
-                WHEN t.block_height > s.synced_height THEN NULL
-                ELSE s.synced_height - t.block_height + 1
+                WHEN e.block_height IS NULL THEN 0
+                WHEN e.synced_height IS NULL THEN NULL
+                WHEN e.block_height > e.synced_height THEN NULL
+                ELSE e.synced_height - e.block_height + 1
             END
         ) <= sqlc.narg('max_confirms')::INTEGER
     )
-ORDER BY u.amount, t.tx_hash, u.output_index;
+ORDER BY e.amount, e.tx_hash, e.output_index;
 
 -- name: Balance :one
 -- Returns the total and locked value represented by the wallet's current
