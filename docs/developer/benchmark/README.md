@@ -42,7 +42,7 @@ allocation, and smaller-node tables.
 | --- | ---: | ---: | ---: | ---: |
 | [ListUnspent](list_unspent.md) | 144.7 ms | 116.0 ms | 1.78 s | 172.5 ms |
 | [GetUtxo](get_utxo.md) | 18.6 µs | 54.0 ms | 1.56 ms | 1.46 ms |
-| [ListAddresses](list_addresses.md) | 37.0 s (1 call) | 1,410 s (1 call) | 169 ms (1 call) | 200 ms (1 call) |
+| [ListAddresses](list_addresses.md) | 37.0 s (1 call) | 34.3 s (1 call) | 169 ms (1 call) | 200 ms (1 call) |
 | [GetAddressInfo](get_address_info.md) | 3.3 µs | 33.8 µs | 256.9 µs | 120.4 µs |
 | [GetTx](get_tx.md) | 10.9 µs | 13.6 µs | 1.46 ms | 215.9 µs |
 | [ListTxns](list_txns.md) | 370.2 ms | 185.8 ms | 177.5 ms | 2.28 s |
