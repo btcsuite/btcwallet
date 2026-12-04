@@ -1501,7 +1501,10 @@ func TestListAddresses(t *testing.T) {
 			Scope:       &scope,
 			Page:        req,
 		},
-	).Return(addressIter(db.AddressInfo{ScriptPubKey: pkScript})).Once()
+	).Return(addressIter(db.AddressInfo{
+		ScriptPubKey: pkScript,
+		AddrType:     db.WitnessPubKey,
+	})).Once()
 	deps.store.On(
 		"ListAddressBalances", mock.Anything, db.ListAddressBalancesQuery{
 			WalletID:    w.id,
@@ -1519,9 +1522,11 @@ func TestListAddresses(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Assert: The address reports the balance stored for its script.
+	// Assert: The listed address carries its type and the credit sum
+	// for its script.
 	require.Len(t, addrs, 1)
-	require.Equal(t, addr.String(), addrs[0].Address.String())
+	require.Equal(t, addr.String(), addrs[0].Addr.String())
+	require.Equal(t, waddrmgr.WitnessPubKey, addrs[0].AddrType)
 	require.Equal(t, btcutil.Amount(1000), addrs[0].Balance)
 }
 
@@ -1644,7 +1649,7 @@ func TestListAddressesImportedAlias(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, addrs, 1)
-	require.Equal(t, witnessAddr.String(), addrs[0].Address.String())
+	require.Equal(t, witnessAddr.String(), addrs[0].Addr.String())
 	require.Equal(t, btcutil.Amount(1000), addrs[0].Balance)
 }
 

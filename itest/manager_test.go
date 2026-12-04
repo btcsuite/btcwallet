@@ -888,21 +888,32 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	// The shared default name lists exactly each Wallet's own addresses and
 	// balances: the first Wallet's spent funding address, and the second
 	// Wallet's funding and receiving addresses.
+	firstInfo, err := first.GetAddressInfo(ctx, firstFunded[0])
+	require.NoError(h, err)
+
 	firstDefault, err := first.ListAddresses(
 		ctx, waddrmgr.DefaultAccountName, addrType,
 	)
 	require.NoError(h, err)
 	require.Equal(
-		h, []wallet.AddressProperty{{Address: firstFunded[0]}}, firstDefault,
+		h, []wallet.AddressInfo{firstInfo}, firstDefault,
 	)
+
+	secondFundedInfo, err := second.GetAddressInfo(ctx, secondFunded[0])
+	require.NoError(h, err)
+
+	receivingInfo, err := second.GetAddressInfo(ctx, receiving)
+	require.NoError(h, err)
 
 	secondDefault, err := second.ListAddresses(
 		ctx, waddrmgr.DefaultAccountName, addrType,
 	)
 	require.NoError(h, err)
-	require.ElementsMatch(h, []wallet.AddressProperty{
-		{Address: secondFunded[0], Balance: oneBTC},
-		{Address: receiving, Balance: oneBTC - spendFee},
+
+	secondFundedInfo.Balance = oneBTC
+	receivingInfo.Balance = oneBTC - spendFee
+	require.ElementsMatch(h, []wallet.AddressInfo{
+		secondFundedInfo, receivingInfo,
 	}, secondDefault)
 
 	// Act: Stop the Manager and start a fresh one over the same database.

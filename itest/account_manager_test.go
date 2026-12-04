@@ -3629,10 +3629,9 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 		h.Context(), params.Name, waddrmgr.NestedWitnessPubKey,
 	)
 	require.NoError(h, err)
-	require.Contains(h, listed, wallet.AddressProperty{
-		Address: external.Addr,
-		Balance: amount,
-	})
+
+	external.Balance = amount
+	require.Contains(h, listed, external)
 }
 
 // testAccountManagerAllocatePathBoundKey verifies imported purpose-1017 keys
