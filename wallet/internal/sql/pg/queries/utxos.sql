@@ -69,6 +69,81 @@ WHERE
             AND claim.prev_output_index = u.output_index
     );
 
+-- name: GetUtxoFastByOutpoint :one
+-- Retrieves one candidate UTXO without expanding recursive eligibility views.
+--
+-- How:
+-- - Resolves the outpoint via wallet-scoped tx hash and unique outpoint index,
+--   selecting wallet_sync_states.synced_height inline for confirmation math.
+-- - Probes tx_inputs once to classify live claims: 0 = no live claim, 1 =
+--   unconfirmed live claim only, 2 = confirmed claim.
+-- - Callers return directly for confirmed unspent credits (claim_state = 0),
+--   return not-found for confirmed spends (claim_state = 2), and fall back to
+--   GetUtxoByOutpoint for unconfirmed creators or live unconfirmed claims.
+-- Performance:
+-- - Avoids recursive-CTE plan initialization on misses and confirmed lookups.
+SELECT
+    t.tx_hash,
+    u.output_index,
+    u.amount,
+    a.script_pub_key,
+    t.received_time,
+    t.is_coinbase,
+    t.block_height,
+    -- Cast non-null BIGINT so database/sql scans int64 without string formatting.
+    coalesce(s.synced_height, -1)::BIGINT AS synced_height,
+    a.is_derived AS address_is_derived,
+    da.address_id AS derived_address_id,
+    da.account_id,
+    acc.is_derived AS account_is_derived,
+    acc.account_number,
+    a.script_type_id AS type_id,
+    ks.purpose,
+    ks.coin_type,
+    acc.account_name,
+    (asec.encrypted_script IS NOT NULL)::BOOLEAN AS has_script,
+    (
+        NOT a.is_derived
+        AND coalesce(octet_length(asec.encrypted_priv_key), 0) = 0
+    )::BOOLEAN AS raw_is_watch_only,
+    coalesce(
+        l.utxo_id IS NOT NULL
+        AND (
+            l.expires_at IS NULL
+            OR l.expires_at > sqlc.arg('now_utc')::TIMESTAMP
+        ), FALSE
+    )::BOOLEAN AS is_locked,
+    FALSE::BOOLEAN AS has_conflicting_tx,
+    -- Classify live claims in one indexed probe (0=none, 1=unconfirmed,
+    -- 2=confirmed) so callers can resolve confirmed credits without views.
+    coalesce((
+        SELECT
+            max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
+        FROM tx_inputs AS claim
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+            AND spender.tx_status IN (0, 1)
+    ), 0)::INTEGER AS claim_state
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
+LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id
+LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND a.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_hash = sqlc.arg('tx_hash')
+    AND u.output_index = sqlc.arg('output_index')
+    AND t.tx_status IN (0, 1);
+
 -- name: GetUtxoByOutpoint :one
 -- Retrieves a single unspent UTXO by its outpoint.
 --
@@ -92,6 +167,8 @@ SELECT
     t.received_time,
     t.is_coinbase,
     t.block_height,
+    -- Cast non-null BIGINT so database/sql scans int64 without string formatting.
+    coalesce(s.synced_height, -1)::BIGINT AS synced_height,
     -- Enrichment columns derived from the ownership joins below.
     a.is_derived AS address_is_derived,
     da.address_id AS derived_address_id,
@@ -126,7 +203,10 @@ SELECT
     (EXISTS (
         SELECT 1 FROM conflict_affected_transactions AS affected
         WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
-    ))::BOOLEAN AS has_conflicting_tx
+    ))::BOOLEAN AS has_conflicting_tx,
+    -- Placeholder matching GetUtxoFastByOutpointRow for direct Go conversion;
+    -- callers must only inspect claim_state on the fast-path probe result.
+    0::INTEGER AS claim_state
 FROM transactions AS t
 INNER JOIN utxos AS u ON t.id = u.tx_id -- INNER joins enforce wallet ownership
 INNER JOIN addresses AS a ON u.address_id = a.id
@@ -135,6 +215,7 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
 LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id -- LEFT joins: optional enrichment
 LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
 WHERE
     t.wallet_id = sqlc.arg('wallet_id')
     AND a.wallet_id = sqlc.arg('wallet_id')
