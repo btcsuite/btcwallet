@@ -165,6 +165,22 @@ func TestListAddressBalancesMatchesListedCredits(t *testing.T) {
 	}
 
 	require.Equal(t, listed, balances)
+
+	// Act: Read each address separately. The first has pending and
+	// ineligible credits, and the second has spent and conflicting credits.
+	scripts := [][]byte{addrOne.ScriptPubKey, addrTwo.ScriptPubKey}
+	for _, script := range scripts {
+		info, err := store.GetAddress(t.Context(), db.GetAddressQuery{
+			WalletID:       walletID,
+			ScriptPubKey:   script,
+			IncludeBalance: true,
+		})
+
+		// Assert: The point read reports the same eligible sum for just
+		// this script, even though other addresses also have credits.
+		require.NoError(t, err)
+		require.Equal(t, balances[string(script)], info.Balance)
+	}
 }
 
 // TestListAddressBalancesUnknownAccount verifies that an account absent from

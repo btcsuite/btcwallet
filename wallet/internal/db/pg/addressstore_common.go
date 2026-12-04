@@ -51,6 +51,7 @@ func addressSecretByIDRowToSecret(
 // generic conversion function to handle all address query result types.
 type addressInfoRow interface {
 	sqlc.GetAddressByScriptPubKeyRow |
+		sqlc.GetAddressByScriptPubKeyWithBalanceRow |
 		sqlc.ListAddressesByAccountRow |
 		sqlc.GetOldestUnusedAddressRow |
 		sqlc.ListAddressesByScriptPubKeysRow |
@@ -63,6 +64,19 @@ func addressRowToInfo[T addressInfoRow](row T) (*db.AddressInfo, error) {
 	// the shared converter still supplies the existing HD account custody.
 	switch base := any(row).(type) {
 	case sqlc.GetAddressByScriptPubKeyRow:
+		return addressFieldsToInfo(
+			base.ID, base.DerivedAddressID, base.AccountID,
+			base.AccountNumber, base.AccountName, base.MasterFingerprint,
+			base.Purpose, base.CoinType, base.ScriptTypeID,
+			base.AddressBranch, base.AddressIndex, base.IsDerived,
+			base.AccountIsDerived, base.ScriptPubKey,
+			base.PubKey, base.CreatedAt,
+			base.IsWatchOnly, base.HasScript, base.IsUsed,
+		)
+
+	case sqlc.GetAddressByScriptPubKeyWithBalanceRow:
+		// Keep the metadata projection identical to the point read.
+		// The Store applies the separately requested balance.
 		return addressFieldsToInfo(
 			base.ID, base.DerivedAddressID, base.AccountID,
 			base.AccountNumber, base.AccountName, base.MasterFingerprint,
