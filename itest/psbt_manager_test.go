@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -21,6 +22,7 @@ import (
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,6 +134,63 @@ func testPsbtManagerDecorateOwnedInputs(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Same(h, packet, result)
 	require.Same(h, tx, packet.UnsignedTx)
+	require.Equal(h, want, packet)
+}
+
+// testPsbtManagerDecorateLeasedInputs proves that DecorateInputs enriches
+// wallet-owned UTXOs that are already leased via LeaseOutput identically to
+// unlocked UTXOs across all database backends.
+func testPsbtManagerDecorateLeasedInputs(h *bwtest.HarnessTest) {
+	// Arrange: Fund a wallet with one native SegWit UTXO and one Taproot
+	// UTXO, then lease both outputs under an active lock ID before
+	// constructing the unsigned PSBT.
+	ctx := h.Context()
+	w, native := h.NewWallet(bwtest.WalletFixture{
+		Seed:     h.SeedFromTestName(),
+		AddrType: waddrmgr.WitnessPubKey,
+		Amounts:  []btcutil.Amount{100_000},
+	})
+	taproot := h.FundWalletOfType(w, waddrmgr.TaprootPubKey, 100_000)
+
+	nativeOp := native.WalletOutpoints[0]
+	taprootOp := taproot.WalletOutpoints[0]
+	nativeOutput := native.Tx.TxOut[nativeOp.Index]
+	taprootOutput := taproot.Tx.TxOut[taprootOp.Index]
+	nativeOrigin := psbtFundedCoinDerivation(h, w, nativeOutput)
+	taprootOrigin := psbtFundedCoinDerivation(h, w, taprootOutput)
+
+	lockID := wtxmgr.LockID{1}
+	_, err := w.LeaseOutput(ctx, lockID, nativeOp, time.Minute)
+	require.NoError(h, err)
+
+	_, err = w.LeaseOutput(ctx, lockID, taprootOp, time.Minute)
+	require.NoError(h, err)
+
+	packet := psbtTestPacket(h.T, nativeOp, taprootOp)
+	want := psbtTestPacket(h.T, nativeOp, taprootOp)
+	want.Inputs[0] = psbt.PInput{
+		NonWitnessUtxo:  native.Tx,
+		WitnessUtxo:     nativeOutput,
+		SighashType:     txscript.SigHashAll,
+		Bip32Derivation: []*psbt.Bip32Derivation{nativeOrigin},
+	}
+	want.Inputs[1] = psbt.PInput{
+		WitnessUtxo:        taprootOutput,
+		TaprootInternalKey: taprootOrigin.PubKey[1:],
+		TaprootBip32Derivation: []*psbt.TaprootBip32Derivation{{
+			XOnlyPubKey:          taprootOrigin.PubKey[1:],
+			MasterKeyFingerprint: taprootOrigin.MasterKeyFingerprint,
+			Bip32Path:            taprootOrigin.Bip32Path,
+		}},
+	}
+
+	// Act: Decorate the PSBT while both wallet inputs are actively leased.
+	result, err := w.DecorateInputs(ctx, packet, false)
+
+	// Assert: Both leased inputs are enriched identically to unlocked
+	// wallet UTXOs without requiring lease release.
+	require.NoError(h, err)
+	require.Same(h, packet, result)
 	require.Equal(h, want, packet)
 }
 
@@ -1162,6 +1221,45 @@ func testPsbtManagerSignRejectNil(h *bwtest.HarnessTest) {
 	// Assert: The missing packet is named.
 	require.ErrorIs(h, err, wallet.ErrPacketNil)
 	require.Nil(h, result)
+}
+
+// testPsbtManagerSignSkipForeignOverlappingPath verifies that SignPsbt skips a
+// foreign key at an overlapping wallet path while signing the wallet's own
+// input and leaving derivation slices intact.
+func testPsbtManagerSignSkipForeignOverlappingPath(h *bwtest.HarnessTest) {
+	// Arrange: Input 0 holds the wallet's coin plus a foreign origin;
+	// Input 1 pairs a foreign key with the wallet's path.
+	w, funding := h.NewWallet(bwtest.WalletFixture{
+		AddrType: waddrmgr.WitnessPubKey,
+		Amounts:  []btcutil.Amount{oneBTC},
+		Unlocked: true,
+	})
+	packet := newDecoratedPsbt(
+		h, w, funding.WalletOutpoints[0], unknownOutpoint(),
+	)
+	addExternalPsbtInput(h, &packet.Inputs[1])
+
+	in0, in1 := &packet.Inputs[0], &packet.Inputs[1]
+	foreignOrigin := *in0.Bip32Derivation[0]
+	foreignOrigin.PubKey = psbtExternalKey().PubKey().SerializeCompressed()
+	in0.Bip32Derivation = append(in0.Bip32Derivation, &foreignOrigin)
+	in1.Bip32Derivation = []*psbt.Bip32Derivation{&foreignOrigin}
+
+	want0 := slices.Clone(in0.Bip32Derivation)
+	want1 := slices.Clone(in1.Bip32Derivation)
+
+	// Act: Sign the collaborative packet.
+	result, err := w.SignPsbt(
+		h.Context(), &wallet.SignPsbtParams{Packet: packet},
+	)
+
+	// Assert: Only input 0 is signed and derivation slices stay intact.
+	require.NoError(h, err)
+	require.Equal(h, []uint32{0}, result.SignedInputs)
+	require.Len(h, packet.Inputs[0].PartialSigs, 1)
+	require.Empty(h, packet.Inputs[1].PartialSigs)
+	require.Equal(h, want0, packet.Inputs[0].Bip32Derivation)
+	require.Equal(h, want1, packet.Inputs[1].Bip32Derivation)
 }
 
 // testPsbtManagerSignRejectMissingLeaf verifies that a Taproot script-path
