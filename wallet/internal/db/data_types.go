@@ -823,6 +823,10 @@ type AddressInfo struct {
 	// the abandoned tx (see ADR 0011). SQL backends derive via
 	// EXISTS on utxos; kvdb reads waddrmgr's sticky bit.
 	IsUsed bool
+
+	// Balance sums the address's eligible listed credits when a point
+	// lookup requests the amount. Other address reads leave it zero.
+	Balance btcutil.Amount
 }
 
 // AddressSecret contains sensitive encrypted material for an address.
@@ -930,6 +934,9 @@ type GetAddressQuery struct {
 
 	// ScriptPubKey is the script pubkey to be fetched.
 	ScriptPubKey []byte
+
+	// IncludeBalance asks GetAddress to sum the address's unspent credits.
+	IncludeBalance bool
 }
 
 // ResolveOwnedAddressesQuery contains the parameters for a batched,
