@@ -225,6 +225,85 @@ func TestListUnspentFiltersRawImportsByAlias(t *testing.T) {
 	require.Equal(t, btcutil.Amount(200000), utxos[0].Amount)
 }
 
+// TestListUnspentUsesStoreSyncedHeight verifies that SQL-mode ListUnspent
+// computes confirmations from the store rows' inline SyncedHeight without
+// calling GetWallet.
+func TestListUnspentUsesStoreSyncedHeight(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a SQL-mode mock wallet (addrStore == nil) with one
+	// mined credit carrying inline SyncedHeight and only a ListUTXOs
+	// expectation so any GetWallet fallback fails the test.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	addr, err := address.NewAddressPubKey(
+		privKey.PubKey().SerializeCompressed(), &chainParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	query := UtxoQuery{MinConfs: 0, MaxConfs: 999999}
+	minConfs := query.MinConfs
+	maxConfs := query.MaxConfs
+	utxoInfo := db.UtxoInfo{
+		OutPoint:     wire.OutPoint{Hash: [32]byte{8}, Index: 0},
+		Amount:       75000,
+		PkScript:     pkScript,
+		Height:       91,
+		AccountName:  defaultAccountName,
+		AddrType:     db.WitnessPubKey,
+		SyncedHeight: 100,
+	}
+
+	mocks.store.On(
+		"ListUTXOs", mock.Anything, db.ListUtxosQuery{
+			WalletID: w.id,
+			MinConfs: &minConfs,
+			MaxConfs: &maxConfs,
+		},
+	).Return([]db.UtxoInfo{utxoInfo}, nil).Once()
+
+	// Act: List unspent outputs through the SQL-mode wallet.
+	utxos, err := w.ListUnspent(t.Context(), query)
+
+	// Assert: Confirmations reflect the row's inline SyncedHeight and no
+	// GetWallet fallback occurred.
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, int32(10), utxos[0].Confirmations)
+}
+
+// TestListUnspentEmptySkipsSyncedTo verifies that SQL-mode ListUnspent returns
+// an empty non-nil slice without calling GetWallet when the store has no UTXOs.
+func TestListUnspentEmptySkipsSyncedTo(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a SQL-mode mock wallet returning no UTXOs and register
+	// no GetWallet expectation so an extra SyncedTo lookup fails the test.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	query := UtxoQuery{MinConfs: 1, MaxConfs: 999999}
+	minConfs := query.MinConfs
+	maxConfs := query.MaxConfs
+
+	mocks.store.On(
+		"ListUTXOs", mock.Anything, db.ListUtxosQuery{
+			WalletID: w.id,
+			MinConfs: &minConfs,
+			MaxConfs: &maxConfs,
+		},
+	).Return([]db.UtxoInfo{}, nil).Once()
+
+	// Act: Call ListUnspent against the empty store result.
+	utxos, err := w.ListUnspent(t.Context(), query)
+
+	// Assert: The call succeeds with a non-nil empty slice and skips SyncedTo.
+	require.NoError(t, err)
+	require.NotNil(t, utxos)
+	require.Empty(t, utxos)
+}
+
 // TestGetUtxo tests that the GetUtxo method can successfully retrieve a UTXO.
 func TestGetUtxo(t *testing.T) {
 	t.Parallel()
@@ -318,11 +397,83 @@ func TestGetUtxoUsesStoreSpendableOverride(t *testing.T) {
 	require.False(t, utxo.Spendable)
 }
 
-// TestGetUtxoErr tests the error conditions of the GetUtxo method.
+// TestGetUtxoUsesStoreSyncedHeight verifies that SQL-mode GetUtxo computes
+// confirmations from the store row's inline SyncedHeight without calling
+// GetWallet.
+func TestGetUtxoUsesStoreSyncedHeight(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build one deterministic P2PK script shared across both
+	// synced-tip and unknown-tip cases.
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	addr, err := address.NewAddressPubKey(
+		privKey.PubKey().SerializeCompressed(), &chainParams,
+	)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name          string
+		syncedHeight  int32
+		expectedConfs int32
+	}{
+		{
+			name:          "inline synced tip",
+			syncedHeight:  100,
+			expectedConfs: 10,
+		},
+		{
+			name:          "unknown synced tip",
+			syncedHeight:  -1,
+			expectedConfs: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Start a SQL-mode mock wallet (addrStore == nil)
+			// with only a GetUtxo expectation so any GetWallet call fails.
+			w, mocks := createStartedSQLWalletWithMocks(t)
+			outPoint := wire.OutPoint{Hash: [32]byte{7}, Index: 0}
+			utxoInfo := &db.UtxoInfo{
+				OutPoint:     outPoint,
+				Amount:       50000,
+				PkScript:     pkScript,
+				Height:       91,
+				AccountName:  defaultAccountName,
+				AddrType:     db.WitnessPubKey,
+				SyncedHeight: tc.syncedHeight,
+			}
+
+			mocks.store.On(
+				"GetUtxo", mock.Anything, db.GetUtxoQuery{
+					WalletID: w.id,
+					OutPoint: outPoint,
+				},
+			).Return(utxoInfo, nil).Once()
+
+			// Act: Resolve the UTXO through Wallet.GetUtxo.
+			utxo, err := w.GetUtxo(t.Context(), outPoint)
+
+			// Assert: Confirmations reflect inline SyncedHeight directly.
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedConfs, utxo.Confirmations)
+		})
+	}
+}
+
+// TestGetUtxoErr tests that a missing UTXO maps to ErrUnknownOutput and skips
+// any follow-up wallet lookup on SQL wallets.
 func TestGetUtxoErr(t *testing.T) {
 	t.Parallel()
 
-	w, mocks := createStartedWalletWithMocks(t)
+	// Arrange: Use a SQL-mode mock wallet with only a GetUtxo miss expectation
+	// so any unexpected GetWallet lookup fails the test.
+	w, mocks := createStartedSQLWalletWithMocks(t)
 
 	utxoNotFound := wire.OutPoint{Hash: [32]byte{2}, Index: 0}
 	mocks.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
@@ -330,7 +481,10 @@ func TestGetUtxoErr(t *testing.T) {
 		OutPoint: utxoNotFound,
 	}).Return((*db.UtxoInfo)(nil), db.ErrUtxoNotFound).Once()
 
+	// Act: Request the missing outpoint through Wallet.GetUtxo.
 	utxo, err := w.GetUtxo(t.Context(), utxoNotFound)
+
+	// Assert: Miss returns ErrUnknownOutput with a nil UTXO result.
 	require.ErrorIs(t, err, ErrUnknownOutput)
 	require.Nil(t, utxo)
 }
