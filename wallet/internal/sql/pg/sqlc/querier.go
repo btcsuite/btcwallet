@@ -12,10 +12,24 @@ import (
 type Querier interface {
 	// AccountBalance returns the confirmed/unconfirmed balance for one account,
 	// summed from the wallet's well-formed derived-address UTXO set at read time.
+	//
+	// Performance:
+	// - Confirmed transactions are always eligible and never conflict-affected,
+	//   so the recursive eligibility and conflict views run once per statement
+	//   over the wallet's unconfirmed transactions instead of once per credit and
+	//   claimant. Per-row view subplans also inflated PostgreSQL cost estimates
+	//   enough to select cross-product joins on mid-sized wallets.
 	AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error)
 	// AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
 	// account in account_ids that has well-formed funded UTXOs, grouped by
 	// account_id.
+	//
+	// Performance:
+	// - Confirmed transactions are always eligible and never conflict-affected,
+	//   so the recursive eligibility and conflict views run once per statement
+	//   over the wallet's unconfirmed transactions instead of once per credit and
+	//   claimant. Per-row view subplans also inflated PostgreSQL cost estimates
+	//   enough to select cross-product joins on mid-sized wallets.
 	AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error)
 	// Acquires or renews a lease for an outpoint and returns the resulting
 	// expiration time.
