@@ -84,7 +84,7 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 
 			for b.Loop() {
 				_, err := listAddressesDeprecated(
-					bw.Wallet, accountNumber,
+					bw.Wallet, scopes[0], accountNumber,
 				)
 				require.NoError(b, err)
 			}
@@ -112,8 +112,8 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 		})
 	}
 
-	// Use shared node data alongside the original growth matrix.
-	// Preserve native workflows; the report states scope/balance differences.
+	// Use the shared node data and select the same BIP86/default account
+	// on the legacy and maintained wallet paths.
 	b.Run("matched", func(b *testing.B) {
 		RunKVDBBenchmark(b,
 			func(b *testing.B, w *Wallet,
@@ -121,10 +121,11 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 
 				b.Helper()
 
-				// Include the original caller's address and receipt reads.
+				// Keep the batched balance lookup inside the timed wallet read.
 				return func() error {
 					result, err := listAddressesDeprecated(
-						w, waddrmgr.DefaultAccountNum,
+						w, waddrmgr.KeyScopeBIP0086,
+						waddrmgr.DefaultAccountNum,
 					)
 
 					// Retain the result without inspecting its contents.
