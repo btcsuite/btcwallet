@@ -1674,22 +1674,69 @@ func (w *Wallet) planPsbtInputs(ctx context.Context, packet *psbt.Packet,
 	sigHashes *txscript.TxSigHashes, tweaks map[int]KeyTweak,
 	autoFinalize bool) ([]*psbtSignPlan, error) {
 
-	for i := range tweaks {
-		if i < 0 || i >= len(packet.Inputs) {
-			return nil, fmt.Errorf("%w: tweak for input %d of %d",
-				ErrInvalidSignParam, i, len(packet.Inputs))
+	err := validatePsbtTweaks(tweaks, len(packet.Inputs))
+	if err != nil {
+		return nil, err
+	}
+
+	if autoFinalize {
+		return w.planFinalizePsbtInputs(ctx, packet, sigHashes, tweaks)
+	}
+
+	// Pass 1 validates packet-local invariants across every input before
+	// Pass 2 performs any vault key lookups.
+	utxos, err := precheckSignPsbtInputs(packet, tweaks)
+	if err != nil {
+		return nil, err
+	}
+
+	plans := make([]*psbtSignPlan, 0, len(packet.Inputs))
+	for i, utxo := range utxos {
+		if utxo == nil {
+			continue
+		}
+
+		plan, sign, err := w.planPsbtInput(
+			ctx, packet, i, sigHashes, tweaks,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+
+		if sign {
+			plans = append(plans, plan)
 		}
 	}
+
+	return plans, nil
+}
+
+// validatePsbtTweaks rejects any InputTweaks entry targeting an out-of-range
+// input index before input planning starts.
+func validatePsbtTweaks(tweaks map[int]KeyTweak, inputCount int) error {
+	for i := range tweaks {
+		if i < 0 || i >= inputCount {
+			return fmt.Errorf("%w: tweak for input %d of %d",
+				ErrInvalidSignParam, i, inputCount)
+		}
+	}
+
+	return nil
+}
+
+// planFinalizePsbtInputs runs strict single-origin planning for FinalizePsbt
+// and verifies derived account keys before any signing occurs.
+func (w *Wallet) planFinalizePsbtInputs(ctx context.Context,
+	packet *psbt.Packet, sigHashes *txscript.TxSigHashes,
+	tweaks map[int]KeyTweak) ([]*psbtSignPlan, error) {
 
 	plans := make([]*psbtSignPlan, 0, len(packet.Inputs))
 	for i := range packet.Inputs {
 		plan, sign, err := w.planPsbtInput(
 			ctx, packet, i, sigHashes, tweaks,
 		)
-		if autoFinalize {
-			sign, err = autoSignable(&packet.Inputs[i], plan, sign, err)
-		}
 
+		sign, err = autoSignable(&packet.Inputs[i], plan, sign, err)
 		if err != nil {
 			return nil, fmt.Errorf("input %d: %w", i, err)
 		}
@@ -1701,11 +1748,113 @@ func (w *Wallet) planPsbtInputs(ctx context.Context, packet *psbt.Packet,
 
 	// Every input is planned before any public key is derived, so an input
 	// FinalizePsbt refuses fails before any key access.
-	if autoFinalize {
-		return w.recordKeyPlans(ctx, plans)
+	return w.recordKeyPlans(ctx, plans)
+}
+
+// precheckSignPsbtInputs runs packet-local prechecks for every SignPsbt input,
+// returning the resolved prevout per candidate input (or nil when skipped).
+func precheckSignPsbtInputs(packet *psbt.Packet,
+	tweaks map[int]KeyTweak) ([]*wire.TxOut, error) {
+
+	utxos := make([]*wire.TxOut, len(packet.Inputs))
+	for i := range packet.Inputs {
+		utxo, keep, err := precheckSignPsbtInput(packet, i, tweaks[i])
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+
+		if keep {
+			utxos[i] = utxo
+		}
 	}
 
-	return plans, nil
+	return utxos, nil
+}
+
+// precheckSignPsbtInput validates packet-local invariants before any vault
+// lookup, returning keep=false when input idx can be skipped immediately.
+func precheckSignPsbtInput(packet *psbt.Packet, idx int,
+	tweak KeyTweak) (*wire.TxOut, bool, error) {
+
+	pInput := &packet.Inputs[idx]
+	if shouldSkipInput(pInput, idx) {
+		return nil, false, nil
+	}
+
+	utxo, err := fetchPsbtUtxo(packet, idx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Refuse disagreeing 1+1 origins before any vault reads.
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	if len(tap) == 1 && len(bip) == 1 && !originsAgree(bip[0], tap[0]) {
+		return nil, false, ErrAmbiguousDerivation
+	}
+
+	err = checkSignPsbtSighash(packet, idx, utxo)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Fast-skip untweaked single-origin inputs that already carry a
+	// signature so repeated SignPsbt calls avoid vault lookups.
+	if tweak == (KeyTweak{}) && singleOriginSigned(pInput, utxo) {
+		return nil, false, nil
+	}
+
+	return utxo, true, nil
+}
+
+// checkSignPsbtSighash rejects unsafe SIGHASH_SINGLE on Taproot or parsed
+// legacy inputs while deferring scriptless foreign inputs to Pass 2.
+func checkSignPsbtSighash(packet *psbt.Packet, idx int,
+	utxo *wire.TxOut) error {
+
+	pInput := &packet.Inputs[idx]
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	isTap := len(bip) == 0 || txscript.IsPayToTaproot(utxo.PkScript)
+
+	if len(tap) > 0 && isTap {
+		return refuseSingleWithoutOutput(packet, idx)
+	}
+
+	if len(bip) > 0 {
+		scriptCtx, err := ecdsaScriptFor(pInput, utxo)
+		if err == nil && !scriptCtx.witness {
+			return refuseSingleWithoutOutput(packet, idx)
+		}
+	}
+
+	return nil
+}
+
+// singleOriginSigned reports whether an untweaked single-origin (or agreeing
+// 1+1) input already carries a signature so Pass 1 skips vault lookup.
+func singleOriginSigned(pInput *psbt.PInput, utxo *wire.TxOut) bool {
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	if len(tap) > 1 || len(bip) > 1 {
+		return false
+	}
+
+	isTap := len(bip) == 0 || txscript.IsPayToTaproot(utxo.PkScript)
+	if len(tap) == 1 && isTap {
+		if len(tap[0].LeafHashes) == 0 {
+			return len(pInput.TaprootKeySpendSig) > 0
+		}
+
+		return len(tap[0].LeafHashes) == 1 &&
+			checkTaprootScriptSpendSig(
+				pInput, tap[0].XOnlyPubKey,
+				tap[0].LeafHashes[0],
+			) != nil
+	}
+
+	return slices.ContainsFunc(
+		pInput.PartialSigs, func(s *psbt.PartialSig) bool {
+			return bytes.Equal(s.PubKey, bip[0].PubKey)
+		},
+	)
 }
 
 // recordKeyPlans keeps the auto-sign plans whose record names the key the
