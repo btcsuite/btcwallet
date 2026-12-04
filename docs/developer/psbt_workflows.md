@@ -273,10 +273,21 @@ Taproot introduces powerful new capabilities, such as Script Path spends where
 multiple parties can sign via different leaf scripts or a single script requiring
 multiple signatures (e.g., a 2-of-2 multisig script leaf).
 
-The `SignPsbt` method enforces a **strict single-derivation-path policy** per
-input call. This means if a wallet holds multiple keys involved in a multisig
-input, it must call `SignPsbt` multiple times—once for each key it intends to
-sign with.
+The `SignPsbt` method filters each input's `Bip32Derivation` and
+`TaprootBip32Derivation` entries down to spendable keys derived by this wallet
+without mutating the caller's derivation slices. Co-signer, non-BIP44,
+missing-account, and watch-only origins on the same input are skipped, except
+that an input carrying exactly one `Bip32Derivation` and one
+`TaprootBip32Derivation` record is rejected with `ErrAmbiguousDerivation` if
+the public keys, derivation paths, or master key fingerprints disagree.
+This check runs before key lookup. Within the remaining local spendable
+origins, `SignPsbt` still enforces
+a **single local origin per family per call**, so a wallet holding multiple
+keys in the same multisig input must still call `SignPsbt` once per local key
+it intends to sign with. When `FinalizePsbt` selects a signing key, it applies
+strict single-origin validation to the raw derivation records. It verifies
+existing signatures and can finalize fully signed inputs without selecting a
+key for them.
 
 **Goal:** A 2-of-2 multisig input (Alice + Bob) is being spent via a Taproot
 Script Path. Alice holds both Key A1 and Key A2 (e.g., for redundancy or testing)
@@ -286,37 +297,41 @@ and needs to provide two signatures for the same input.
 
 1.  **Prepare the PSBT:** The coordinator constructs the PSBT with the Taproot
     input. The input MUST include the `TaprootLeafScript` and `ControlBlock` to
-    identify the script path being spent.
+    identify the script path being spent. Foreign derivation records from Bob
+    may remain on the input untouched.
 
 2.  **First Signing Pass (Key A1):** Alice's wallet inspects the PSBT. To sign
-    with Key A1, the application must ensure the PSBT input contains the
-    `TaprootBip32Derivation` for **Key A1 only**.
+    with Key A1, the input carries **Key A1** as Alice's only local spendable
+    origin (Bob's foreign origin may stay present).
 
     ```go
-    // Populate derivation info for Key A1 ONLY.
+    // Populate derivation info with Key A1 as Alice's sole local origin.
     packet.Inputs[0].TaprootBip32Derivation = []*psbt.TaprootBip32Derivation{
         derivInfoForKeyA1,
+        derivInfoForBob,
     }
     
-    // Sign. The wallet sees one derivation path and generates one signature.
-    // It appends this signature to the `TaprootScriptSpendSig` list.
+    // Sign. Alice's wallet skips Bob's foreign origin, selects Key A1, and
+    // appends her signature to TaprootScriptSpendSig without modifying
+    // TaprootBip32Derivation.
     signedResult, err := aliceWallet.SignPsbt(ctx, &wallet.SignPsbtParams{
         Packet: packet,
     })
     ```
 
 3.  **Second Signing Pass (Key A2):** Now Alice needs to sign with Key A2. The
-    application updates the PSBT input to show the derivation for **Key A2**.
+    application replaces Key A1 with **Key A2** as Alice's local origin.
 
     ```go
-    // Replace derivation info with Key A2.
+    // Replace Alice's local derivation entry with Key A2.
     packet.Inputs[0].TaprootBip32Derivation = []*psbt.TaprootBip32Derivation{
         derivInfoForKeyA2,
+        derivInfoForBob,
     }
     
-    // Sign again. The wallet sees a new, single derivation path.
-    // It generates the second signature and appends it to the list.
-    // The previous signature for Key A1 is preserved.
+    // Sign again. The wallet skips Bob's origin, sees Key A2 as its single
+    // local origin, generates the second signature, and preserves Key A1's
+    // existing signature.
     signedResult2, err := aliceWallet.SignPsbt(ctx, &wallet.SignPsbtParams{
         Packet: packet,
     })
@@ -324,12 +339,16 @@ and needs to provide two signatures for the same input.
 
 ### Why this Restriction?
 
-Enforcing a single derivation path per call eliminates ambiguity.
--   If `SignPsbt` received multiple derivation paths for one input, it would be
-    unclear if the caller intended to sign *all* of them, *one* of them, or if
-    some were just metadata.
--   By requiring explicit, singular intent, the API ensures deterministic
-    behavior: "Here is the key I want you to use; sign with it."
+Enforcing a single local spendable origin per family per call eliminates
+ambiguity while supporting collaborative PSBTs that carry peer derivations:
+-   Foreign and watch-only origins on an input belong to co-signers or
+    non-signing observers, so `SignPsbt` skips them without mutating caller
+    slices.
+-   If an input carries multiple local spendable origins of the same family, it
+    remains ambiguous whether the caller intended to sign with all of them or
+    only one, so `SignPsbt` rejects it with
+    `ErrUnsupportedMultipleBip32Derivation` or
+    `ErrUnsupportedMultipleTaprootDerivation`.
 
 ---
 
