@@ -45,7 +45,9 @@ func (s *Store) ListUTXOs(ctx context.Context,
 				return err
 			}
 
-			utxo, err := utxoInfoFromRow(
+			// Decode directly into the output slice element to avoid a
+			// per-row heap allocation for an intermediate *db.UtxoInfo.
+			utxos[i], err = utxoInfoFromRow(
 				row.TxHash, row.OutputIndex, row.Amount,
 				row.ScriptPubKey, row.ReceivedTime, row.IsCoinbase,
 				row.BlockHeight,
@@ -54,21 +56,19 @@ func (s *Store) ListUTXOs(ctx context.Context,
 				return err
 			}
 
-			err = applyListRowEnrichment(utxo, row)
+			err = applyListRowEnrichment(&utxos[i], row)
 			if err != nil {
 				return err
 			}
 
-			utxo.Spendable = shape.SpendabilityOverride()
+			utxos[i].Spendable = shape.SpendabilityOverride()
 
 			// Raw imports have no account provenance; the query's key-material
 			// result supplies their custody without changing the HD override.
 			if row.RawIsWatchOnly {
 				spendable := false
-				utxo.Spendable = &spendable
+				utxos[i].Spendable = &spendable
 			}
-
-			utxos[i] = *utxo
 		}
 
 		return nil
@@ -135,6 +135,11 @@ func applyListRowEnrichment(utxo *db.UtxoInfo,
 	if hasScope {
 		utxo.KeyScope = keyScope
 	}
+
+	// Carry the synced tip from the same query snapshot. PostgreSQL's
+	// synced_height is a nonnegative INTEGER coalesced to -1 in SQL, so
+	// every value fits in int32.
+	utxo.SyncedHeight = int32(row.SyncedHeight)
 
 	return nil
 }

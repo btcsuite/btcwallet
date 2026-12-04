@@ -1552,6 +1552,12 @@ type UtxoInfo struct {
 	// change output under a BIP0049Plus account would misreport as
 	// BIP0084).
 	KeyScope KeyScope
+
+	// SyncedHeight carries the wallet's synced tip height read from
+	// wallet_sync_states in the same SQL snapshot as the UTXO row. SQL
+	// backends set -1 when the wallet is unsynced or its checkpoint
+	// exceeds math.MaxInt32.
+	SyncedHeight int32
 }
 
 // GetUtxoQuery contains the parameters for querying a UTXO.
