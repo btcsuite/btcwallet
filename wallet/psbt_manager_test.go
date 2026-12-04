@@ -304,7 +304,7 @@ func TestFetchAndValidateUtxoSuccess(t *testing.T) {
 	}).Return(txDetail, nil)
 
 	// Act: Call fetchAndValidateUtxo with the valid input.
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 
 	// Assert: Verify that no error occurred and that the returned
 	// transaction and UTXO match the expected values from the store.
@@ -329,7 +329,7 @@ func TestFetchAndValidateUtxoUtxoNotFound(t *testing.T) {
 		OutPoint: outPoint,
 	}).Return(nil, db.ErrUtxoNotFound)
 
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 	require.ErrorIs(t, err, ErrNotMine)
 	require.Nil(t, tx)
 	require.Nil(t, utxo)
@@ -350,7 +350,7 @@ func TestFetchAndValidateUtxoUtxoStoreError(t *testing.T) {
 		OutPoint: outPoint,
 	}).Return(nil, errDb)
 
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 	require.ErrorIs(t, err, errDb)
 	require.Nil(t, tx)
 	require.Nil(t, utxo)
@@ -377,7 +377,7 @@ func TestFetchAndValidateUtxoTxNotFound(t *testing.T) {
 		Txid:     txHash,
 	}).Return(nil, db.ErrTxNotFound)
 
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 	require.ErrorIs(t, err, ErrNotMine)
 	require.Nil(t, tx)
 	require.Nil(t, utxo)
@@ -404,14 +404,14 @@ func TestFetchAndValidateUtxoTxStoreError(t *testing.T) {
 		Txid:     txHash,
 	}).Return(nil, errDb)
 
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 	require.ErrorIs(t, err, errDb)
 	require.Nil(t, tx)
 	require.Nil(t, utxo)
 }
 
 // TestFetchAndValidateUtxoLocked verifies that the store-backed IsLocked flag
-// prevents PSBT decoration.
+// prevents strict funding decoration when allowLocked is false.
 func TestFetchAndValidateUtxoLocked(t *testing.T) {
 	t.Parallel()
 
@@ -428,7 +428,7 @@ func TestFetchAndValidateUtxoLocked(t *testing.T) {
 		OutPoint: outPoint,
 	}).Return(utxoInfo, nil)
 
-	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn)
+	tx, utxo, err := w.fetchAndValidateUtxo(t.Context(), txIn, false)
 	require.ErrorIs(t, err, ErrUtxoLocked)
 	require.Nil(t, tx)
 	require.Nil(t, utxo)
@@ -1009,8 +1009,9 @@ func TestDecorateInputsOriginlessKey(t *testing.T) {
 	require.Nil(t, result)
 }
 
-// TestDecorateInputsSuccess tests that DecorateInputs correctly decorates
-// known inputs and skips unknown inputs when skipUnknown is true.
+// TestDecorateInputsSuccess tests that DecorateInputs decorates both unlocked
+// and leased wallet UTXOs while skipping unknown inputs when skipUnknown is
+// true.
 func TestDecorateInputsSuccess(t *testing.T) {
 	t.Parallel()
 
@@ -1028,9 +1029,9 @@ func TestDecorateInputsSuccess(t *testing.T) {
 	require.NoError(t, err)
 
 	// Arrange: Define 3 inputs.
-	// Input 0: Known (TxHash0)
+	// Input 0: Known unlocked (TxHash0)
 	// Input 1: Unknown (TxHash1)
-	// Input 2: Known (TxHash2)
+	// Input 2: Known leased (TxHash2)
 	txHash0 := chainhash.Hash{0}
 	txHash1 := chainhash.Hash{1}
 	txHash2 := chainhash.Hash{2}
@@ -1056,6 +1057,7 @@ func TestDecorateInputsSuccess(t *testing.T) {
 	txDetail2 := testStoreTxDetail(txHash2, txOut2)
 	utxoInfo0 := testStoreUtxoInfo(outPoint0, txOut0)
 	utxoInfo2 := testStoreUtxoInfo(outPoint2, txOut2)
+	utxoInfo2.IsLocked = true
 
 	w, mocks := createStartedWalletWithMocks(t)
 

@@ -423,6 +423,10 @@ type PsbtManager interface {
 	// recognize; otherwise, it will return an error if any input is not
 	// found in the wallet's transaction store.
 	//
+	// Leased (locked) wallet UTXOs are decorated normally so callers that
+	// already reserved their inputs before constructing a PSBT can enrich
+	// them without releasing their leases first.
+	//
 	// The supplied packet is enriched in place and returned on success. An
 	// error may leave earlier inputs enriched, without returning a packet.
 	//
@@ -547,8 +551,9 @@ type finalizePsbtReq struct {
 // DecorateInputs enriches a PSBT's inputs with UTXO and derivation information.
 //
 // It iterates through all inputs in the PSBT and:
-//  1. Validates ownership: Calls `fetchAndValidateUtxo` to check if the input
-//     references a UTXO owned by the wallet.
+//  1. Validates ownership: Calls `fetchAndValidateUtxo` with `allowLocked`
+//     enabled to check if the input references a UTXO owned by the wallet,
+//     allowing pre-leased wallet UTXOs to be decorated.
 //  2. Enriches: If owned, calls `decorateInput` to add the full previous
 //     transaction (`NonWitnessUtxo`) or output (`WitnessUtxo`), along with
 //     known BIP32 paths (`Bip32Derivation` or `TaprootBip32Derivation`)
@@ -604,8 +609,9 @@ func (w *Wallet) DecorateInputs(ctx context.Context, packet *psbt.Packet,
 
 // handleDecorateInputs delivers the result of an accepted component request.
 func (w *Wallet) handleDecorateInputs(r decorateInputsReq) {
-	// Reuse decoration shared with funding without a second admission.
-	_, err := w.decorateInputs(r.ctx, r.packet, r.skipUnknown)
+	// Reuse decoration shared with funding without a second admission,
+	// permitting already-leased wallet UTXOs on the standalone path.
+	_, err := w.decorateInputs(r.ctx, r.packet, r.skipUnknown, true)
 	if err != nil {
 		r.respChan <- psbtPacketResp{err: err}
 
@@ -617,9 +623,11 @@ func (w *Wallet) handleDecorateInputs(r decorateInputsReq) {
 
 // decorateInputs completes its accepted operation with the caller's packet,
 // in place. It returns how the wallet spends each input, by position, with
-// SpendTypeUnknown for an input it skipped.
+// SpendTypeUnknown for an input it skipped. When allowLocked is true, leased
+// wallet UTXOs are decorated; funding callers pass false to reject locked
+// inputs.
 func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
-	skipUnknown bool) ([]waddrmgr.SpendType, error) {
+	skipUnknown, allowLocked bool) ([]waddrmgr.SpendType, error) {
 
 	spends := make([]waddrmgr.SpendType, len(packet.UnsignedTx.TxIn))
 
@@ -633,7 +641,7 @@ func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
 		// the UTXO. The `fetchAndValidateUtxo` function will return an
 		// `ErrNotMine` error if the UTXO is not found or not owned by
 		// the wallet.
-		tx, utxo, err := w.fetchAndValidateUtxo(ctx, txIn)
+		tx, utxo, err := w.fetchAndValidateUtxo(ctx, txIn, allowLocked)
 		if err != nil {
 			// If the error is `ErrNotMine` and `skipUnknown` is
 			// true, we'll simply continue to the next input, as we
@@ -642,8 +650,8 @@ func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
 				continue
 			}
 
-			// Otherwise, we'll return the error. This includes the
-			// case where the UTXO is locked.
+			// Otherwise, we'll return the error. This includes
+			// ErrUtxoLocked when allowLocked is false.
 			return nil, err
 		}
 
@@ -798,23 +806,23 @@ func checkOriginlessInputDerivations(input *psbt.PInput,
 }
 
 // fetchAndValidateUtxo fetches the wallet-owned UTXO and transaction details
-// for a given input, and ensures the UTXO is not locked.
+// for a given input, and enforces lock rejection when allowLocked is false.
 //
 // This function serves as a crucial pre-check before decorating a PSBT input.
 // It performs three key validation steps:
 //  1. UTXO Lookup: It first attempts to fetch the wallet-owned UTXO using the
 //     input's previous outpoint. If the UTXO is not found, it returns an
 //     `ErrNotMine` error.
-//  2. Lock Status Check: After confirming ownership, it checks if the UTXO has
-//     been locked. If the UTXO is locked, it returns an `ErrUtxoLocked` error.
+//  2. Lock Status Check: When `allowLocked` is false, it checks if the UTXO
+//     has been locked and returns `ErrUtxoLocked` if so.
 //  3. Transaction Lookup: It fetches the full parent transaction details needed
 //     for SegWit v0 PSBT non-witness UTXO data.
 //
 // Only if all these checks pass, the function returns the full parent
 // transaction (`*wire.MsgTx`) and the specific unspent transaction output
 // (`*wire.TxOut`).
-func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn) (
-	*wire.MsgTx, *wire.TxOut, error) {
+func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn,
+	allowLocked bool) (*wire.MsgTx, *wire.TxOut, error) {
 
 	outPoint := txIn.PreviousOutPoint
 
@@ -830,7 +838,9 @@ func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn) (
 		return nil, nil, fmt.Errorf("failed to fetch utxo: %w", err)
 	}
 
-	if utxoInfo.IsLocked {
+	// Reject locked UTXOs on strict funding paths while letting standalone
+	// DecorateInputs enrich pre-leased wallet outputs.
+	if !allowLocked && utxoInfo.IsLocked {
 		return nil, nil, fmt.Errorf("%w: %v", ErrUtxoLocked, outPoint)
 	}
 
@@ -1258,10 +1268,10 @@ func (w *Wallet) populatePsbtPacket(ctx context.Context, packet *psbt.Packet,
 	packet.Outputs = outputs
 
 	// With the new inputs in place, we'll decorate them with UTXO and
-	// derivation information from the wallet. We set `skipUnknown` to
-	// false because all inputs in the `authoredTx` must be known to the
-	// wallet.
-	spends, err := w.decorateInputs(ctx, packet, false)
+	// derivation information from the wallet. We set `skipUnknown` and
+	// `allowLocked` to false because funding requires every input in the
+	// `authoredTx` to be known and unlocked.
+	spends, err := w.decorateInputs(ctx, packet, false, false)
 	if err != nil {
 		return nil, 0, err
 	}
