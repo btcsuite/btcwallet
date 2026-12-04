@@ -463,6 +463,8 @@ func TestAddressStoreNewDerivedAddressWatchOnlyWallet(t *testing.T) {
 func TestAddressStoreListAddressesPagination(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Five derived addresses fill two pages and a partial page
+	// when listing the account with a two-item limit.
 	dbConn, cleanup := newTestDB(t)
 	t.Cleanup(cleanup)
 
@@ -495,6 +497,7 @@ func TestAddressStoreListAddressesPagination(t *testing.T) {
 		Page:        pageReq,
 	}
 
+	// Act: Follow the next cursors from the first page to exhaustion.
 	var addresses []db.AddressInfo
 	for {
 		result, err := store.ListAddresses(t.Context(), query)
@@ -508,11 +511,27 @@ func TestAddressStoreListAddressesPagination(t *testing.T) {
 		query.Page.After = result.Next
 	}
 
+	// Assert: Direct paging returns every address with its ordered ID.
 	require.Len(t, addresses, 5)
 
 	for i := range addresses {
 		require.Equal(t, uint32(i+1), addresses[i].ID)
 	}
+
+	// Act: Resume the iterator after the first page, with three addresses
+	// remaining across the next two pages.
+	query = db.NextListAddressesQuery(query, addresses[1].ID)
+
+	remaining := make([]db.AddressInfo, 0, len(addresses)-2)
+	for addr, err := range store.IterAddresses(t.Context(), query) {
+		require.NoError(t, err)
+
+		remaining = append(remaining, addr)
+	}
+
+	// Assert: The iterator starts after the cursor and yields the same
+	// ordered suffix as direct paging.
+	require.Equal(t, addresses[2:], remaining)
 }
 
 // TestAddressStoreImportedPublicKeyIsWatchOnly verifies that imported public
