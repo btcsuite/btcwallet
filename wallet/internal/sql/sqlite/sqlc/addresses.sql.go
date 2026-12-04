@@ -143,52 +143,46 @@ func (q *Queries) CreateImportedAddress(ctx context.Context, arg CreateImportedA
 const GetAddressByScriptPubKey = `-- name: GetAddressByScriptPubKey :one
 SELECT
     a.id,
-    da.address_id AS derived_address_id,
-    da.account_id,
-    acc.account_number,
-    -- Admit automatic credits from stored policy without another lookup.
-    acc.no_chain_sync,
-    ks.purpose,
-    ks.coin_type,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
     a.script_type_id,
-    da.address_branch,
-    da.address_index,
+    a.address_branch,
+    a.address_index,
     a.is_derived,
-    acc.is_derived AS account_is_derived,
+    a.account_is_derived,
     a.script_pub_key,
     a.pub_key,
     a.created_at,
-    acc.master_fingerprint,
+    a.master_fingerprint,
+    a.is_used,
+    a.account_name,
+    a.is_watch_only,
     cast(
-        EXISTS (
-            SELECT 1
-            FROM utxos AS u
-            WHERE u.address_id = a.id
-        ) AS BOOLEAN
-    ) AS is_used,
-    acc.account_name,
-    -- Root mode or absent raw private material determines effective custody.
-    cast(
-        w.is_watch_only
-        OR (
-            NOT a.is_derived
-            AND coalesce(length(s.encrypted_priv_key), 0) = 0
-        )
-        AS BOOLEAN
-    ) AS is_watch_only,
-    s.encrypted_script IS NOT NULL AS has_script
-FROM addresses AS a
-INNER JOIN wallets AS w ON a.wallet_id = w.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
-LEFT JOIN address_secrets AS s ON a.id = s.address_id
-WHERE a.script_pub_key = ? AND a.wallet_id = ?
+        CASE
+            WHEN cast(?1 AS BOOLEAN)
+                THEN (
+                    SELECT coalesce(sum(c.amount), 0)
+                    FROM eligible_address_credits AS c
+                    WHERE c.address_id = a.id AND c.wallet_id = a.wallet_id
+                )
+            ELSE 0
+        END AS INTEGER
+    ) AS balance,
+    a.has_script
+FROM address_metadata AS a
+WHERE
+    a.script_pub_key = ?2
+    AND a.wallet_id = ?3
 `
 
 type GetAddressByScriptPubKeyParams struct {
-	ScriptPubKey []byte
-	WalletID     int64
+	IncludeBalance bool
+	ScriptPubKey   []byte
+	WalletID       int64
 }
 
 type GetAddressByScriptPubKeyRow struct {
@@ -211,12 +205,15 @@ type GetAddressByScriptPubKeyRow struct {
 	IsUsed            bool
 	AccountName       sql.NullString
 	IsWatchOnly       bool
+	Balance           int64
 	HasScript         bool
 }
 
 // Retrieves an address by its script pubkey and wallet.
+// When requested, sum its credits under the account aggregate's rules.
+// Metadata-only lookups skip the credit sum.
 func (q *Queries) GetAddressByScriptPubKey(ctx context.Context, arg GetAddressByScriptPubKeyParams) (GetAddressByScriptPubKeyRow, error) {
-	row := q.queryRow(ctx, q.getAddressByScriptPubKeyStmt, GetAddressByScriptPubKey, arg.ScriptPubKey, arg.WalletID)
+	row := q.queryRow(ctx, q.getAddressByScriptPubKeyStmt, GetAddressByScriptPubKey, arg.IncludeBalance, arg.ScriptPubKey, arg.WalletID)
 	var i GetAddressByScriptPubKeyRow
 	err := row.Scan(
 		&i.ID,
@@ -238,6 +235,7 @@ func (q *Queries) GetAddressByScriptPubKey(ctx context.Context, arg GetAddressBy
 		&i.IsUsed,
 		&i.AccountName,
 		&i.IsWatchOnly,
+		&i.Balance,
 		&i.HasScript,
 	)
 	return i, err
@@ -436,8 +434,7 @@ SELECT
         WHERE a.id = da.address_id
     ) AS script_pub_key
 FROM derived_addresses AS da
-INNER JOIN utxos AS u ON da.address_id = u.address_id
-INNER JOIN transactions AS t ON u.tx_id = t.id
+INNER JOIN eligible_address_credits AS u ON da.address_id = u.address_id
 WHERE
     da.account_id = (
         SELECT target.id
@@ -451,34 +448,7 @@ WHERE
             AND target_scope.coin_type = ?3
             AND target.account_name = ?4
     )
-    AND t.wallet_id = ?1
-    AND t.tx_status = 1
-    AND (
-        t.block_height IS NOT NULL
-        OR EXISTS (
-            SELECT 1 FROM eligible_transactions AS eligible
-            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
-        )
-    )
-    -- All eligible claimants reserve the credit, even without prior ownership.
-    AND NOT EXISTS (
-        SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
-            ON
-                claim.wallet_id = claimant.wallet_id
-                AND claim.tx_id = claimant.id
-        WHERE
-            claim.wallet_id = t.wallet_id
-            AND claim.prev_tx_hash = t.tx_hash
-            AND claim.prev_output_index = u.output_index
-    )
-    AND NOT (
-        t.block_height IS NULL
-        AND EXISTS (
-            SELECT 1 FROM conflict_affected_transactions AS affected
-            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
-        )
-    )
+    AND u.wallet_id = ?1
 GROUP BY da.address_id
 `
 

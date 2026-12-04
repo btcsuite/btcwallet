@@ -41,6 +41,30 @@ type Address struct {
 	CreatedAt    time.Time
 }
 
+type AddressMetadatum struct {
+	ID                int64
+	DerivedAddressID  sql.NullInt64
+	AccountID         sql.NullInt64
+	AccountNumber     sql.NullInt64
+	NoChainSync       sql.NullBool
+	Purpose           sql.NullInt64
+	CoinType          sql.NullInt64
+	ScriptTypeID      int64
+	AddressBranch     sql.NullInt64
+	AddressIndex      sql.NullInt64
+	IsDerived         bool
+	AccountIsDerived  sql.NullBool
+	ScriptPubKey      []byte
+	PubKey            []byte
+	CreatedAt         time.Time
+	MasterFingerprint sql.NullInt64
+	AccountName       sql.NullString
+	WalletID          int64
+	IsUsed            bool
+	IsWatchOnly       bool
+	HasScript         bool
+}
+
 type AddressSecret struct {
 	AddressID        int64
 	EncryptedPrivKey []byte
@@ -70,6 +94,12 @@ type DerivedAddress struct {
 	AccountID     int64
 	AddressBranch int64
 	AddressIndex  int64
+}
+
+type EligibleAddressCredit struct {
+	WalletID  int64
+	AddressID int64
+	Amount    int64
 }
 
 type EligibleTransaction struct {
