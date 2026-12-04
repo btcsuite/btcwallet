@@ -201,6 +201,9 @@ type Querier interface {
 	GetActiveUtxoLeaseLockID(ctx context.Context, arg GetActiveUtxoLeaseLockIDParams) ([]byte, error)
 	// Retrieves an address by its script pubkey and wallet.
 	GetAddressByScriptPubKey(ctx context.Context, arg GetAddressByScriptPubKeyParams) (GetAddressByScriptPubKeyRow, error)
+	// Retrieve one address and sum its credits under the account aggregate's
+	// rules. A separate statement lets metadata reads reuse their prepared plan.
+	GetAddressByScriptPubKeyWithBalance(ctx context.Context, arg GetAddressByScriptPubKeyWithBalanceParams) (GetAddressByScriptPubKeyWithBalanceRow, error)
 	// Retrieves secret information for an address. Uses LEFT JOIN to distinguish:
 	// - Address exists with secret: returns full row
 	// - Address exists without secret row: returns row with NULL secret fields
