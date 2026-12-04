@@ -5,6 +5,7 @@
 package waddrmgr
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -200,7 +201,13 @@ func ManagedPubKeyAddressHasPrivateKey(addr ManagedPubKeyAddress) (bool,
 		return false, errUnsupportedManagedPubKeyAddress
 	}
 
-	return len(managedAddr.privKeyEncrypted) > 0, nil
+	// Read encrypted key occupancy under privKeyMutex so callers inspecting
+	// a cached address do not race with Unlock or ConvertToWatchingOnly.
+	managedAddr.privKeyMutex.Lock()
+	hasPrivKey := len(managedAddr.privKeyEncrypted) > 0
+	managedAddr.privKeyMutex.Unlock()
+
+	return hasPrivKey, nil
 }
 
 // ValidatableManagedAddress is a type of managed pubkey address that can
@@ -524,7 +531,16 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 	//
 	var sig signature
 
-	addrPrivKey, _ := btcec.PrivKeyFromBytes(a.privKeyCT)
+	// Snapshot the cleartext private key under privKeyMutex so concurrent
+	// lock or unlock transitions cannot race with signature validation.
+	a.privKeyMutex.Lock()
+	privKeyCopy := bytes.Clone(a.privKeyCT)
+	a.privKeyMutex.Unlock()
+
+	addrPrivKey, _ := btcec.PrivKeyFromBytes(privKeyCopy)
+	defer addrPrivKey.Zero()
+
+	zero.Bytes(privKeyCopy)
 
 	signingMethod, err := a.addrType.SigningMethod()
 	if err != nil {
@@ -533,6 +549,13 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 
 	switch signingMethod {
 	case SigningMethodLegacy, SigningMethodWitnessV0:
+		// Return ErrInvalidSignature when the cleartext cache is empty
+		// so ecdsa.Sign is never invoked with a zero scalar, which
+		// loops indefinitely in RFC 6979 signing.
+		if len(privKeyCopy) == 0 {
+			return ErrInvalidSignature
+		}
+
 		sig = ecdsa.Sign(addrPrivKey, msg[:])
 
 	case SigningMethodTaprootKeySpend:

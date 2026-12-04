@@ -794,11 +794,18 @@ func (s *ScopedKeyManager) ManagedAddressSecret(ns walletdb.ReadBucket,
 	// unexported fields; we deliberately avoid the decrypting accessors.
 	switch a := managedAddr.(type) {
 	case *managedAddress:
-		if len(a.privKeyEncrypted) == 0 {
+		// Guard privKeyEncrypted with privKeyMutex alongside s.mtx so
+		// reads serialize with Unlock's deriveOnUnlock updates and
+		// ConvertToWatchingOnly's zeroing.
+		a.privKeyMutex.Lock()
+		encPriv := bytes.Clone(a.privKeyEncrypted)
+		a.privKeyMutex.Unlock()
+
+		if len(encPriv) == 0 {
 			return nil, nil, false, nil
 		}
 
-		return bytes.Clone(a.privKeyEncrypted), nil, false, nil
+		return encPriv, nil, false, nil
 
 	case encryptedScriptGetter:
 		// All script address types embed baseScriptAddress and thus
@@ -2931,11 +2938,12 @@ func (s *ScopedKeyManager) LastAccount(ns walletdb.ReadBucket) (uint32, error) {
 func (s *ScopedKeyManager) ForEachAccountAddress(ns walletdb.ReadBucket,
 	account uint32, fn func(maddr ManagedAddress) error) error {
 
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
 	addrFn := func(rowInterface interface{}) error {
+		// Protect the cache and derivations during conversion. The
+		// callback can acquire other scope locks.
+		s.mtx.Lock()
 		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+		s.mtx.Unlock()
 		if err != nil {
 			return err
 		}
@@ -2964,11 +2972,12 @@ func (s *ScopedKeyManager) ForEachActiveAccountAddress(ns walletdb.ReadBucket, a
 func (s *ScopedKeyManager) ForEachActiveAddress(ns walletdb.ReadBucket,
 	fn func(addr address.Address) error) error {
 
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
 	addrFn := func(rowInterface interface{}) error {
+		// Protect the cache and derivations during conversion. The
+		// callback can acquire other scope locks.
+		s.mtx.Lock()
 		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+		s.mtx.Unlock()
 		if err != nil {
 			return err
 		}
@@ -2988,11 +2997,12 @@ func (s *ScopedKeyManager) ForEachActiveAddress(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) ForEachInternalActiveAddress(ns walletdb.ReadBucket,
 	fn func(addr address.Address) error) error {
 
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
 	addrFn := func(rowInterface interface{}) error {
+		// Protect the cache and derivations during conversion. The
+		// callback can acquire other scope locks.
+		s.mtx.Lock()
 		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+		s.mtx.Unlock()
 		if err != nil {
 			return err
 		}
