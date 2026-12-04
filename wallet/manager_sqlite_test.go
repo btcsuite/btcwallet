@@ -707,9 +707,13 @@ func TestPendingOutputVisibilitySQLite(t *testing.T) {
 	// selection from the actual funded account rather than an absent default.
 	utxos, err := w.ListUnspent(t.Context(), UtxoQuery{})
 	require.NoError(t, err)
-	addresses, err := w.ListAddresses(
-		t.Context(), "funding", waddrmgr.WitnessPubKey,
-	)
+
+	witnessType := waddrmgr.WitnessPubKey
+	addresses, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName:    "funding",
+		AddrType:       &witnessType,
+		IncludeDetails: true,
+	})
 	require.NoError(t, err)
 	account, err := w.GetAccount(
 		t.Context(), waddrmgr.KeyScopeBIP0084, "funding",

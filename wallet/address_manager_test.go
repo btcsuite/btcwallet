@@ -1515,11 +1515,13 @@ func TestListAddresses(t *testing.T) {
 		map[string]btcutil.Amount{string(pkScript): 1000}, nil,
 	).Once()
 
-	// Act: Request public account addresses so their balances come from the
-	// account-scoped Store read rather than a wallet-wide UTXO listing.
-	addrs, err := w.ListAddresses(
-		t.Context(), waddrmgr.DefaultAccountName, waddrmgr.WitnessPubKey,
-	)
+	// Act: Request the named account's addresses with their credit sums.
+	witnessType := waddrmgr.WitnessPubKey
+	addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName:    waddrmgr.DefaultAccountName,
+		AddrType:       &witnessType,
+		IncludeDetails: true,
+	})
 	require.NoError(t, err)
 
 	// Assert: The listed address carries its type and the credit sum
@@ -1572,9 +1574,11 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 			}).Return(nil, tc.storeErr).Once()
 
 			// Act: list the unknown account.
-			addrs, err := w.ListAddresses(
-				t.Context(), accountName, waddrmgr.WitnessPubKey,
-			)
+			witnessType := waddrmgr.WitnessPubKey
+			addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+				AccountName: accountName,
+				AddrType:    &witnessType,
+			})
 
 			// Assert: the public miss identity and no listing.
 			require.ErrorIs(t, err, ErrAccountNotFound)
@@ -1590,6 +1594,7 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 func TestListAddressesImportedAlias(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Mock both imported types and a competing witness credit.
 	w, deps := createStartedWalletWithMocks(t)
 
 	witnessAddr, err := address.NewAddressWitnessPubKeyHash(
@@ -1643,10 +1648,15 @@ func TestListAddressesImportedAlias(t *testing.T) {
 		HasScript:    true,
 	})).Once()
 
-	addrs, err := w.ListAddresses(
-		t.Context(), db.DefaultImportedAccountName,
-		waddrmgr.WitnessPubKey,
-	)
+	// Act: Request details for the imported witness addresses.
+	witnessType := waddrmgr.WitnessPubKey
+	addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName:    db.DefaultImportedAccountName,
+		AddrType:       &witnessType,
+		IncludeDetails: true,
+	})
+
+	// Assert: The witness row sums its eligible credit alone.
 	require.NoError(t, err)
 	require.Len(t, addrs, 1)
 	require.Equal(t, witnessAddr.String(), addrs[0].Addr.String())

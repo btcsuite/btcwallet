@@ -83,6 +83,26 @@ var (
 // TODO(yy): Make this configurable once the address store is fully wired.
 const addressManagerPageLimit = 500
 
+// AddressQuery specifies filters for listing managed wallet addresses.
+type AddressQuery struct {
+	// Scope optionally selects the HD key scope (including NoChainSync
+	// scopes like purpose 1017). Ignored for "imported".
+	Scope *waddrmgr.KeyScope
+
+	// AccountName optionally names the account ("imported" for raw
+	// imports). Empty lists all matching accounts (and raw imports when
+	// Scope is nil).
+	AccountName string
+
+	// AddrType optionally filters returned addresses. With nil Scope and a
+	// named account, it resolves only the scope so BIP-0049+ lists both
+	// branches.
+	AddrType *waddrmgr.AddressType
+
+	// IncludeDetails requests metadata and the current balance.
+	IncludeDetails bool
+}
+
 // AddressInfo describes a managed address and any requested balance.
 type AddressInfo struct {
 	// Addr is the bitcoin address itself.
@@ -233,13 +253,12 @@ type AddressManager interface {
 	// ErrAddressNotFound for errors.Is matching.
 	GetAddressInfo(ctx context.Context, a address.Address) (AddressInfo, error)
 
-	// ListAddresses lists all addresses for a given account, including
-	// their balances. The account is resolved in the key scope of addrType;
-	// if no such account exists there, the returned error wraps
-	// ErrAccountNotFound. An existing account with no addresses yields an
-	// empty list.
-	ListAddresses(ctx context.Context, accountName string,
-		addrType waddrmgr.AddressType) ([]AddressInfo, error)
+	// ListAddresses sets Addr for each match. IncludeDetails adds metadata
+	// and balance. If a named non-imported account is absent from the
+	// resolved scope, the error wraps ErrAccountNotFound. With neither
+	// Scope nor AddrType, it checks all scopes. Empty accounts yield no rows.
+	ListAddresses(ctx context.Context,
+		query AddressQuery) ([]AddressInfo, error)
 
 	// ImportPublicKey imports a public key for tracking in either root mode.
 	// SQL keeps the raw address accountless, with no HD derivation path or
@@ -601,9 +620,8 @@ type addressInfoResp struct {
 type listAddressesReq struct {
 	reqCtx
 
-	accountName string
-	addrType    waddrmgr.AddressType
-	respChan    chan listAddressesResp
+	query    AddressQuery
+	respChan chan listAddressesResp
 }
 
 // listAddressesResp returns the list after balance and address iteration end.
@@ -1200,14 +1218,14 @@ func (w *Wallet) getAddressInfoByScript(ctx context.Context,
 	return addressInfoFromStoreAddress(storeAddr, w.cfg.ChainParams)
 }
 
-// ListAddresses lists all addresses for a given account, including their
-// balances. The account is resolved in the key scope of addrType; if no such
-// account exists there, the returned error wraps ErrAccountNotFound. An
-// existing account with no addresses yields an empty list.
-// Address balances use the listed unspent outputs and can differ from
-// account balances.
-func (w *Wallet) ListAddresses(ctx context.Context, accountName string,
-	addrType waddrmgr.AddressType) ([]AddressInfo, error) {
+// ListAddresses lists matching addresses with only Addr set unless
+// IncludeDetails is true. When query.AccountName names a non-imported account
+// and no matching account exists in the resolved scope (or across all scopes
+// when both Scope and AddrType are nil), the returned error wraps
+// ErrAccountNotFound. An existing account with no addresses yields an empty
+// list. Balances use listed UTXOs and can differ from account balances.
+func (w *Wallet) ListAddresses(ctx context.Context,
+	query AddressQuery) ([]AddressInfo, error) {
 
 	err := w.state.validateStarted()
 	if err != nil {
@@ -1216,10 +1234,9 @@ func (w *Wallet) ListAddresses(ctx context.Context, accountName string,
 
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := listAddressesReq{
-		reqCtx:      reqCtx{ctx: ctx},
-		accountName: accountName,
-		addrType:    addrType,
-		respChan:    make(chan listAddressesResp, 1),
+		reqCtx:   reqCtx{ctx: ctx},
+		query:    query,
+		respChan: make(chan listAddressesResp, 1),
 	}
 
 	err = w.sendReq(ctx, r)
@@ -1243,8 +1260,10 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	query, storeAddrType, err := listAddressesQuery(
-		w.id, req, r.accountName, r.addrType,
+	// Resolve store queries and check named-account existence before
+	// loading balances so missing accounts fail fast.
+	queries, storeAddrType, err := w.listAddressQueries(
+		r.ctx, req, r.query,
 	)
 	if err != nil {
 		r.respChan <- listAddressesResp{err: err}
@@ -1252,33 +1271,33 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	err = w.checkListAccount(r.ctx, query)
-	if err != nil {
-		r.respChan <- listAddressesResp{err: err}
+	var balances map[string]btcutil.Amount
+	if r.query.IncludeDetails {
+		// Reuse the indexed aggregate for a single resolved account.
+		if len(queries) == 1 {
+			balances, err = w.listAddressBalances(r.ctx, queries[0])
+		} else {
+			balances, err = w.addrBalances(r.ctx)
+		}
 
-		return
+		if err != nil {
+			r.respChan <- listAddressesResp{err: err}
+
+			return
+		}
 	}
 
-	balances, err := w.listAddressBalances(r.ctx, query)
-	if err != nil {
-		r.respChan <- listAddressesResp{err: err}
+	properties := make([]AddressInfo, 0)
+	for _, query := range queries {
+		properties, err = w.appendListedAddresses(
+			r.ctx, query, storeAddrType, r.query.IncludeDetails,
+			balances, properties,
+		)
+		if err != nil {
+			r.respChan <- listAddressesResp{err: err}
 
-		return
-	}
-
-	var addrTypeFilter *addresstype.StoreType
-	if r.accountName == db.DefaultImportedAccountName {
-		addrTypeFilter = &storeAddrType
-	}
-
-	properties, err := w.appendListedAddresses(
-		r.ctx, query, addrTypeFilter, true, balances,
-		make([]AddressInfo, 0),
-	)
-	if err != nil {
-		r.respChan <- listAddressesResp{err: err}
-
-		return
+			return
+		}
 	}
 
 	r.respChan <- listAddressesResp{addresses: properties}
@@ -1383,41 +1402,109 @@ func walletAddressTypeMatches(info db.AddressInfo,
 		info.HasScript == addrType.HasScript
 }
 
-// listAddressesQuery builds the store query for a wallet-facing account name.
-// The reserved imported alias has no account row in the SQL store, so it uses a
-// wallet-wide query and returns the address type needed for local filtering.
-func listAddressesQuery(walletID uint32, req page.Request[uint32],
-	accountName string, addrType waddrmgr.AddressType) (
-	db.ListAddressesQuery, addresstype.StoreType, error) {
+// listAddressQueries expands AddressQuery into store queries plus an optional
+// concrete address-type filter, validating named-account existence.
+func (w *Wallet) listAddressQueries(ctx context.Context,
+	req page.Request[uint32], q AddressQuery) ([]db.ListAddressesQuery,
+	*addresstype.StoreType, error) {
 
-	query := db.ListAddressesQuery{
-		WalletID: walletID,
-		Page:     req,
-	}
-
-	if accountName == db.DefaultImportedAccountName {
-		storeAddrType, err := addresstype.FromWallet(addrType)
+	// Validate optional AddrType up front for consistent error reporting.
+	var addrTypeFilter *addresstype.StoreType
+	if q.AddrType != nil {
+		storeType, err := addresstype.FromWallet(*q.AddrType)
 		if err != nil {
-			return query, addresstype.StoreType{}, fmt.Errorf(
-				"%w: %v", ErrUnknownAddrType, addrType,
+			return nil, nil, fmt.Errorf(
+				"%w: %v", ErrUnknownAddrType, *q.AddrType,
 			)
 		}
 
-		return query, storeAddrType, nil
+		addrTypeFilter = &storeType
 	}
 
-	keyScope, err := addrType.KeyScope()
+	rawQuery := db.ListAddressesQuery{WalletID: w.id, Page: req}
+
+	// Imported alias targets raw imports without an account row.
+	if q.AccountName == db.DefaultImportedAccountName {
+		return []db.ListAddressesQuery{rawQuery}, addrTypeFilter, nil
+	}
+
+	// Cross-account or unscoped named queries fan out via ListAccounts.
+	if q.AccountName == "" || (q.Scope == nil && q.AddrType == nil) {
+		queries, err := w.listMultiAccountQueries(ctx, req, q)
+
+		return queries, addrTypeFilter, err
+	}
+
+	// Explicit Scope keeps optional AddrType filtering; AddrType-only
+	// resolves scope without filtering branches for BIP-0049+ accounts.
+	var keyScope waddrmgr.KeyScope
+	if q.Scope != nil {
+		keyScope = *q.Scope
+	} else {
+		var err error
+
+		keyScope, err = q.AddrType.KeyScope()
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"%w: %v", ErrUnknownAddrType, *q.AddrType,
+			)
+		}
+
+		addrTypeFilter = nil
+	}
+
+	scope, name := db.KeyScope(keyScope), q.AccountName
+	rawQuery.AccountName, rawQuery.Scope = &name, &scope
+
+	err := w.checkListAccount(ctx, rawQuery)
 	if err != nil {
-		return query, addresstype.StoreType{}, fmt.Errorf(
-			"%w: %v", ErrUnknownAddrType, addrType,
-		)
+		return nil, nil, err
 	}
 
-	scope := db.KeyScope(keyScope)
-	query.AccountName = &accountName
-	query.Scope = &scope
+	return []db.ListAddressesQuery{rawQuery}, addrTypeFilter, nil
+}
 
-	return query, addresstype.StoreType{}, nil
+// listMultiAccountQueries resolves store queries via ListAccounts for
+// cross-account or unscoped named listings, adding raw imports when unscoped.
+func (w *Wallet) listMultiAccountQueries(ctx context.Context,
+	req page.Request[uint32],
+	q AddressQuery) ([]db.ListAddressesQuery, error) {
+
+	acctQuery := db.ListAccountsQuery{WalletID: w.id, SkipBalance: true}
+	if q.Scope != nil {
+		scope := db.KeyScope(*q.Scope)
+		acctQuery.Scope = &scope
+	}
+
+	if q.AccountName != "" {
+		acctQuery.Name = &q.AccountName
+	}
+
+	accounts, err := w.store.ListAccounts(ctx, acctQuery)
+	if err != nil {
+		return nil, listAddressesErr(err)
+	}
+
+	if q.AccountName != "" && len(accounts) == 0 {
+		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, q.AccountName)
+	}
+
+	queries := make([]db.ListAddressesQuery, 0, len(accounts)+1)
+	for i := range accounts {
+		scope, name := accounts[i].KeyScope, accounts[i].AccountName
+		queries = append(queries, db.ListAddressesQuery{
+			WalletID: w.id, AccountName: &name, Scope: &scope,
+			Page: req,
+		})
+	}
+
+	if q.Scope == nil && q.AccountName == "" {
+		queries = append(queries, db.ListAddressesQuery{
+			WalletID: w.id, Page: req,
+		})
+	}
+
+	return queries, nil
 }
 
 // ImportPublicKey imports a public key for tracking in either Wallet root mode.
