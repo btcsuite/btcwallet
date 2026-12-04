@@ -1472,18 +1472,12 @@ func (w *Wallet) createTxIntent(packet *psbt.Packet,
 // It achieves this by:
 //  1. Pre-computation: Creating a `PsbtPrevOutputFetcher` and calculating the
 //     transaction sighashes once for efficiency.
-//  2. Planning: Processing every input to determine if it is owned by the
-//     wallet and ready for signing, enforcing strict rules on derivation
-//     paths (one path per input) to ensure deterministic key selection. No
-//     input is signed until every input is planned, so a problem on any
-//     input is reported first. Planning reads only public keys: a tweaked
-//     Taproot input's base key through the vault and, for FinalizePsbt,
-//     the record key's account key. An input whose output does not commit to
-//     the key the wallet would sign with, or to the script or leaf it would
-//     sign, fails with ErrSigningKeyMismatch, and a legacy or Taproot input
-//     requesting SIGHASH_SINGLE with no output at its index fails with
-//     ErrUnsafeSighash. How a script uses the key is left to the script
-//     engine.
+//  2. Planning: Processing every input before signing any. SignPsbt checks
+//     packet-local invariants first (rejecting disagreeing 1+1 raw pairs up
+//     front), then filters derivations to local spendable keys without
+//     mutating caller slices, skipping foreign, non-BIP44, missing-account,
+//     and watch-only origins. Duplicate local origins, output mismatches,
+//     and unsafe SIGHASH_SINGLE still fail. FinalizePsbt remains strict.
 //  3. Signing: Looking up each planned key and generating the raw ECDSA or
 //     Schnorr signature using the underlying `Signer`.
 //
@@ -1696,8 +1690,8 @@ func (w *Wallet) planPsbtInputs(ctx context.Context, packet *psbt.Packet,
 			continue
 		}
 
-		plan, sign, err := w.planPsbtInput(
-			ctx, packet, i, sigHashes, tweaks,
+		plan, sign, err := w.planFilteredInput(
+			ctx, packet, i, utxo, sigHashes, tweaks[i],
 		)
 		if err != nil {
 			return nil, fmt.Errorf("input %d: %w", i, err)
@@ -1855,6 +1849,152 @@ func singleOriginSigned(pInput *psbt.PInput, utxo *wire.TxOut) bool {
 			return bytes.Equal(s.PubKey, bip[0].PubKey)
 		},
 	)
+}
+
+// planFilteredInput resolves spendable local origins for input idx without
+// mutating caller slices and builds a signing plan via shared origin helpers.
+func (w *Wallet) planFilteredInput(ctx context.Context, packet *psbt.Packet,
+	idx int, utxo *wire.TxOut, sigHashes *txscript.TxSigHashes,
+	tweak KeyTweak) (*psbtSignPlan, bool, error) {
+
+	tap, bip, path, pub, err := w.resolveLocalOrigin(ctx, &packet.Inputs[idx])
+	if err != nil || (tap == nil && bip == nil) {
+		return nil, false, err
+	}
+
+	var plan *psbtSignPlan
+	if tap != nil && (bip == nil || txscript.IsPayToTaproot(utxo.PkScript)) {
+		plan, err = w.planTaprootOrigin(
+			ctx, packet, idx, utxo, sigHashes, tap, path, pub, tweak,
+		)
+	} else {
+		plan, err = w.planBip32Origin(
+			packet, idx, utxo, sigHashes, bip, path, pub, tweak,
+		)
+	}
+
+	if err != nil {
+		if shouldSkipSigningError(err, idx) {
+			return nil, false, nil
+		}
+
+		return nil, false, err
+	}
+
+	return plan, true, nil
+}
+
+// resolveLocalOrigin filters Taproot and BIP32 derivation slices to at most
+// one spendable local wallet origin per family without mutating slices.
+func (w *Wallet) resolveLocalOrigin(ctx context.Context,
+	pInput *psbt.PInput) (*psbt.TaprootBip32Derivation,
+	*psbt.Bip32Derivation, BIP32Path, *btcec.PublicKey, error) {
+
+	cache := make(map[BIP32Path]*btcec.PublicKey)
+
+	tap, tapPath, tapPub, err := matchLocalOrigin(
+		ctx, w, pInput.TaprootBip32Derivation,
+		func(d *psbt.TaprootBip32Derivation) ([]uint32, []byte) {
+			return d.Bip32Path, d.XOnlyPubKey
+		}, ErrUnsupportedMultipleTaprootDerivation, cache,
+	)
+	if err != nil {
+		return nil, nil, BIP32Path{}, nil, err
+	}
+
+	bip, bipPath, bipPub, err := matchLocalOrigin(
+		ctx, w, pInput.Bip32Derivation,
+		func(d *psbt.Bip32Derivation) ([]uint32, []byte) {
+			return d.Bip32Path, d.PubKey
+		}, ErrUnsupportedMultipleBip32Derivation, cache,
+	)
+	if err != nil {
+		return nil, nil, BIP32Path{}, nil, err
+	}
+
+	if tap != nil {
+		// originsAgree guarantees matching path and key, so sharing
+		// tapPath and tapPub is lossless for either branch.
+		if bip != nil && !originsAgree(bip, tap) {
+			return nil, nil, BIP32Path{}, nil, ErrAmbiguousDerivation
+		}
+
+		return tap, bip, tapPath, tapPub, nil
+	}
+
+	return nil, bip, bipPath, bipPub, nil
+}
+
+// matchLocalOrigin scans records for spendable local wallet keys, returning
+// the sole match or dupErr when more than one record belongs to this wallet.
+func matchLocalOrigin[T comparable](ctx context.Context, w *Wallet, records []T,
+	fields func(T) ([]uint32, []byte), dupErr error,
+	cache map[BIP32Path]*btcec.PublicKey) (T, BIP32Path, *btcec.PublicKey,
+	error) {
+
+	var (
+		matched, zero T
+		mPath         BIP32Path
+		mPub          *btcec.PublicKey
+	)
+
+	for _, d := range records {
+		rawPath, key := fields(d)
+
+		path, pub, err := w.lookupLocalSigningKey(ctx, rawPath, cache)
+		if err != nil {
+			return zero, BIP32Path{}, nil, err
+		}
+
+		// Filter unowned or unspendable records before duplicate checks.
+		if pub == nil || !recordKeyIs(key, pub) {
+			continue
+		}
+
+		if matched != zero {
+			return zero, BIP32Path{}, nil, dupErr
+		}
+
+		matched, mPath, mPub = d, path, pub
+	}
+
+	return matched, mPath, mPub, nil
+}
+
+// lookupLocalSigningKey resolves raw through the vault, caching results per
+// input (nil for missing or watch-only paths).
+func (w *Wallet) lookupLocalSigningKey(ctx context.Context, raw []uint32,
+	cache map[BIP32Path]*btcec.PublicKey) (BIP32Path, *btcec.PublicKey, error) {
+
+	path, err := w.parseBip32Path(raw)
+	if errors.Is(err, ErrInvalidBip32Path) {
+		return BIP32Path{}, nil, nil
+	}
+
+	if err != nil {
+		return BIP32Path{}, nil, err
+	}
+
+	if pub, ok := cache[path]; ok {
+		return path, pub, nil
+	}
+
+	pub, err := w.signingPubKey(ctx, path)
+	if errors.Is(err, ErrAccountNotInStore) ||
+		errors.Is(err, ErrWatchOnlyAccount) {
+
+		cache[path] = nil
+
+		return path, nil, nil
+	}
+
+	if err != nil {
+		return BIP32Path{}, nil, err
+	}
+
+	cache[path] = pub
+
+	return path, pub, nil
 }
 
 // recordKeyPlans keeps the auto-sign plans whose record names the key the

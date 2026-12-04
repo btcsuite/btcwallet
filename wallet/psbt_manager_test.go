@@ -3687,13 +3687,13 @@ func TestSignPsbtInputsNotReady(t *testing.T) {
 	require.Equal(t, before, after)
 }
 
-// TestSignPsbtInvalidDerivationPath tests that SignPsbt returns a fatal error
-// and no result if the derivation path is invalid, leaving the caller's packet
-// unchanged.
-func TestSignPsbtInvalidDerivationPath(t *testing.T) {
+// TestSignPsbtSkipsInvalidDerivationPath tests that SignPsbt skips an input
+// whose derivation path is non-BIP44 without calling the vault, leaving the
+// caller's packet unchanged.
+func TestSignPsbtSkipsInvalidDerivationPath(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Packet with valid UTXO but invalid derivation path.
+	// Arrange: Packet with valid UTXO and a non-BIP44 derivation path.
 	tx := wire.NewMsgTx(2)
 	tx.AddTxIn(&wire.TxIn{})
 	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{}})
@@ -3702,31 +3702,28 @@ func TestSignPsbtInvalidDerivationPath(t *testing.T) {
 
 	packet.Inputs[0].WitnessUtxo = &wire.TxOut{
 		Value:    1000,
-		PkScript: []byte{0x00, 0x14}, // P2WKH dummy
+		PkScript: []byte{0x00, 0x14},
 	}
-	// Invalid path (too short).
 	packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{{
 		Bip32Path: []uint32{1, 2, 3},
 		PubKey:    testValidKey().SerializeCompressed(),
 	}}
 
 	signParams := &SignPsbtParams{Packet: packet}
-	w, _ := createUnlockedWalletWithMocks(t)
+	w, mocks := createUnlockedWalletWithMocks(t)
+	before := clonePacket(packet)
 
-	// JSON keeps the transaction witnesses PSBT serialization drops.
-	before, err := json.Marshal(packet)
-	require.NoError(t, err)
-
-	// Act: Sign the packet.
+	// Act: Sign the packet containing only a non-BIP44 foreign origin.
 	result, err := w.SignPsbt(t.Context(), signParams)
 
-	// Assert: The refusal returns nothing and leaves the packet intact.
-	require.ErrorIs(t, err, ErrInvalidBip32Path)
-	require.Nil(t, result)
-
-	after, err := json.Marshal(packet)
+	// Assert: The foreign-path input is skipped without vault access and
+	// the packet remains unchanged.
 	require.NoError(t, err)
-	require.Equal(t, before, after)
+	require.Empty(t, result.SignedInputs)
+	mocks.vault.AssertNotCalled(
+		t, "PubKey", mock.Anything, mock.Anything,
+	)
+	require.Equal(t, before, clonePacket(packet))
 }
 
 // signKeyRead is an input whose signing reads the wallet's key from the
@@ -3904,30 +3901,54 @@ func testP2WPKHSignPacket(t *testing.T, accounts ...uint32) *psbt.Packet {
 func TestSignPsbtLeavesCallerPacketOnSignError(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: input 0 signs, and the vault's Store lookup fails for input
-	// 1's account.
+	// Arrange two local inputs whose origins resolve to the same fixture
+	// key. Let input 0's signature succeed and input 1's signing fail
+	// after both keys have been found.
 	packet := testP2WPKHSignPacket(t, 0, 1)
 	before := clonePacket(packet)
+	priv, pub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+	t.Cleanup(priv.Zero)
 
 	w, mocks := createUnlockedWalletWithMocks(t)
-	_, _ = expectVaultSigner(
-		t, mocks, waddrmgr.KeyScope{Purpose: 84, Coin: 1},
-		waddrmgr.DerivationPath{InternalAccount: 0},
-	)
-	mocks.vault.On("PubKey", mock.Anything, mock.MatchedBy(
-		func(sel signing.KeySelector) bool {
-			derived, ok := sel.(signing.DerivedKey)
+	firstKey := signing.DerivedKey{
+		KeyScope: waddrmgr.KeyScope{
+			Purpose: 84,
+			Coin:    1,
+		},
+	}
+	secondKey := firstKey
+	secondKey.DerivationPath.InternalAccount = 1
+	secondKey.DerivationPath.Account = 1
 
-			return ok && derived.DerivationPath.InternalAccount == 1
+	mocks.vault.On("PubKey", mock.Anything, firstKey).Return(pub, nil).Once()
+	mocks.vault.On("PubKey", mock.Anything, secondKey).Return(pub, nil).Once()
+
+	// Match signing requests by key, then require the signature before
+	// the failure so a planning-stage error cannot satisfy this test.
+	firstSign := mocks.vault.On("SignDigest", mock.Anything, mock.MatchedBy(
+		func(req signing.DigestRequest) bool {
+			return req.Key == firstKey
+		},
+	)).Return(func(req signing.DigestRequest) (Signature, error) {
+		return signing.ECDSASignature{
+			Signature: ecdsa.Sign(priv, req.Digest[:]),
+		}, nil
+	}).Once()
+	secondSign := mocks.vault.On("SignDigest", mock.Anything, mock.MatchedBy(
+		func(req signing.DigestRequest) bool {
+			return req.Key == secondKey
 		},
 	)).Return(nil, errDb).Once()
+	mock.InOrder(firstSign, secondSign)
 
-	// Act: sign the packet.
-	_, err := w.SignPsbt(t.Context(), &SignPsbtParams{Packet: packet})
+	// Act through SignPsbt, which can apply the first signature to its
+	// working packet before encountering the error on the second input.
+	result, err := w.SignPsbt(t.Context(), &SignPsbtParams{Packet: packet})
 
-	// Assert: the store error is returned and input 0's signature did not
-	// reach the caller's packet.
+	// Assert the signing error leaves no result and none of the changes
+	// made to the working packet reached the caller's packet.
 	require.ErrorIs(t, err, errDb)
+	require.Nil(t, result)
 	require.Equal(t, before, packet)
 }
 
@@ -4010,29 +4031,38 @@ func TestSignPsbtRejectsInvalidRecordBeforeKeyLookup(t *testing.T) {
 	require.Equal(t, before, packet)
 }
 
-// TestSignPsbtPlansEveryInputBeforeKeyLookup tests that an invalid input is
-// reported before the wallet looks up a key for any other input, including a
-// signable one ahead of it.
+// TestSignPsbtPlansEveryInputBeforeKeyLookup tests that a packet-local Pass-1
+// defect on a later input fails before the wallet looks up a key or signs an
+// earlier signable input, leaving the caller's packet unchanged.
 func TestSignPsbtPlansEveryInputBeforeKeyLookup(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Input 0 is signable, while input 1 names an unhardened
-	// account component that remains invalid independently of coin scope.
+	// Arrange: Input 0 is a signable P2WPKH input, while input 1 carries
+	// disagreeing 1+1 BIP32 and Taproot origins rejected in Pass 1.
 	packet := testP2WPKHSignPacket(t, 0, 1)
-	packet.Inputs[1].Bip32Derivation[0].Bip32Path[2] = 0
+	bip := packet.Inputs[1].Bip32Derivation[0]
+	packet.Inputs[1].TaprootBip32Derivation =
+		[]*psbt.TaprootBip32Derivation{{
+			XOnlyPubKey:          bip.PubKey[1:],
+			Bip32Path:            bip.Bip32Path,
+			MasterKeyFingerprint: bip.MasterKeyFingerprint + 1,
+		}}
 
 	before := clonePacket(packet)
 	w, mocks := createUnlockedWalletWithMocks(t)
 
-	// Act: Submit both inputs together, requiring all planning to finish
-	// before the wallet can ask the vault for the signable input's key.
+	// Act: Submit both inputs together so Pass 1 runs across all inputs
+	// before Pass 2 can request input 0's key from the vault.
 	_, err := w.SignPsbt(t.Context(), &SignPsbtParams{Packet: packet})
 
-	// Assert: the bad path is reported, no key was looked up, and the
-	// caller's packet is unchanged.
-	require.ErrorIs(t, err, ErrInvalidBip32Path)
+	// Assert: ErrAmbiguousDerivation is reported with zero vault lookups
+	// or signing calls, and the caller's packet is unchanged.
+	require.ErrorIs(t, err, ErrAmbiguousDerivation)
 	mocks.vault.AssertNotCalled(
 		t, "PubKey", mock.Anything, mock.Anything,
+	)
+	mocks.vault.AssertNotCalled(
+		t, "SignDigest", mock.Anything, mock.Anything,
 	)
 	require.Equal(t, before, packet)
 }
