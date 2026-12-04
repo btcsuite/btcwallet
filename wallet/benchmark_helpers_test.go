@@ -1044,28 +1044,41 @@ func accountResultToInfo(w *Wallet, account AccountResult) db.AccountInfo {
 	)
 }
 
-// listAddressesDeprecated wraps the deprecated AccountAddresses and
-// TotalReceivedForAddr APIs to satisfy the same contract as ListAddresses by
-// calling the old APIs and aggregating the results with balances.
-func listAddressesDeprecated(w *Wallet,
+// listAddressesDeprecated mirrors lnd's legacy wallet reads for one account
+// and returns the address and current balance fields used by ListAddresses.
+func listAddressesDeprecated(w *Wallet, scope waddrmgr.KeyScope,
 	accountID uint32) ([]AddressProperty, error) {
 
-	addresses, err := w.AccountAddresses(accountID)
+	// lnd reads unspent outputs wallet-wide once before listing addresses
+	// for its selected accounts. Group those credits by address so each
+	// listed address can get its current balance without another read.
+	outputs, err := w.ListUnspentDeprecated(0, math.MaxInt32, "")
 	if err != nil {
 		return nil, err
 	}
 
-	allProperties := make([]AddressProperty, 0, len(addresses))
-
-	for _, addr := range addresses {
-		balance, err := w.TotalReceivedForAddr(addr, 0)
+	balances := make(map[string]btcutil.Amount)
+	for _, output := range outputs {
+		amount, err := btcutil.NewAmount(output.Amount)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("convert unspent amount: %w", err)
 		}
 
+		balances[output.Address] += amount
+	}
+
+	addresses, err := w.AccountManagedAddresses(scope, accountID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Keep the comparison at the wallet's address-and-balance boundary.
+	allProperties := make([]AddressProperty, 0, len(addresses))
+	for _, managedAddr := range addresses {
+		addr := managedAddr.Address()
 		allProperties = append(allProperties, AddressProperty{
 			Address: addr,
-			Balance: balance,
+			Balance: balances[addr.String()],
 		})
 	}
 
