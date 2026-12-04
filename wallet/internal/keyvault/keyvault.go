@@ -74,7 +74,9 @@ type Vault interface {
 	// encrypted for storage, and the root key fingerprint; no plaintext
 	// private key leaves the vault. The caller validates scope and account;
 	// an account above db.MaxAccountNumber returns
-	// db.ErrMaxAccountNumberReached.
+	// db.ErrMaxAccountNumberReached. An invalid hardened account child
+	// returns an error matching db.ErrAccountChildUnavailable; invalid
+	// purpose or coin-type children do not.
 	//
 	// It uses only unlocked runtime state and never calls the Store, so a
 	// caller may run it inside a Store transaction. A locked vault returns

@@ -1,6 +1,7 @@
 package keyvault
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -8,6 +9,11 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 )
+
+// errInvalidAccountChild marks an invalid hardened child at the account level
+// only. Invalid purpose or coin-type children make every account in the scope
+// underivable, so they are never a reason to move to another account number.
+var errInvalidAccountChild = errors.New("invalid account child")
 
 // DeriveAccountKey derives the extended account key along the BIP44 path
 // m/purpose'/coin'/account' from root. Every step is hardened, so root must be
@@ -18,7 +24,9 @@ import (
 //
 // The caller keeps ownership of root and must zero the returned key. The
 // purpose and coin-type keys are zeroed here. An account above
-// db.MaxAccountNumber returns db.ErrMaxAccountNumberReached.
+// db.MaxAccountNumber returns db.ErrMaxAccountNumberReached. An invalid
+// account-level child also wraps errInvalidAccountChild, so the vault can
+// tell it apart from purpose or coin-type failures.
 //
 // It is exported only for account derivation that still happens outside the
 // SQL vault, and for tests that check derived keys.
@@ -64,6 +72,11 @@ func DeriveAccountKey(root *hdkeychain.ExtendedKey, scope waddrmgr.KeyScope,
 		accountKey, err = coinKey.Derive(
 			account + hdkeychain.HardenedKeyStart,
 		)
+	}
+
+	if errors.Is(err, hdkeychain.ErrInvalidChild) {
+		return nil, fmt.Errorf("account: %w: %w", errInvalidAccountChild,
+			err)
 	}
 
 	if err != nil {

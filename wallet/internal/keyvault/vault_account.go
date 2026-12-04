@@ -1,6 +1,7 @@
 package keyvault
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -50,9 +51,14 @@ func (v *WalletVault) deriveAccount(scope waddrmgr.KeyScope, account uint32,
 		return nil, err
 	}
 
-	return deriveAccountMaterial(
+	data, err := deriveAccountMaterial(
 		v.unlockedState.hdRootKey, cryptoKey, scope, account, encrypt,
 	)
+	if errors.Is(err, errInvalidAccountChild) {
+		return nil, fmt.Errorf("%w: %w", db.ErrAccountChildUnavailable, err)
+	}
+
+	return data, err
 }
 
 // deriveAccountMaterial derives one account's public key, encrypted private
