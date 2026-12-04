@@ -173,6 +173,13 @@ END;
 
 -- Retain immutable input facts independently of wallet credit discovery.
 -- Unknown parents have no credit row, so only the spending transaction is a FK.
+--
+-- WITHOUT ROWID clusters rows by the (wallet_id, tx_id, input_index) key, so
+-- lookups of a transaction's inputs read no separate table row, and secondary
+-- index entries carry tx_id. Spend probes through idx_tx_inputs_prevout then
+-- find the claimant without fetching the input row. Appending tx_id to that
+-- index instead made the planner prefer it for (wallet_id, tx_id) lookups and
+-- scan every Wallet input inside the eligibility views.
 CREATE TABLE tx_inputs (
     wallet_id INTEGER NOT NULL REFERENCES wallets (id) ON DELETE RESTRICT,
     tx_id INTEGER NOT NULL,
@@ -184,7 +191,7 @@ CREATE TABLE tx_inputs (
     CONSTRAINT pidx_tx_inputs PRIMARY KEY (wallet_id, tx_id, input_index),
     CONSTRAINT fkey_tx_inputs_tx FOREIGN KEY (wallet_id, tx_id)
     REFERENCES transactions (wallet_id, id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 -- Competing transactions may reference the same prevout; the lookup is not
 -- unique and remains useful before the referenced credit is discovered.
