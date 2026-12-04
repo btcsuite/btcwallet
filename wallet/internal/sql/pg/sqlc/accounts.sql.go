@@ -12,6 +12,25 @@ import (
 )
 
 const AccountBalance = `-- name: AccountBalance :one
+WITH unconfirmed_eligible AS MATERIALIZED (
+    -- Only unmined rows need the recursive eligibility view; reading them via
+    -- the unconfirmed index evaluates it once per statement, not per credit.
+    SELECT
+        pending.wallet_id,
+        pending.id
+    FROM transactions AS pending
+    WHERE
+        pending.wallet_id = $1
+        AND pending.block_height IS NULL
+        AND pending.tx_status IN (0, 1)
+        AND EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE
+                eligible.wallet_id = pending.wallet_id
+                AND eligible.id = pending.id
+        )
+)
+
 SELECT
     coalesce(sum(
         CASE
@@ -45,22 +64,36 @@ WHERE
     AND da.wallet_id = $1
     AND acc.wallet_id = $1
     AND da.account_id = $2
-    AND EXISTS (
-        SELECT 1 FROM eligible_transactions AS eligible
-        WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+    -- Confirmed creators are eligible and never conflict-affected; unconfirmed
+    -- creators must be eligible and outside every conflicting branch.
+    AND t.tx_status IN (0, 1)
+    AND (
+        t.block_height IS NOT NULL
+        OR t.id IN (
+            SELECT ue.id FROM unconfirmed_eligible AS ue
+            WHERE NOT EXISTS (
+                SELECT 1 FROM conflict_affected_transactions AS affected
+                WHERE
+                    affected.wallet_id = ue.wallet_id
+                    AND affected.id = ue.id
+            )
+        )
     )
     -- All eligible claimants reserve the credit, even without prior ownership.
     AND NOT EXISTS (
         SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
+        INNER JOIN transactions AS claimant
             ON claim.wallet_id = claimant.wallet_id AND claim.tx_id = claimant.id
         WHERE
             claim.wallet_id = t.wallet_id AND claim.prev_tx_hash = t.tx_hash
             AND claim.prev_output_index = u.output_index
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM conflict_affected_transactions AS affected
-        WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+            AND claimant.tx_status IN (0, 1)
+            AND (
+                claimant.block_height IS NOT NULL
+                OR claimant.id IN (
+                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                )
+            )
     )
     AND a.is_derived
     AND da.address_id IS NOT NULL
@@ -83,6 +116,13 @@ type AccountBalanceRow struct {
 
 // AccountBalance returns the confirmed/unconfirmed balance for one account,
 // summed from the wallet's well-formed derived-address UTXO set at read time.
+//
+// Performance:
+//   - Confirmed transactions are always eligible and never conflict-affected,
+//     so the recursive eligibility and conflict views run once per statement
+//     over the wallet's unconfirmed transactions instead of once per credit and
+//     claimant. Per-row view subplans also inflated PostgreSQL cost estimates
+//     enough to select cross-product joins on mid-sized wallets.
 func (q *Queries) AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error) {
 	row := q.db.QueryRow(ctx, AccountBalance, arg.WalletID, arg.AccountID)
 	var i AccountBalanceRow
@@ -91,6 +131,25 @@ func (q *Queries) AccountBalance(ctx context.Context, arg AccountBalanceParams) 
 }
 
 const AccountBalancesByIDs = `-- name: AccountBalancesByIDs :many
+WITH unconfirmed_eligible AS MATERIALIZED (
+    -- Only unmined rows need the recursive eligibility view; reading them via
+    -- the unconfirmed index evaluates it once per statement, not per credit.
+    SELECT
+        pending.wallet_id,
+        pending.id
+    FROM transactions AS pending
+    WHERE
+        pending.wallet_id = $1
+        AND pending.block_height IS NULL
+        AND pending.tx_status IN (0, 1)
+        AND EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE
+                eligible.wallet_id = pending.wallet_id
+                AND eligible.id = pending.id
+        )
+)
+
 SELECT
     da.account_id,
     coalesce(sum(
@@ -125,22 +184,36 @@ WHERE
     AND da.wallet_id = $1
     AND acc.wallet_id = $1
     AND da.account_id = any($2::BIGINT [])
-    AND EXISTS (
-        SELECT 1 FROM eligible_transactions AS eligible
-        WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+    -- Confirmed creators are eligible and never conflict-affected; unconfirmed
+    -- creators must be eligible and outside every conflicting branch.
+    AND t.tx_status IN (0, 1)
+    AND (
+        t.block_height IS NOT NULL
+        OR t.id IN (
+            SELECT ue.id FROM unconfirmed_eligible AS ue
+            WHERE NOT EXISTS (
+                SELECT 1 FROM conflict_affected_transactions AS affected
+                WHERE
+                    affected.wallet_id = ue.wallet_id
+                    AND affected.id = ue.id
+            )
+        )
     )
     -- All eligible claimants reserve the credit, even without prior ownership.
     AND NOT EXISTS (
         SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
+        INNER JOIN transactions AS claimant
             ON claim.wallet_id = claimant.wallet_id AND claim.tx_id = claimant.id
         WHERE
             claim.wallet_id = t.wallet_id AND claim.prev_tx_hash = t.tx_hash
             AND claim.prev_output_index = u.output_index
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM conflict_affected_transactions AS affected
-        WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+            AND claimant.tx_status IN (0, 1)
+            AND (
+                claimant.block_height IS NOT NULL
+                OR claimant.id IN (
+                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                )
+            )
     )
     AND a.is_derived
     AND da.address_id IS NOT NULL
@@ -166,6 +239,13 @@ type AccountBalancesByIDsRow struct {
 // AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
 // account in account_ids that has well-formed funded UTXOs, grouped by
 // account_id.
+//
+// Performance:
+//   - Confirmed transactions are always eligible and never conflict-affected,
+//     so the recursive eligibility and conflict views run once per statement
+//     over the wallet's unconfirmed transactions instead of once per credit and
+//     claimant. Per-row view subplans also inflated PostgreSQL cost estimates
+//     enough to select cross-product joins on mid-sized wallets.
 func (q *Queries) AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error) {
 	rows, err := q.db.Query(ctx, AccountBalancesByIDs, arg.WalletID, arg.AccountIds)
 	if err != nil {
