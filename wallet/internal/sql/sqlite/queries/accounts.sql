@@ -426,8 +426,10 @@ RETURNING next_internal_index - 1 AS address_index;
 -- Performance:
 -- - Confirmed transactions are always eligible and never conflict-affected,
 --   so the recursive eligibility and conflict views run once per statement
---   over the wallet's unconfirmed transactions instead of once per credit and
---   claimant.
+--   over the wallet's unconfirmed transactions for credit creators, and per
+--   claimant only for unmined claimants.
+-- - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+--   referenced once; a second reference would scan and evaluate it again.
 WITH unconfirmed_eligible AS (
     -- Only unmined rows need the recursive eligibility view; reading them via
     -- the unconfirmed index evaluates it once per statement, not per credit.
@@ -506,8 +508,11 @@ WHERE
             AND claimant.tx_status IN (0, 1)
             AND (
                 claimant.block_height IS NOT NULL
-                OR claimant.id IN (
-                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS eligible
+                    WHERE
+                        eligible.wallet_id = claimant.wallet_id
+                        AND eligible.id = claimant.id
                 )
             )
     )
@@ -527,8 +532,10 @@ WHERE
 -- Performance:
 -- - Confirmed transactions are always eligible and never conflict-affected,
 --   so the recursive eligibility and conflict views run once per statement
---   over the wallet's unconfirmed transactions instead of once per credit and
---   claimant.
+--   over the wallet's unconfirmed transactions for credit creators, and per
+--   claimant only for unmined claimants.
+-- - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+--   referenced once; a second reference would scan and evaluate it again.
 WITH requested_accounts AS (
     -- A JSON array keeps the statement text fixed, so the prepared statement
     -- is reused; sqlc.slice rewrote the text and SQLite compiled it per call.
@@ -618,8 +625,11 @@ WHERE
             AND claimant.tx_status IN (0, 1)
             AND (
                 claimant.block_height IS NOT NULL
-                OR claimant.id IN (
-                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS eligible
+                    WHERE
+                        eligible.wallet_id = claimant.wallet_id
+                        AND eligible.id = claimant.id
                 )
             )
     )
