@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
@@ -108,4 +109,51 @@ func (o *listTxDetailsOps) ListConfirmed(ctx context.Context, walletID uint32,
 	}
 
 	return bases, nil
+}
+
+// LoadListOwnedOutputs loads the owned outputs of the selected rows by
+// their range legs, matching ListConfirmed and ListUnmined. SQLite binds one
+// variable per list element, so a row-ID list would grow with the result and
+// fail past the variable limit.
+func (o *listTxDetailsOps) LoadListOwnedOutputs(ctx context.Context,
+	walletID uint32, selection db.OwnedOutputSelection) (
+	map[int64][]db.TxOwnedOutput, error) {
+
+	owned := make(map[int64][]db.TxOwnedOutput)
+
+	if selection.IncludeConfirmed {
+		rows, err := o.q.ListOwnedOutputsByHeightRange(
+			ctx, sqlc.ListOwnedOutputsByHeightRangeParams{
+				WalletID:    int64(walletID),
+				StartHeight: int64(selection.StartHeight),
+				EndHeight:   int64(selection.EndHeight),
+			},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list owned outputs by height "+
+				"range: %w", err)
+		}
+
+		owned, err = groupOwnedOutputs(rows)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if selection.IncludeUnmined {
+		rows, err := o.q.ListOwnedOutputsWithoutBlock(ctx, int64(walletID))
+		if err != nil {
+			return nil, fmt.Errorf("list owned outputs without block: "+
+				"%w", err)
+		}
+
+		unmined, err := groupOwnedOutputs(rows)
+		if err != nil {
+			return nil, err
+		}
+
+		maps.Copy(owned, unmined)
+	}
+
+	return owned, nil
 }

@@ -261,6 +261,10 @@ func (q *Queries) InsertTransaction(ctx context.Context, arg InsertTransactionPa
 }
 
 const ListOwnedInputPrevOutputsByTxHashes = `-- name: ListOwnedInputPrevOutputsByTxHashes :many
+WITH hash_list AS (
+    SELECT cast(?2 AS TEXT) AS hashes_json
+)
+
 SELECT
     t.tx_hash,
     u.output_index,
@@ -274,13 +278,16 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = ?1
     AND a.wallet_id = ?1
-    AND t.tx_hash IN (/*SLICE:tx_hashes*/?)
+    AND t.tx_hash IN (
+        SELECT unhex(h.value)
+        FROM hash_list AS l, json_each(l.hashes_json) AS h
+    )
 ORDER BY t.tx_hash, u.output_index
 `
 
 type ListOwnedInputPrevOutputsByTxHashesParams struct {
-	WalletID int64
-	TxHashes [][]byte
+	WalletID     int64
+	TxHashesJson string
 }
 
 type ListOwnedInputPrevOutputsByTxHashesRow struct {
@@ -301,23 +308,18 @@ type ListOwnedInputPrevOutputsByTxHashesRow struct {
 //     whose spenders or creating transactions are no longer eligible.
 //   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 //     NULL for account_name instead of being dropped.
+//   - Takes the hashes as one JSON array of hex strings, decoded with
+//     `json_each` and `unhex`.
 //
 // Performance:
 //   - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 //     previous transactions' wallet-owned outputs.
+//   - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+//     32,766, and the driver binds a list in time quadratic in its length.
+//   - The CTE binds the parameter because sqlc does not rewrite arguments inside
+//     table-valued function calls.
 func (q *Queries) ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg ListOwnedInputPrevOutputsByTxHashesParams) ([]ListOwnedInputPrevOutputsByTxHashesRow, error) {
-	query := ListOwnedInputPrevOutputsByTxHashes
-	var queryParams []interface{}
-	queryParams = append(queryParams, arg.WalletID)
-	if len(arg.TxHashes) > 0 {
-		for _, v := range arg.TxHashes {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:tx_hashes*/?", strings.Repeat(",?", len(arg.TxHashes))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:tx_hashes*/?", "NULL", 1)
-	}
-	rows, err := q.query(ctx, nil, query, queryParams...)
+	rows, err := q.query(ctx, q.listOwnedInputPrevOutputsByTxHashesStmt, ListOwnedInputPrevOutputsByTxHashes, arg.WalletID, arg.TxHashesJson)
 	if err != nil {
 		return nil, err
 	}
@@ -327,6 +329,82 @@ func (q *Queries) ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg L
 		var i ListOwnedInputPrevOutputsByTxHashesRow
 		if err := rows.Scan(
 			&i.TxHash,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListOwnedOutputsByHeightRange = `-- name: ListOwnedOutputsByHeightRange :many
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = ?1
+    AND a.wallet_id = ?1
+    AND t.block_height >= cast(?2 AS INTEGER)
+    AND t.block_height <= cast(?3 AS INTEGER)
+ORDER BY u.tx_id, u.output_index
+`
+
+type ListOwnedOutputsByHeightRangeParams struct {
+	WalletID    int64
+	StartHeight int64
+	EndHeight   int64
+}
+
+type ListOwnedOutputsByHeightRangeRow struct {
+	TxID        int64
+	OutputIndex int64
+	Amount      int64
+	AccountName sql.NullString
+}
+
+// ListOwnedOutputsByHeightRange lists wallet-owned outputs created by the
+// wallet's transactions confirmed in the provided height range.
+//
+// How:
+//   - Selects the same transaction rows as ListTransactionsByHeightRange by
+//     wallet and block height, then joins their wallet-owned outputs.
+//   - Returns the output indexes, amounts, and owning account names needed by
+//     the tx detail read model.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
+//
+// Performance:
+//   - The `(wallet_id, block_height, confirmed_order)` index bounds the
+//     transaction scan, and each row reaches its outputs through the UTXO tx-id
+//     index. Binding a range instead of a tx-id list keeps the parameter count
+//     fixed.
+func (q *Queries) ListOwnedOutputsByHeightRange(ctx context.Context, arg ListOwnedOutputsByHeightRangeParams) ([]ListOwnedOutputsByHeightRangeRow, error) {
+	rows, err := q.query(ctx, q.listOwnedOutputsByHeightRangeStmt, ListOwnedOutputsByHeightRange, arg.WalletID, arg.StartHeight, arg.EndHeight)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOwnedOutputsByHeightRangeRow
+	for rows.Next() {
+		var i ListOwnedOutputsByHeightRangeRow
+		if err := rows.Scan(
+			&i.TxID,
 			&i.OutputIndex,
 			&i.Amount,
 			&i.AccountName,
@@ -407,6 +485,71 @@ func (q *Queries) ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutp
 	var items []ListOwnedOutputsByTxIDsRow
 	for rows.Next() {
 		var i ListOwnedOutputsByTxIDsRow
+		if err := rows.Scan(
+			&i.TxID,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListOwnedOutputsWithoutBlock = `-- name: ListOwnedOutputsWithoutBlock :many
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = ?1
+    AND a.wallet_id = ?1
+    AND t.block_height IS NULL
+ORDER BY u.tx_id, u.output_index
+`
+
+type ListOwnedOutputsWithoutBlockRow struct {
+	TxID        int64
+	OutputIndex int64
+	Amount      int64
+	AccountName sql.NullString
+}
+
+// ListOwnedOutputsWithoutBlock lists wallet-owned outputs created by the
+// wallet's transactions that have no confirming block.
+//
+// How:
+//   - Selects the same transaction rows as ListTransactionsWithoutBlock, then
+//     joins their wallet-owned outputs.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
+//
+// Performance:
+//   - Matches the dedicated no-confirming-block history index, and each row
+//     reaches its outputs through the UTXO tx-id index.
+func (q *Queries) ListOwnedOutputsWithoutBlock(ctx context.Context, walletID int64) ([]ListOwnedOutputsWithoutBlockRow, error) {
+	rows, err := q.query(ctx, q.listOwnedOutputsWithoutBlockStmt, ListOwnedOutputsWithoutBlock, walletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOwnedOutputsWithoutBlockRow
+	for rows.Next() {
+		var i ListOwnedOutputsWithoutBlockRow
 		if err := rows.Scan(
 			&i.TxID,
 			&i.OutputIndex,
@@ -527,7 +670,10 @@ SELECT
     t.tx_status,
     t.tx_label
 FROM transactions AS t
-LEFT JOIN wallet_blocks AS b ON 1 = 0
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
 WHERE
     t.wallet_id = ?
     AND t.block_height IS NULL
@@ -554,12 +700,15 @@ type ListTransactionsWithoutBlockRow struct {
 //   - Includes the active unmined set (`pending` and `published`) together with
 //     retained invalid history such as `failed`, `replaced`, or `orphaned`
 //     rows.
-//   - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-//     so sqlc preserves the nullable block columns while the row shape stays
-//     aligned with the confirmed query below.
+//   - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+//     which never matches a NULL `block_height`, so sqlc preserves the nullable
+//     block columns while the row shape stays aligned with the confirmed query
+//     below.
 //
 // Performance:
-// - Matches the dedicated no-confirming-block history index.
+//   - Matches the dedicated no-confirming-block history index.
+//   - The block-key join is one index probe per row; a constant-false join
+//     condition makes SQLite scan every wallet block per row.
 func (q *Queries) ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error) {
 	rows, err := q.query(ctx, q.listTransactionsWithoutBlockStmt, ListTransactionsWithoutBlock, walletID)
 	if err != nil {
@@ -607,7 +756,10 @@ SELECT
     t.tx_status,
     t.tx_label
 FROM transactions AS t
-LEFT JOIN wallet_blocks AS b ON 1 = 0
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
 WHERE
     t.wallet_id = ?
     AND t.block_height IS NULL
@@ -635,13 +787,16 @@ type ListUnminedTransactionsRow struct {
 //     in unmined `pending` or `published` status.
 //   - Excludes orphaned/replaced/failed history so delete and rollback logic do
 //     not treat retained invalid rows as active mempool spends.
-//   - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-//     so sqlc preserves the nullable block columns while the row shape stays
-//     aligned with other transaction queries.
+//   - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+//     which never matches a NULL `block_height`, so sqlc preserves the nullable
+//     block columns while the row shape stays aligned with other transaction
+//     queries.
 //
 // Performance:
 //   - Matches the dedicated unmined-history index while the more selective
 //     live-only partial index stays available for conflict paths.
+//   - The block-key join is one index probe per row; a constant-false join
+//     condition makes SQLite scan every wallet block per row.
 func (q *Queries) ListUnminedTransactions(ctx context.Context, walletID int64) ([]ListUnminedTransactionsRow, error) {
 	rows, err := q.query(ctx, q.listUnminedTransactionsStmt, ListUnminedTransactions, walletID)
 	if err != nil {

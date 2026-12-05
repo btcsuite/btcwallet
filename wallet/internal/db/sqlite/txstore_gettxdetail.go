@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -122,8 +123,28 @@ func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
 		return nil, fmt.Errorf("list owned outputs by tx ids: %w", err)
 	}
 
+	return groupOwnedOutputs(rows)
+}
+
+// ownedOutputRow is the column shape every owned-output query returns.
+type ownedOutputRow interface {
+	~struct {
+		TxID        int64
+		OutputIndex int64
+		Amount      int64
+		AccountName sql.NullString
+	}
+}
+
+// groupOwnedOutputs converts owned-output rows into tx-detail edges grouped
+// by creating tx ID, keeping the query's output order within each tx.
+func groupOwnedOutputs[R ownedOutputRow](rows []R) (
+	map[int64][]db.TxOwnedOutput, error) {
+
 	result := make(map[int64][]db.TxOwnedOutput)
-	for _, row := range rows {
+	for _, r := range rows {
+		row := sqlc.ListOwnedOutputsByTxIDsRow(r)
+
 		index, err := db.Int64ToUint32(row.OutputIndex)
 		if err != nil {
 			return nil, fmt.Errorf("owned output index: %w", err)
@@ -139,6 +160,29 @@ func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
 	return result, nil
 }
 
+// txHashesJSON encodes hashes, in stored byte order, as a JSON array of hex
+// strings for queries that decode them with json_each and unhex.
+func txHashesJSON(hashes []chainhash.Hash) string {
+	// Each entry is the hex digits, two quotes and a separator.
+	entryLen := hex.EncodedLen(chainhash.HashSize) + len(`"",`)
+	buf := make([]byte, 0, len("[]")+len(hashes)*entryLen)
+	buf = append(buf, '[')
+
+	for i, hash := range hashes {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+
+		buf = append(buf, '"')
+		buf = hex.AppendEncode(buf, hash[:])
+		buf = append(buf, '"')
+	}
+
+	buf = append(buf, ']')
+
+	return string(buf)
+}
+
 // LoadOwnedInputs loads all wallet-owned inputs referenced by the selected
 // transaction input outpoints and groups them by spender tx id.
 func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
@@ -152,21 +196,20 @@ func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
 
 	prevHashes := make(map[chainhash.Hash]struct{})
 
-	prevHashBytes := make([][]byte, 0, len(inputOutpoints))
+	uniqueHashes := make([]chainhash.Hash, 0, len(inputOutpoints))
 	for _, inputOutpoint := range inputOutpoints {
 		if _, ok := prevHashes[inputOutpoint.PrevTxHash]; ok {
 			continue
 		}
 
 		prevHashes[inputOutpoint.PrevTxHash] = struct{}{}
-		prevHash := inputOutpoint.PrevTxHash
-		prevHashBytes = append(prevHashBytes, prevHash[:])
+		uniqueHashes = append(uniqueHashes, inputOutpoint.PrevTxHash)
 	}
 
 	rows, err := o.q.ListOwnedInputPrevOutputsByTxHashes(
 		ctx, sqlc.ListOwnedInputPrevOutputsByTxHashesParams{
-			WalletID: int64(walletID),
-			TxHashes: prevHashBytes,
+			WalletID:     int64(walletID),
+			TxHashesJson: txHashesJSON(uniqueHashes),
 		},
 	)
 	if err != nil {
