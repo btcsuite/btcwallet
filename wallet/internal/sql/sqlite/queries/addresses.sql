@@ -210,6 +210,57 @@ WHERE
 ORDER BY da.address_id -- Keep the script-only page in cursor order.
 LIMIT sqlc.arg('page_limit');
 
+-- name: ListAccountAddressDetailsPage :many
+-- Use the account cursor to select a page before reading its details.
+WITH page_ids AS (
+    SELECT da.address_id
+    FROM derived_addresses AS da
+    WHERE
+        da.account_id = (
+            SELECT target.id
+            FROM accounts AS target
+            INNER JOIN key_scopes AS target_scope
+                ON target.scope_id = target_scope.id
+            WHERE
+                target.wallet_id = sqlc.arg('wallet_id')
+                AND target_scope.wallet_id = sqlc.arg('wallet_id')
+                AND target_scope.purpose = sqlc.arg('purpose')
+                AND target_scope.coin_type = sqlc.arg('coin_type')
+                AND target.account_name = sqlc.arg('account_name')
+        )
+        AND da.address_id > coalesce(
+            cast(sqlc.narg('cursor_id') AS INTEGER), 0 -- noqa: RF02
+        )
+    ORDER BY da.address_id
+    LIMIT sqlc.arg('page_limit')
+)
+
+SELECT
+    a.id,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
+    a.script_type_id,
+    a.address_branch,
+    a.address_index,
+    a.is_derived,
+    a.account_is_derived,
+    a.script_pub_key,
+    a.pub_key,
+    a.created_at,
+    a.master_fingerprint,
+    a.is_used,
+    a.account_name,
+    a.is_watch_only,
+    a.has_script
+FROM page_ids
+CROSS JOIN address_metadata AS a ON page_ids.address_id = a.id
+WHERE a.wallet_id = sqlc.arg('wallet_id')
+ORDER BY page_ids.address_id;
+
 -- name: ListAddressBalancesByAccount :many
 -- Sums the current credits of each address in one account.
 --
