@@ -258,6 +258,18 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			step:     100,
 			hitCap:   4000,
 		},
+		{
+			id:       "medium-hits-1",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  1,
+			txns:     2040,
+			first:    500,
+			last:     500,
+			step:     1,
+			hitCap:   4000,
+		},
 	}
 
 	// Act: obtain only the public case factory's schedules. Expectations above

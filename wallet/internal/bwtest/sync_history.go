@@ -188,6 +188,20 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 		HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
 	})
 
+	// Medium 0.1%-hit places the same 2,040 transactions in its single hit
+	// block, so the same cap removes 2,000 background payments.
+	cases = append(cases, SyncBenchmarkCase{
+		ID:                     "medium-hits-1",
+		Workload:               NodeBenchmarkCases()[1],
+		Blocks:                 historyBlocks,
+		WithBackgroundPayments: true,
+		HistoryBlocks: syncBenchmarkHistoryBlocks(
+			NodeBenchmarkCases()[1].NumTransactions,
+			[]int32{historyBlocks / 2},
+		),
+		HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
+	})
+
 	return cases
 }
 
