@@ -453,9 +453,15 @@ type Querier interface {
 	//   whose spenders or creating transactions are no longer eligible.
 	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 	//   NULL for account_name instead of being dropped.
+	// - Takes the hashes as one JSON array of hex strings, decoded with
+	//   `json_each` and `unhex`.
 	// Performance:
 	// - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 	//   previous transactions' wallet-owned outputs.
+	// - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+	//   32,766, and the driver binds a list in time quadratic in its length.
+	// - The CTE binds the parameter because sqlc does not rewrite arguments inside
+	//   table-valued function calls.
 	ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg ListOwnedInputPrevOutputsByTxHashesParams) ([]ListOwnedInputPrevOutputsByTxHashesRow, error)
 	// ListOwnedOutputsByTxIDs lists wallet-owned outputs created by the selected
 	// transaction rows.
