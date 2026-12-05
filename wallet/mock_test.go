@@ -71,6 +71,16 @@ func (m *mockController) Info(ctx context.Context) (*Info, error) {
 	return args.Get(0).(*Info), args.Error(1)
 }
 
+// SyncInfo implements the Controller interface.
+func (m *mockController) SyncInfo(ctx context.Context) (*SyncInfo, error) {
+	args := m.Called(ctx)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).(*SyncInfo), args.Error(1)
+}
+
 // Resync implements the Controller interface.
 func (m *mockController) Resync(ctx context.Context, startHeight uint32) error {
 	args := m.Called(ctx, startHeight)

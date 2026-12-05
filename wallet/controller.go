@@ -76,10 +76,13 @@ type UnlockRequest struct {
 	Timeout time.Duration
 }
 
-// Info provides a comprehensive snapshot of the wallet's static configuration
-// and dynamic synchronization state. Producing the snapshot reads the observed
-// tip from the chain source and fails if that tip is unavailable.
+// Info describes the wallet's local metadata and state. Reading it does not
+// require the chain source's current tip.
 type Info struct {
+	// Birthday is the stored timestamp used to start rescanning. A zero
+	// value means the wallet has no recorded birthday.
+	Birthday time.Time
+
 	// BirthdayBlock is the block from which the wallet started scanning.
 	BirthdayBlock waddrmgr.BlockStamp
 
@@ -94,11 +97,17 @@ type Info struct {
 	// Locked indicates if the wallet is currently locked.
 	Locked bool
 
+	// SyncedTo is the block to which the wallet is currently synced.
+	SyncedTo waddrmgr.BlockStamp
+}
+
+// SyncInfo reports the wallet's synchronization against the observed chain tip.
+type SyncInfo struct {
 	// Synced is true only when live delivery is ready and SyncedTo exactly
 	// matches the observed chain tip by height and hash.
 	Synced bool
 
-	// SyncedTo is the block to which the wallet is currently synced.
+	// SyncedTo is the wallet's last committed block.
 	SyncedTo waddrmgr.BlockStamp
 }
 
@@ -158,10 +167,13 @@ type Controller interface {
 	// does not prove rollback.
 	ChangePassphrase(ctx context.Context, req ChangePassphraseRequest) error
 
-	// Info returns a comprehensive snapshot of the wallet's static
-	// configuration and dynamic synchronization state. It returns an error
-	// if the chain source's observed tip cannot be read.
+	// Info returns local wallet metadata and state without reading the
+	// chain source's current tip.
 	Info(ctx context.Context) (*Info, error)
+
+	// SyncInfo compares the wallet's last committed block with the chain
+	// source's current tip and returns an error if that tip is unavailable.
+	SyncInfo(ctx context.Context) (*SyncInfo, error)
 
 	// Resync rewinds the wallet's synchronization state to a specific
 	// block height and waits until the rewind commits to storage before
@@ -505,17 +517,21 @@ func (w *Wallet) ChangePassphrase(ctx context.Context,
 	return reqErr
 }
 
-// infoReq keeps metadata work inside the accepted handler's Wallet lifetime.
+// infoReq keeps local and live status reads inside the Wallet's joined
+// request lifetime.
 type infoReq struct {
 	reqCtx
 
-	respChan chan infoResp
+	// checkSync selects the live status read instead of the local snapshot.
+	checkSync bool
+	respChan  chan infoResp
 }
 
-// infoResp lets an accepted metadata read finish after its caller cancels.
+// infoResp carries the snapshot selected by the admitted request.
 type infoResp struct {
-	info *Info
-	err  error
+	info     *Info
+	syncInfo *SyncInfo
+	err      error
 }
 
 // rescanReq transfers the target list to the existing joined syncer.
@@ -535,32 +551,45 @@ type rescanResp struct {
 	err  error
 }
 
-// Info returns a comprehensive snapshot of the wallet's static configuration
-// and dynamic synchronization state. It returns an error if the chain source's
-// observed tip cannot be read.
+// Info returns local wallet metadata and state without reading the chain
+// source's current tip.
 //
 // This is part of the Controller interface.
 func (w *Wallet) Info(ctx context.Context) (*Info, error) {
+	result := w.requestInfo(ctx, false)
+
+	return result.info, result.err
+}
+
+// SyncInfo compares the wallet's last committed block with the chain source's
+// current tip and returns an error if that tip is unavailable.
+func (w *Wallet) SyncInfo(ctx context.Context) (*SyncInfo, error) {
+	result := w.requestInfo(ctx, true)
+
+	return result.syncInfo, result.err
+}
+
+// requestInfo admits either snapshot through the same Wallet lifetime boundary.
+func (w *Wallet) requestInfo(ctx context.Context, checkSync bool) infoResp {
 	err := w.state.validateStarted()
 	if err != nil {
-		return nil, err
+		return infoResp{err: err}
 	}
 
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := infoReq{
-		reqCtx:   reqCtx{ctx: ctx},
-		respChan: make(chan infoResp, 1),
+		reqCtx:    reqCtx{ctx: ctx},
+		checkSync: checkSync,
+		respChan:  make(chan infoResp, 1),
 	}
 
 	err = w.sendReq(ctx, r)
 	if err != nil {
-		return nil, err
+		return infoResp{err: err}
 	}
 
 	// Once admitted, wait for the result even if cancellation arrives.
-	result := <-r.respChan
-
-	return result.info, result.err
+	return <-r.respChan
 }
 
 // handleInfo assembles an accepted snapshot without checking admission again.
@@ -583,6 +612,35 @@ func (w *Wallet) handleInfo(r infoReq) {
 		return
 	}
 
+	// Only live status depends on chain availability. Both paths report
+	// the same committed tip from the Store.
+	if r.checkSync {
+		bestHash, bestHeight, err := w.cfg.Chain.GetBestBlock()
+		if err != nil {
+			r.respChan <- infoResp{
+				err: fmt.Errorf("get chain tip: %w", err),
+			}
+
+			return
+		}
+
+		state := w.sync.syncState()
+		liveReady := state == syncStateSynced ||
+			state == syncStateRescanning
+
+		synced := liveReady && syncedTo.Height == bestHeight &&
+			syncedTo.Hash.IsEqual(bestHash)
+
+		r.respChan <- infoResp{
+			syncInfo: &SyncInfo{
+				Synced:   synced,
+				SyncedTo: syncedTo,
+			},
+		}
+
+		return
+	}
+
 	// Info is an ownership boundary, so return a fresh network snapshot
 	// instead of exposing the Wallet's retained mutable configuration.
 	chainParams, err := cloneChainParams(*w.cfg.ChainParams)
@@ -594,25 +652,12 @@ func (w *Wallet) handleInfo(r infoReq) {
 		return
 	}
 
-	bestHash, bestHeight, err := w.cfg.Chain.GetBestBlock()
-	if err != nil {
-		r.respChan <- infoResp{err: fmt.Errorf("get chain tip: %w", err)}
-
-		return
-	}
-
-	state := w.sync.syncState()
-	liveReady := state == syncStateSynced || state == syncStateRescanning
-
-	synced := liveReady &&
-		syncedTo.Height == bestHeight && syncedTo.Hash.IsEqual(bestHash)
-
 	info := &Info{
+		Birthday:      walletInfo.Birthday,
 		BirthdayBlock: w.birthdayBlock,
 		Backend:       w.cfg.Chain.BackEnd(),
 		ChainParams:   &chainParams,
 		Locked:        !w.state.isUnlocked(),
-		Synced:        synced,
 		SyncedTo:      syncedTo,
 	}
 

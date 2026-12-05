@@ -1036,9 +1036,10 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	payment := history.WalletOutpoints[0]
 	startHeight := uint32(history.BlockHeight - 1)
 
-	scannerBefore, err := scanner.Info(ctx)
+	// Capture each Wallet's live readiness and tip before historical work.
+	scannerBefore, err := scanner.SyncInfo(ctx)
 	require.NoError(h, err)
-	bystanderBefore, err := bystander.Info(ctx)
+	bystanderBefore, err := bystander.SyncInfo(ctx)
 	require.NoError(h, err)
 
 	scannerEvents, cancelEvents, err := scanner.SubscribeTxns(ctx)
@@ -1055,11 +1056,11 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 
 	// Assert: Entering historical work moves neither Wallet's public
 	// synchronization state.
-	scannerHeld, err := scanner.Info(ctx)
+	scannerHeld, err := scanner.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.Equal(h, scannerBefore, scannerHeld)
 
-	bystanderHeld, err := bystander.Info(ctx)
+	bystanderHeld, err := bystander.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.Equal(h, bystanderBefore, bystanderHeld)
 
@@ -1070,7 +1071,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 
 	// Assert: Both Wallets moved to the live block, and the bystander
 	// recorded its payment there.
-	bystanderLive, err := bystander.Info(ctx)
+	bystanderLive, err := bystander.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.True(h, bystanderLive.Synced)
 	require.Equal(h, liveFunding.BlockHeight, bystanderLive.SyncedTo.Height)
@@ -1078,7 +1079,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 		h, liveFunding.Block.BlockHash(), bystanderLive.SyncedTo.Hash,
 	)
 
-	scannerLive, err := scanner.Info(ctx)
+	scannerLive, err := scanner.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.True(h, scannerLive.Synced)
 	require.Equal(h, bystanderLive.SyncedTo, scannerLive.SyncedTo)
@@ -1150,7 +1151,8 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, bystanderLive.SyncedTo, scannerAfter.SyncedTo)
 
-	bystanderAfter, err := bystander.Info(ctx)
+	// The bystander must stay ready at the same tip after the scan ends.
+	bystanderAfter, err := bystander.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.Equal(h, bystanderLive, bystanderAfter)
 

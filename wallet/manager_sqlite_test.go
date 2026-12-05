@@ -91,7 +91,7 @@ func TestChangeWatchFailureSQLiteKeepsChange(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -157,7 +157,7 @@ func TestFundPsbtReservationSQLite(t *testing.T) {
 	// Wallet's own sync status before funding, rather than source readiness.
 	require.Eventually(
 		t, func() bool {
-			info, err := w.Info(t.Context())
+			info, err := w.SyncInfo(t.Context())
 			return err == nil && info.Synced
 		}, 5*time.Second, time.Millisecond,
 	)
@@ -658,7 +658,7 @@ func TestManagerSQLiteReopenDerivesAddress(t *testing.T) {
 	require.Len(t, wallets, 1)
 	w := wallets[0]
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -694,7 +694,7 @@ func TestPendingOutputVisibilitySQLite(t *testing.T) {
 	w := createSQLiteWallet(t, chain)
 	require.Eventually(
 		t, func() bool {
-			info, err := w.Info(t.Context())
+			info, err := w.SyncInfo(t.Context())
 			return err == nil && info.Synced
 		}, 5*time.Second, time.Millisecond,
 	)
@@ -757,7 +757,7 @@ func TestCreateTransactionDryRunMatchesAllocationAfterImport(t *testing.T) {
 	// and real allocation must skip child 1 and advance to child 2.
 	w := createSQLiteWallet(t, bwmock.NewGenesisChain(t, true))
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 

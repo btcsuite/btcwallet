@@ -113,7 +113,7 @@ func benchmarkStartToSynced(b *testing.B, method wallet.SyncMethod) {
 					require.NoError(b, err)
 
 					for {
-						info, err := wallets[0].Info(ctx)
+						info, err := wallets[0].SyncInfo(ctx)
 						require.NoError(b, err)
 
 						if info.Synced && info.SyncedTo.Height == height &&

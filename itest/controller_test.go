@@ -64,34 +64,26 @@ func testControllerUnlockLock(h *bwtest.HarnessTest) {
 	requireLocked(h, w, true)
 }
 
-// testControllerInfo verifies the Info snapshot reports the configured backend
-// and chain params, and tracks synchronization as a block is mined.
+// testControllerInfo verifies Info reports the wallet's chain configuration
+// and local lock state.
 func testControllerInfo(h *bwtest.HarnessTest) {
+	// Arrange: Start a wallet with the harness configuration and default
+	// locked state so the local snapshot has known values to report.
 	w, _ := h.NewWallet(bwtest.WalletFixture{})
-	h.AssertWalletSynced(w)
 
-	// Capture the baseline at the current chain tip so the next block measures
-	// only post-start mining, not startup catch-up.
-	before, err := w.Info(h.Context())
+	// Act: Read local metadata as soon as the wallet has started.
+	info, err := w.Info(h.Context())
+
+	// Assert: The reported backend, network, and lock state match the
+	// wallet's starting configuration.
 	require.NoError(h, err, "failed to query wallet info")
 	require.Equal(
-		h, h.ChainClient.BackEnd(), before.Backend, "info backend mismatch",
+		h, h.ChainClient.BackEnd(), info.Backend, "info backend mismatch",
 	)
 	require.Equal(
-		h, h.NetParams(), before.ChainParams, "info chain params mismatch",
+		h, h.NetParams(), info.ChainParams, "info chain params mismatch",
 	)
-	require.True(h, before.Locked, "freshly started wallet should be locked")
-
-	// Mining advances the synced height.
-	h.MineBlocks(1)
-
-	after, err := w.Info(h.Context())
-	require.NoError(h, err, "failed to query wallet info after mining")
-	require.True(h, after.Synced, "wallet should be synced after mining")
-	require.Greater(
-		h, after.SyncedTo.Height, before.SyncedTo.Height,
-		"synced height did not advance after mining",
-	)
+	require.True(h, info.Locked, "freshly started wallet should be locked")
 }
 
 // testControllerResyncHistory verifies Resync rescans history from the
