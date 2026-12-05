@@ -82,7 +82,7 @@ WHERE
 --   GetUtxoByOutpoint for unconfirmed creators or live unconfirmed claims.
 -- Performance:
 -- - Avoids recursive-CTE cursor overhead on misses and confirmed lookups.
-SELECT
+SELECT -- noqa: ST06
     t.tx_hash,
     u.output_index,
     u.amount,
@@ -119,8 +119,7 @@ SELECT
     -- Classify live claims in one indexed probe (0=none, 1=unconfirmed,
     -- 2=confirmed) so callers can resolve confirmed credits without views.
     cast(coalesce((
-        SELECT
-            max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
+        SELECT max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
         FROM tx_inputs AS claim
         INNER JOIN transactions AS spender
             ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
@@ -161,7 +160,7 @@ WHERE
 -- Performance:
 -- - The wallet-scoped tx hash lookup and unique outpoint constraint keep the
 --   join fanout to at most one candidate output.
-SELECT
+SELECT -- noqa: ST06
     t.tx_hash,
     u.output_index,
     u.amount,
@@ -305,7 +304,7 @@ SELECT
         ELSE 0
     END AS is_locked
 FROM utxos AS u
-INNER JOIN transactions AS t ON t.id = u.tx_id
+INNER JOIN transactions AS t ON u.tx_id = t.id
 INNER JOIN addresses AS a ON u.address_id = a.id
 LEFT JOIN derived_addresses AS da ON a.id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id

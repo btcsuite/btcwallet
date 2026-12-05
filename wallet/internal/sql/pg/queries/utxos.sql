@@ -82,7 +82,7 @@ WHERE
 --   GetUtxoByOutpoint for unconfirmed creators or live unconfirmed claims.
 -- Performance:
 -- - Avoids recursive-CTE plan initialization on misses and confirmed lookups.
-SELECT
+SELECT -- noqa: ST06
     t.tx_hash,
     u.output_index,
     u.amount,
@@ -117,8 +117,7 @@ SELECT
     -- Classify live claims in one indexed probe (0=none, 1=unconfirmed,
     -- 2=confirmed) so callers can resolve confirmed credits without views.
     coalesce((
-        SELECT
-            max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
+        SELECT max(CASE WHEN spender.block_height IS NOT NULL THEN 2 ELSE 1 END)
         FROM tx_inputs AS claim
         INNER JOIN transactions AS spender
             ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
@@ -159,7 +158,7 @@ WHERE
 -- Performance:
 -- - The wallet-scoped tx hash lookup and unique outpoint constraint keep the
 --   join fanout to at most one candidate output.
-SELECT
+SELECT -- noqa: ST06
     t.tx_hash,
     u.output_index,
     u.amount,
@@ -258,6 +257,7 @@ WITH unconfirmed_eligible AS MATERIALIZED (
             WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
         )
 ),
+
 unspent AS (
     SELECT
         t.id AS tx_id,
@@ -284,8 +284,9 @@ unspent AS (
         AND NOT EXISTS (
             SELECT 1 FROM tx_inputs AS claim
             INNER JOIN transactions AS spender
-                ON claim.wallet_id = spender.wallet_id
-                AND claim.tx_id = spender.id
+                ON
+                    claim.wallet_id = spender.wallet_id
+                    AND claim.tx_id = spender.id
             WHERE
                 claim.wallet_id = sqlc.arg('wallet_id')
                 AND claim.prev_tx_hash = t.tx_hash
@@ -301,6 +302,7 @@ unspent AS (
                 )
         )
 ),
+
 enriched AS MATERIALIZED (
     SELECT
         u.tx_hash,
@@ -351,7 +353,8 @@ enriched AS MATERIALIZED (
     LEFT JOIN wallet_sync_states AS s ON s.wallet_id = sqlc.arg('wallet_id')
     WHERE a.wallet_id = sqlc.arg('wallet_id')
 )
-SELECT
+
+SELECT -- noqa: ST06
     e.tx_hash,
     e.output_index,
     e.amount,
