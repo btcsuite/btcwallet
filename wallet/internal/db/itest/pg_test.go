@@ -351,6 +351,36 @@ func newReopenableTestStore(t *testing.T,
 	return open(), open
 }
 
+// TestUtxoSnapshotSessionLoss verifies that a replacement PostgreSQL
+// connection cannot vouch for a listing from a retired session.
+func TestUtxoSnapshotSessionLoss(t *testing.T) {
+	// Arrange: Establish a proof on the current pool and verify it can
+	// actually attest to the listing before replacing its connections.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-snapshot-session-loss")
+	query := db.ListUtxosQuery{WalletID: walletID}
+	_, before, err := store.ListUTXOSnapshot(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, before)
+	got, err := store.UtxoCacheVersion(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, before, got)
+
+	// Act: Reset the existing pool to retire its sessions while leaving
+	// the Store live, then query the replacement for the old proof.
+	store.Pool().Reset()
+	got, err = store.UtxoCacheVersion(t.Context())
+
+	// Assert: A live replacement session starts without a proof. It can
+	// create a fresh one once it reads the listing in its own transaction.
+	require.NoError(t, err)
+	require.Empty(t, got)
+	_, after, err := store.ListUTXOSnapshot(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, after)
+	require.NotEqual(t, before, after)
+}
+
 // newPostgresIdentityDSN uses admin SQL to isolate one schema-absent DSN.
 func newPostgresIdentityDSN(t *testing.T) string {
 	t.Helper()

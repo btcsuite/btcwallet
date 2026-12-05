@@ -2,14 +2,52 @@ package sqlite
 
 import (
 	"database/sql"
+	"database/sql/driver"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
 	"github.com/stretchr/testify/require"
 )
+
+// TestUtxoSnapshotObserverLoss verifies that losing the fixed observer leaves
+// the ordinary SQL listing available without a reusable revision.
+func TestUtxoSnapshotObserverLoss(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Open a WAL Store and obtain a proof using its observer.
+	identity, err := db.NewDatabaseIdentity(&chaincfg.RegressionNetParams, nil)
+	require.NoError(t, err)
+	store, err := NewStore(t.Context(), Config{
+		DBPath:   filepath.Join(t.TempDir(), "wallet.db"),
+		Identity: identity,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	query := db.ListUtxosQuery{}
+	want, proof, err := store.ListUTXOSnapshot(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, proof)
+
+	// Act: Report a bad driver connection so database/sql retires the
+	// observer, then ask the Store for the same listing again.
+	err = store.utxoCacheReader.Raw(func(any) error {
+		return driver.ErrBadConn
+	})
+	require.ErrorIs(t, err, driver.ErrBadConn)
+	rows, proof, err := store.ListUTXOSnapshot(t.Context(), query)
+
+	// Assert: Normal queries still work, but the old proof cannot be reused.
+	require.NoError(t, err)
+	require.Equal(t, want, rows)
+	require.Empty(t, proof)
+}
 
 // TestUtxoInfoFromSqliteRowInvalidOutputIndex verifies sqlite row decoding.
 func TestUtxoInfoFromSqliteRowInvalidOutputIndex(t *testing.T) {

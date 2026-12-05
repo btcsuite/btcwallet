@@ -388,6 +388,11 @@ func (w *Wallet) stop() error {
 	// key material after stop returns.
 	w.wg.Wait()
 
+	// A retained stopped Wallet must release its snapshot once reads end.
+	if cache, ok := w.cache.(*storeRuntimeCache); ok {
+		cache.utxos.Store(nil)
+	}
+
 	// Lock the key vault so no decrypted signing keys outlive the shutdown.
 	// The background goroutines have exited, so no signer is running.
 	// Unconditional rather than gated on the unlocked state bit: Lock is

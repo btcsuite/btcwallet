@@ -13,6 +13,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestUtxoSnapshotExternalLease verifies that a committed lease from a separate
+// Store invalidates a reusable listing and appears on the next native read.
+func TestUtxoSnapshotExternalLease(t *testing.T) {
+	// Arrange: Create one confirmed output and open an independent Store
+	// before observing it. Keep the test serial since PostgreSQL revisions
+	// also change for unrelated commits on the test server.
+	reader, reopen := newReopenableTestStore(t, mockDeriveFunc())
+	writer := reopen()
+	walletID := newWallet(t, reader, "wallet-snapshot-external-lease")
+	createDerivedAccount(t, reader, walletID, db.KeyScopeBIP0084, "default")
+	addr := newDerivedAddress(
+		t, reader, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+	block := CreateBlockFixture(t, reader.Queries(), walletID, 270)
+	tx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{wire.NewTxOut(8000, addr.ScriptPubKey)},
+	)
+	err := reader.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       tx,
+		Received: time.Unix(1710001300, 0),
+		Block:    &block,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	query := db.ListUtxosQuery{WalletID: walletID}
+	rows, before, err := reader.ListUTXOSnapshot(t.Context(), query)
+	require.NoError(t, err)
+	require.NotEmpty(t, before)
+	require.Len(t, rows, 1)
+	require.False(t, rows[0].IsLocked)
+
+	// Act: Commit a lease through the other Store's normal write path and
+	// check the reader's proof before asking for its next listing.
+	_, err = writer.LeaseOutput(t.Context(), db.LeaseOutputParams{
+		WalletID: walletID,
+		OutPoint: rows[0].OutPoint,
+		ID:       RandomHash(),
+		NoExpiry: true,
+	})
+	require.NoError(t, err)
+	after, err := reader.UtxoCacheVersion(t.Context())
+	require.NoError(t, err)
+	rows, proof, err := reader.ListUTXOSnapshot(t.Context(), query)
+
+	// Assert: The old version is unusable and a current listing reports
+	// the committed lock without promising a time-independent result.
+	require.NotEqual(t, before, after)
+	require.NoError(t, err)
+	require.Empty(t, proof)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].IsLocked)
+}
+
 // TestLeaseOutputMissingUtxo verifies that leasing a missing outpoint returns
 // the public not-found error.
 func TestLeaseOutputMissingUtxo(t *testing.T) {

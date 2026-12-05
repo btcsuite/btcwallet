@@ -7,14 +7,14 @@ package wallet
 import (
 	"context"
 	"iter"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 )
 
 // runtimeCache is the wallet-private seam between wallet managers and the
-// durable db.Store. The initial implementation is a pure pass-through.
-// Real caching with bounded invalidation will land in a later change.
+// durable db.Store. SQL UTXO reads can reuse a proven snapshot.
 type runtimeCache interface {
 	// GetAccount returns a single account by query. The result mirrors
 	// the underlying db.AccountStore.GetAccount contract.
@@ -53,23 +53,34 @@ type runtimeCache interface {
 	// contract.
 	IterAddresses(ctx context.Context,
 		query db.ListAddressesQuery) iter.Seq2[db.AddressInfo, error]
+
+	// GetUtxo reads one outpoint with the Store's visibility rules.
+	GetUtxo(ctx context.Context, query db.GetUtxoQuery) (*db.UtxoInfo, error)
+
+	// ListUTXOs reads the wallet's current outputs in Store order.
+	ListUTXOs(ctx context.Context,
+		query db.ListUtxosQuery) ([]db.UtxoInfo, error)
 }
 
-// storeRuntimeCache is the initial pass-through implementation of
-// runtimeCache. It does not actually cache anything yet; reads delegate to
-// the durable db.Store.
-//
-// TODO(yy): replace this pass-through with a real cache once the bounded
-// invalidation story is designed.
+// storeRuntimeCache keeps one bounded UTXO snapshot per Wallet.
+// TODO(yy): Cache account and address reads once they can prove freshness.
 type storeRuntimeCache struct {
 	// store is the durable persistence layer the cache reads through.
 	store db.Store
+
+	// utxoSource is available only when the Store can prove freshness.
+	utxoSource utxoSnapshotSource
+
+	// utxos publishes complete immutable listings to concurrent handlers.
+	utxos atomic.Pointer[utxoSnapshot]
 }
 
 // newStoreRuntimeCache constructs a storeRuntimeCache backed by the given
 // store.
 func newStoreRuntimeCache(store db.Store) *storeRuntimeCache {
-	return &storeRuntimeCache{store: store}
+	source, _ := store.(utxoSnapshotSource)
+
+	return &storeRuntimeCache{store: store, utxoSource: source}
 }
 
 // GetAccount delegates to the underlying db.Store.
