@@ -79,9 +79,13 @@ var (
 	ErrUnableToExtractAddress = errors.New("unable to extract address")
 )
 
-// addressManagerPageLimit is the transitional address iteration page size.
+// addressManagerPageLimit sets the number of addresses per store page. SQL
+// fetches up to 2,001 rows, including one to detect the next page. Raising
+// the limit from 500 to 2,000 cut a 20,200-address detailed listing from
+// 41 pages to 11. Across the full call, the larger pages allocated about
+// 8.5 MiB more on SQLite and 7.7 MiB more on PostgreSQL.
 // TODO(yy): Make this configurable once the address store is fully wired.
-const addressManagerPageLimit = 500
+const addressManagerPageLimit = 2000
 
 // AddressQuery specifies filters for listing managed wallet addresses.
 type AddressQuery struct {
