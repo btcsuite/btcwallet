@@ -273,6 +273,33 @@ WHERE
 ORDER BY da.address_id
 LIMIT sqlc.arg('page_limit')::BIGINT;
 
+-- name: ListAddressScriptsByAccount :many
+SELECT
+    a.id,
+    a.script_pub_key,
+    a.script_type_id,
+    (s.encrypted_script IS NOT NULL)::BOOLEAN AS has_script
+FROM derived_addresses AS da
+INNER JOIN addresses AS a ON da.address_id = a.id
+LEFT JOIN address_secrets AS s ON a.id = s.address_id
+WHERE
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = sqlc.arg('wallet_id')
+            AND target_scope.wallet_id = sqlc.arg('wallet_id')
+            AND target_scope.purpose = sqlc.arg('purpose')
+            AND target_scope.coin_type = sqlc.arg('coin_type')
+            AND target.account_name = sqlc.arg('account_name')
+    )
+    AND da.address_id > coalesce(sqlc.narg('cursor_id')::BIGINT, 0) -- noqa: RF02
+    AND a.id > coalesce(sqlc.narg('cursor_id')::BIGINT, 0) -- noqa: RF02
+ORDER BY da.address_id -- Keep the script-only page in cursor order.
+LIMIT sqlc.arg('page_limit')::BIGINT;
+
 -- name: ListAddressBalancesByAccount :many
 -- Sums the current credits of each address in one account.
 --
@@ -402,6 +429,51 @@ WHERE
     )
 ORDER BY a.id
 LIMIT sqlc.arg('page_limit')::BIGINT;
+
+-- name: ListRawImportedAddressScripts :many
+SELECT
+    a.id,
+    a.script_pub_key,
+    a.script_type_id,
+    (s.encrypted_script IS NOT NULL)::BOOLEAN AS has_script
+FROM addresses AS a
+LEFT JOIN address_secrets AS s ON a.id = s.address_id
+WHERE
+    a.wallet_id = sqlc.arg('wallet_id')
+    AND a.is_derived = FALSE
+    AND (
+        sqlc.narg('cursor_id')::BIGINT IS NULL -- noqa: RF02
+        OR a.id > sqlc.narg('cursor_id')::BIGINT -- noqa: RF02
+    )
+ORDER BY a.id -- Keep the script-only page in cursor order.
+LIMIT sqlc.arg('page_limit')::BIGINT;
+
+-- name: ListAddressDetailsByIDs :many
+-- Enrich an already selected address page without reapplying its cursor.
+SELECT
+    a.id,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
+    a.script_type_id,
+    a.address_branch,
+    a.address_index,
+    a.is_derived,
+    a.account_is_derived,
+    a.script_pub_key,
+    a.pub_key,
+    a.created_at,
+    a.master_fingerprint,
+    a.account_name,
+    a.has_script,
+    a.is_used,
+    a.is_watch_only
+FROM address_metadata AS a
+WHERE a.wallet_id = sqlc.arg('wallet_id') AND a.id = any(sqlc.arg('address_ids')::BIGINT [])
+ORDER BY a.id;
 
 -- name: LoadWatchSet :many
 -- One statement loads both collections from the same snapshot without a
