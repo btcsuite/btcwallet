@@ -344,6 +344,82 @@ func (q *Queries) ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg L
 	return items, nil
 }
 
+const ListOwnedOutputsByHeightRange = `-- name: ListOwnedOutputsByHeightRange :many
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = ?1
+    AND a.wallet_id = ?1
+    AND t.block_height >= cast(?2 AS INTEGER)
+    AND t.block_height <= cast(?3 AS INTEGER)
+ORDER BY u.tx_id, u.output_index
+`
+
+type ListOwnedOutputsByHeightRangeParams struct {
+	WalletID    int64
+	StartHeight int64
+	EndHeight   int64
+}
+
+type ListOwnedOutputsByHeightRangeRow struct {
+	TxID        int64
+	OutputIndex int64
+	Amount      int64
+	AccountName sql.NullString
+}
+
+// ListOwnedOutputsByHeightRange lists wallet-owned outputs created by the
+// wallet's transactions confirmed in the provided height range.
+//
+// How:
+//   - Selects the same transaction rows as ListTransactionsByHeightRange by
+//     wallet and block height, then joins their wallet-owned outputs.
+//   - Returns the output indexes, amounts, and owning account names needed by
+//     the tx detail read model.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
+//
+// Performance:
+//   - The `(wallet_id, block_height, confirmed_order)` index bounds the
+//     transaction scan, and each row reaches its outputs through the UTXO tx-id
+//     index. Binding a range instead of a tx-id list keeps the parameter count
+//     fixed.
+func (q *Queries) ListOwnedOutputsByHeightRange(ctx context.Context, arg ListOwnedOutputsByHeightRangeParams) ([]ListOwnedOutputsByHeightRangeRow, error) {
+	rows, err := q.query(ctx, q.listOwnedOutputsByHeightRangeStmt, ListOwnedOutputsByHeightRange, arg.WalletID, arg.StartHeight, arg.EndHeight)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOwnedOutputsByHeightRangeRow
+	for rows.Next() {
+		var i ListOwnedOutputsByHeightRangeRow
+		if err := rows.Scan(
+			&i.TxID,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListOwnedOutputsByTxIDs = `-- name: ListOwnedOutputsByTxIDs :many
 SELECT
     u.tx_id,
@@ -407,6 +483,71 @@ func (q *Queries) ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutp
 	var items []ListOwnedOutputsByTxIDsRow
 	for rows.Next() {
 		var i ListOwnedOutputsByTxIDsRow
+		if err := rows.Scan(
+			&i.TxID,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.AccountName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListOwnedOutputsWithoutBlock = `-- name: ListOwnedOutputsWithoutBlock :many
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = ?1
+    AND a.wallet_id = ?1
+    AND t.block_height IS NULL
+ORDER BY u.tx_id, u.output_index
+`
+
+type ListOwnedOutputsWithoutBlockRow struct {
+	TxID        int64
+	OutputIndex int64
+	Amount      int64
+	AccountName sql.NullString
+}
+
+// ListOwnedOutputsWithoutBlock lists wallet-owned outputs created by the
+// wallet's transactions that have no confirming block.
+//
+// How:
+//   - Selects the same transaction rows as ListTransactionsWithoutBlock, then
+//     joins their wallet-owned outputs.
+//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+//     NULL for account_name instead of being dropped.
+//
+// Performance:
+//   - Matches the dedicated no-confirming-block history index, and each row
+//     reaches its outputs through the UTXO tx-id index.
+func (q *Queries) ListOwnedOutputsWithoutBlock(ctx context.Context, walletID int64) ([]ListOwnedOutputsWithoutBlockRow, error) {
+	rows, err := q.query(ctx, q.listOwnedOutputsWithoutBlockStmt, ListOwnedOutputsWithoutBlock, walletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOwnedOutputsWithoutBlockRow
+	for rows.Next() {
+		var i ListOwnedOutputsWithoutBlockRow
 		if err := rows.Scan(
 			&i.TxID,
 			&i.OutputIndex,

@@ -110,3 +110,13 @@ func (o *listTxDetailsOps) ListConfirmed(ctx context.Context, walletID uint32,
 
 	return bases, nil
 }
+
+// LoadListOwnedOutputs loads the owned outputs of the selected rows by
+// their IDs. PostgreSQL binds the IDs as one array, so the list has no
+// variable limit.
+func (o *listTxDetailsOps) LoadListOwnedOutputs(ctx context.Context,
+	walletID uint32, selection db.OwnedOutputSelection) (
+	map[int64][]db.TxOwnedOutput, error) {
+
+	return o.LoadOwnedOutputs(ctx, walletID, selection.TxIDs)
+}

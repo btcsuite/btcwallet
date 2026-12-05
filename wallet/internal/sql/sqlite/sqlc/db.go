@@ -267,8 +267,14 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listOwnedInputPrevOutputsByTxHashesStmt, err = db.PrepareContext(ctx, ListOwnedInputPrevOutputsByTxHashes); err != nil {
 		return nil, fmt.Errorf("error preparing query ListOwnedInputPrevOutputsByTxHashes: %w", err)
 	}
+	if q.listOwnedOutputsByHeightRangeStmt, err = db.PrepareContext(ctx, ListOwnedOutputsByHeightRange); err != nil {
+		return nil, fmt.Errorf("error preparing query ListOwnedOutputsByHeightRange: %w", err)
+	}
 	if q.listOwnedOutputsByTxIDsStmt, err = db.PrepareContext(ctx, ListOwnedOutputsByTxIDs); err != nil {
 		return nil, fmt.Errorf("error preparing query ListOwnedOutputsByTxIDs: %w", err)
+	}
+	if q.listOwnedOutputsWithoutBlockStmt, err = db.PrepareContext(ctx, ListOwnedOutputsWithoutBlock); err != nil {
+		return nil, fmt.Errorf("error preparing query ListOwnedOutputsWithoutBlock: %w", err)
 	}
 	if q.listRawImportedAddressesStmt, err = db.PrepareContext(ctx, ListRawImportedAddresses); err != nil {
 		return nil, fmt.Errorf("error preparing query ListRawImportedAddresses: %w", err)
@@ -740,9 +746,19 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listOwnedInputPrevOutputsByTxHashesStmt: %w", cerr)
 		}
 	}
+	if q.listOwnedOutputsByHeightRangeStmt != nil {
+		if cerr := q.listOwnedOutputsByHeightRangeStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listOwnedOutputsByHeightRangeStmt: %w", cerr)
+		}
+	}
 	if q.listOwnedOutputsByTxIDsStmt != nil {
 		if cerr := q.listOwnedOutputsByTxIDsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listOwnedOutputsByTxIDsStmt: %w", cerr)
+		}
+	}
+	if q.listOwnedOutputsWithoutBlockStmt != nil {
+		if cerr := q.listOwnedOutputsWithoutBlockStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listOwnedOutputsWithoutBlockStmt: %w", cerr)
 		}
 	}
 	if q.listRawImportedAddressesStmt != nil {
@@ -965,7 +981,9 @@ type Queries struct {
 	listKeyScopesByWalletStmt                     *sql.Stmt
 	listOutputsToWatchStmt                        *sql.Stmt
 	listOwnedInputPrevOutputsByTxHashesStmt       *sql.Stmt
+	listOwnedOutputsByHeightRangeStmt             *sql.Stmt
 	listOwnedOutputsByTxIDsStmt                   *sql.Stmt
+	listOwnedOutputsWithoutBlockStmt              *sql.Stmt
 	listRawImportedAddressesStmt                  *sql.Stmt
 	listReplacedTxHashesByReplacementTxHashStmt   *sql.Stmt
 	listReplacedTxIDsByReplacementTxIDStmt        *sql.Stmt
@@ -1073,7 +1091,9 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listKeyScopesByWalletStmt:                     q.listKeyScopesByWalletStmt,
 		listOutputsToWatchStmt:                        q.listOutputsToWatchStmt,
 		listOwnedInputPrevOutputsByTxHashesStmt:       q.listOwnedInputPrevOutputsByTxHashesStmt,
+		listOwnedOutputsByHeightRangeStmt:             q.listOwnedOutputsByHeightRangeStmt,
 		listOwnedOutputsByTxIDsStmt:                   q.listOwnedOutputsByTxIDsStmt,
+		listOwnedOutputsWithoutBlockStmt:              q.listOwnedOutputsWithoutBlockStmt,
 		listRawImportedAddressesStmt:                  q.listRawImportedAddressesStmt,
 		listReplacedTxHashesByReplacementTxHashStmt:   q.listReplacedTxHashesByReplacementTxHashStmt,
 		listReplacedTxIDsByReplacementTxIDStmt:        q.listReplacedTxIDsByReplacementTxIDStmt,

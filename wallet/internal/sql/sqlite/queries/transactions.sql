@@ -222,6 +222,67 @@ WHERE
     AND u.tx_id IN (sqlc.slice('tx_ids'))
 ORDER BY u.tx_id, u.output_index;
 
+-- name: ListOwnedOutputsByHeightRange :many
+-- ListOwnedOutputsByHeightRange lists wallet-owned outputs created by the
+-- wallet's transactions confirmed in the provided height range.
+--
+-- How:
+-- - Selects the same transaction rows as ListTransactionsByHeightRange by
+--   wallet and block height, then joins their wallet-owned outputs.
+-- - Returns the output indexes, amounts, and owning account names needed by
+--   the tx detail read model.
+-- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+--   NULL for account_name instead of being dropped.
+-- Performance:
+-- - The `(wallet_id, block_height, confirmed_order)` index bounds the
+--   transaction scan, and each row reaches its outputs through the UTXO tx-id
+--   index. Binding a range instead of a tx-id list keeps the parameter count
+--   fixed.
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND a.wallet_id = sqlc.arg('wallet_id')
+    AND t.block_height >= cast(sqlc.arg('start_height') AS INTEGER)
+    AND t.block_height <= cast(sqlc.arg('end_height') AS INTEGER)
+ORDER BY u.tx_id, u.output_index;
+
+-- name: ListOwnedOutputsWithoutBlock :many
+-- ListOwnedOutputsWithoutBlock lists wallet-owned outputs created by the
+-- wallet's transactions that have no confirming block.
+--
+-- How:
+-- - Selects the same transaction rows as ListTransactionsWithoutBlock, then
+--   joins their wallet-owned outputs.
+-- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+--   NULL for account_name instead of being dropped.
+-- Performance:
+-- - Matches the dedicated no-confirming-block history index, and each row
+--   reaches its outputs through the UTXO tx-id index.
+SELECT
+    u.tx_id,
+    u.output_index,
+    u.amount,
+    acc.account_name
+FROM transactions AS t
+INNER JOIN utxos AS u ON t.id = u.tx_id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND a.wallet_id = sqlc.arg('wallet_id')
+    AND t.block_height IS NULL
+ORDER BY u.tx_id, u.output_index;
+
 -- name: ListOwnedInputPrevOutputsByTxHashes :many
 -- ListOwnedInputPrevOutputsByTxHashes lists wallet-owned previous outputs that
 -- may be spent by selected transaction inputs.

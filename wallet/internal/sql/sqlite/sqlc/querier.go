@@ -463,6 +463,22 @@ type Querier interface {
 	// - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 	//   previous transactions' wallet-owned outputs.
 	ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg ListOwnedInputPrevOutputsByTxHashesParams) ([]ListOwnedInputPrevOutputsByTxHashesRow, error)
+	// ListOwnedOutputsByHeightRange lists wallet-owned outputs created by the
+	// wallet's transactions confirmed in the provided height range.
+	//
+	// How:
+	// - Selects the same transaction rows as ListTransactionsByHeightRange by
+	//   wallet and block height, then joins their wallet-owned outputs.
+	// - Returns the output indexes, amounts, and owning account names needed by
+	//   the tx detail read model.
+	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+	//   NULL for account_name instead of being dropped.
+	// Performance:
+	// - The `(wallet_id, block_height, confirmed_order)` index bounds the
+	//   transaction scan, and each row reaches its outputs through the UTXO tx-id
+	//   index. Binding a range instead of a tx-id list keeps the parameter count
+	//   fixed.
+	ListOwnedOutputsByHeightRange(ctx context.Context, arg ListOwnedOutputsByHeightRangeParams) ([]ListOwnedOutputsByHeightRangeRow, error)
 	// ListOwnedOutputsByTxIDs lists wallet-owned outputs created by the selected
 	// transaction rows.
 	//
@@ -476,6 +492,18 @@ type Querier interface {
 	// Performance:
 	// - Uses the provided tx-id slice to bound the scan to the selected rows.
 	ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error)
+	// ListOwnedOutputsWithoutBlock lists wallet-owned outputs created by the
+	// wallet's transactions that have no confirming block.
+	//
+	// How:
+	// - Selects the same transaction rows as ListTransactionsWithoutBlock, then
+	//   joins their wallet-owned outputs.
+	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
+	//   NULL for account_name instead of being dropped.
+	// Performance:
+	// - Matches the dedicated no-confirming-block history index, and each row
+	//   reaches its outputs through the UTXO tx-id index.
+	ListOwnedOutputsWithoutBlock(ctx context.Context, walletID int64) ([]ListOwnedOutputsWithoutBlockRow, error)
 	// Lists raw imported addresses in a wallet, ordered by address ID.
 	ListRawImportedAddresses(ctx context.Context, arg ListRawImportedAddressesParams) ([]ListRawImportedAddressesRow, error)
 	// Lists victim txids for a given replacement txid.

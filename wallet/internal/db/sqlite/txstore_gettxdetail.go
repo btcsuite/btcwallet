@@ -122,8 +122,28 @@ func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
 		return nil, fmt.Errorf("list owned outputs by tx ids: %w", err)
 	}
 
+	return groupOwnedOutputs(rows)
+}
+
+// ownedOutputRow is the column shape every owned-output query returns.
+type ownedOutputRow interface {
+	~struct {
+		TxID        int64
+		OutputIndex int64
+		Amount      int64
+		AccountName sql.NullString
+	}
+}
+
+// groupOwnedOutputs converts owned-output rows into tx-detail edges grouped
+// by creating tx ID, keeping the query's output order within each tx.
+func groupOwnedOutputs[R ownedOutputRow](rows []R) (
+	map[int64][]db.TxOwnedOutput, error) {
+
 	result := make(map[int64][]db.TxOwnedOutput)
-	for _, row := range rows {
+	for _, r := range rows {
+		row := sqlc.ListOwnedOutputsByTxIDsRow(r)
+
 		index, err := db.Int64ToUint32(row.OutputIndex)
 		if err != nil {
 			return nil, fmt.Errorf("owned output index: %w", err)

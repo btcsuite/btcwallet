@@ -243,6 +243,29 @@ type normalizedListTxDetailsQuery struct {
 	hasConfirmed   bool
 }
 
+// OwnedOutputSelection describes the ListTxDetails rows whose wallet-owned
+// outputs to load, both as row IDs and as range legs, so each backend can
+// use the cheaper form.
+type OwnedOutputSelection struct {
+	// TxIDs is every selected transaction row ID.
+	TxIDs []int64
+
+	// IncludeConfirmed selects transactions confirmed in
+	// [StartHeight, EndHeight].
+	IncludeConfirmed bool
+
+	// StartHeight is the first confirmed height, used with
+	// IncludeConfirmed.
+	StartHeight int32
+
+	// EndHeight is the last confirmed height, used with IncludeConfirmed.
+	EndHeight int32
+
+	// IncludeUnmined selects transactions without a confirming block, the
+	// rows ListUnmined returns.
+	IncludeUnmined bool
+}
+
 // ListTxDetailsOps is the small semantic adapter ListTxDetails needs from one
 // SQL backend.
 //
@@ -250,8 +273,8 @@ type normalizedListTxDetailsQuery struct {
 //   - normalize the wallet tx-reader range semantics first
 //   - load the rows visible to the unmined leg before or after confirmed rows
 //     as required by that normalized view
-//   - collect the selected tx row IDs in the final output order next
-//   - load wallet-owned outputs for that exact ID set
+//   - load wallet-owned outputs for the selected rows, given both as row IDs
+//     and as range legs so each backend can pick the cheaper form
 //   - derive previous outpoints from those raw transactions and load any
 //     wallet-owned inputs referenced by those outpoints
 //   - rebuild the final TxDetailInfo values in the original base-row order
@@ -270,10 +293,11 @@ type ListTxDetailsOps interface {
 	ListConfirmed(ctx context.Context, walletID uint32, startHeight,
 		endHeight int32, reverse bool) ([]TxDetailBase, error)
 
-	// LoadOwnedOutputs loads every wallet-owned output created by
-	// the provided tx row IDs and groups them by creating tx ID.
-	LoadOwnedOutputs(ctx context.Context, walletID uint32,
-		txIDs []int64) (map[int64][]TxOwnedOutput, error)
+	// LoadListOwnedOutputs loads every wallet-owned output created by the
+	// selected rows and groups them by creating tx ID. The result may hold
+	// extra entries for rows outside the selection.
+	LoadListOwnedOutputs(ctx context.Context, walletID uint32,
+		selection OwnedOutputSelection) (map[int64][]TxOwnedOutput, error)
 
 	// LoadOwnedInputs loads every wallet-owned input referenced by the provided
 	// transaction input outpoints and groups them by spender tx ID.
@@ -299,14 +323,11 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 		return []TxDetailInfo{}, nil
 	}
 
-	txIDs := make([]int64, 0, len(bases))
-	for _, base := range bases {
-		txIDs = append(txIDs, base.ID)
-	}
-
-	ownedOutputs, err := ops.LoadOwnedOutputs(ctx, query.WalletID, txIDs)
+	ownedOutputs, err := loadListOwnedOutputs(
+		ctx, query.WalletID, normalized, bases, ops,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("load tx detail outputs: %w", err)
+		return nil, err
 	}
 
 	inputOutpoints, err := txInputOutpointsFromBases(bases)
@@ -521,6 +542,33 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 	}
 
 	return bases, nil
+}
+
+// loadListOwnedOutputs loads the owned outputs of every row the normalized
+// query selected.
+func loadListOwnedOutputs(ctx context.Context, walletID uint32,
+	normalized normalizedListTxDetailsQuery, bases []TxDetailBase,
+	ops ListTxDetailsOps) (map[int64][]TxOwnedOutput, error) {
+
+	txIDs := make([]int64, 0, len(bases))
+	for _, base := range bases {
+		txIDs = append(txIDs, base.ID)
+	}
+
+	owned, err := ops.LoadListOwnedOutputs(
+		ctx, walletID, OwnedOutputSelection{
+			TxIDs:            txIDs,
+			IncludeConfirmed: normalized.hasConfirmed,
+			StartHeight:      normalized.confirmedStart,
+			EndHeight:        normalized.confirmedEnd,
+			IncludeUnmined:   normalized.includeUnmined,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load tx detail outputs: %w", err)
+	}
+
+	return owned, nil
 }
 
 // buildTxDetailsFromBases rebuilds the final detail rows in base-row order
