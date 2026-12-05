@@ -282,7 +282,7 @@ func (w *Wallet) handleListUnspent(r listUnspentReq) {
 	// Query the store before resolving the tip so errors and empty results
 	// skip extra wallet lookups and SQL wallets reuse the synced height
 	// returned in the same query snapshot.
-	infos, err := w.store.ListUTXOs(
+	infos, err := w.cache.ListUTXOs(
 		r.ctx, db.ListUtxosQuery{
 			WalletID: w.id,
 			MinConfs: &minConfs,
@@ -460,7 +460,7 @@ func (w *Wallet) GetUtxo(ctx context.Context,
 func (w *Wallet) handleGetUtxo(r getUtxoReq) {
 	// Query the store before resolving the tip so misses return without an
 	// extra wallet lookup and SQL hits reuse the inline synced height.
-	info, err := w.store.GetUtxo(r.ctx, db.GetUtxoQuery{
+	info, err := w.cache.GetUtxo(r.ctx, db.GetUtxoQuery{
 		WalletID: w.id,
 		OutPoint: r.prevOut,
 	})

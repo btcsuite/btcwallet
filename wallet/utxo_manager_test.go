@@ -5,6 +5,9 @@
 package wallet
 
 import (
+	"context"
+	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,6 +22,129 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
+
+// mockUtxoSnapshotSource supplies proofs without changing the Wallet fixture's
+// mock Store or its normal query expectations.
+type mockUtxoSnapshotSource struct {
+	mock.Mock
+}
+
+// UtxoCacheVersion returns the revision arranged by the caller's test.
+func (m *mockUtxoSnapshotSource) UtxoCacheVersion(ctx context.Context) (
+	string, error) {
+
+	args := m.Called(ctx)
+
+	return args.String(0), args.Error(1)
+}
+
+// ListUTXOSnapshot supplies the wallet's initial published listing and proof.
+func (m *mockUtxoSnapshotSource) ListUTXOSnapshot(ctx context.Context,
+	query db.ListUtxosQuery) ([]db.UtxoInfo, string, error) {
+
+	args := m.Called(ctx, query)
+	rows, _ := args.Get(0).([]db.UtxoInfo)
+
+	return rows, args.String(1), args.Error(2)
+}
+
+// newSnapshotTestWallet arranges a started SQL Wallet and one cacheable credit.
+func newSnapshotTestWallet(t *testing.T) (*Wallet, *mockWalletDeps,
+	*mockUtxoSnapshotSource, UtxoQuery, db.UtxoInfo) {
+
+	t.Helper()
+	w, deps := createStartedSQLWalletWithMocks(t)
+	source := &mockUtxoSnapshotSource{}
+	t.Cleanup(func() { source.AssertExpectations(t) })
+
+	cache, ok := w.cache.(*storeRuntimeCache)
+	require.True(t, ok)
+
+	cache.utxoSource = source
+
+	// Use an owned script shape accepted by the real public result mapper.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	row := db.UtxoInfo{
+		OutPoint:     wire.OutPoint{Hash: [32]byte{1}},
+		PkScript:     script,
+		Height:       1,
+		SyncedHeight: 1,
+	}
+	query := UtxoQuery{MaxConfs: math.MaxInt32}
+	source.On("ListUTXOSnapshot", mock.Anything, db.ListUtxosQuery{
+		WalletID: w.id,
+		MinConfs: &query.MinConfs,
+		MaxConfs: &query.MaxConfs,
+	}).Return([]db.UtxoInfo{row}, "confirmed", nil).Once()
+
+	return w, deps, source, query, row
+}
+
+// TestUtxoCacheDetachesScripts verifies that changing a public result cannot
+// change what the other read API returns from the same snapshot.
+func TestUtxoCacheDetachesScripts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Supply one confirmed credit and keep its revision stable for
+	// both ways of reading the script back after it has been modified.
+	w, _, source, query, row := newSnapshotTestWallet(t)
+	source.On("UtxoCacheVersion", mock.Anything).Return("confirmed", nil).
+		Twice()
+
+	want := slices.Clone(row.PkScript)
+	list, err := w.ListUnspent(t.Context(), query)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+
+	// Act: Change the initial listing's script and then the point result.
+	list[0].PkScript[0] ^= 1
+	credit, err := w.GetUtxo(t.Context(), row.OutPoint)
+	require.NoError(t, err)
+
+	pointScript := slices.Clone(credit.PkScript)
+	credit.PkScript[0] ^= 1
+	list, err = w.ListUnspent(t.Context(), query)
+
+	// Assert: Both subsequent reads preserve the originally stored bytes.
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, want, pointScript)
+	require.Equal(t, want, list[0].PkScript)
+}
+
+// TestUtxoCachePreservesPendingLookup verifies that a published listing leaves
+// an eligible pending credit visible to its point lookup.
+func TestUtxoCachePreservesPendingLookup(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Warm the published listing while the Store knows a separate
+	// pending credit available only through an exact outpoint lookup.
+	w, deps, _, query, pending := newSnapshotTestWallet(t)
+	pending.OutPoint.Hash[0] = 2
+	pending.Height = db.UnminedHeight
+	deps.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
+		WalletID: w.id,
+		OutPoint: pending.OutPoint,
+	}).Return(&pending, nil).Once()
+	list, err := w.ListUnspent(t.Context(), query)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.NotEqual(t, pending.OutPoint, list[0].OutPoint)
+
+	// Act: Look up the pending credit with the published snapshot present.
+	credit, err := w.GetUtxo(t.Context(), pending.OutPoint)
+
+	// Assert: The exact pending output remains visible at zero confirmations.
+	require.NoError(t, err)
+	require.Equal(t, pending.OutPoint, credit.OutPoint)
+	require.Zero(t, credit.Confirmations)
+}
 
 // TestListUnspent tests that ListUnspent composes store UTXO, lease, and
 // address reads into sorted wallet-facing results.
