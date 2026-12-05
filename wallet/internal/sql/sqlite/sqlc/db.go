@@ -228,6 +228,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.insertWalletSyncStateStmt, err = db.PrepareContext(ctx, InsertWalletSyncState); err != nil {
 		return nil, fmt.Errorf("error preparing query InsertWalletSyncState: %w", err)
 	}
+	if q.listAccountAddressDetailsPageStmt, err = db.PrepareContext(ctx, ListAccountAddressDetailsPage); err != nil {
+		return nil, fmt.Errorf("error preparing query ListAccountAddressDetailsPage: %w", err)
+	}
 	if q.listAccountsByScopeStmt, err = db.PrepareContext(ctx, ListAccountsByScope); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAccountsByScope: %w", err)
 	}
@@ -678,6 +681,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing insertWalletSyncStateStmt: %w", cerr)
 		}
 	}
+	if q.listAccountAddressDetailsPageStmt != nil {
+		if cerr := q.listAccountAddressDetailsPageStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listAccountAddressDetailsPageStmt: %w", cerr)
+		}
+	}
 	if q.listAccountsByScopeStmt != nil {
 		if cerr := q.listAccountsByScopeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listAccountsByScopeStmt: %w", cerr)
@@ -960,6 +968,7 @@ type Queries struct {
 	insertWalletBlockStmt                         *sql.Stmt
 	insertWalletSecretsStmt                       *sql.Stmt
 	insertWalletSyncStateStmt                     *sql.Stmt
+	listAccountAddressDetailsPageStmt             *sql.Stmt
 	listAccountsByScopeStmt                       *sql.Stmt
 	listAccountsByWalletStmt                      *sql.Stmt
 	listAccountsByWalletAndNameStmt               *sql.Stmt
@@ -1069,6 +1078,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		insertWalletBlockStmt:                         q.insertWalletBlockStmt,
 		insertWalletSecretsStmt:                       q.insertWalletSecretsStmt,
 		insertWalletSyncStateStmt:                     q.insertWalletSyncStateStmt,
+		listAccountAddressDetailsPageStmt:             q.listAccountAddressDetailsPageStmt,
 		listAccountsByScopeStmt:                       q.listAccountsByScopeStmt,
 		listAccountsByWalletStmt:                      q.listAccountsByWalletStmt,
 		listAccountsByWalletAndNameStmt:               q.listAccountsByWalletAndNameStmt,

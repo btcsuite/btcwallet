@@ -425,6 +425,141 @@ func (q *Queries) InsertAddressSecret(ctx context.Context, arg InsertAddressSecr
 	return err
 }
 
+const ListAccountAddressDetailsPage = `-- name: ListAccountAddressDetailsPage :many
+WITH page_ids AS (
+    SELECT da.address_id
+    FROM derived_addresses AS da
+    WHERE
+        da.account_id = (
+            SELECT target.id
+            FROM accounts AS target
+            INNER JOIN key_scopes AS target_scope
+                ON target.scope_id = target_scope.id
+            WHERE
+                target.wallet_id = ?1
+                AND target_scope.wallet_id = ?1
+                AND target_scope.purpose = ?2
+                AND target_scope.coin_type = ?3
+                AND target.account_name = ?4
+        )
+        AND da.address_id > coalesce(
+            cast(?5 AS INTEGER), 0 -- noqa: RF02
+        )
+    ORDER BY da.address_id
+    LIMIT ?6
+)
+
+SELECT
+    a.id,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
+    a.script_type_id,
+    a.address_branch,
+    a.address_index,
+    a.is_derived,
+    a.account_is_derived,
+    a.script_pub_key,
+    a.pub_key,
+    a.created_at,
+    a.master_fingerprint,
+    a.is_used,
+    a.account_name,
+    a.is_watch_only,
+    a.has_script
+FROM page_ids
+CROSS JOIN address_metadata AS a ON page_ids.address_id = a.id
+WHERE a.wallet_id = ?1
+ORDER BY page_ids.address_id
+`
+
+type ListAccountAddressDetailsPageParams struct {
+	WalletID    int64
+	Purpose     int64
+	CoinType    int64
+	AccountName string
+	CursorID    sql.NullInt64
+	PageLimit   int64
+}
+
+type ListAccountAddressDetailsPageRow struct {
+	ID                int64
+	DerivedAddressID  sql.NullInt64
+	AccountID         sql.NullInt64
+	AccountNumber     sql.NullInt64
+	NoChainSync       sql.NullBool
+	Purpose           sql.NullInt64
+	CoinType          sql.NullInt64
+	ScriptTypeID      int64
+	AddressBranch     sql.NullInt64
+	AddressIndex      sql.NullInt64
+	IsDerived         bool
+	AccountIsDerived  sql.NullBool
+	ScriptPubKey      []byte
+	PubKey            []byte
+	CreatedAt         time.Time
+	MasterFingerprint sql.NullInt64
+	IsUsed            bool
+	AccountName       sql.NullString
+	IsWatchOnly       bool
+	HasScript         bool
+}
+
+// Use the account cursor to select a page before reading its details.
+func (q *Queries) ListAccountAddressDetailsPage(ctx context.Context, arg ListAccountAddressDetailsPageParams) ([]ListAccountAddressDetailsPageRow, error) {
+	rows, err := q.query(ctx, q.listAccountAddressDetailsPageStmt, ListAccountAddressDetailsPage,
+		arg.WalletID,
+		arg.Purpose,
+		arg.CoinType,
+		arg.AccountName,
+		arg.CursorID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAccountAddressDetailsPageRow
+	for rows.Next() {
+		var i ListAccountAddressDetailsPageRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DerivedAddressID,
+			&i.AccountID,
+			&i.AccountNumber,
+			&i.NoChainSync,
+			&i.Purpose,
+			&i.CoinType,
+			&i.ScriptTypeID,
+			&i.AddressBranch,
+			&i.AddressIndex,
+			&i.IsDerived,
+			&i.AccountIsDerived,
+			&i.ScriptPubKey,
+			&i.PubKey,
+			&i.CreatedAt,
+			&i.MasterFingerprint,
+			&i.IsUsed,
+			&i.AccountName,
+			&i.IsWatchOnly,
+			&i.HasScript,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListAddressBalancesByAccount = `-- name: ListAddressBalancesByAccount :many
 SELECT
     cast(sum(u.amount) AS INTEGER) AS balance,

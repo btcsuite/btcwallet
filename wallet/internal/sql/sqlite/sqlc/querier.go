@@ -376,6 +376,8 @@ type Querier interface {
 	InsertWalletBlock(ctx context.Context, arg InsertWalletBlockParams) error
 	InsertWalletSecrets(ctx context.Context, arg InsertWalletSecretsParams) error
 	InsertWalletSyncState(ctx context.Context, arg InsertWalletSyncStateParams) error
+	// Use the account cursor to select a page before reading its details.
+	ListAccountAddressDetailsPage(ctx context.Context, arg ListAccountAddressDetailsPageParams) ([]ListAccountAddressDetailsPageRow, error)
 	// Lists all accounts in a scope. Accounts without BIP44 numbers appear last.
 	ListAccountsByScope(ctx context.Context, scopeID int64) ([]ListAccountsByScopeRow, error)
 	// Lists all accounts for a wallet.
