@@ -45,7 +45,8 @@ type SyncBenchmarkCase struct {
 
 // SyncBenchmarkCases uses the small-node inventory for the placement cases
 // and coinbase-only control. Medium and large vary the Wallet inventory on
-// the same dense schedule. Each case owns its deterministic seed.
+// the same dense schedule, and at the other block-weight-feasible rates.
+// Each case owns its deterministic seed.
 func SyncBenchmarkCases() []SyncBenchmarkCase {
 	const (
 		smokeBlocks   int32 = 10
@@ -127,6 +128,44 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 			),
 		})
 	}
+
+	// Coinbase-only and zero-hit medium and large inventories differ from
+	// empty and hits-0 only in watch-set size. Medium 1%-hit places one
+	// 204-transaction unit in each hit block, the per-block load of
+	// large-node at 10%-hit.
+	cases = append(cases,
+		SyncBenchmarkCase{
+			ID:       "medium-empty",
+			Workload: NodeBenchmarkCases()[1],
+			Blocks:   historyBlocks,
+		},
+		SyncBenchmarkCase{
+			ID:       "large-empty",
+			Workload: NodeBenchmarkCases()[2],
+			Blocks:   historyBlocks,
+		},
+		SyncBenchmarkCase{
+			ID:                     "medium-hits-0",
+			Workload:               NodeBenchmarkCases()[1],
+			Blocks:                 historyBlocks,
+			WithBackgroundPayments: true,
+		},
+		SyncBenchmarkCase{
+			ID:                     "medium-hits-10",
+			Workload:               NodeBenchmarkCases()[1],
+			Blocks:                 historyBlocks,
+			WithBackgroundPayments: true,
+			HistoryBlocks: syncBenchmarkHistoryBlocks(
+				NodeBenchmarkCases()[1].NumTransactions, periodic,
+			),
+		},
+		SyncBenchmarkCase{
+			ID:                     "large-hits-0",
+			Workload:               NodeBenchmarkCases()[2],
+			Blocks:                 historyBlocks,
+			WithBackgroundPayments: true,
+		},
+	)
 
 	return cases
 }
