@@ -2687,7 +2687,7 @@ func TestNewBulkAddressesReplaysCommittedBatch(t *testing.T) {
 	w, err := m.Create(params)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -3281,7 +3281,7 @@ func TestNewAddressSQLiteConcurrentEmptyBranch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "concurrent.sqlite")
 	_, w := newReceivingSQLiteWallet(t, path, chainMock)
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -3419,7 +3419,7 @@ func TestNewAddressKVDBWatchesOnActiveSubscription(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 

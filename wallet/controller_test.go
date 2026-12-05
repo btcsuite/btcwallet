@@ -1822,10 +1822,6 @@ func TestControllerInfoWaitsForAcceptedResult(t *testing.T) {
 
 			if tc.err == nil {
 				deps.chain.On("BackEnd").Return("mock").Once()
-				deps.syncer.On("syncState").Return(syncStateSynced).Once()
-				deps.chain.On("GetBestBlock").Return(
-					&chainhash.Hash{}, int32(0), nil,
-				).Once()
 			}
 
 			resultChan := make(chan infoResp, 1)
@@ -1927,6 +1923,7 @@ func TestControllerInfo(t *testing.T) {
 	// Arrange: Create and start a test wallet with mocked subsystems.
 	w, deps := createTestWalletWithMocks(t)
 
+	birthday := time.Unix(1_700_000_000, 0).UTC()
 	syncedTo := &db.Block{
 		Hash:   chainhash.Hash{100},
 		Height: 100,
@@ -1942,13 +1939,9 @@ func TestControllerInfo(t *testing.T) {
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
 
-	// Mock the chain backend to return a specific name.
-	deps.chain.On("BackEnd").Return("mock")
-
-	deps.syncer.On("syncState").Return(syncStateSynced).Once()
-	deps.chain.On("GetBestBlock").Return(
-		&syncedTo.Hash, int32(syncedTo.Height), nil,
-	).Once()
+	// Supply the backend name only. This metadata read must succeed
+	// without an expectation for a live chain-tip query.
+	deps.chain.On("BackEnd").Return("mock").Once()
 
 	// Allow Stop to clear secret material.
 	expectStopTeardown(deps)
@@ -1956,18 +1949,18 @@ func TestControllerInfo(t *testing.T) {
 	require.NoError(t, w.start(t.Context()))
 
 	deps.store.On("GetWallet", mock.Anything, mock.Anything).Return(
-		&db.WalletInfo{SyncedTo: syncedTo}, nil,
+		&db.WalletInfo{Birthday: birthday, SyncedTo: syncedTo}, nil,
 	).Once()
 
-	// Act: Call the Info method.
+	// Act: Read local metadata from the started Wallet.
 	info, err := w.Info(t.Context())
 
-	// Assert: Verify that the returned information matches the mocked
-	// values and current wallet state.
+	// Assert: The snapshot includes the stored birthday and committed tip
+	// along with the configured backend and the local lock state.
 	require.NoError(t, err)
 	require.Equal(t, "mock", info.Backend)
 	require.Equal(t, int32(100), info.BirthdayBlock.Height)
-	require.True(t, info.Synced)
+	require.Equal(t, birthday, info.Birthday)
 	require.Equal(t, int32(syncedTo.Height), info.SyncedTo.Height)
 	require.Equal(t, syncedTo.Hash, info.SyncedTo.Hash)
 	require.True(t, info.Locked)
@@ -1985,22 +1978,16 @@ func TestControllerInfoCopiesChainParams(t *testing.T) {
 
 	const mutatedName = "mutated"
 
-	// Arrange: Build a started Wallet around strict Store, Chain, and Syncer
-	// mocks.
+	// Arrange: Build a started Wallet around strict Store and Chain mocks.
 	// Two calls are expected so a mutation of the first result can be checked
 	// against a separately produced second snapshot.
 	store := &walletmock.Store{}
 	chain := &bwmock.Chain{}
-	syncer := &mockChainProcessor{}
 
 	store.On("GetWallet", mock.Anything, "isolated").Return(
 		&db.WalletInfo{}, nil,
 	).Twice()
 	chain.On("BackEnd").Return("mock").Twice()
-	syncer.On("syncState").Return(syncStateBackendSyncing).Twice()
-	chain.On("GetBestBlock").Return(
-		&chainhash.Hash{}, int32(0), nil,
-	).Twice()
 
 	params := chaincfg.MainNetParams
 	// This fixture assembles its own runtime; the shared start helper
@@ -2018,7 +2005,6 @@ func TestControllerInfoCopiesChainParams(t *testing.T) {
 			Chain:       chain,
 			ChainParams: &params,
 		},
-		sync:  syncer,
 		state: newWalletState(nil),
 	}
 	// Disable auto-lock timing so this fixture exercises only its API call.
@@ -2042,18 +2028,18 @@ func TestControllerInfoCopiesChainParams(t *testing.T) {
 	require.Equal(t, params.PowLimit, second.ChainParams.PowLimit)
 	store.AssertExpectations(t)
 	chain.AssertExpectations(t)
-	syncer.AssertExpectations(t)
 }
 
-// TestControllerInfoSyncTipErrors verifies Info preserves Store errors and
-// represents a wallet without a committed sync tip using the legacy unknown
-// height.
+// TestControllerInfoSyncTipErrors checks that local Info preserves Store
+// errors and SyncInfo reports the legacy unknown height for an absent tip.
 func TestControllerInfoSyncTipErrors(t *testing.T) {
 	t.Parallel()
 
 	t.Run("Store error", func(t *testing.T) {
 		t.Parallel()
 
+		// Arrange: Start the request loop with a Store that cannot read
+		// the wallet record needed for local metadata.
 		w, deps := createTestWalletWithMocks(t)
 		startLoadedWalletForTest(t, w)
 
@@ -2061,13 +2047,18 @@ func TestControllerInfoSyncTipErrors(t *testing.T) {
 			nil, errDBMock,
 		).Once()
 
+		// Act: Request local information without a usable Store record.
 		_, err := w.Info(t.Context())
+
+		// Assert: The public result retains the cause of the failed read.
 		require.ErrorIs(t, err, errDBMock)
 	})
 
 	t.Run("No synced tip", func(t *testing.T) {
 		t.Parallel()
 
+		// Arrange: Set a live source tip but leave the wallet's
+		// committed tip absent.
 		w, deps := createTestWalletWithMocks(t)
 		startLoadedWalletForTest(t, w)
 
@@ -2078,19 +2069,22 @@ func TestControllerInfoSyncTipErrors(t *testing.T) {
 		deps.chain.On("GetBestBlock").Return(
 			&chainhash.Hash{}, int32(0), nil,
 		).Once()
-		deps.chain.On("BackEnd").Return("mock")
 
-		info, err := w.Info(t.Context())
+		// Act: Compare the missing wallet tip with the live chain tip.
+		info, err := w.SyncInfo(t.Context())
+
+		// Assert: The successful check reports an unknown wallet height
+		// and does not treat the wallet as caught up.
 		require.NoError(t, err)
 		require.Equal(t, int32(-1), info.SyncedTo.Height)
 		require.False(t, info.Synced)
 	})
 }
 
-// TestControllerInfoExactSyncStatus verifies that Info reports synchronized
+// TestControllerSyncInfoExactStatus verifies that SyncInfo reports synchronized
 // only when live delivery is ready and the committed Wallet tip exactly matches
 // the observed chain tip.
-func TestControllerInfoExactSyncStatus(t *testing.T) {
+func TestControllerSyncInfoExactStatus(t *testing.T) {
 	t.Parallel()
 
 	syncedHash := chainhash.Hash{100}
@@ -2186,10 +2180,9 @@ func TestControllerInfoExactSyncStatus(t *testing.T) {
 			deps.chain.On("GetBestBlock").Return(
 				&testCase.chainHash, testCase.chainHeight, nil,
 			).Once()
-			deps.chain.On("BackEnd").Return("mock")
 
-			// Act: Read the public Wallet snapshot.
-			info, err := w.Info(t.Context())
+			// Act: Compare the committed Wallet tip with the source tip.
+			info, err := w.SyncInfo(t.Context())
 
 			// Assert: Readiness alone is insufficient; both tip fields
 			// must identify the same block.
@@ -2199,9 +2192,9 @@ func TestControllerInfoExactSyncStatus(t *testing.T) {
 	}
 }
 
-// TestControllerInfoSyncWorkerBackoff verifies that a real sync worker error
+// TestControllerSyncInfoWorkerBackoff verifies that a real sync worker error
 // clears readiness during retry backoff even when both tips still match.
-func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
+func TestControllerSyncInfoWorkerBackoff(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -2231,7 +2224,6 @@ func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
 		deps.chain.On("GetBestBlock").Return(
 			&tip.Hash, int32(tip.Height), nil,
 		).Times(4)
-		deps.chain.On("BackEnd").Return("mock").Twice()
 
 		// Complete startup registration with no stored watches so the
 		// worker reaches the maintenance failure exercised below.
@@ -2263,7 +2255,7 @@ func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
 		// reading Info and releasing the failure. Cleanup's Once check
 		// only verifies the final count, not this checkpoint.
 		deps.store.AssertNumberOfCalls(t, "ListTxns", 1)
-		before, err := w.Info(t.Context())
+		before, err := w.SyncInfo(t.Context())
 		require.NoError(t, err)
 		require.True(t, before.Synced)
 
@@ -2273,7 +2265,7 @@ func TestControllerInfoSyncWorkerBackoff(t *testing.T) {
 		close(failWorker)
 		synctest.Wait()
 
-		after, err := w.Info(t.Context())
+		after, err := w.SyncInfo(t.Context())
 
 		// Assert: The stopped worker is not ready, but its committed
 		// tip remains intact. No retry has run or elapsed.
@@ -2394,9 +2386,9 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 	})
 }
 
-// TestControllerInfoChainTipError verifies that Info cannot report a
+// TestControllerSyncInfoChainTipError verifies that Info cannot report a
 // successful snapshot when the observed chain tip is unavailable.
-func TestControllerInfoChainTipError(t *testing.T) {
+func TestControllerSyncInfoChainTipError(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Start a Wallet with a committed tip while the chain source
@@ -2413,15 +2405,15 @@ func TestControllerInfoChainTipError(t *testing.T) {
 		(*chainhash.Hash)(nil), int32(0), errBestBlock,
 	).Once()
 
-	// Act: Read the public Wallet snapshot.
-	_, err := w.Info(t.Context())
+	// Act: Request live sync status while the chain tip is unavailable.
+	_, err := w.SyncInfo(t.Context())
 
 	// Assert: The source error remains identifiable through the public call.
 	require.ErrorIs(t, err, errBestBlock)
 }
 
 // TestControllerSmallGapAllowsRescan verifies that scan admission remains
-// available while Info reports the wallet one block behind the source.
+// available while SyncInfo reports the wallet one block behind the source.
 func TestControllerSmallGapAllowsRescan(t *testing.T) {
 	t.Parallel()
 
@@ -2441,7 +2433,6 @@ func TestControllerSmallGapAllowsRescan(t *testing.T) {
 	deps.chain.On("GetBestBlock").Return(
 		&bestHash, int32(100), nil,
 	).Twice()
-	deps.chain.On("BackEnd").Return("mock").Once()
 
 	targets := []waddrmgr.AccountScope{{
 		Scope: waddrmgr.KeyScopeBIP0084,
@@ -2454,7 +2445,7 @@ func TestControllerSmallGapAllowsRescan(t *testing.T) {
 
 	// Establish that exact public status is false before exercising the
 	// operation's real admission and request-dispatch path.
-	info, err := w.Info(t.Context())
+	info, err := w.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.False(t, info.Synced)
 

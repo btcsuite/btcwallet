@@ -2550,7 +2550,7 @@ func TestManagerPerWalletEventSubscriptions(t *testing.T) {
 
 	for _, w := range []*Wallet{first, second} {
 		require.Eventually(t, func() bool {
-			info, err := w.Info(t.Context())
+			info, err := w.SyncInfo(t.Context())
 			return err == nil && info.Synced
 		}, 5*time.Second, time.Millisecond)
 	}
@@ -2614,7 +2614,7 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 	w, err := m.Create(params)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		info, readErr := w.Info(t.Context())
+		info, readErr := w.SyncInfo(t.Context())
 		return readErr == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -2835,7 +2835,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 	// Wait for first to reach Synced before creating second so subOne
 	// deterministically binds to first and subTwo to second.
 	require.Eventually(t, func() bool {
-		info, infoErr := first.Info(t.Context())
+		info, infoErr := first.SyncInfo(t.Context())
 		return infoErr == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -2860,7 +2860,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
-		info, infoErr := second.Info(t.Context())
+		info, infoErr := second.SyncInfo(t.Context())
 		return infoErr == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -2896,7 +2896,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 	_, firstInfoErr := first.Info(t.Context())
 	require.ErrorIs(t, firstInfoErr, ErrWalletStopped)
 
-	secondInfo, err := second.Info(t.Context())
+	secondInfo, err := second.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.True(t, secondInfo.Synced)
 	require.NoError(t, second.Lock(t.Context()))
@@ -3213,7 +3213,7 @@ func TestManagerStartImmediateFatalSubLossSuccess(t *testing.T) {
 		_, firstInfoErr := res.wallets[0].Info(t.Context())
 		require.ErrorIs(t, firstInfoErr, ErrWalletStopped)
 
-		secondOut, err := res.wallets[1].Info(t.Context())
+		secondOut, err := res.wallets[1].SyncInfo(t.Context())
 		require.NoError(t, err)
 		require.True(t, secondOut.Synced)
 

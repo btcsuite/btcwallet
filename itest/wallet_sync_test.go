@@ -38,7 +38,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	// The funding helper has crossed the Wallet boundary. Establish a
 	// non-empty baseline tied to the actual payment, rather than comparing
 	// snapshots that could all agree while omitting it.
-	info, err := w.Info(h.Context())
+	info, err := w.SyncInfo(h.Context())
 	require.NoError(h, err)
 	require.True(h, info.Synced)
 	require.Equal(h, losingHash, info.SyncedTo.Hash)
@@ -91,7 +91,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	// Assert: rollback detaches an ordinary payment without invalidating it.
 	// Its output remains unconfirmed, but must disappear from confirmed-only
 	// queries. No mempool delivery to the Wallet is required, including SPV.
-	info, err = w.Info(h.Context())
+	info, err = w.SyncInfo(h.Context())
 	require.NoError(h, err)
 	require.True(h, info.Synced)
 	require.Equal(h, winningTip, info.SyncedTo.Hash)
@@ -138,7 +138,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	// confirmation by kvdb, so only that transition allows a changed time.
 	require.NotEqual(h, losingHash, newHash)
 	require.Equal(h, winningTip, newBlock.Header.PrevBlock)
-	info, err = w.Info(h.Context())
+	info, err = w.SyncInfo(h.Context())
 	require.NoError(h, err)
 	require.True(h, info.Synced)
 	require.Equal(h, newHash, info.SyncedTo.Hash)
@@ -184,7 +184,7 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	// Assert: every final public view survives the full durable lifecycle,
 	// including metadata that was not allowed to change across reload.
 	require.Equal(h, id, w.ID())
-	reopenedInfo, err := w.Info(h.Context())
+	reopenedInfo, err := w.SyncInfo(h.Context())
 	require.NoError(h, err)
 	require.True(h, reopenedInfo.Synced)
 	require.Equal(h, info.SyncedTo, reopenedInfo.SyncedTo)

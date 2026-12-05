@@ -274,12 +274,12 @@ func runNewSync(b *testing.B, miner *rpctest.Harness, method SyncMethod) {
 
 		// Poll until the controller reports it is synced.
 		//
-		// NOTE: We use w.Info() here to poll for the synced status. This is a
+		// NOTE: Poll SyncInfo here to check synchronization. This is a
 		// heavier operation than the legacy mutex-protected boolean read,
 		// making the observed performance gains even more significant as they
 		// include this additional status-check overhead.
 		for {
-			info, err := w.Info(b.Context())
+			info, err := w.SyncInfo(b.Context())
 			require.NoError(b, err)
 
 			if info.Synced {
@@ -322,7 +322,7 @@ func runNewSyncData(b *testing.B, miner *rpctest.Harness, seed []byte,
 
 		// Poll until the controller reports it is synced.
 		for {
-			info, err := w.Info(b.Context())
+			info, err := w.SyncInfo(b.Context())
 			require.NoError(b, err)
 
 			if info.Synced {
