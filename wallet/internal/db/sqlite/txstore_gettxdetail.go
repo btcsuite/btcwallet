@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -159,6 +160,29 @@ func groupOwnedOutputs[R ownedOutputRow](rows []R) (
 	return result, nil
 }
 
+// txHashesJSON encodes hashes, in stored byte order, as a JSON array of hex
+// strings for queries that decode them with json_each and unhex.
+func txHashesJSON(hashes []chainhash.Hash) string {
+	// Each entry is the hex digits, two quotes and a separator.
+	entryLen := hex.EncodedLen(chainhash.HashSize) + len(`"",`)
+	buf := make([]byte, 0, len("[]")+len(hashes)*entryLen)
+	buf = append(buf, '[')
+
+	for i, hash := range hashes {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+
+		buf = append(buf, '"')
+		buf = hex.AppendEncode(buf, hash[:])
+		buf = append(buf, '"')
+	}
+
+	buf = append(buf, ']')
+
+	return string(buf)
+}
+
 // LoadOwnedInputs loads all wallet-owned inputs referenced by the selected
 // transaction input outpoints and groups them by spender tx id.
 func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
@@ -172,21 +196,20 @@ func (o *txDetailEdgesOps) LoadOwnedInputs(ctx context.Context,
 
 	prevHashes := make(map[chainhash.Hash]struct{})
 
-	prevHashBytes := make([][]byte, 0, len(inputOutpoints))
+	uniqueHashes := make([]chainhash.Hash, 0, len(inputOutpoints))
 	for _, inputOutpoint := range inputOutpoints {
 		if _, ok := prevHashes[inputOutpoint.PrevTxHash]; ok {
 			continue
 		}
 
 		prevHashes[inputOutpoint.PrevTxHash] = struct{}{}
-		prevHash := inputOutpoint.PrevTxHash
-		prevHashBytes = append(prevHashBytes, prevHash[:])
+		uniqueHashes = append(uniqueHashes, inputOutpoint.PrevTxHash)
 	}
 
 	rows, err := o.q.ListOwnedInputPrevOutputsByTxHashes(
 		ctx, sqlc.ListOwnedInputPrevOutputsByTxHashesParams{
-			WalletID: int64(walletID),
-			TxHashes: prevHashBytes,
+			WalletID:     int64(walletID),
+			TxHashesJson: txHashesJSON(uniqueHashes),
 		},
 	)
 	if err != nil {

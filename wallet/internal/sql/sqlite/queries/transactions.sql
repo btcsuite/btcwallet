@@ -295,9 +295,19 @@ ORDER BY u.tx_id, u.output_index;
 --   whose spenders or creating transactions are no longer eligible.
 -- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 --   NULL for account_name instead of being dropped.
+-- - Takes the hashes as one JSON array of hex strings, decoded with
+--   `json_each` and `unhex`.
 -- Performance:
 -- - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 --   previous transactions' wallet-owned outputs.
+-- - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+--   32,766, and the driver binds a list in time quadratic in its length.
+-- - The CTE binds the parameter because sqlc does not rewrite arguments inside
+--   table-valued function calls.
+WITH hash_list AS (
+    SELECT cast(sqlc.arg('tx_hashes_json') AS TEXT) AS hashes_json
+)
+
 SELECT
     t.tx_hash,
     u.output_index,
@@ -311,7 +321,10 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = sqlc.arg('wallet_id')
     AND a.wallet_id = sqlc.arg('wallet_id')
-    AND t.tx_hash IN (sqlc.slice('tx_hashes'))
+    AND t.tx_hash IN (
+        SELECT unhex(h.value)
+        FROM hash_list AS l, json_each(l.hashes_json) AS h
+    )
 ORDER BY t.tx_hash, u.output_index;
 
 -- name: UpdateTransactionLabelByHash :execrows
