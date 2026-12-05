@@ -71,9 +71,9 @@ func (h *HarnessTest) AssertWalletSynced(w *wallet.Wallet) {
 	}
 
 	err := wait.NoError(func() error {
-		info, err := w.Info(h.Context())
+		info, err := w.SyncInfo(h.Context())
 		if err != nil {
-			return fmt.Errorf("get wallet info: %w", err)
+			return fmt.Errorf("get wallet sync info: %w", err)
 		}
 
 		bestHash, bestHeight, err := h.miner.Client.GetBestBlock()

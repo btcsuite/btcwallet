@@ -99,7 +99,7 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 	require.NoError(tb, err)
 
 	for {
-		info, err := w.Info(ctx)
+		info, err := w.SyncInfo(ctx)
 		require.NoError(tb, err)
 
 		if info.Synced && info.SyncedTo.Height == height &&
