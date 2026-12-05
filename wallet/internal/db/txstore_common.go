@@ -208,6 +208,13 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 		return nil, fmt.Errorf("load tx detail base: %w", err)
 	}
 
+	bases := []TxDetailBase{base}
+
+	msgTxs, err := decodeTxDetailBases(bases)
+	if err != nil {
+		return nil, err
+	}
+
 	txIDs := []int64{base.ID}
 
 	ownedOutputs, err := ops.LoadOwnedOutputs(ctx, query.WalletID, txIDs)
@@ -215,7 +222,7 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 		return nil, fmt.Errorf("load tx detail outputs: %w", err)
 	}
 
-	inputOutpoints, err := txInputOutpointsFromBases([]TxDetailBase{base})
+	inputOutpoints, err := txInputOutpointsFromBases(bases, msgTxs)
 	if err != nil {
 		return nil, fmt.Errorf("build tx detail input outpoints: %w", err)
 	}
@@ -228,7 +235,7 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 	}
 
 	return buildTxDetailInfo(
-		base, ownedInputs[base.ID], ownedOutputs[base.ID],
+		base, msgTxs[0], ownedInputs[base.ID], ownedOutputs[base.ID],
 	)
 }
 
@@ -299,6 +306,11 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 		return []TxDetailInfo{}, nil
 	}
 
+	msgTxs, err := decodeTxDetailBases(bases)
+	if err != nil {
+		return nil, err
+	}
+
 	txIDs := make([]int64, 0, len(bases))
 	for _, base := range bases {
 		txIDs = append(txIDs, base.ID)
@@ -309,7 +321,7 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 		return nil, fmt.Errorf("load tx detail outputs: %w", err)
 	}
 
-	inputOutpoints, err := txInputOutpointsFromBases(bases)
+	inputOutpoints, err := txInputOutpointsFromBases(bases, msgTxs)
 	if err != nil {
 		return nil, fmt.Errorf("build tx detail input outpoints: %w", err)
 	}
@@ -321,22 +333,35 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 		return nil, fmt.Errorf("load tx detail inputs: %w", err)
 	}
 
-	return buildTxDetailsFromBases(bases, ownedInputs, ownedOutputs)
+	return buildTxDetailsFromBases(bases, msgTxs, ownedInputs, ownedOutputs)
+}
+
+// decodeTxDetailBases deserializes each base row's raw transaction once, so
+// the outpoint and detail builders share one decoded copy.
+func decodeTxDetailBases(bases []TxDetailBase) ([]*wire.MsgTx, error) {
+	msgTxs := make([]*wire.MsgTx, len(bases))
+	for i, base := range bases {
+		msgTx, err := deserializeMsgTx(base.RawTx)
+		if err != nil {
+			return nil, fmt.Errorf("decode tx detail %d: %w", base.ID, err)
+		}
+
+		msgTxs[i] = msgTx
+	}
+
+	return msgTxs, nil
 }
 
 // txInputOutpointsFromBases extracts every previous outpoint referenced by the
-// selected transaction rows.
-func txInputOutpointsFromBases(bases []TxDetailBase) (
-	[]TxInputOutpoint, error) {
+// selected transaction rows. msgTxs holds each base row's decoded transaction
+// at the same index.
+func txInputOutpointsFromBases(bases []TxDetailBase,
+	msgTxs []*wire.MsgTx) ([]TxInputOutpoint, error) {
 
 	var inputOutpoints []TxInputOutpoint
 
-	for _, base := range bases {
-		msgTx, err := deserializeMsgTx(base.RawTx)
-		if err != nil {
-			return nil, err
-		}
-
+	for i, base := range bases {
+		msgTx := msgTxs[i]
 		if blockchain.IsCoinBaseTx(msgTx) {
 			continue
 		}
@@ -360,15 +385,11 @@ func txInputOutpointsFromBases(bases []TxDetailBase) (
 	return inputOutpoints, nil
 }
 
-// buildTxDetailInfo rebuilds one TxDetailInfo from one normalized base row and
-// its owned input and output edge sets.
-func buildTxDetailInfo(base TxDetailBase, ownedInputs []TxOwnedInput,
+// buildTxDetailInfo rebuilds one TxDetailInfo from one normalized base row,
+// its decoded transaction, and its owned input and output edge sets.
+func buildTxDetailInfo(base TxDetailBase, msgTx *wire.MsgTx,
+	ownedInputs []TxOwnedInput,
 	ownedOutputs []TxOwnedOutput) (*TxDetailInfo, error) {
-
-	msgTx, err := deserializeMsgTx(base.RawTx)
-	if err != nil {
-		return nil, err
-	}
 
 	txInfo, err := BuildTxInfo(
 		base.Hash, base.RawTx, base.Received, base.Block, base.Status,
@@ -525,14 +546,14 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 
 // buildTxDetailsFromBases rebuilds the final detail rows in base-row order
 // after the owned input and output edges have been grouped by tx id.
-func buildTxDetailsFromBases(bases []TxDetailBase,
+func buildTxDetailsFromBases(bases []TxDetailBase, msgTxs []*wire.MsgTx,
 	ownedInputs map[int64][]TxOwnedInput,
 	ownedOutputs map[int64][]TxOwnedOutput) ([]TxDetailInfo, error) {
 
 	details := make([]TxDetailInfo, 0, len(bases))
-	for _, base := range bases {
+	for i, base := range bases {
 		detail, err := buildTxDetailInfo(
-			base, ownedInputs[base.ID], ownedOutputs[base.ID],
+			base, msgTxs[i], ownedInputs[base.ID], ownedOutputs[base.ID],
 		)
 		if err != nil {
 			return nil, err
