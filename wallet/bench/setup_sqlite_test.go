@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
-	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/sqlite"
@@ -34,7 +33,6 @@ func newSQLBenchmarkFixture(tb testing.TB) *sqlBenchmarkFixture {
 			Backend:     wallet.DBBackendSQLite,
 			DataSource:  filepath.Join(tb.TempDir(), "wallet.sqlite"),
 			ChainParams: chaincfg.RegressionNetParams,
-			ChainSource: bwmock.NewGenesisChain(tb, false),
 		},
 	}
 }

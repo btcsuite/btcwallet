@@ -23,10 +23,11 @@ type benchmarkFixtureTable struct {
 	Rows    [][]any
 }
 
-// generateBenchmarkFixtureTables assembles rows in foreign-key order so both
-// loaders can enforce their native constraints.
+// generateBenchmarkFixtureTables assembles rows in foreign-key order and
+// returns the payment scripts. Startup fixtures omit modeled read history.
 func generateBenchmarkFixtureTables(tb testing.TB,
-	workload bwtest.NodeBenchmarkWorkload) []benchmarkFixtureTable {
+	workload bwtest.NodeBenchmarkWorkload, walletName string,
+	includeHistory bool) ([]benchmarkFixtureTable, [][]byte) {
 
 	tb.Helper()
 
@@ -131,10 +132,14 @@ func generateBenchmarkFixtureTables(tb testing.TB,
 		byName[table.Name] = table
 	}
 
-	scripts, addresses := generateBenchmarkKeys(tb, byName, workload)
-	generateBenchmarkHistory(tb, byName, workload, scripts, addresses)
+	scripts, addresses := generateBenchmarkKeys(
+		tb, byName, workload, walletName,
+	)
+	generateBenchmarkHistory(
+		tb, byName, workload, scripts, addresses, includeHistory,
+	)
 
-	return tables
+	return tables, scripts
 }
 
 // benchmarkWalletID anchors the one wallet's primary and foreign keys.
@@ -151,12 +156,12 @@ type benchmarkAccount struct {
 // fixture seed and returns payment scripts in the workload's history order.
 func generateBenchmarkKeys(tb testing.TB,
 	tables map[string]*benchmarkFixtureTable,
-	workload bwtest.NodeBenchmarkWorkload,
+	workload bwtest.NodeBenchmarkWorkload, walletName string,
 ) ([][]byte, map[string]int64) {
 
 	tb.Helper()
 
-	root, privateKey := generateBenchmarkRoot(tb, tables, workload)
+	root, privateKey := generateBenchmarkRoot(tb, tables, workload, walletName)
 	defer root.Zero()
 	defer privateKey.Zero()
 
@@ -171,7 +176,7 @@ func generateBenchmarkKeys(tb testing.TB,
 // wallet creation and key recovery entirely in memory.
 func generateBenchmarkRoot(tb testing.TB,
 	tables map[string]*benchmarkFixtureTable,
-	workload bwtest.NodeBenchmarkWorkload,
+	workload bwtest.NodeBenchmarkWorkload, walletName string,
 ) (*hdkeychain.ExtendedKey, snacl.CryptoKey) {
 
 	tb.Helper()
@@ -189,7 +194,7 @@ func generateBenchmarkRoot(tb testing.TB,
 
 	tables["wallets"].Rows = [][]any{
 		{
-			benchmarkWalletID, "list-unspent-benchmark", true,
+			benchmarkWalletID, walletName, true,
 			int64(waddrmgr.LatestMgrVersion), false, []byte(pub.String()),
 		},
 	}
@@ -414,11 +419,11 @@ func generateBenchmarkAddresses(tb testing.TB,
 }
 
 // generateBenchmarkHistory projects the shared workload's transactions
-// into the native tables without invoking a wallet or transaction writer.
+// into the native tables, or seeds only genesis for startup.
 func generateBenchmarkHistory(tb testing.TB,
 	tables map[string]*benchmarkFixtureTable,
 	workload bwtest.NodeBenchmarkWorkload,
-	scripts [][]byte, addresses map[string]int64) {
+	scripts [][]byte, addresses map[string]int64, includeHistory bool) {
 
 	tb.Helper()
 
@@ -429,9 +434,19 @@ func generateBenchmarkHistory(tb testing.TB,
 		params.GenesisBlock.Header.Timestamp.Unix(),
 	})
 
+	// A startup fixture has no modeled transactions and begins at genesis.
+	var (
+		batch        db.TxBatchParams
+		syncedHeight uint32
+	)
+
+	if includeHistory {
+		batch = workload.Batch(benchmarkWalletID, scripts)
+		syncedHeight = batch.SyncedTo.Height
+	}
+
 	// Native batch ingest stores parents first. Use that same stable order
 	// for transaction IDs and monotonically numbered confirmation records.
-	batch := workload.Batch(benchmarkWalletID, scripts)
 	transactions := tables["transactions"]
 	inputs := tables["tx_inputs"]
 	utxos := tables["utxos"]
@@ -488,11 +503,11 @@ func generateBenchmarkHistory(tb testing.TB,
 	}
 
 	// The birthday block is genesis. Apply Manager's birthday margin to
-	// the stored rescan time and use Batch's final height as the sync tip.
+	// the stored rescan time and record the selected sync tip.
 	birthday := workload.Birthday.Add(-waddrmgr.BirthdaySafetyMargin)
 	tables["wallet_sync_states"].Rows = [][]any{
 		{
-			benchmarkWalletID, int64(batch.SyncedTo.Height), int64(0),
+			benchmarkWalletID, int64(syncedHeight), int64(0),
 			birthday, workload.Birthday,
 		},
 	}

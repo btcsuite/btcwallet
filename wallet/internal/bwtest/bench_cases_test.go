@@ -1,0 +1,426 @@
+package bwtest
+
+import (
+	"context"
+	"testing"
+
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/stretchr/testify/require"
+)
+
+// TestSyncHistoryBuildsValidSpends proves that the shared unsigned graph can
+// become a valid spend chain, including both force-close ancestors and sweeps.
+func TestSyncHistoryBuildsValidSpends(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: use the existing smoke graph with known witness/Taproot keys.
+	// Real preparation supplies the same ordinary script classes and actual
+	// mined coinbases; this test isolates signatures and ancestry from mining.
+	workload := NodeBenchmarkCases()[3]
+
+	key, pub := btcec.PrivKeyFromBytes([]byte{2})
+	defer key.Zero()
+
+	params := &chaincfg.RegressionNetParams
+	receive, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pub.SerializeCompressed()), params,
+	)
+	require.NoError(t, err)
+	miner, minerKey, err := syncBenchmarkMinerAddress()
+	require.NoError(t, err)
+
+	defer minerKey.Zero()
+
+	change, err := address.NewAddressTaproot(
+		schnorr.SerializePubKey(txscript.ComputeTaprootKeyNoScript(pub)),
+		params,
+	)
+	require.NoError(t, err)
+
+	scripts := make([][]byte, workload.NumAddresses)
+	for index := range scripts {
+		scripts[index], err = txscript.PayToAddrScript(change)
+		require.NoError(t, err)
+	}
+
+	scripts[0], err = txscript.PayToAddrScript(receive)
+	require.NoError(t, err)
+	minerScript, err := txscript.PayToAddrScript(miner)
+	require.NoError(t, err)
+
+	funding := wire.NewMsgTx(2)
+	funding.AddTxIn(wire.NewTxIn(&wire.OutPoint{
+		Index: ^uint32(0),
+	}, []byte{1, 1}, nil))
+	funding.AddTxOut(wire.NewTxOut(5_000_000_000, minerScript))
+
+	// Act: sign the materialized graph with its selected modes and known keys
+	// so the script engine can verify it without starting a wallet.
+	history, err := buildSyncBenchmarkHistory(
+		t.Context(), workload, scripts,
+		[]*wire.MsgTx{funding}, func(_ context.Context, tx *wire.MsgTx,
+			index int, output *wire.TxOut, hashes *txscript.TxSigHashes,
+			hashType txscript.SigHashType) (wire.TxWitness, error) {
+
+			if txscript.IsPayToTaproot(output.PkScript) {
+				return txscript.TaprootWitnessSignature(
+					tx, hashes, index, output.Value, output.PkScript,
+					hashType, key,
+				)
+			}
+
+			return txscript.WitnessSignature(
+				tx, hashes, index, output.Value, output.PkScript,
+				hashType, key, true,
+			)
+		},
+	)
+	require.NoError(t, err)
+
+	// Assert: every input must already exist, conserve value and execute under
+	// standard script flags. This includes the multi-parent mixed-input sweep.
+	prevouts := txscript.NewMultiPrevOutFetcher(nil)
+	prevouts.AddPrevOut(wire.OutPoint{Hash: funding.TxHash()}, funding.TxOut[0])
+
+	contracts := make(map[string]bool)
+
+	for _, tx := range history {
+		fee := verifySyncBenchmarkSpend(t, tx, prevouts)
+		require.GreaterOrEqual(t, fee, int64(0))
+
+		// Distinct foreign scripts preserve the modeled filter contents
+		// even when the transactions would spend without this property.
+		for _, output := range tx.TxOut {
+			if txscript.IsPayToWitnessScriptHash(output.PkScript) {
+				require.False(t, contracts[string(output.PkScript)])
+				contracts[string(output.PkScript)] = true
+			}
+		}
+	}
+
+	// Assert: a missing P2WPKH witness must fail the program's stack check.
+	unsigned := history[1].Copy()
+	unsigned.TxIn[0].Witness = nil
+	output := prevouts.FetchPrevOutput(unsigned.TxIn[0].PreviousOutPoint)
+	engine, err := txscript.NewEngine(
+		output.PkScript, unsigned, 0,
+		txscript.StandardVerifyFlags, nil,
+		txscript.NewTxSigHashes(unsigned, prevouts), output.Value, prevouts,
+	)
+	require.NoError(t, err)
+	require.True(t, txscript.IsErrorCode(
+		engine.Execute(), txscript.ErrWitnessProgramMismatch,
+	))
+}
+
+// TestSyncBenchmarkCasesPlaceWalletMatches checks actual owned-match heights,
+// distinguishing zero-history and empty-block controls from foreign parents.
+func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: reference credits come from each case's lnd workload.
+	// Fixed script bytes suffice to check placement without signing.
+	script := append(
+		[]byte{txscript.OP_0, txscript.OP_DATA_20}, make([]byte, 20)...,
+	)
+	tests := []struct {
+		id       string
+		workload string
+		blocks   int32
+		noise    bool
+		matches  int
+		txns     int
+		first    int32
+		last     int32
+		step     int32
+		hitCap   int
+	}{
+		{
+			id:       "smoke",
+			workload: "small-node",
+			blocks:   10,
+			noise:    true,
+			matches:  1,
+			first:    5,
+			last:     5,
+			step:     1,
+		},
+		{
+			id:       "empty",
+			workload: "small-node",
+			blocks:   1000,
+		},
+		{
+			id:       "hits-0",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+		},
+		{
+			id:       "hits-1",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  1,
+			first:    500,
+			last:     500,
+			step:     1,
+		},
+		{
+			id:       "small-node",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			first:    100,
+			last:     1000,
+			step:     100,
+		},
+		{
+			id:       "hits-100",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			first:    10,
+			last:     1000,
+			step:     10,
+		},
+		{
+			id:       "medium-node",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			txns:     2040,
+			first:    10,
+			last:     1000,
+			step:     10,
+		},
+		{
+			id:       "large-node",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			txns:     20400,
+			first:    10,
+			last:     1000,
+			step:     10,
+		},
+		{
+			id:       "medium-empty",
+			workload: "medium-node",
+			blocks:   1000,
+		},
+		{
+			id:       "large-empty",
+			workload: "large-node",
+			blocks:   1000,
+		},
+		{
+			id:       "medium-hits-0",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+		},
+		{
+			id:       "medium-hits-10",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			txns:     2040,
+			first:    100,
+			last:     1000,
+			step:     100,
+		},
+		{
+			id:       "large-hits-0",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
+		},
+		{
+			id:       "large-hits-10",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			txns:     20400,
+			first:    100,
+			last:     1000,
+			step:     100,
+			hitCap:   4000,
+		},
+		{
+			id:       "medium-hits-1",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  1,
+			txns:     2040,
+			first:    500,
+			last:     500,
+			step:     1,
+			hitCap:   4000,
+		},
+	}
+
+	// Act: obtain only the public case factory's schedules. Expectations above
+	// state the requested experiment independently of its grouping algorithm.
+	cases := SyncBenchmarkCases()
+
+	// Assert: count blocks with owned credits, rather than treating foreign
+	// force-close parents as Wallet hits. Ordered heights preserve ancestry.
+	require.Len(t, cases, len(tests))
+
+	for i, test := range tests {
+		scenario := cases[i]
+		require.Equal(t, test.id, scenario.ID)
+		require.Equal(t, test.workload, scenario.Workload.ID)
+		require.Equal(t, test.blocks, scenario.Blocks)
+		require.Equal(t, test.noise, scenario.WithBackgroundPayments)
+		require.Equal(t, test.hitCap, scenario.HitBlockBackgroundPayments)
+
+		if test.matches == 0 {
+			require.Empty(t, scenario.HistoryBlocks)
+			continue
+		}
+
+		scripts := make([][]byte, scenario.Workload.NumAddresses)
+		for i := range scripts {
+			scripts[i] = script
+		}
+
+		records := scenario.Workload.Batch(1, scripts).Transactions
+		require.Len(t, scenario.HistoryBlocks, len(records))
+
+		if test.txns != 0 {
+			require.Len(t, scenario.HistoryBlocks, test.txns)
+		}
+
+		matched := make(map[int32]bool)
+
+		var previous int32
+		for index, height := range scenario.HistoryBlocks {
+			require.GreaterOrEqual(t, height, previous)
+			require.Positive(t, height)
+			require.LessOrEqual(t, height, scenario.Blocks)
+
+			if len(records[index].Credits) != 0 {
+				matched[height] = true
+			}
+
+			previous = height
+		}
+
+		require.Len(t, matched, test.matches)
+
+		for height := test.first; height <= test.last; height += test.step {
+			require.True(t, matched[height])
+		}
+	}
+}
+
+// TestSyncBackgroundBuildsValidSpends checks two successive real payment blocks
+// so rolling change, independent lanes and valid signatures are exercised.
+func TestSyncBackgroundBuildsValidSpends(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: give three distinct coinbases to the same fixed preparation
+	// miner. The small fan-out is a dependency, not the operation under test.
+	addr, key, err := syncBenchmarkMinerAddress()
+	require.NoError(t, err)
+
+	defer key.Zero()
+
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	var funding []*wire.MsgTx
+	for height := byte(2); height <= 4; height++ {
+		parent := wire.NewMsgTx(2)
+		parent.AddTxIn(wire.NewTxIn(&wire.OutPoint{
+			Index: ^uint32(0),
+		}, []byte{1, height}, nil))
+		parent.AddTxOut(wire.NewTxOut(5_000_000_000, script))
+		funding = append(funding, parent)
+	}
+
+	fanout, err := buildSyncBenchmarkFunding(funding, 3)
+	require.NoError(t, err)
+
+	// Act: build consecutive blocks through the background builder,
+	// passing only the prior block rather than a whole retained chain graph.
+	first, err := buildSyncBenchmarkBackground(
+		t.Context(), []*wire.MsgTx{fanout},
+	)
+	require.NoError(t, err)
+	second, err := buildSyncBenchmarkBackground(t.Context(), first)
+	require.NoError(t, err)
+
+	// Assert: both blocks retain exactly three lanes. Every fan-out/payment
+	// input must reference a known output, execute and conserve total value.
+	require.Len(t, first, 3)
+	require.Len(t, second, 3)
+
+	prevouts := txscript.NewMultiPrevOutFetcher(nil)
+	for _, parent := range funding {
+		prevouts.AddPrevOut(
+			wire.OutPoint{Hash: parent.TxHash()}, parent.TxOut[0],
+		)
+	}
+
+	transactions := append([]*wire.MsgTx{fanout}, first...)
+
+	transactions = append(transactions, second...)
+	for _, tx := range transactions {
+		require.Positive(t, verifySyncBenchmarkSpend(t, tx, prevouts))
+
+		// Rolling change and foreign payments both retain spendable value.
+		for _, output := range tx.TxOut {
+			require.Positive(t, output.Value)
+		}
+	}
+}
+
+// verifySyncBenchmarkSpend executes inputs against earlier outputs, adds the
+// new outputs for descendants and returns the fee for the case-specific check.
+func verifySyncBenchmarkSpend(t *testing.T, tx *wire.MsgTx,
+	prevouts *txscript.MultiPrevOutFetcher) int64 {
+
+	t.Helper()
+
+	hashes := txscript.NewTxSigHashes(tx, prevouts)
+
+	var fee int64
+	for index, input := range tx.TxIn {
+		output := prevouts.FetchPrevOutput(input.PreviousOutPoint)
+		require.NotNil(t, output)
+		engine, err := txscript.NewEngine(
+			output.PkScript, tx, index, txscript.StandardVerifyFlags,
+			nil, hashes, output.Value, prevouts,
+		)
+		require.NoError(t, err)
+		require.NoError(t, engine.Execute())
+
+		fee += output.Value
+	}
+
+	// Publish outputs for the next transaction only after execution succeeds.
+	hash := tx.TxHash()
+	for index, output := range tx.TxOut {
+		fee -= output.Value
+		prevouts.AddPrevOut(wire.OutPoint{
+			Hash: hash, Index: uint32(index),
+		}, output)
+	}
+
+	return fee
+}
