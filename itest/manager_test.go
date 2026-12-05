@@ -1049,7 +1049,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 
 	// Assert: Both Wallets moved to the live block, and the bystander
 	// recorded its payment there.
-	bystanderLive, err := bystander.Info(ctx)
+	bystanderLive, err := bystander.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.True(h, bystanderLive.Synced)
 	require.Equal(h, liveFunding.BlockHeight, bystanderLive.SyncedTo.Height)
@@ -1057,7 +1057,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 		h, liveFunding.Block.BlockHash(), bystanderLive.SyncedTo.Hash,
 	)
 
-	scannerLive, err := scanner.Info(ctx)
+	scannerLive, err := scanner.SyncInfo(ctx)
 	require.NoError(h, err)
 	require.True(h, scannerLive.Synced)
 	require.Equal(h, bystanderLive.SyncedTo, scannerLive.SyncedTo)

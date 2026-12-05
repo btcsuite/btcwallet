@@ -6236,8 +6236,6 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			bestBlock := mockChain.On("GetBestBlock").Return(
 				&syncedToBefore.Hash, syncedToBefore.Height, nil,
 			)
-			// Info reports the chain name independently of scanning.
-			mockChain.On("BackEnd").Return("mock")
 
 			wallets := make([]*Wallet, 0, 2)
 			for _, syncer := range []*syncer{s, other} {
@@ -6260,7 +6258,7 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 				t.Helper()
 
 				for _, w := range wallets {
-					info, err := w.Info(t.Context())
+					info, err := w.SyncInfo(t.Context())
 					require.NoError(t, err)
 					require.Equal(t, synced, info.Synced)
 					require.Equal(
@@ -6291,7 +6289,7 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			var (
 				midState      uint32
 				midOtherState uint32
-				midInfos      = make([]*Info, len(wallets))
+				midInfos      = make([]*SyncInfo, len(wallets))
 				midErrs       = make([]error, len(wallets))
 			)
 
@@ -6317,7 +6315,7 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 					}
 
 					for i, w := range wallets {
-						info, err := w.Info(ctx)
+						info, err := w.SyncInfo(ctx)
 						midInfos[i] = info
 						midErrs[i] = err
 					}
@@ -6343,7 +6341,7 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			require.NoError(t, s.requestScan(ctx, req))
 			err = waitForAccountRescan(ctx, s)
 
-			// Assert: Only source advancement changes Info.Synced.
+			// Assert: Only source advancement changes SyncInfo.Synced.
 			require.NoError(t, err)
 			require.Equal(t, uint32(syncStateRescanning), midState)
 			require.Equal(t, uint32(syncStateSynced), midOtherState)
@@ -8041,18 +8039,17 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 		}, nil).Once()
 	client.On("GetBestBlock").
 		Return(&chainhash.Hash{}, int32(0), nil).Once()
-	client.On("BackEnd").Return("mock").Once()
 
 	fixture := newStoreScanBatchFixture(t)
 	scanState := NewRecoveryState(0, &chainParams, nil)
 	seedScanStateAccountID(scanState, fixture)
 
-	var committing *Info
+	var committing *SyncInfo
 
 	applyCall := store.On("ApplyScanBatch", ctx, mock.Anything).
 		Run(func(mock.Arguments) {
 			var err error
-			committing, err = w.Info(t.Context())
+			committing, err = w.SyncInfo(t.Context())
 			require.NoError(t, err)
 			cancel()
 		}).Return(nil).Once()
@@ -8120,7 +8117,6 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 	}, nil).Once()
 	deps.chain.On("GetBestBlock").
 		Return(&chainhash.Hash{}, int32(0), nil).Once()
-	deps.chain.On("BackEnd").Return("mock").Once()
 
 	params, err := s.storeScanBatchParams(
 		scanState, []scanResult{fixture.result}, false,
@@ -8133,7 +8129,7 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 	// Assert: Preserve the classified failure for the worker and keep public
 	// readiness false until initialization rereads the durable watch set.
 	require.ErrorIs(t, err, dbruntime.ErrAmbiguousTxCommit)
-	info, err := w.Info(t.Context())
+	info, err := w.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.False(t, info.Synced)
 }
@@ -8298,7 +8294,7 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	<-enrolledOne
 
 	require.Eventually(t, func() bool {
-		info, err := w.Info(t.Context())
+		info, err := w.SyncInfo(t.Context())
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
@@ -8325,7 +8321,7 @@ func TestLiveWatchScanRetry(t *testing.T) {
 
 	// Assert: Matching tips do not imply live readiness while the new watch
 	// is pending. Release the failed registration to exercise normal retry.
-	info, err := w.Info(t.Context())
+	info, err := w.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, hash2, info.SyncedTo.Hash)
 	require.False(t, info.Synced)
@@ -8342,7 +8338,7 @@ func TestLiveWatchScanRetry(t *testing.T) {
 	got, err := w.GetTx(t.Context(), record.Hash)
 	require.NoError(t, err)
 	require.Nil(t, got.Block)
-	info, err = w.Info(t.Context())
+	info, err = w.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.True(t, info.Synced)
 	require.NoError(t, manager.Stop())
@@ -8415,11 +8411,11 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 
 	// Capture public readiness inside the synchronous registration call,
 	// before returning its error; no extra worker or timing gate is needed.
-	var pending *Info
+	var pending *SyncInfo
 	client.On("NotifySpent", []*wire.OutPoint{{Hash: tx.TxHash()}}).
 		Run(func(mock.Arguments) {
 			var err error
-			pending, err = w.Info(t.Context())
+			pending, err = w.SyncInfo(t.Context())
 			require.NoError(t, err)
 		}).Return(errChainMock).Once()
 
@@ -8445,7 +8441,7 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 	require.ErrorIs(t, err, errAccountRescanWatchRefresh)
 	require.ErrorIs(t, err, errChainMock)
 	require.False(t, pending.Synced)
-	info, err := w.Info(t.Context())
+	info, err := w.SyncInfo(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, hash, info.SyncedTo.Hash)
 	require.False(t, info.Synced)
@@ -8494,7 +8490,7 @@ func TestScanBatchAncestry(t *testing.T) {
 	nextHash := next.BlockHash()
 
 	client.On("GetBestBlock").Unset()
-	client.On("GetBestBlock").Return(&nextHash, int32(2), nil).Times(6)
+	client.On("GetBestBlock").Return(&nextHash, int32(2), nil).Times(4)
 	client.On("GetBlockHashes", int64(2), int64(2)).
 		Return([]chainhash.Hash{nextHash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{nextHash}).
@@ -8532,7 +8528,7 @@ func TestScanBatchAncestry(t *testing.T) {
 	client.On("GetBlocks", mixedHashes).
 		Return([]*wire.MsgBlock{first, next}, nil).Once()
 	client.On("GetBestBlock").
-		Return(&connectedHash, int32(2), nil).Twice()
+		Return(&connectedHash, int32(2), nil).Once()
 	client.On("GetBlockHashes", int64(1), int64(2)).
 		Return(connectedHashes, nil).Once()
 	client.On("GetBlocks", connectedHashes).
@@ -9521,14 +9517,14 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 
 	// Read public Info while the fork lookup is in progress. This also
 	// catches an implementation that briefly revokes and restores readiness.
-	var during *Info
+	var during *SyncInfo
 
 	source.On("GetBestBlock").Return(&tip, height, nil).Times(6)
-	source.On("BackEnd").Return("mock").Times(3)
+
 	source.On("IsCurrent").Return(true).Once()
 	source.On("GetBlockHash", int64(0)).Run(func(mock.Arguments) {
 		var err error
-		during, err = w.Info(ctx)
+		during, err = w.SyncInfo(ctx)
 		require.NoError(t, err)
 	}).Return(&blocks[0].Hash, nil).Once()
 	source.On("GetBlockHeader", &blocks[0].Hash).
@@ -9542,14 +9538,14 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ready)
 
-	before, err := w.Info(ctx)
+	before, err := w.SyncInfo(ctx)
 	require.NoError(t, err)
 	require.NoError(t, s.disconnectBlock(ctx, reorgBlock(1)))
-	after, err := w.Info(ctx)
+	after, err := w.SyncInfo(ctx)
 	require.NoError(t, err)
 
 	// Assert callers saw the same ready height and hash throughout.
-	for _, info := range []*Info{before, during, after} {
+	for _, info := range []*SyncInfo{before, during, after} {
 		require.NotNil(t, info)
 		require.True(t, info.Synced)
 		require.Equal(t, height, info.SyncedTo.Height)
@@ -10753,14 +10749,14 @@ func requireNoTxEvent(t *testing.T, events <-chan *TxEvent) {
 	}
 }
 
-// requireWalletSynced queries Wallet.Info and asserts its public Synced state,
+// requireWalletSynced queries SyncInfo and asserts its public Synced state,
 // returning the snapshot for follow-up tip assertions.
 func requireWalletSynced(t *testing.T, ctx context.Context, w *Wallet,
-	want bool) *Info {
+	want bool) *SyncInfo {
 
 	t.Helper()
 
-	info, err := w.Info(ctx)
+	info, err := w.SyncInfo(ctx)
 	require.NoError(t, err)
 	require.Equal(t, want, info.Synced)
 
@@ -11201,7 +11197,7 @@ func TestSyncerTargetedBatchWatchRefreshErrorDefersNotify(t *testing.T) {
 	<-enrolledOne
 
 	require.Eventually(t, func() bool {
-		info, err := w.Info(ctx)
+		info, err := w.SyncInfo(ctx)
 
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)

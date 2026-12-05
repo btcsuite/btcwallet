@@ -221,6 +221,115 @@ func TestSQLSignerTaprootTweak(t *testing.T) {
 	}
 }
 
+// TestSignDigestKeyTweak verifies Schnorr signatures under a multiplied key
+// and under the Taproot output key derived from that multiplied key.
+func TestSignDigestKeyTweak(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use a SQLite wallet without its unsafe vault. Double the
+	// original public point independently of the signing tweak so the
+	// verification key catches a lost multiplier or a reversed order.
+	w := createSQLiteWallet(t, createTestChain(t))
+	path := BIP32Path{
+		KeyScope: waddrmgr.KeyScopeBIP0084,
+	}
+	base := sqlSignerPubKeys(t, w, path)[0]
+
+	var input, doubled btcec.JacobianPoint
+	base.AsJacobian(&input)
+	btcec.DoubleNonConst(&input, &doubled)
+	doubled.ToAffine()
+	tweakedPub := btcec.NewPublicKey(&doubled.X, &doubled.Y)
+
+	tweak, err := NewMulAddTweak([32]byte{31: 2}, [32]byte{})
+	require.NoError(t, err)
+
+	digest := sha256.Sum256([]byte("multiply digest signing key"))
+	root := sha256.Sum256([]byte("script root"))
+	tests := []struct {
+		name    string
+		taproot []byte
+		want    *btcec.PublicKey
+	}{
+		{
+			name: "multiplier only",
+			want: tweakedPub,
+		},
+		{
+			name:    "multiplier before taproot",
+			taproot: root[:],
+			want: txscript.ComputeTaprootOutputKey(
+				tweakedPub, root[:],
+			),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Keep the multiplier fixed and select whether
+			// the request also applies the script-root tweak.
+			intent := &SignDigestIntent{
+				Digest:       digest[:],
+				SigType:      SigTypeSchnorr,
+				Tweak:        tweak,
+				TaprootTweak: test.taproot,
+			}
+
+			// Act: Sign through the wallet's public digest API.
+			sig, err := w.SignDigest(t.Context(), path, intent)
+
+			// Assert: Verify under the independently derived key.
+			require.NoError(t, err)
+
+			schnorrSig, ok := sig.(SchnorrSignature)
+			require.True(t, ok)
+			require.True(t, schnorrSig.Verify(digest[:], test.want))
+		})
+	}
+}
+
+// TestSignDigestRejectsCancellingTweak verifies that a valid scalar pair that
+// would turn the selected key into zero is rejected by digest signing.
+func TestSignDigestRejectsCancellingTweak(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Read the fixture key and drop the unsafe vault. Use its
+	// negation as the addend so the typed tweak cancels the key.
+	w := createSQLiteWallet(t, createTestChain(t))
+	path := BIP32Path{
+		KeyScope: waddrmgr.KeyScopeBIP0084,
+	}
+	priv := sqlSignerPrivKeys(t, w, path)[0]
+
+	var add btcec.ModNScalar
+	defer add.Zero()
+
+	add.Set(&priv.Key).Negate()
+	tweak, err := NewAddTweak(add.Bytes())
+	require.NoError(t, err)
+
+	defer tweak.Zero()
+
+	digest := sha256.Sum256([]byte("reject zero signing key"))
+
+	intent := &SignDigestIntent{
+		Digest:  digest[:],
+		SigType: SigTypeSchnorr,
+		Tweak:   tweak,
+	}
+	defer intent.Tweak.Zero()
+
+	// Act: Sign with the cancelling tweak and no Taproot step.
+	sig, err := w.SignDigest(t.Context(), path, intent)
+
+	// Assert: The API refuses to sign and reports both public errors.
+	require.ErrorIs(t, err, ErrInvalidSignParam)
+	require.ErrorIs(t, err, ErrInvalidKeyTweak)
+	require.Nil(t, sig)
+}
+
 // TestSignDigestTaprootChecksVaultSignature verifies that a Taproot digest
 // signature is returned only when it is a Schnorr signature that verifies
 // under the output key Wallet derived from the vault's public key. A vault

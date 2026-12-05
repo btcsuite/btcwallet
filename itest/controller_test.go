@@ -64,8 +64,8 @@ func testControllerUnlockLock(h *bwtest.HarnessTest) {
 	requireLocked(h, w, true)
 }
 
-// testControllerInfo verifies the Info snapshot reports the configured backend
-// and chain params, and tracks synchronization as a block is mined.
+// testControllerInfo verifies the local snapshot reports wallet configuration
+// and the live sync snapshot advances as a block is mined.
 func testControllerInfo(h *bwtest.HarnessTest) {
 	w, _ := h.NewWallet(bwtest.WalletFixture{})
 	h.AssertWalletSynced(w)
@@ -85,7 +85,7 @@ func testControllerInfo(h *bwtest.HarnessTest) {
 	// Mining advances the synced height.
 	h.MineBlocks(1)
 
-	after, err := w.Info(h.Context())
+	after, err := w.SyncInfo(h.Context())
 	require.NoError(h, err, "failed to query wallet info after mining")
 	require.True(h, after.Synced, "wallet should be synced after mining")
 	require.Greater(
