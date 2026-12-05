@@ -129,79 +129,121 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		[]byte{txscript.OP_0, txscript.OP_DATA_20}, make([]byte, 20)...,
 	)
 	tests := []struct {
-		id      string
-		blocks  int32
-		noise   bool
-		matches int
-		txns    int
-		first   int32
-		last    int32
-		step    int32
+		id       string
+		workload string
+		blocks   int32
+		noise    bool
+		matches  int
+		txns     int
+		first    int32
+		last     int32
+		step     int32
 	}{
 		{
-			id:      "smoke",
-			blocks:  10,
-			noise:   true,
-			matches: 1,
-			first:   5,
-			last:    5,
-			step:    1,
+			id:       "smoke",
+			workload: "small-node",
+			blocks:   10,
+			noise:    true,
+			matches:  1,
+			first:    5,
+			last:     5,
+			step:     1,
 		},
 		{
-			id:     "empty",
-			blocks: 1000,
+			id:       "empty",
+			workload: "small-node",
+			blocks:   1000,
 		},
 		{
-			id:     "hits-0",
-			blocks: 1000,
-			noise:  true,
+			id:       "hits-0",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
 		},
 		{
-			id:      "hits-1",
-			blocks:  1000,
-			noise:   true,
-			matches: 1,
-			first:   500,
-			last:    500,
-			step:    1,
+			id:       "hits-1",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  1,
+			first:    500,
+			last:     500,
+			step:     1,
 		},
 		{
-			id:      "small-node",
-			blocks:  1000,
-			noise:   true,
-			matches: 10,
-			first:   100,
-			last:    1000,
-			step:    100,
+			id:       "small-node",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			first:    100,
+			last:     1000,
+			step:     100,
 		},
 		{
-			id:      "hits-100",
-			blocks:  1000,
-			noise:   true,
-			matches: 100,
-			first:   10,
-			last:    1000,
-			step:    10,
+			id:       "hits-100",
+			workload: "small-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			first:    10,
+			last:     1000,
+			step:     10,
 		},
 		{
-			id:      "medium-node",
-			blocks:  1000,
-			noise:   true,
-			matches: 100,
-			txns:    2040,
-			first:   10,
-			last:    1000,
-			step:    10,
+			id:       "medium-node",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			txns:     2040,
+			first:    10,
+			last:     1000,
+			step:     10,
 		},
 		{
-			id:      "large-node",
-			blocks:  1000,
-			noise:   true,
-			matches: 100,
-			txns:    20400,
-			first:   10,
-			last:    1000,
-			step:    10,
+			id:       "large-node",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  100,
+			txns:     20400,
+			first:    10,
+			last:     1000,
+			step:     10,
+		},
+		{
+			id:       "medium-empty",
+			workload: "medium-node",
+			blocks:   1000,
+		},
+		{
+			id:       "large-empty",
+			workload: "large-node",
+			blocks:   1000,
+		},
+		{
+			id:       "medium-hits-0",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+		},
+		{
+			id:       "medium-hits-10",
+			workload: "medium-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			txns:     2040,
+			first:    100,
+			last:     1000,
+			step:     100,
+		},
+		{
+			id:       "large-hits-0",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
 		},
 	}
 
@@ -216,6 +258,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 	for i, test := range tests {
 		scenario := cases[i]
 		require.Equal(t, test.id, scenario.ID)
+		require.Equal(t, test.workload, scenario.Workload.ID)
 		require.Equal(t, test.blocks, scenario.Blocks)
 		require.Equal(t, test.noise, scenario.WithBackgroundPayments)
 
