@@ -4,11 +4,16 @@ Start a Wallet from saved metadata at height 104 and sync 1,000 blocks against
 Bitcoin Core regtest. The hit rate is the share of those blocks that contain
 wallet transactions. Each result is one unprofiled `1x` startup.
 
-Measured sources: `14f7e3a785d401966d180d8c99d83076118bd561` for the small
-node and the medium and large 10%-hit datasets, and
-`b73f6d2ef6420fec1fc73943204a478717d899c6`, which only adds case definitions,
-for the other medium and large datasets. Collected on an Apple M4 Pro host
-(OrbStack, Docker 29.8.2, `linux/arm64`) with the pinned startup resources.
+Collected on an Apple M4 Pro host (OrbStack, Docker 29.8.2, `linux/arm64`)
+with the pinned startup resources. Measured sources:
+
+- `14f7e3a785d401966d180d8c99d83076118bd561`: the small node, and medium and
+  large 10%-hit.
+- `b73f6d2ef6420fec1fc73943204a478717d899c6`, which only adds case
+  definitions: medium and large coinbase-only and 0%-hit, and medium 1%-hit.
+- `2dfea5470419ce729ef9f2a1919b4002ce574e11`, which only adds trimmed
+  background to fixture mining: large 1%-hit.
+
 [Startup datasets and run instructions](https://github.com/btcsuite/btcwallet/pull/1573).
 
 ## Summary
@@ -27,13 +32,16 @@ Each comparison uses **legacy kvdb rescan** as the baseline.
   populated rates. Full-block sync ranges from 1.07× slower to 1.33× faster.
 - **Large wallet.** At 0%-hit, PostgreSQL and SQLite compact filters are
   16.91–18.82× faster and full-block sync is 1.26–1.28× faster, while
-  maintained kvdb is 1.64–2.36× slower. At 10%-hit legacy rescan is fastest
-  at 65 seconds: compact filters are 1.61–5.42× slower and full-block sync
-  2.18–5.95× slower.
-- **Large-wallet cost.** The SQL backends' large-wallet slowdown appears only
-  with wallet history, so it comes from discovering and writing the 20,400
-  transactions rather than from the larger watch set. Maintained kvdb pays
-  about 85 seconds for the large inventory even on coinbase-only blocks.
+  maintained kvdb is 1.64–2.36× slower. Legacy rescan is fastest once wallet
+  history appears: at 1%-hit (trimmed background, 105 seconds) compact
+  filters are 1.35–3.34× slower and full-block sync 1.74–3.72× slower, and at
+  10%-hit (65 seconds) compact filters are 1.61–5.42× slower and full-block
+  sync 2.18–5.95× slower.
+- **Large-wallet cost.** The SQL backends are slower than legacy on the two
+  large datasets with wallet history. SQL sync times are similar at 1%-hit
+  and 10%-hit. Both schedule 20,400 modeled transactions, of which 20,200
+  are relevant to the wallet. Maintained kvdb takes about 87 seconds on the
+  large coinbase-only control.
 
 ## Contents
 
@@ -157,8 +165,9 @@ The small node covers the coinbase-only control and all four hit rates.
 
 ### Medium node results
 
-The medium wallet schedules 2,040 modeled transactions and ends
-with 1,010 UTXOs. 0.1%-hit is infeasible;
+The 1%-hit and 10%-hit datasets schedule 2,040 modeled transactions and end
+with 1,010 spendable UTXOs. The coinbase-only and 0%-hit controls schedule
+zero wallet transactions and end with zero spendable UTXOs. For 0.1%-hit,
 see [Infeasible datasets](#infeasible-datasets).
 
 #### Medium node full-block results
@@ -239,9 +248,11 @@ see [Infeasible datasets](#infeasible-datasets).
 
 ### Large node results
 
-The large wallet schedules 20,400 modeled transactions and ends
-with 10,100 UTXOs. 0.1%-hit is infeasible;
-see [Infeasible datasets](#infeasible-datasets).
+The 1%-hit and 10%-hit datasets schedule 20,400 modeled transactions and end
+with 10,100 spendable UTXOs. The coinbase-only and 0%-hit controls schedule
+zero wallet transactions and end with zero spendable UTXOs. For the
+0.1%-hit exclusion and the trimmed 1%-hit background, see
+[Infeasible datasets](#infeasible-datasets).
 
 #### Large node full-block results
 
@@ -262,6 +273,15 @@ see [Infeasible datasets](#infeasible-datasets).
 | Maintained kvdb | 129.704 | 🔴 2.36 | 30,044.61 | 🔴 1.12 | 276,905,955 | 🔴 1.08 |
 | PostgreSQL | 43.408 | 🟢 1.26 | 22,030.05 | 🟢 1.22 | 137,740,958 | 🟢 1.87 |
 | SQLite | 42.776 | 🟢 1.28 | 22,545.43 | 🟢 1.19 | 144,128,660 | 🟢 1.79 |
+
+##### 1%-hit (trimmed background)
+
+| Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb rescan | 104.893 | ⚪ 1.00 | 68,341.31 | ⚪ 1.00 | 932,036,505 | ⚪ 1.00 |
+| Maintained kvdb | 182.587 | 🔴 1.74 | 64,567.79 | 🟢 1.06 | 829,836,582 | 🟢 1.12 |
+| PostgreSQL | 298.359 | 🔴 2.84 | 34,139.93 | 🟢 2.00 | 233,313,848 | 🟢 3.99 |
+| SQLite | 390.516 | 🔴 3.72 | 25,023.29 | 🟢 2.73 | 162,999,534 | 🟢 5.72 |
 
 ##### 10%-hit
 
@@ -292,6 +312,15 @@ see [Infeasible datasets](#infeasible-datasets).
 | PostgreSQL | 2.917 | 🟢 18.82 | 1,210.64 | 🟢 22.20 | 5,825,261 | 🟢 44.20 |
 | SQLite | 3.247 | 🟢 16.91 | 1,206.68 | 🟢 22.27 | 6,180,724 | 🟢 41.65 |
 
+##### 1%-hit (trimmed background)
+
+| Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb rescan | 104.893 | ⚪ 1.00 | 68,341.31 | ⚪ 1.00 | 932,036,505 | ⚪ 1.00 |
+| Maintained kvdb | 141.134 | 🔴 1.35 | 42,399.40 | 🟢 1.61 | 695,242,953 | 🟢 1.34 |
+| PostgreSQL | 224.280 | 🔴 2.14 | 11,826.18 | 🟢 5.78 | 97,530,141 | 🟢 9.56 |
+| SQLite | 350.044 | 🔴 3.34 | 2,614.59 | 🟢 26.14 | 24,565,033 | 🟢 37.94 |
+
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
@@ -313,15 +342,22 @@ Each populated block carries 6,000 background payments, measured at
 | --- | ---: | --- |
 | Medium 0.1%-hit | 2,040 | ~5.0M WU |
 | Large 0.1%-hit | 20,400 | ~17.4M WU; the wallet transactions alone are ~13.8M WU |
-| Large 1%-hit | 2,040 | ~5.0M WU with the full background |
 
 Large 0.1%-hit cannot be mined at any background load.
+
+Large 1%-hit would also reach ~5.0M WU with the full background, so its ten
+hit blocks carry 4,000 background payments instead of 6,000. The 2,000 held
+payments are mined in the next block in place of their lanes' next payments,
+so every lane continues and every other block keeps its full load. The hit
+blocks hold 6,041 transactions, the heaviest block in the case weighs
+3,816,000 WU, and the case mines 5,980,000 of 6,000,000 background payments.
 
 ## Notes
 
 - Every run matched the target hash and the complete final outpoint and
   value census for its case. Startup timing excludes fixture restore and
   cleanup. Saved chain and wallet baselines passed the inventory check.
-- Cases without wallet history mine identical blocks, so the medium and large
-  0%-hit datasets restore the `hits-0` chain and every coinbase-only dataset
-  reaches the same target.
+- For each control (coinbase-only or populated 0%-hit), all three wallet
+  sizes mine identical blocks and reach the same target hash. The runner
+  prepares and restores each case's target in a separate directory keyed
+  by case ID.
