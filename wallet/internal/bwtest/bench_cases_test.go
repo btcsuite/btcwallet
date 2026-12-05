@@ -138,6 +138,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		first    int32
 		last     int32
 		step     int32
+		hitCap   int
 	}{
 		{
 			id:       "smoke",
@@ -245,6 +246,18 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			blocks:   1000,
 			noise:    true,
 		},
+		{
+			id:       "large-hits-10",
+			workload: "large-node",
+			blocks:   1000,
+			noise:    true,
+			matches:  10,
+			txns:     20400,
+			first:    100,
+			last:     1000,
+			step:     100,
+			hitCap:   4000,
+		},
 	}
 
 	// Act: obtain only the public case factory's schedules. Expectations above
@@ -261,6 +274,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		require.Equal(t, test.workload, scenario.Workload.ID)
 		require.Equal(t, test.blocks, scenario.Blocks)
 		require.Equal(t, test.noise, scenario.WithBackgroundPayments)
+		require.Equal(t, test.hitCap, scenario.HitBlockBackgroundPayments)
 
 		if test.matches == 0 {
 			require.Empty(t, scenario.HistoryBlocks)
