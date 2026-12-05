@@ -269,6 +269,10 @@ func (q *Queries) InsertTransaction(ctx context.Context, arg InsertTransactionPa
 }
 
 const ListOwnedInputPrevOutputsByTxHashes = `-- name: ListOwnedInputPrevOutputsByTxHashes :many
+WITH hash_list AS (
+    SELECT cast(?2 AS TEXT) AS hashes_json
+)
+
 SELECT
     t.tx_hash,
     u.output_index,
@@ -282,13 +286,16 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = ?1
     AND a.wallet_id = ?1
-    AND t.tx_hash IN (/*SLICE:tx_hashes*/?)
+    AND t.tx_hash IN (
+        SELECT unhex(h.value)
+        FROM hash_list AS l, json_each(l.hashes_json) AS h
+    )
 ORDER BY t.tx_hash, u.output_index
 `
 
 type ListOwnedInputPrevOutputsByTxHashesParams struct {
-	WalletID int64
-	TxHashes [][]byte
+	WalletID     int64
+	TxHashesJson string
 }
 
 type ListOwnedInputPrevOutputsByTxHashesRow struct {
@@ -309,23 +316,18 @@ type ListOwnedInputPrevOutputsByTxHashesRow struct {
 //     whose spenders or creating transactions are no longer eligible.
 //   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 //     NULL for account_name instead of being dropped.
+//   - Takes the hashes as one JSON array of hex strings, decoded with
+//     `json_each` and `unhex`.
 //
 // Performance:
 //   - Uses one batched transaction-hash lookup, then the UTXO tx-id index for the
 //     previous transactions' wallet-owned outputs.
+//   - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+//     32,766, and the driver binds a list in time quadratic in its length.
+//   - The CTE binds the parameter because sqlc does not rewrite arguments inside
+//     table-valued function calls.
 func (q *Queries) ListOwnedInputPrevOutputsByTxHashes(ctx context.Context, arg ListOwnedInputPrevOutputsByTxHashesParams) ([]ListOwnedInputPrevOutputsByTxHashesRow, error) {
-	query := ListOwnedInputPrevOutputsByTxHashes
-	var queryParams []interface{}
-	queryParams = append(queryParams, arg.WalletID)
-	if len(arg.TxHashes) > 0 {
-		for _, v := range arg.TxHashes {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:tx_hashes*/?", strings.Repeat(",?", len(arg.TxHashes))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:tx_hashes*/?", "NULL", 1)
-	}
-	rows, err := q.query(ctx, nil, query, queryParams...)
+	rows, err := q.query(ctx, q.listOwnedInputPrevOutputsByTxHashesStmt, ListOwnedInputPrevOutputsByTxHashes, arg.WalletID, arg.TxHashesJson)
 	if err != nil {
 		return nil, err
 	}
