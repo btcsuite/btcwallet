@@ -33,13 +33,13 @@ func (s *Store) ListAddresses(ctx context.Context,
 	err = s.execRead(ctx, func(q *sqlc.Queries) error {
 		var err error
 
-		switch target {
-		case db.ListTargetRawImported:
-			items, err = listRawImportedAddresses(ctx, q, query)
-
-		case db.ListTargetByAccount:
+		// The account query provides the requested projection in one read.
+		if target == db.ListTargetByAccount {
 			items, err = listAddressesByAccount(ctx, q, query)
+			return err
 		}
+
+		items, err = listRawImportedAddresses(ctx, q, query)
 
 		if err != nil || query.ScriptsOnly || len(items) == 0 {
 			return err // Skip the optional metadata read.
@@ -74,9 +74,24 @@ func (s *Store) IterAddresses(ctx context.Context,
 func listAddressesByAccount(ctx context.Context, q *sqlc.Queries,
 	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
 
-	rows, err := q.ListAddressScriptsByAccount(
-		ctx, buildAddressPageParams(query),
-	)
+	params := buildAddressPageParams(query)
+
+	// Fetch details for the selected account page in one query. Raw
+	// imports load their details by ID after selecting their scripts.
+	if !query.ScriptsOnly {
+		rows, err := q.ListAccountAddressDetailsPage(
+			ctx, sqlc.ListAccountAddressDetailsPageParams(params),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("list account address details: %w", err)
+		}
+
+		items := make([]db.AddressInfo, 0, len(rows))
+
+		return appendAddressDetails(items, rows)
+	}
+
+	rows, err := q.ListAddressScriptsByAccount(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("list addresses by account: %w", err)
 	}
@@ -122,15 +137,10 @@ func listAddressDetails(ctx context.Context, q *sqlc.Queries,
 		return nil, fmt.Errorf("list address details: %w", err)
 	}
 
-	items := pageItems[:0] // Reuse the page storage for mapped metadata.
-	for _, row := range rows {
-		info, err := addressRowToInfo(sqlc.ListAddressesByScriptPubKeysRow(row))
-		if err != nil {
-			return nil, fmt.Errorf("map address details: %w", err)
-		}
-
-		info.NoChainSync = row.NoChainSync.Bool
-		items = append(items, *info)
+	// Raw imports can reuse the script page's storage for their metadata.
+	items, err := appendAddressDetails(pageItems[:0], rows)
+	if err != nil {
+		return nil, err
 	}
 
 	// Ordering by the cursor here keeps SQLite's keyed lookup free of a
@@ -138,6 +148,27 @@ func listAddressDetails(ctx context.Context, q *sqlc.Queries,
 	slices.SortFunc(items, func(left, right db.AddressInfo) int {
 		return cmp.Compare(left.ID, right.ID)
 	})
+
+	return items, nil
+}
+
+// appendAddressDetails maps both SQLite metadata projections through the same
+// decoder so account listings and raw-import lookups preserve the sync policy.
+func appendAddressDetails[T sqlc.ListAddressDetailsByIDsRow |
+	sqlc.ListAccountAddressDetailsPageRow](items []db.AddressInfo,
+	rows []T) ([]db.AddressInfo, error) {
+
+	for _, raw := range rows {
+		row := sqlc.ListAddressesByScriptPubKeysRow(raw)
+
+		info, err := addressRowToInfo(row)
+		if err != nil {
+			return nil, fmt.Errorf("map address details: %w", err)
+		}
+
+		info.NoChainSync = row.NoChainSync.Bool
+		items = append(items, *info)
+	}
 
 	return items, nil
 }
