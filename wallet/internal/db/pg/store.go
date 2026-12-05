@@ -20,6 +20,12 @@ type transactionPool interface {
 	// Begin starts the native transaction used by the shared runtime.
 	Begin(ctx context.Context) (pgx.Tx, error)
 
+	// BeginTx fixes the isolation level for a cacheable listing.
+	BeginTx(ctx context.Context, options pgx.TxOptions) (pgx.Tx, error)
+
+	// QueryRow observes the proof on the session picked by the pool.
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+
 	// Close releases the pool owned by Store after its users have stopped.
 	Close()
 }

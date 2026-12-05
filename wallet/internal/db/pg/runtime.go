@@ -168,3 +168,29 @@ func (s *Store) RecordAmbiguousTxCommit() {
 func (s *Store) StatsSnapshot() dbruntime.StatsSnapshot {
 	return s.runtimeStats.Snapshot(dberr.BackendPostgres)
 }
+
+// UtxoCacheVersion returns the native session's current UTXO proof. A session
+// that has not produced a reusable listing has no marker and returns empty.
+func (s *Store) UtxoCacheVersion(ctx context.Context) (string, error) {
+	// Cached reads must honor the same Store health gate as normal reads.
+	err := s.CheckHealthy()
+	if err != nil {
+		return "", fmt.Errorf("check PostgreSQL Store health: %w", err)
+	}
+
+	// A token from a different session does not identify the current
+	// snapshot, even when both sessions return the same MVCC numbers.
+	var version string
+
+	err = s.pool.QueryRow(ctx, `
+		SELECT coalesce(
+			nullif(current_setting('btcwallet.utxo_cache_snapshot', true), '')
+			|| ':' || pg_current_snapshot()::text, ''
+		)
+	`).Scan(&version)
+	if err != nil {
+		return "", fmt.Errorf("read PostgreSQL UTXO revision: %w", err)
+	}
+
+	return version, nil
+}

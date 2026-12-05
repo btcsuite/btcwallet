@@ -32,6 +32,26 @@ func (m *mockWalletSecretsPool) Begin(ctx context.Context) (pgx.Tx, error) {
 	return tx, args.Error(1)
 }
 
+// BeginTx rejects a cache transaction unless the test has arranged one.
+func (m *mockWalletSecretsPool) BeginTx(ctx context.Context,
+	options pgx.TxOptions) (pgx.Tx, error) {
+
+	args := m.Called(ctx, options)
+	tx, _ := args.Get(0).(pgx.Tx)
+
+	return tx, args.Error(1)
+}
+
+// QueryRow records a proof query on the native pool if a test requests one.
+func (m *mockWalletSecretsPool) QueryRow(ctx context.Context, query string,
+	values ...any) pgx.Row {
+
+	args := m.Called(ctx, query, values)
+	row, _ := args.Get(0).(pgx.Row)
+
+	return row
+}
+
 // Close verifies that Store lifecycle releases the configured native pool.
 func (m *mockWalletSecretsPool) Close() {
 	m.Called()
