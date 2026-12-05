@@ -373,9 +373,10 @@ func addressPageRequest() (page.Request[uint32], error) {
 }
 
 // addressInfoFromStoreAddress converts one db-native address record into the
-// wallet-owned address metadata shape exposed by the public API.
+// wallet-owned address metadata shape, using the caller's public-key decoder.
 func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
-	chainParams *chaincfg.Params) (AddressInfo, error) {
+	chainParams *chaincfg.Params,
+	parsePubKey func([]byte) (*btcec.PublicKey, error)) (AddressInfo, error) {
 
 	addr := extractAddrFromPKScript(storeAddr.ScriptPubKey, chainParams)
 	if addr == nil {
@@ -407,7 +408,7 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 		return info, nil
 	}
 
-	pubKey, err := btcec.ParsePubKey(storeAddr.PubKey)
+	pubKey, err := parsePubKey(storeAddr.PubKey)
 	if err != nil {
 		return AddressInfo{}, fmt.Errorf("parse pubkey: %w", err)
 	}
@@ -854,7 +855,9 @@ func (w *Wallet) handleAllocateNextKey(r allocateNextKeyReq) {
 
 	// Reuse ordinary lookup conversion for the public key and known root
 	// origin. Imported xpub children still retain their stored coordinates.
-	info, err := addressInfoFromStoreAddress(stored, w.cfg.ChainParams)
+	info, err := addressInfoFromStoreAddress(
+		stored, w.cfg.ChainParams, btcec.ParsePubKey,
+	)
 	if err != nil {
 		r.respChan <- allocateNextKeyResp{err: err}
 
@@ -1002,7 +1005,9 @@ func (w *Wallet) deliverStoreAddresses(ctx context.Context,
 
 	addrs := make([]address.Address, 0, len(stored))
 	for i := range stored {
-		info, err := addressInfoFromStoreAddress(&stored[i], w.cfg.ChainParams)
+		info, err := addressInfoFromStoreAddress(
+			&stored[i], w.cfg.ChainParams, btcec.ParsePubKey,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1158,7 +1163,9 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 		return AddressInfo{}, bulkAddressErr(err)
 	}
 
-	info, err := addressInfoFromStoreAddress(storeAddr, w.cfg.ChainParams)
+	info, err := addressInfoFromStoreAddress(
+		storeAddr, w.cfg.ChainParams, btcec.ParsePubKey,
+	)
 	if err != nil {
 		return AddressInfo{}, err
 	}
@@ -1250,7 +1257,9 @@ func (w *Wallet) getAddressInfoByScript(ctx context.Context,
 		return AddressInfo{}, err
 	}
 
-	return addressInfoFromStoreAddress(storeAddr, w.cfg.ChainParams)
+	return addressInfoFromStoreAddress(
+		storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
+	)
 }
 
 // ListAddresses lists matching addresses with only Addr set unless
@@ -1379,7 +1388,7 @@ func (w *Wallet) appendListedAddresses(ctx context.Context,
 		// callers receive derivation, pubkey, and usage fields without
 		// extra per-address lookups.
 		info, err := addressInfoFromStoreAddress(
-			&storeAddr, w.cfg.ChainParams,
+			&storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
 		)
 		if errors.Is(err, ErrUnableToExtractAddress) {
 			continue

@@ -1775,6 +1775,31 @@ func testAddressManagerGetAddressInfo(h *bwtest.HarnessTest) {
 				h, withoutFingerprint(want), withoutFingerprint(info),
 			)
 		}
+
+		// Arrange: retrieve the funded key and keep independent expected
+		// metadata with its balance omitted for the next lookup.
+		expected := wantInfo[0]
+		expected.Balance = 0
+		info, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: expected.Addr},
+		)
+		require.NoError(h, err)
+		require.NotNil(h, info.PubKey)
+
+		// Act: mutate the returned key, then request metadata for the
+		// same address with the balance read disabled.
+		*info.PubKey = btcec.PublicKey{}
+		skipped, err := w.GetAddressInfo(ctx, wallet.GetAddressInfoQuery{
+			Addr:        expected.Addr,
+			SkipBalance: true,
+		})
+
+		// Assert: the second response has the original key and metadata
+		// with only its balance omitted.
+		require.NoError(h, err)
+		require.Equal(
+			h, withoutFingerprint(expected), withoutFingerprint(skipped),
+		)
 	}
 }
 
