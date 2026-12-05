@@ -2008,6 +2008,14 @@ func testAddressManagerRawImportTracking(h *bwtest.HarnessTest) {
 		// Store the full address result as the independent reopen snapshot.
 		tc.info = info
 
+		// Use the same type filter with an address-only projection so
+		// Taproot script imports still match by their script presence.
+		query := accountAddrQuery(waddrmgr.ImportedAddrAccountName, tc.addrType)
+		query.IncludeDetails = false
+		bare, err := w.ListAddresses(ctx, query)
+		require.NoError(h, err)
+		require.Equal(h, []wallet.AddressInfo{{Addr: tc.addr}}, bare)
+
 		// Act: ask for an HD origin rather than inferring it from ownership.
 		derivation, err := w.GetDerivationInfo(ctx, tc.addr)
 

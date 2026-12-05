@@ -1880,8 +1880,11 @@ func TestListAddressesQueryFiltersSuccess(t *testing.T) {
 		}, nil).Once()
 		deps.store.On(
 			"IterAddresses", mock.Anything, db.ListAddressesQuery{
-				WalletID: w.id, AccountName: &f.customName,
-				Scope: &f.customDBScope, Page: f.req,
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
 			},
 		).Return(addressIter(f.customRow, otherChild)).Once()
 
@@ -1907,7 +1910,11 @@ func TestListAddressesQueryFiltersSuccess(t *testing.T) {
 		w, deps := createStartedWalletWithMocks(t)
 		deps.store.On(
 			"IterAddresses", mock.Anything,
-			db.ListAddressesQuery{WalletID: w.id, Page: f.req},
+			db.ListAddressesQuery{
+				WalletID:    w.id,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
 		).Return(addressIter(f.rawRow)).Once()
 
 		// Act: List imports using the default address-only projection.
@@ -1940,8 +1947,11 @@ func TestListAddressesQueryFiltersSuccess(t *testing.T) {
 		}}, nil).Once()
 		deps.store.On(
 			"IterAddresses", mock.Anything, db.ListAddressesQuery{
-				WalletID: w.id, AccountName: &f.customName,
-				Scope: &f.customDBScope, Page: f.req,
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
 			},
 		).Return(addressIter(f.customRow)).Once()
 
@@ -2017,7 +2027,11 @@ func TestListAddressesCrossAccountQuerySuccess(t *testing.T) {
 		w, deps := createStartedWalletWithMocks(t)
 		deps.store.On(
 			"IterAddresses", mock.Anything,
-			db.ListAddressesQuery{WalletID: w.id, Page: f.req},
+			db.ListAddressesQuery{
+				WalletID:    w.id,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
 		).Return(addressIter(
 			db.AddressInfo{
 				ScriptPubKey: f.witnessScript,
@@ -2051,8 +2065,11 @@ func TestListAddressesCrossAccountQuerySuccess(t *testing.T) {
 		}}, nil).Once()
 		deps.store.On(
 			"IterAddresses", mock.Anything, db.ListAddressesQuery{
-				WalletID: w.id, AccountName: &f.customName,
-				Scope: &f.customDBScope, Page: f.req,
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
 			},
 		).Return(addressIter(f.customRow)).Once()
 
