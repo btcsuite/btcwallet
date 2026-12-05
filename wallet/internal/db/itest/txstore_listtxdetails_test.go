@@ -254,3 +254,176 @@ func TestListTxDetailsOwnedOutputsSharedTx(t *testing.T) {
 		{Index: 1, Amount: 40000, AccountName: "shared"},
 	}, secondDetails[0].OwnedOutputs)
 }
+
+// TestListTxDetailsOwnedInputsOutsideRange verifies that ListTxDetails finds
+// owned inputs whose previous transaction lies outside the requested range.
+//
+// Scenario:
+//   - A confirmed transaction pays the wallet, and a transaction confirmed
+//     in a later block spends that output.
+//
+// Setup:
+//   - Record the parent with a credit and the child at the next height.
+//
+// Action:
+//   - Query only the child's block.
+//
+// Assertions:
+//   - The child carries its owned input, resolved from the parent outside
+//     the range.
+func TestListTxDetailsOwnedInputsOutsideRange(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Confirm a wallet credit, then its spend one block later.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-list-tx-details-parent-outside")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "parent")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "parent", false,
+	)
+
+	const parentHeight = 600
+
+	parent := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{Value: 1000, PkScript: []byte{0x51}},
+			{Value: 50000, PkScript: addr.ScriptPubKey},
+		},
+	)
+	parentBlock := CreateBlockFixture(
+		t, store.Queries(), walletID, parentHeight,
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       parent,
+		Received: time.Unix(1710005000, 0),
+		Block:    &parentBlock,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{1: nil},
+	}))
+
+	child := newRegularTx(
+		[]wire.OutPoint{
+			randomOutPoint(),
+			{Hash: parent.TxHash(), Index: 1},
+		},
+		[]*wire.TxOut{{Value: 49000, PkScript: []byte{0x51}}},
+	)
+	childBlock := CreateBlockFixture(
+		t, store.Queries(), walletID, parentHeight+1,
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       child,
+		Received: time.Unix(1710005010, 0),
+		Block:    &childBlock,
+		Status:   db.TxStatusPublished,
+	}))
+
+	// Act: Read only the child's block.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		WalletID:    walletID,
+		StartHeight: parentHeight + 1,
+		EndHeight:   parentHeight + 1,
+	})
+
+	// Assert: The child's second input resolves to the parent's credit.
+	require.NoError(t, err)
+	require.Len(t, details, 1)
+	require.Equal(t, child.TxHash(), details[0].Hash)
+	require.Empty(t, details[0].OwnedOutputs)
+	require.Equal(t, []db.TxOwnedInput{
+		{Index: 1, Amount: 50000, AccountName: "parent"},
+	}, details[0].OwnedInputs)
+}
+
+// TestListTxDetailsOwnedInputsSharedParent verifies that a wallet's owned
+// inputs never include another wallet's credit from the same parent.
+//
+// Scenario:
+//   - One parent transaction pays an address in each of two wallets, and a
+//     child recorded only in the first wallet spends both outputs.
+//
+// Setup:
+//   - Record the parent in both wallets with each wallet's own credit, then
+//     the child in the first wallet.
+//
+// Action:
+//   - Query the child's block in the first wallet.
+//
+// Assertions:
+//   - The child carries only the input that spends the first wallet's credit.
+func TestListTxDetailsOwnedInputsSharedParent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give each wallet one credit from the same parent.
+	store := NewTestStore(t)
+
+	const parentHeight = 700
+
+	walletIDs := make([]uint32, 0, 2)
+	parentOutputs := make([]*wire.TxOut, 0, 2)
+
+	for i, name := range []string{
+		"wallet-list-tx-details-shared-parent-a",
+		"wallet-list-tx-details-shared-parent-b",
+	} {
+		id := newWallet(t, store, name)
+		createDerivedAccount(t, store, id, db.KeyScopeBIP0084, "shared")
+		addr := newDerivedAddress(
+			t, store, id, db.KeyScopeBIP0084, "shared", false,
+		)
+
+		walletIDs = append(walletIDs, id)
+		parentOutputs = append(parentOutputs, &wire.TxOut{
+			Value: int64(60000 + i), PkScript: addr.ScriptPubKey,
+		})
+	}
+
+	parent := newRegularTx([]wire.OutPoint{randomOutPoint()}, parentOutputs)
+	for i, id := range walletIDs {
+		block := CreateBlockFixture(t, store.Queries(), id, parentHeight)
+		require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: id,
+			Tx:       parent,
+			Received: time.Unix(1710006000, 0),
+			Block:    &block,
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{uint32(i): nil},
+		}))
+	}
+
+	child := newRegularTx(
+		[]wire.OutPoint{
+			{Hash: parent.TxHash(), Index: 0},
+			{Hash: parent.TxHash(), Index: 1},
+		},
+		[]*wire.TxOut{{Value: 119000, PkScript: []byte{0x51}}},
+	)
+	childBlock := CreateBlockFixture(
+		t, store.Queries(), walletIDs[0], parentHeight+1,
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletIDs[0],
+		Tx:       child,
+		Received: time.Unix(1710006010, 0),
+		Block:    &childBlock,
+		Status:   db.TxStatusPublished,
+	}))
+
+	// Act: Read the child's block in the first wallet.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		WalletID:    walletIDs[0],
+		StartHeight: parentHeight + 1,
+		EndHeight:   parentHeight + 1,
+	})
+
+	// Assert: Only the first wallet's credit is an owned input.
+	require.NoError(t, err)
+	require.Len(t, details, 1)
+	require.Equal(t, child.TxHash(), details[0].Hash)
+	require.Equal(t, []db.TxOwnedInput{
+		{Index: 0, Amount: 60000, AccountName: "shared"},
+	}, details[0].OwnedInputs)
+}
