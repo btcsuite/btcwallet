@@ -1345,6 +1345,10 @@ func (w *Wallet) appendListedAddresses(ctx context.Context,
 	includeDetails bool, balances map[string]btcutil.Amount,
 	properties []AddressInfo) ([]AddressInfo, error) {
 
+	// The Store only needs scripts and filter fields for address-only
+	// results, so native SQL can skip the metadata joins and usage probe.
+	query.ScriptsOnly = !includeDetails
+
 	for storeAddr, err := range w.store.IterAddresses(ctx, query) {
 		if err != nil {
 			return nil, listAddressesErr(err)
