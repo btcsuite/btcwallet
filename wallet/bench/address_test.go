@@ -21,11 +21,14 @@ func BenchmarkGetAddressInfo(b *testing.B) {
 
 			// Resolve request inputs before timing;
 			// repeat only the native API operation.
-			addr := SQLBenchmarkTarget(b, w).Address
+			query := wallet.GetAddressInfoQuery{
+				Addr:        SQLBenchmarkTarget(b, w).Address,
+				SkipBalance: true,
+			}
 			ctx := b.Context()
 
 			return func() error {
-				_, err := w.GetAddressInfo(ctx, addr)
+				_, err := w.GetAddressInfo(ctx, query)
 
 				return err
 			}
@@ -55,7 +58,10 @@ func prepareGetAddressInfo(b *testing.B, w *wallet.Wallet,
 
 	// Retain the native result so its construction is part of the read.
 	return func(i int) error {
-		result, err := w.GetAddressInfo(ctx, targets[i].Address)
+		addr := targets[i].Address
+		result, err := w.GetAddressInfo(
+			ctx, wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+		)
 		runtime.KeepAlive(result)
 
 		return err
@@ -75,11 +81,15 @@ func BenchmarkListAddresses(b *testing.B) {
 			// Resolve request inputs before timing;
 			// repeat only the native API operation.
 			ctx := b.Context()
+			taprootType := waddrmgr.TaprootPubKey
+			listQuery := wallet.AddressQuery{
+				AccountName:    "default",
+				AddrType:       &taprootType,
+				IncludeDetails: true,
+			}
 
 			return func() error {
-				_, err := w.ListAddresses(
-					ctx, "default", waddrmgr.TaprootPubKey,
-				)
+				_, err := w.ListAddresses(ctx, listQuery)
 
 				return err
 			}

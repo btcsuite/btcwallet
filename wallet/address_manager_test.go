@@ -28,6 +28,7 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1136,11 +1137,13 @@ func TestNewAddressBlockedWatch(t *testing.T) {
 	require.Zero(t, result.info)
 }
 
-// TestGetAddressInfo tests the GetAddressInfo method to ensure it returns
-// information for both internal and external addresses.
+// TestGetAddressInfo verifies metadata for both branches and whether
+// GetAddressInfo asks the Store to calculate balance.
 func TestGetAddressInfo(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: A metadata-only external read and a funded internal read
+	// expect different balance flags on their Store requests.
 	w, deps := createStartedWalletWithMocks(t)
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -1155,16 +1158,6 @@ func TestGetAddressInfo(t *testing.T) {
 		false, 0, 0, pubKey,
 	))
 
-	extInfo, err := w.GetAddressInfo(t.Context(), extAddr)
-	require.NoError(t, err)
-
-	require.Equal(t, extAddr.String(), extInfo.Addr.String())
-	require.False(t, extInfo.Internal)
-	require.True(t, extInfo.Compressed)
-	require.False(t, extInfo.Imported)
-	require.False(t, extInfo.Used)
-	require.Equal(t, waddrmgr.WitnessPubKey, extInfo.AddrType)
-
 	intAddr, _ := address.NewAddressWitnessPubKeyHash(
 		make([]byte, 20), w.cfg.ChainParams,
 	)
@@ -1173,10 +1166,36 @@ func TestGetAddressInfo(t *testing.T) {
 		true, 0, 0, pubKey,
 	)
 	intStoreAddr.IsUsed = true
-	expectStoreAddressInfo(t, w, deps, intAddr, intStoreAddr)
+	intStoreAddr.Balance = 1234
+	deps.store.On(
+		"GetAddress", mock.Anything, db.GetAddressQuery{
+			WalletID:       w.id,
+			ScriptPubKey:   intStoreAddr.ScriptPubKey,
+			IncludeBalance: true,
+		},
+	).Return(intStoreAddr, nil).Once()
 
-	intInfo, err := w.GetAddressInfo(t.Context(), intAddr)
+	// Act: Omit balance for the external address and rely on the default
+	// balance calculation for the internal address.
+	extInfo, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: extAddr, SkipBalance: true},
+	)
 	require.NoError(t, err)
+
+	intInfo, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: intAddr},
+	)
+	require.NoError(t, err)
+
+	// Assert: Both lookups preserve branch metadata. Only the internal
+	// lookup returns the credit sum provided by the Store.
+	require.Equal(t, extAddr.String(), extInfo.Addr.String())
+	require.False(t, extInfo.Internal)
+	require.True(t, extInfo.Compressed)
+	require.False(t, extInfo.Imported)
+	require.False(t, extInfo.Used)
+	require.Equal(t, waddrmgr.WitnessPubKey, extInfo.AddrType)
+	require.Zero(t, extInfo.Balance)
 
 	require.Equal(t, intAddr.String(), intInfo.Addr.String())
 	require.True(t, intInfo.Internal)
@@ -1184,6 +1203,7 @@ func TestGetAddressInfo(t *testing.T) {
 	require.False(t, intInfo.Imported)
 	require.True(t, intInfo.Used)
 	require.Equal(t, waddrmgr.WitnessPubKey, intInfo.AddrType)
+	require.Equal(t, intStoreAddr.Balance, intInfo.Balance)
 }
 
 // TestGetAddressInfoMapsNotFound verifies that a Store address miss exposes
@@ -1209,7 +1229,9 @@ func TestGetAddressInfoMapsNotFound(t *testing.T) {
 
 	// Act: look up the unknown address through the wallet-owned API
 	// boundary.
-	_, err = w.GetAddressInfo(t.Context(), addr)
+	_, err = w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: callers see the wallet sentinel and address context without
 	// inheriting the Store sentinel.
@@ -1241,7 +1263,9 @@ func TestGetAddressInfoPreservesStoreError(t *testing.T) {
 	}).Return((*db.AddressInfo)(nil), errDBMock).Once()
 
 	// Act: pass the Store failure through the address lookup boundary.
-	_, err = w.GetAddressInfo(t.Context(), addr)
+	_, err = w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: the original error remains discoverable and is not
 	// reclassified as an address miss.
@@ -1262,7 +1286,9 @@ func TestGetAddressInfoRejectsInvalidAddress(t *testing.T) {
 	var addr *address.AddressPubKeyHash
 
 	// Act: attempt the lookup before any Store query can be built.
-	_, err := w.GetAddressInfo(t.Context(), addr)
+	_, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 
 	// Assert: the script-conversion error remains distinct from a wallet
 	// miss, and the Store was never queried.
@@ -1501,7 +1527,10 @@ func TestListAddresses(t *testing.T) {
 			Scope:       &scope,
 			Page:        req,
 		},
-	).Return(addressIter(db.AddressInfo{ScriptPubKey: pkScript})).Once()
+	).Return(addressIter(db.AddressInfo{
+		ScriptPubKey: pkScript,
+		AddrType:     db.WitnessPubKey,
+	})).Once()
 	deps.store.On(
 		"ListAddressBalances", mock.Anything, db.ListAddressBalancesQuery{
 			WalletID:    w.id,
@@ -1512,16 +1541,20 @@ func TestListAddresses(t *testing.T) {
 		map[string]btcutil.Amount{string(pkScript): 1000}, nil,
 	).Once()
 
-	// Act: Request public account addresses so their balances come from the
-	// account-scoped Store read rather than a wallet-wide UTXO listing.
-	addrs, err := w.ListAddresses(
-		t.Context(), waddrmgr.DefaultAccountName, waddrmgr.WitnessPubKey,
-	)
+	// Act: Request the named account's addresses with their credit sums.
+	witnessType := waddrmgr.WitnessPubKey
+	addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName:    waddrmgr.DefaultAccountName,
+		AddrType:       &witnessType,
+		IncludeDetails: true,
+	})
 	require.NoError(t, err)
 
-	// Assert: The address reports the balance stored for its script.
+	// Assert: The listed address carries its type and the credit sum
+	// for its script.
 	require.Len(t, addrs, 1)
-	require.Equal(t, addr.String(), addrs[0].Address.String())
+	require.Equal(t, addr.String(), addrs[0].Addr.String())
+	require.Equal(t, waddrmgr.WitnessPubKey, addrs[0].AddrType)
 	require.Equal(t, btcutil.Amount(1000), addrs[0].Balance)
 }
 
@@ -1567,9 +1600,11 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 			}).Return(nil, tc.storeErr).Once()
 
 			// Act: list the unknown account.
-			addrs, err := w.ListAddresses(
-				t.Context(), accountName, waddrmgr.WitnessPubKey,
-			)
+			witnessType := waddrmgr.WitnessPubKey
+			addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+				AccountName: accountName,
+				AddrType:    &witnessType,
+			})
 
 			// Assert: the public miss identity and no listing.
 			require.ErrorIs(t, err, ErrAccountNotFound)
@@ -1585,6 +1620,7 @@ func TestListAddressesUnknownAccount(t *testing.T) {
 func TestListAddressesImportedAlias(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Mock both imported types and a competing witness credit.
 	w, deps := createStartedWalletWithMocks(t)
 
 	witnessAddr, err := address.NewAddressWitnessPubKeyHash(
@@ -1638,14 +1674,459 @@ func TestListAddressesImportedAlias(t *testing.T) {
 		HasScript:    true,
 	})).Once()
 
-	addrs, err := w.ListAddresses(
-		t.Context(), db.DefaultImportedAccountName,
-		waddrmgr.WitnessPubKey,
-	)
+	// Act: Request details for the imported witness addresses.
+	witnessType := waddrmgr.WitnessPubKey
+	addrs, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName:    db.DefaultImportedAccountName,
+		AddrType:       &witnessType,
+		IncludeDetails: true,
+	})
+
+	// Assert: The witness row sums its eligible credit alone.
 	require.NoError(t, err)
 	require.Len(t, addrs, 1)
-	require.Equal(t, witnessAddr.String(), addrs[0].Address.String())
+	require.Equal(t, witnessAddr.String(), addrs[0].Addr.String())
 	require.Equal(t, btcutil.Amount(1000), addrs[0].Balance)
+}
+
+// listAddrQueryFixture holds deterministic keys, scripts, and store rows
+// shared by the AddressQuery unit tests.
+type listAddrQueryFixture struct {
+	pub1          *btcec.PublicKey
+	witnessAddr   address.Address
+	witnessScript []byte
+	tapAddr       address.Address
+	tapScript     []byte
+	req           page.Request[uint32]
+	acctNum       uint32
+	fp            uint32
+	customScope   waddrmgr.KeyScope
+	customDBScope db.KeyScope
+	customName    string
+	customRow     db.AddressInfo
+	rawRow        db.AddressInfo
+}
+
+// newListAddrQueryFixture constructs a deterministic AddressQuery test fixture.
+func newListAddrQueryFixture(t *testing.T) listAddrQueryFixture {
+	t.Helper()
+
+	privKey1, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pub1 := privKey1.PubKey()
+
+	privKey2, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pub2 := privKey2.PubKey()
+
+	witnessAddr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pub1.SerializeCompressed()), &chainParams,
+	)
+	require.NoError(t, err)
+
+	witnessScript, err := txscript.PayToAddrScript(witnessAddr)
+	require.NoError(t, err)
+
+	tapAddr, err := address.NewAddressTaproot(
+		schnorr.SerializePubKey(
+			txscript.ComputeTaprootKeyNoScript(pub2),
+		), &chainParams,
+	)
+	require.NoError(t, err)
+
+	tapScript, err := txscript.PayToAddrScript(tapAddr)
+	require.NoError(t, err)
+
+	req, err := addressPageRequest()
+	require.NoError(t, err)
+
+	acctNum, fp := uint32(0), uint32(0x11223344)
+	customScope := waddrmgr.KeyScope{Purpose: 1017, Coin: 1}
+	customDBScope := db.KeyScope(customScope)
+	customName := "lnd-custom"
+
+	return listAddrQueryFixture{
+		pub1:          pub1,
+		witnessAddr:   witnessAddr,
+		witnessScript: witnessScript,
+		tapAddr:       tapAddr,
+		tapScript:     tapScript,
+		req:           req,
+		acctNum:       acctNum,
+		fp:            fp,
+		customScope:   customScope,
+		customDBScope: customDBScope,
+		customName:    customName,
+		customRow: db.AddressInfo{
+			AccountNumber:        &acctNum,
+			AccountName:          customName,
+			KeyScope:             customDBScope,
+			MasterKeyFingerprint: &fp,
+			AddrType:             db.WitnessPubKey,
+			HasDerivationPath:    true,
+			Branch:               1,
+			Index:                3,
+			ScriptPubKey:         witnessScript,
+			PubKey:               pub1.SerializeCompressed(),
+			IsUsed:               true,
+			NoChainSync:          true,
+		},
+		rawRow: db.AddressInfo{
+			AddrType:     db.TaprootPubKey,
+			IsImported:   true,
+			ScriptPubKey: tapScript,
+			PubKey:       pub2.SerializeCompressed(),
+		},
+	}
+}
+
+// TestListAddressesQueryFiltersSuccess verifies scoped AddressQuery routing
+// and AddressInfo metadata assembly for custom NoChainSync scopes,
+// explicit Scope + AddrType filtering, scoped cross-account queries, and
+// address-only output.
+func TestListAddressesQueryFiltersSuccess(t *testing.T) {
+	t.Parallel()
+
+	f := newListAddrQueryFixture(t)
+
+	t.Run("custom scope without AddrType", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock a custom purpose-1017 NoChainSync account with
+		// one internal used address carrying a 750-sat UTXO.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"GetAccount", mock.Anything, db.GetAccountQuery{
+				WalletID:    w.id,
+				Scope:       f.customDBScope,
+				Name:        &f.customName,
+				SkipBalance: true,
+			},
+		).Return(&db.AccountInfo{
+			AccountName: f.customName, KeyScope: f.customDBScope,
+			NoChainSync: true,
+		}, nil).Once()
+		deps.store.On(
+			"ListAddressBalances", mock.Anything,
+			db.ListAddressBalancesQuery{
+				WalletID:    w.id,
+				Scope:       f.customDBScope,
+				AccountName: f.customName,
+			},
+		).Return(map[string]btcutil.Amount{
+			string(f.witnessScript): 750,
+		}, nil).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything, db.ListAddressesQuery{
+				WalletID: w.id, AccountName: &f.customName,
+				Scope: &f.customDBScope, Page: f.req,
+			},
+		).Return(addressIter(f.customRow)).Once()
+
+		// Act: Request details for the named account in the custom scope.
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			Scope:          &f.customScope,
+			AccountName:    f.customName,
+			IncludeDetails: true,
+		})
+
+		// Assert: Full AddressInfo metadata and balance match.
+		require.NoError(t, listErr)
+		require.Equal(t, []AddressInfo{
+			{
+				Addr:       f.witnessAddr,
+				AddrType:   waddrmgr.WitnessPubKey,
+				Internal:   true,
+				Compressed: true,
+				Used:       true,
+				PubKey:     f.pub1,
+				Derivation: &AddressDerivation{
+					KeyScope:             f.customScope,
+					Account:              f.acctNum,
+					Branch:               1,
+					Index:                3,
+					MasterKeyFingerprint: f.fp,
+				},
+				Balance: 750,
+			},
+		}, got)
+	})
+
+	t.Run("explicit scope with AddrType filter", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock a mixed-schema scoped account returning two
+		// derived children: an internal WitnessPubKey row and an
+		// external TaprootPubKey row in the same account.
+		w, deps := createStartedWalletWithMocks(t)
+		otherChild := f.customRow
+		otherChild.AddrType = db.TaprootPubKey
+		otherChild.Branch = 0
+		otherChild.Index = 0
+		otherChild.ScriptPubKey = f.tapScript
+		otherChild.PubKey = f.rawRow.PubKey
+
+		deps.store.On(
+			"GetAccount", mock.Anything, db.GetAccountQuery{
+				WalletID:    w.id,
+				Scope:       f.customDBScope,
+				Name:        &f.customName,
+				SkipBalance: true,
+			},
+		).Return(&db.AccountInfo{
+			AccountName: f.customName, KeyScope: f.customDBScope,
+		}, nil).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything, db.ListAddressesQuery{
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
+		).Return(addressIter(f.customRow, otherChild)).Once()
+
+		// Act: Filter the named scoped account to WitnessPubKey only.
+		witnessType := waddrmgr.WitnessPubKey
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			Scope:       &f.customScope,
+			AccountName: f.customName,
+			AddrType:    &witnessType,
+		})
+
+		// Assert: Only the WitnessPubKey derived child survives.
+		require.NoError(t, listErr)
+		require.Len(t, got, 1)
+		require.Equal(t, f.witnessAddr, got[0].Addr)
+	})
+
+	t.Run("address only", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Supply an imported row with public-key metadata.
+		// Leave credit reads unconfigured so the mock rejects them.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"IterAddresses", mock.Anything,
+			db.ListAddressesQuery{
+				WalletID:    w.id,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
+		).Return(addressIter(f.rawRow)).Once()
+
+		// Act: List imports using the default address-only projection.
+		got, err := w.ListAddresses(t.Context(), AddressQuery{
+			AccountName: db.DefaultImportedAccountName,
+		})
+
+		// Assert: The complete result contains the address alone.
+		require.NoError(t, err)
+		require.Equal(t, []AddressInfo{
+			{
+				Addr: f.tapAddr,
+			},
+		}, got)
+	})
+
+	t.Run("scoped cross-account listing", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock ListAccounts scoped to customDBScope without
+		// querying raw imports.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"ListAccounts", mock.Anything, db.ListAccountsQuery{
+				WalletID: w.id, Scope: &f.customDBScope,
+				SkipBalance: true,
+			},
+		).Return([]db.AccountInfo{{
+			AccountName: f.customName, KeyScope: f.customDBScope,
+		}}, nil).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything, db.ListAddressesQuery{
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
+		).Return(addressIter(f.customRow)).Once()
+
+		// Act: Query all accounts within customScope.
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			Scope: &f.customScope,
+		})
+
+		// Assert: Only the scoped account's address is returned.
+		require.NoError(t, listErr)
+		require.Len(t, got, 1)
+		require.Equal(t, f.witnessAddr, got[0].Addr)
+	})
+}
+
+// TestListAddressesCrossAccountQuerySuccess verifies unscoped cross-account
+// AddrType filtering, unfiltered raw imports, and named cross-scope queries.
+func TestListAddressesCrossAccountQuerySuccess(t *testing.T) {
+	t.Parallel()
+
+	f := newListAddrQueryFixture(t)
+
+	t.Run("unscoped cross-account with AddrType filter", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock ListAccounts returning one account plus both
+		// account and raw-import IterAddresses with distinct types.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"ListAccounts", mock.Anything, db.ListAccountsQuery{
+				WalletID: w.id, SkipBalance: true,
+			},
+		).Return([]db.AccountInfo{{
+			AccountName: f.customName, KeyScope: f.customDBScope,
+		}}, nil).Once()
+		deps.store.On(
+			"ListUTXOs", mock.Anything,
+			db.ListUtxosQuery{WalletID: w.id},
+		).Return([]db.UtxoInfo{{
+			Amount: 1200, PkScript: f.tapScript,
+		}}, nil).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything, db.ListAddressesQuery{
+				WalletID: w.id, AccountName: &f.customName,
+				Scope: &f.customDBScope, Page: f.req,
+			},
+		).Return(addressIter(f.customRow)).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything,
+			db.ListAddressesQuery{WalletID: w.id, Page: f.req},
+		).Return(addressIter(f.rawRow)).Once()
+
+		// Act: Request details for TaprootPubKey across all accounts
+		// and raw imports.
+		tapType := waddrmgr.TaprootPubKey
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			AddrType:       &tapType,
+			IncludeDetails: true,
+		})
+
+		// Assert: Only the TaprootPubKey raw import passes the filter.
+		require.NoError(t, listErr)
+		require.Len(t, got, 1)
+		require.Equal(t, f.tapAddr, got[0].Addr)
+		require.True(t, got[0].Imported)
+		require.Equal(t, btcutil.Amount(1200), got[0].Balance)
+	})
+
+	t.Run("unfiltered imported alias", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock raw-import iteration returning two types.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"IterAddresses", mock.Anything,
+			db.ListAddressesQuery{
+				WalletID:    w.id,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
+		).Return(addressIter(
+			db.AddressInfo{
+				ScriptPubKey: f.witnessScript,
+				AddrType:     db.WitnessPubKey,
+			},
+			f.rawRow,
+		)).Once()
+
+		// Act: List all imported addresses without an AddrType filter.
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			AccountName: db.DefaultImportedAccountName,
+		})
+
+		// Assert: Both raw imported address types are returned.
+		require.NoError(t, listErr)
+		require.Len(t, got, 2)
+	})
+
+	t.Run("named account across all scopes", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Mock ListAccounts filtered by AccountName.
+		w, deps := createStartedWalletWithMocks(t)
+		deps.store.On(
+			"ListAccounts", mock.Anything, db.ListAccountsQuery{
+				WalletID: w.id, Name: &f.customName,
+				SkipBalance: true,
+			},
+		).Return([]db.AccountInfo{{
+			AccountName: f.customName, KeyScope: f.customDBScope,
+		}}, nil).Once()
+		deps.store.On(
+			"IterAddresses", mock.Anything, db.ListAddressesQuery{
+				WalletID:    w.id,
+				AccountName: &f.customName,
+				Scope:       &f.customDBScope,
+				Page:        f.req,
+				ScriptsOnly: true,
+			},
+		).Return(addressIter(f.customRow)).Once()
+
+		// Act: List by AccountName alone without Scope or AddrType.
+		got, listErr := w.ListAddresses(t.Context(), AddressQuery{
+			AccountName: f.customName,
+		})
+
+		// Assert: The named account's address is returned.
+		require.NoError(t, listErr)
+		require.Len(t, got, 1)
+		require.Equal(t, f.witnessAddr, got[0].Addr)
+	})
+}
+
+// TestListAddressesUnknownAddrTypeError verifies that ListAddresses rejects
+// invalid AddrType values with ErrUnknownAddrType before querying the store.
+func TestListAddressesUnknownAddrTypeError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: No store calls expected before AddrType validation.
+	w, _ := createStartedWalletWithMocks(t)
+	badType := waddrmgr.AddressType(255)
+
+	// Act: Submit an AddressQuery carrying an invalid AddrType.
+	got, err := w.ListAddresses(t.Context(), AddressQuery{
+		AddrType: &badType,
+	})
+
+	// Assert: ErrUnknownAddrType is returned without listing.
+	require.ErrorIs(t, err, ErrUnknownAddrType)
+	require.Nil(t, got)
+}
+
+// TestListAddressesUnscopedUnknownAccountError verifies that an unscoped
+// AddressQuery targeting a nonexistent account name returns ErrAccountNotFound.
+func TestListAddressesUnscopedUnknownAccountError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Mock ListAccounts returning empty for missing name.
+	w, deps := createStartedWalletWithMocks(t)
+	missing := "nonexistent"
+	deps.store.On(
+		"ListAccounts", mock.Anything, db.ListAccountsQuery{
+			WalletID: w.id, Name: &missing,
+			SkipBalance: true,
+		},
+	).Return(nil, nil).Once()
+
+	// Act: Query the missing account name without Scope or AddrType.
+	got, err := w.ListAddresses(t.Context(), AddressQuery{
+		AccountName: missing,
+	})
+
+	// Assert: ErrAccountNotFound is returned without listing.
+	require.ErrorIs(t, err, ErrAccountNotFound)
+	require.Nil(t, got)
 }
 
 // TestImportPublicKey tests the ImportPublicKey method to ensure it can
@@ -1696,7 +2177,9 @@ func TestImportPublicKey(t *testing.T) {
 		t, addr, waddrmgr.KeyScopeBIP0084, pubKey,
 	))
 
-	info, err := w.GetAddressInfo(t.Context(), addr)
+	info, err := w.GetAddressInfo(
+		t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(t, err)
 	require.NotNil(t, info)
 }
@@ -3111,7 +3594,9 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 				&chainParams,
 			)
 			require.NoError(t, err)
-			info, err := w.GetAddressInfo(t.Context(), addr)
+			info, err := w.GetAddressInfo(
+				t.Context(), GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+			)
 			require.NoError(t, err)
 			require.True(t, result.key.PubKey.IsEqual(info.PubKey))
 			require.Equal(t, &AddressDerivation{

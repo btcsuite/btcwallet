@@ -6,12 +6,13 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
 )
 
 // GetAddress retrieves information about a specific address, identified by
-// its script pubkey.
+// its script pubkey, including its balance when requested.
 func (s *Store) GetAddress(ctx context.Context,
 	query db.GetAddressQuery) (*db.AddressInfo, error) {
 
@@ -25,8 +26,9 @@ func (s *Store) GetAddress(ctx context.Context,
 	err = s.execRead(ctx, func(q *sqlc.Queries) error {
 		row, err := q.GetAddressByScriptPubKey(
 			ctx, sqlc.GetAddressByScriptPubKeyParams{
-				WalletID:     int64(query.WalletID),
-				ScriptPubKey: query.ScriptPubKey,
+				WalletID:       int64(query.WalletID),
+				ScriptPubKey:   query.ScriptPubKey,
+				IncludeBalance: query.IncludeBalance,
 			},
 		)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -38,8 +40,13 @@ func (s *Store) GetAddress(ctx context.Context,
 		}
 
 		info, err = addressRowToInfo(row)
+		if err != nil {
+			return err
+		}
 
-		return err
+		info.Balance = btcutil.Amount(row.Balance)
+
+		return nil
 	})
 	if err != nil {
 		return nil, err

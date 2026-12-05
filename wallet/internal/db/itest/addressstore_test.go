@@ -2937,6 +2937,23 @@ func TestListAddressesPagination(t *testing.T) {
 		require.Equal(t, uint32(i), addr.Index)
 		require.Equal(t, uint32(0), addr.Branch)
 	}
+
+	// Act: Traverse the same account with a cursor over script-only rows.
+	query.ScriptsOnly = true
+	query.Page.After = nil
+	scripts := flattenAddressPages(collectAddressPages(t, store, query))
+
+	// Assert: The projection preserves identity, filter fields and order.
+	require.Len(t, scripts, len(accountA))
+
+	for i, row := range scripts {
+		require.Equal(t, db.AddressInfo{
+			ID:           accountA[i].ID,
+			ScriptPubKey: accountA[i].ScriptPubKey,
+			AddrType:     accountA[i].AddrType,
+			HasScript:    accountA[i].HasScript,
+		}, row)
+	}
 }
 
 // TestListAddressesExactBoundary verifies that pagination correctly handles

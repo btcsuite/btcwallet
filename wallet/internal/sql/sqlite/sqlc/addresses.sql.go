@@ -143,52 +143,46 @@ func (q *Queries) CreateImportedAddress(ctx context.Context, arg CreateImportedA
 const GetAddressByScriptPubKey = `-- name: GetAddressByScriptPubKey :one
 SELECT
     a.id,
-    da.address_id AS derived_address_id,
-    da.account_id,
-    acc.account_number,
-    -- Admit automatic credits from stored policy without another lookup.
-    acc.no_chain_sync,
-    ks.purpose,
-    ks.coin_type,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
     a.script_type_id,
-    da.address_branch,
-    da.address_index,
+    a.address_branch,
+    a.address_index,
     a.is_derived,
-    acc.is_derived AS account_is_derived,
+    a.account_is_derived,
     a.script_pub_key,
     a.pub_key,
     a.created_at,
-    acc.master_fingerprint,
+    a.master_fingerprint,
+    a.is_used,
+    a.account_name,
+    a.is_watch_only,
     cast(
-        EXISTS (
-            SELECT 1
-            FROM utxos AS u
-            WHERE u.address_id = a.id
-        ) AS BOOLEAN
-    ) AS is_used,
-    acc.account_name,
-    -- Root mode or absent raw private material determines effective custody.
-    cast(
-        w.is_watch_only
-        OR (
-            NOT a.is_derived
-            AND coalesce(length(s.encrypted_priv_key), 0) = 0
-        )
-        AS BOOLEAN
-    ) AS is_watch_only,
-    s.encrypted_script IS NOT NULL AS has_script
-FROM addresses AS a
-INNER JOIN wallets AS w ON a.wallet_id = w.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
-LEFT JOIN address_secrets AS s ON a.id = s.address_id
-WHERE a.script_pub_key = ? AND a.wallet_id = ?
+        CASE
+            WHEN cast(?1 AS BOOLEAN)
+                THEN (
+                    SELECT coalesce(sum(c.amount), 0)
+                    FROM eligible_address_credits AS c
+                    WHERE c.address_id = a.id AND c.wallet_id = a.wallet_id
+                )
+            ELSE 0
+        END AS INTEGER
+    ) AS balance,
+    a.has_script
+FROM address_metadata AS a
+WHERE
+    a.script_pub_key = ?2
+    AND a.wallet_id = ?3
 `
 
 type GetAddressByScriptPubKeyParams struct {
-	ScriptPubKey []byte
-	WalletID     int64
+	IncludeBalance bool
+	ScriptPubKey   []byte
+	WalletID       int64
 }
 
 type GetAddressByScriptPubKeyRow struct {
@@ -211,12 +205,15 @@ type GetAddressByScriptPubKeyRow struct {
 	IsUsed            bool
 	AccountName       sql.NullString
 	IsWatchOnly       bool
+	Balance           int64
 	HasScript         bool
 }
 
 // Retrieves an address by its script pubkey and wallet.
+// When requested, sum its credits under the account aggregate's rules.
+// Metadata-only lookups skip the credit sum.
 func (q *Queries) GetAddressByScriptPubKey(ctx context.Context, arg GetAddressByScriptPubKeyParams) (GetAddressByScriptPubKeyRow, error) {
-	row := q.queryRow(ctx, q.getAddressByScriptPubKeyStmt, GetAddressByScriptPubKey, arg.ScriptPubKey, arg.WalletID)
+	row := q.queryRow(ctx, q.getAddressByScriptPubKeyStmt, GetAddressByScriptPubKey, arg.IncludeBalance, arg.ScriptPubKey, arg.WalletID)
 	var i GetAddressByScriptPubKeyRow
 	err := row.Scan(
 		&i.ID,
@@ -238,6 +235,7 @@ func (q *Queries) GetAddressByScriptPubKey(ctx context.Context, arg GetAddressBy
 		&i.IsUsed,
 		&i.AccountName,
 		&i.IsWatchOnly,
+		&i.Balance,
 		&i.HasScript,
 	)
 	return i, err
@@ -436,8 +434,7 @@ SELECT
         WHERE a.id = da.address_id
     ) AS script_pub_key
 FROM derived_addresses AS da
-INNER JOIN utxos AS u ON da.address_id = u.address_id
-INNER JOIN transactions AS t ON u.tx_id = t.id
+INNER JOIN eligible_address_credits AS u ON da.address_id = u.address_id
 WHERE
     da.account_id = (
         SELECT target.id
@@ -451,34 +448,7 @@ WHERE
             AND target_scope.coin_type = ?3
             AND target.account_name = ?4
     )
-    AND t.wallet_id = ?1
-    AND t.tx_status = 1
-    AND (
-        t.block_height IS NOT NULL
-        OR EXISTS (
-            SELECT 1 FROM eligible_transactions AS eligible
-            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
-        )
-    )
-    -- All eligible claimants reserve the credit, even without prior ownership.
-    AND NOT EXISTS (
-        SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN eligible_transactions AS claimant
-            ON
-                claim.wallet_id = claimant.wallet_id
-                AND claim.tx_id = claimant.id
-        WHERE
-            claim.wallet_id = t.wallet_id
-            AND claim.prev_tx_hash = t.tx_hash
-            AND claim.prev_output_index = u.output_index
-    )
-    AND NOT (
-        t.block_height IS NULL
-        AND EXISTS (
-            SELECT 1 FROM conflict_affected_transactions AS affected
-            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
-        )
-    )
+    AND u.wallet_id = ?1
 GROUP BY da.address_id
 `
 
@@ -544,40 +514,119 @@ func (q *Queries) ListAddressBalancesByAccount(ctx context.Context, arg ListAddr
 	return items, nil
 }
 
-const ListAddressesByAccount = `-- name: ListAddressesByAccount :many
+const ListAddressDetailsByIDs = `-- name: ListAddressDetailsByIDs :many
+WITH requested AS (
+    SELECT cast(?2 AS TEXT) AS address_ids
+)
+
 SELECT
     a.id,
-    da.address_id AS derived_address_id,
-    da.account_id,
-    acc.account_number,
-    acc.account_name,
-    -- Receiving admission uses the account already joined by this query.
-    acc.no_chain_sync,
-    ks.purpose,
-    ks.coin_type,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
     a.script_type_id,
-    da.address_branch,
-    da.address_index,
+    a.address_branch,
+    a.address_index,
     a.is_derived,
-    acc.is_derived AS account_is_derived,
+    a.account_is_derived,
     a.script_pub_key,
     a.pub_key,
     a.created_at,
-    acc.master_fingerprint,
-    w.is_watch_only AS wallet_is_watch_only,
-    cast(
-        EXISTS (
-            SELECT 1
-            FROM utxos AS u
-            WHERE u.address_id = a.id
-        ) AS BOOLEAN
-    ) AS is_used,
+    a.master_fingerprint,
+    a.is_used,
+    a.account_name,
+    a.is_watch_only,
+    a.has_script
+FROM requested
+CROSS JOIN json_each(requested.address_ids) AS ids
+CROSS JOIN address_metadata AS a ON ids.value = a.id
+WHERE a.wallet_id = ?1
+`
+
+type ListAddressDetailsByIDsParams struct {
+	WalletID   int64
+	AddressIds string
+}
+
+type ListAddressDetailsByIDsRow struct {
+	ID                int64
+	DerivedAddressID  sql.NullInt64
+	AccountID         sql.NullInt64
+	AccountNumber     sql.NullInt64
+	NoChainSync       sql.NullBool
+	Purpose           sql.NullInt64
+	CoinType          sql.NullInt64
+	ScriptTypeID      int64
+	AddressBranch     sql.NullInt64
+	AddressIndex      sql.NullInt64
+	IsDerived         bool
+	AccountIsDerived  sql.NullBool
+	ScriptPubKey      []byte
+	PubKey            []byte
+	CreatedAt         time.Time
+	MasterFingerprint sql.NullInt64
+	IsUsed            bool
+	AccountName       sql.NullString
+	IsWatchOnly       bool
+	HasScript         bool
+}
+
+// Enrich an already selected address page without reapplying its cursor.
+func (q *Queries) ListAddressDetailsByIDs(ctx context.Context, arg ListAddressDetailsByIDsParams) ([]ListAddressDetailsByIDsRow, error) {
+	rows, err := q.query(ctx, q.listAddressDetailsByIDsStmt, ListAddressDetailsByIDs, arg.WalletID, arg.AddressIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAddressDetailsByIDsRow
+	for rows.Next() {
+		var i ListAddressDetailsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DerivedAddressID,
+			&i.AccountID,
+			&i.AccountNumber,
+			&i.NoChainSync,
+			&i.Purpose,
+			&i.CoinType,
+			&i.ScriptTypeID,
+			&i.AddressBranch,
+			&i.AddressIndex,
+			&i.IsDerived,
+			&i.AccountIsDerived,
+			&i.ScriptPubKey,
+			&i.PubKey,
+			&i.CreatedAt,
+			&i.MasterFingerprint,
+			&i.IsUsed,
+			&i.AccountName,
+			&i.IsWatchOnly,
+			&i.HasScript,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListAddressScriptsByAccount = `-- name: ListAddressScriptsByAccount :many
+SELECT
+    a.id,
+    a.script_pub_key,
+    a.script_type_id,
     s.encrypted_script IS NOT NULL AS has_script
 FROM derived_addresses AS da
 INNER JOIN addresses AS a ON da.address_id = a.id
-INNER JOIN accounts AS acc ON da.account_id = acc.id
-INNER JOIN key_scopes AS ks ON acc.scope_id = ks.id
-INNER JOIN wallets AS w ON acc.wallet_id = w.id
 LEFT JOIN address_secrets AS s ON a.id = s.address_id
 WHERE
     da.account_id = (
@@ -592,18 +641,14 @@ WHERE
             AND target_scope.coin_type = ?3
             AND target.account_name = ?4
     )
-    -- sqlc.arg()/sqlc.narg() calls are bind parameters, not column
-    -- references; the RF02 suppression below silences a false-positive
-    -- from sqlfluff, which cannot distinguish sqlc pseudo-functions
-    -- from column names in a multi-table JOIN context.
     AND da.address_id > coalesce(
         cast(?5 AS INTEGER), 0 -- noqa: RF02
     )
-ORDER BY da.address_id
+ORDER BY da.address_id -- Keep the script-only page in cursor order.
 LIMIT ?6
 `
 
-type ListAddressesByAccountParams struct {
+type ListAddressScriptsByAccountParams struct {
 	WalletID    int64
 	Purpose     int64
 	CoinType    int64
@@ -612,41 +657,15 @@ type ListAddressesByAccountParams struct {
 	PageLimit   int64
 }
 
-type ListAddressesByAccountRow struct {
-	ID                int64
-	DerivedAddressID  int64
-	AccountID         int64
-	AccountNumber     sql.NullInt64
-	AccountName       string
-	NoChainSync       bool
-	Purpose           int64
-	CoinType          int64
-	ScriptTypeID      int64
-	AddressBranch     int64
-	AddressIndex      int64
-	IsDerived         bool
-	AccountIsDerived  bool
-	ScriptPubKey      []byte
-	PubKey            []byte
-	CreatedAt         time.Time
-	MasterFingerprint sql.NullInt64
-	WalletIsWatchOnly bool
-	IsUsed            bool
-	HasScript         bool
+type ListAddressScriptsByAccountRow struct {
+	ID           int64
+	ScriptPubKey []byte
+	ScriptTypeID int64
+	HasScript    bool
 }
 
-// Lists HD-derived addresses for an account identified by wallet_id, key scope
-// (purpose/coin_type), and account name, ordered by address ID.
-//
-// Performance:
-//   - The scalar subquery resolves the account once, so the page is a range
-//     scan of idx_derived_addresses_account_address that already yields
-//     address ID order. The scan stops after page_limit rows instead of joining
-//     and sorting every derived address in the wallet on each page.
-//   - Address IDs start at 1, so a NULL cursor becomes 0 and keeps the cursor a
-//     sargable range bound instead of an OR that disables the index range.
-func (q *Queries) ListAddressesByAccount(ctx context.Context, arg ListAddressesByAccountParams) ([]ListAddressesByAccountRow, error) {
-	rows, err := q.query(ctx, q.listAddressesByAccountStmt, ListAddressesByAccount,
+func (q *Queries) ListAddressScriptsByAccount(ctx context.Context, arg ListAddressScriptsByAccountParams) ([]ListAddressScriptsByAccountRow, error) {
+	rows, err := q.query(ctx, q.listAddressScriptsByAccountStmt, ListAddressScriptsByAccount,
 		arg.WalletID,
 		arg.Purpose,
 		arg.CoinType,
@@ -658,29 +677,13 @@ func (q *Queries) ListAddressesByAccount(ctx context.Context, arg ListAddressesB
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListAddressesByAccountRow
+	var items []ListAddressScriptsByAccountRow
 	for rows.Next() {
-		var i ListAddressesByAccountRow
+		var i ListAddressScriptsByAccountRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.DerivedAddressID,
-			&i.AccountID,
-			&i.AccountNumber,
-			&i.AccountName,
-			&i.NoChainSync,
-			&i.Purpose,
-			&i.CoinType,
-			&i.ScriptTypeID,
-			&i.AddressBranch,
-			&i.AddressIndex,
-			&i.IsDerived,
-			&i.AccountIsDerived,
 			&i.ScriptPubKey,
-			&i.PubKey,
-			&i.CreatedAt,
-			&i.MasterFingerprint,
-			&i.WalletIsWatchOnly,
-			&i.IsUsed,
+			&i.ScriptTypeID,
 			&i.HasScript,
 		); err != nil {
 			return nil, err
@@ -831,43 +834,13 @@ func (q *Queries) ListAddressesByScriptPubKeys(ctx context.Context, arg ListAddr
 	return items, nil
 }
 
-const ListRawImportedAddresses = `-- name: ListRawImportedAddresses :many
+const ListRawImportedAddressScripts = `-- name: ListRawImportedAddressScripts :many
 SELECT
     a.id,
-    0 AS derived_address_id,
-    0 AS account_id,
-    0 AS account_number,
-    0 AS purpose,
-    0 AS coin_type,
-    a.script_type_id,
-    0 AS address_branch,
-    0 AS address_index,
-    a.is_derived,
-    FALSE AS account_is_derived,
     a.script_pub_key,
-    a.pub_key,
-    a.created_at,
-    0 AS master_fingerprint,
-    cast(
-        EXISTS (
-            SELECT 1
-            FROM utxos AS u
-            WHERE u.address_id = a.id
-        ) AS BOOLEAN
-    ) AS is_used,
-    '' AS account_name,
-    -- Root mode or absent raw private material determines effective custody.
-    cast(
-        w.is_watch_only
-        OR (
-            NOT a.is_derived
-            AND coalesce(length(s.encrypted_priv_key), 0) = 0
-        )
-        AS BOOLEAN
-    ) AS is_watch_only,
+    a.script_type_id,
     s.encrypted_script IS NOT NULL AS has_script
 FROM addresses AS a
-INNER JOIN wallets AS w ON a.wallet_id = w.id
 LEFT JOIN address_secrets AS s ON a.id = s.address_id
 WHERE
     a.wallet_id = ?1
@@ -876,67 +849,36 @@ WHERE
         cast(?2 AS INTEGER) IS NULL -- noqa: RF02
         OR a.id > cast(?2 AS INTEGER) -- noqa: RF02
     )
-ORDER BY a.id
+ORDER BY a.id -- Keep the script-only page in cursor order.
 LIMIT ?3
 `
 
-type ListRawImportedAddressesParams struct {
+type ListRawImportedAddressScriptsParams struct {
 	WalletID  int64
 	CursorID  sql.NullInt64
 	PageLimit int64
 }
 
-type ListRawImportedAddressesRow struct {
-	ID                int64
-	DerivedAddressID  int64
-	AccountID         int64
-	AccountNumber     int64
-	Purpose           int64
-	CoinType          int64
-	ScriptTypeID      int64
-	AddressBranch     int64
-	AddressIndex      int64
-	IsDerived         bool
-	AccountIsDerived  int64
-	ScriptPubKey      []byte
-	PubKey            []byte
-	CreatedAt         time.Time
-	MasterFingerprint int64
-	IsUsed            bool
-	AccountName       string
-	IsWatchOnly       bool
-	HasScript         bool
+type ListRawImportedAddressScriptsRow struct {
+	ID           int64
+	ScriptPubKey []byte
+	ScriptTypeID int64
+	HasScript    bool
 }
 
-// Lists raw imported addresses in a wallet, ordered by address ID.
-func (q *Queries) ListRawImportedAddresses(ctx context.Context, arg ListRawImportedAddressesParams) ([]ListRawImportedAddressesRow, error) {
-	rows, err := q.query(ctx, q.listRawImportedAddressesStmt, ListRawImportedAddresses, arg.WalletID, arg.CursorID, arg.PageLimit)
+func (q *Queries) ListRawImportedAddressScripts(ctx context.Context, arg ListRawImportedAddressScriptsParams) ([]ListRawImportedAddressScriptsRow, error) {
+	rows, err := q.query(ctx, q.listRawImportedAddressScriptsStmt, ListRawImportedAddressScripts, arg.WalletID, arg.CursorID, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListRawImportedAddressesRow
+	var items []ListRawImportedAddressScriptsRow
 	for rows.Next() {
-		var i ListRawImportedAddressesRow
+		var i ListRawImportedAddressScriptsRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.DerivedAddressID,
-			&i.AccountID,
-			&i.AccountNumber,
-			&i.Purpose,
-			&i.CoinType,
-			&i.ScriptTypeID,
-			&i.AddressBranch,
-			&i.AddressIndex,
-			&i.IsDerived,
-			&i.AccountIsDerived,
 			&i.ScriptPubKey,
-			&i.PubKey,
-			&i.CreatedAt,
-			&i.MasterFingerprint,
-			&i.IsUsed,
-			&i.AccountName,
-			&i.IsWatchOnly,
+			&i.ScriptTypeID,
 			&i.HasScript,
 		); err != nil {
 			return nil, err

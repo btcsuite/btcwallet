@@ -263,6 +263,7 @@ func validateImportedAddress(params db.NewImportedAddressParams,
 }
 
 // GetAddress retrieves one address through the legacy address-manager path.
+// When requested, it calculates balance in the same read transaction.
 func (s *Store) GetAddress(ctx context.Context,
 	query db.GetAddressQuery) (*db.AddressInfo, error) {
 
@@ -293,8 +294,25 @@ func (s *Store) GetAddress(ctx context.Context,
 		}
 
 		info, err = resolvedOwnedAddressInfo(ns, addrMgr, addr)
+		if err != nil || !query.IncludeBalance {
+			return err
+		}
 
-		return err
+		// The legacy store lacks an address-credit index, so reuse its
+		// existing balance reduction over this snapshot's listed UTXOs.
+		var utxos []db.UtxoInfo
+
+		err = s.listUTXOsInView(tx, db.ListUtxosQuery{
+			WalletID: query.WalletID,
+		}, &utxos)
+		if err != nil {
+			return err
+		}
+
+		balances := db.SumScriptBalances(utxos)
+		info.Balance = balances[string(query.ScriptPubKey)]
+
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("GetAddress: %w", err)

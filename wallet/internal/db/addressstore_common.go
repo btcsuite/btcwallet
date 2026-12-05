@@ -389,6 +389,45 @@ func convertAddressPath(hasDerivedPath bool, branch,
 	return addrBranch, addrIndex, nil
 }
 
+// sqlAddressScriptRow is the script-only projection shared by the two
+// list targets. SQLite uses an int64 script type ID and PostgreSQL int16.
+type sqlAddressScriptRow[TypeID ~int16 | ~int64] = struct {
+	ID           int64
+	ScriptPubKey []byte
+	ScriptTypeID TypeID
+	HasScript    bool
+}
+
+// AddressScriptRowsToInfo validates the cursor and script type while mapping
+// a reduced native page to Store rows without account or usage metadata.
+func AddressScriptRowsToInfo[TypeID ~int16 | ~int64,
+	Row ~sqlAddressScriptRow[TypeID]](rows []Row) ([]AddressInfo, error) {
+
+	items := make([]AddressInfo, len(rows))
+	for i, raw := range rows {
+		row := sqlAddressScriptRow[TypeID](raw)
+
+		id, err := convertAddressID(row.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		addrType, err := IDToAddressType(row.ScriptTypeID)
+		if err != nil {
+			return nil, fmt.Errorf("address type: %w", err)
+		}
+
+		items[i] = AddressInfo{
+			ID:           id,
+			AddrType:     addrType,
+			ScriptPubKey: row.ScriptPubKey,
+			HasScript:    row.HasScript,
+		}
+	}
+
+	return items, nil
+}
+
 // AddressRowToInfo converts raw database field values into an AddressInfo
 // struct. It handles type conversion and validation for each field.
 //
