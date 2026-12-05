@@ -1,4 +1,4 @@
-//go:build itest && !test_db_postgres
+//go:build itest && !test_db_postgres && !race
 
 package itest
 
@@ -23,6 +23,8 @@ import (
 //     inputs, which keeps setup fast and leaves only the transaction count
 //     large.
 //   - The last transaction spends the wallet output.
+//   - Excluded from race builds: the serial setup adds no race coverage and
+//     exceeds the 20-minute test timeout under the detector.
 //
 // Action:
 //   - List every confirmed transaction detail.

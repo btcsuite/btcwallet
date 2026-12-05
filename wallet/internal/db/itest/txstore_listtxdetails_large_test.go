@@ -1,4 +1,4 @@
-//go:build itest
+//go:build itest && !race
 
 package itest
 
@@ -123,6 +123,8 @@ func (f *largeListFixture) confirm(t *testing.T,
 //     transactions keep setup fast, since each insert checks the wallet's
 //     recorded inputs.
 //   - The last transaction also spends the wallet output as its final input.
+//   - Excluded from race builds: the serial setup adds no race coverage and
+//     runs for minutes under the detector.
 //
 // Action:
 //   - List every confirmed transaction detail.
