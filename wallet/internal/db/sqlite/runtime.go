@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dberr "github.com/btcsuite/btcwallet/wallet/internal/db/err"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
@@ -133,4 +135,68 @@ func (s *Store) RecordAmbiguousTxCommit() {
 // StatsSnapshot returns the current SQLite runtime counters.
 func (s *Store) StatsSnapshot() dbruntime.StatsSnapshot {
 	return s.runtimeStats.Snapshot(dberr.BackendSQLite)
+}
+
+// UtxoCacheVersion observes commits on the SQLite Store's fixed connection.
+// An empty version indicates there is no observer for this Store.
+func (s *Store) UtxoCacheVersion(ctx context.Context) (string, error) {
+	if s.utxoCacheReader == nil {
+		return "", nil
+	}
+
+	// Cached reads must honor the same Store health gate as normal reads.
+	err := s.CheckHealthy()
+	if err != nil {
+		return "", fmt.Errorf("check SQLite Store health: %w", err)
+	}
+
+	var version string
+
+	err = s.utxoCacheReader.QueryRowContext(
+		ctx, "PRAGMA main.data_version",
+	).Scan(&version)
+	if err != nil {
+		return "", fmt.Errorf("read SQLite UTXO revision: %w", err)
+	}
+
+	return version, nil
+}
+
+// ListUTXOSnapshot returns a normal list and its revision when the observer
+// proves the list and the absence of leases refer to the same committed state.
+func (s *Store) ListUTXOSnapshot(ctx context.Context,
+	query db.ListUtxosQuery) ([]db.UtxoInfo, string, error) {
+
+	err := query.Validate()
+	if err != nil {
+		return nil, "", err
+	}
+
+	version, err := s.UtxoCacheVersion(ctx)
+	if err != nil || version == "" {
+		rows, err := s.ListUTXOs(ctx, query)
+
+		return rows, "", err
+	}
+
+	// Even expired leases exclude reuse because the lock flag depends on
+	// wall time, which can advance without changing the storage revision.
+	var hasLeases bool
+
+	proofErr := s.utxoCacheReader.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM utxo_leases WHERE wallet_id = ?)",
+		int64(query.WalletID),
+	).Scan(&hasLeases)
+
+	rows, err := s.ListUTXOs(ctx, query)
+	if err != nil || proofErr != nil || hasLeases {
+		return rows, "", err
+	}
+
+	after, err := s.UtxoCacheVersion(ctx)
+	if err != nil || after != version {
+		version = ""
+	}
+
+	return rows, version, nil
 }
