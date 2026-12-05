@@ -52,10 +52,8 @@ func addressSecretByIDRowToSecret(
 type addressInfoRow interface {
 	sqlc.GetAddressByScriptPubKeyRow |
 		sqlc.GetAddressByScriptPubKeyWithBalanceRow |
-		sqlc.ListAddressesByAccountRow |
 		sqlc.GetOldestUnusedAddressRow |
-		sqlc.ListAddressesByScriptPubKeysRow |
-		sqlc.ListRawImportedAddressesRow
+		sqlc.ListAddressesByScriptPubKeysRow
 }
 
 // addressRowToInfo converts a PostgreSQL address row to an AddressInfo struct.
@@ -97,45 +95,6 @@ func addressRowToInfo[T addressInfoRow](row T) (*db.AddressInfo, error) {
 			base.PubKey, base.CreatedAt,
 			base.IsWatchOnly, base.HasScript, base.IsUsed,
 		)
-
-	case sqlc.ListRawImportedAddressesRow:
-		return addressFieldsToInfo(
-			base.ID, base.DerivedAddressID, base.AccountID,
-			base.AccountNumber, base.AccountName, base.MasterFingerprint,
-			base.Purpose, base.CoinType, base.ScriptTypeID,
-			base.AddressBranch, base.AddressIndex, base.IsDerived,
-			base.AccountIsDerived, base.ScriptPubKey,
-			base.PubKey, base.CreatedAt,
-			base.IsWatchOnly, base.HasScript, base.IsUsed,
-		)
-
-	case sqlc.ListAddressesByAccountRow:
-		info, err := addressFieldsToInfo(
-			base.ID,
-			sql.NullInt64{Int64: base.DerivedAddressID, Valid: true},
-			sql.NullInt64{Int64: base.AccountID, Valid: true},
-			base.AccountNumber,
-			sql.NullString{String: base.AccountName, Valid: true},
-			base.MasterFingerprint,
-			sql.NullInt64{Int64: base.Purpose, Valid: true},
-			sql.NullInt64{Int64: base.CoinType, Valid: true},
-			base.ScriptTypeID,
-			sql.NullInt16{Int16: base.AddressBranch, Valid: true},
-			sql.NullInt64{Int64: base.AddressIndex, Valid: true},
-			base.IsDerived,
-			sql.NullBool{Bool: base.AccountIsDerived, Valid: true},
-			base.ScriptPubKey, base.PubKey, base.CreatedAt,
-			base.WalletIsWatchOnly, base.HasScript, base.IsUsed,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// The existing account join supplies receiving policy without a
-		// separate lookup or hiding this child from ordinary address lists.
-		info.NoChainSync = base.NoChainSync
-
-		return info, nil
 
 	case sqlc.GetOldestUnusedAddressRow:
 		// The query only returns children without utxos, so the row is

@@ -1,10 +1,12 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
 	"iter"
+	"slices"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
@@ -39,6 +41,12 @@ func (s *Store) ListAddresses(ctx context.Context,
 			items, err = listAddressesByAccount(ctx, q, query)
 		}
 
+		if err != nil || query.ScriptsOnly || len(items) == 0 {
+			return err // Skip the optional metadata read.
+		}
+
+		items, err = listAddressDetails(ctx, q, query.WalletID, items)
+
 		return err
 	})
 	if err != nil {
@@ -62,37 +70,26 @@ func (s *Store) IterAddresses(ctx context.Context,
 	)
 }
 
-// listAddressesByAccount lists the addresses owned by the account named by the
-// query's key scope and account name, with pagination support.
+// listAddressesByAccount selects the page for the named account in its scope.
 func listAddressesByAccount(ctx context.Context, q *sqlc.Queries,
 	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
 
-	rows, err := q.ListAddressesByAccount(ctx, buildAddressPageParams(query))
+	rows, err := q.ListAddressScriptsByAccount(
+		ctx, buildAddressPageParams(query),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list addresses by account: %w", err)
 	}
 
-	items := make([]db.AddressInfo, len(rows))
-	for i, row := range rows {
-		item, err := addressRowToInfo(row)
-		if err != nil {
-			return nil,
-				fmt.Errorf("list addresses by account: map address row: %w",
-					err)
-		}
-
-		items[i] = *item
-	}
-
-	return items, nil
+	return db.AddressScriptRowsToInfo[int64](rows)
 }
 
-// listRawImportedAddresses lists raw imported addresses for the imported alias.
+// listRawImportedAddresses selects the page for the wallet's raw imports.
 func listRawImportedAddresses(ctx context.Context, q *sqlc.Queries,
 	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
 
-	rows, err := q.ListRawImportedAddresses(
-		ctx, sqlc.ListRawImportedAddressesParams{
+	rows, err := q.ListRawImportedAddressScripts(
+		ctx, sqlc.ListRawImportedAddressScriptsParams{
 			WalletID:  int64(query.WalletID),
 			PageLimit: int64(query.Page.Limit()) + 1,
 			CursorID:  addressCursor(query),
@@ -102,15 +99,45 @@ func listRawImportedAddresses(ctx context.Context, q *sqlc.Queries,
 		return nil, fmt.Errorf("list raw imported addresses: %w", err)
 	}
 
-	items := make([]db.AddressInfo, len(rows))
-	for i, row := range rows {
-		item, err := addressRowToInfo(row)
+	return db.AddressScriptRowsToInfo[int64](rows)
+}
+
+// listAddressDetails enriches the selected page with current metadata.
+// The query uses only its IDs, including the existing lookahead row.
+func listAddressDetails(ctx context.Context, q *sqlc.Queries,
+	walletID uint32, pageItems []db.AddressInfo) ([]db.AddressInfo, error) {
+
+	ids := make([]int64, len(pageItems))
+	for i, item := range pageItems {
+		ids[i] = int64(item.ID)
+	}
+
+	params := sqlc.ListAddressDetailsByIDsParams{
+		WalletID:   int64(walletID),
+		AddressIds: rowIDsJSON(ids),
+	}
+
+	rows, err := q.ListAddressDetailsByIDs(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("list address details: %w", err)
+	}
+
+	items := pageItems[:0] // Reuse the page storage for mapped metadata.
+	for _, row := range rows {
+		info, err := addressRowToInfo(sqlc.ListAddressesByScriptPubKeysRow(row))
 		if err != nil {
-			return nil, fmt.Errorf("list raw imported addresses: %w", err)
+			return nil, fmt.Errorf("map address details: %w", err)
 		}
 
-		items[i] = *item
+		info.NoChainSync = row.NoChainSync.Bool
+		items = append(items, *info)
 	}
+
+	// Ordering by the cursor here keeps SQLite's keyed lookup free of a
+	// temporary SQL sort over the full metadata projection.
+	slices.SortFunc(items, func(left, right db.AddressInfo) int {
+		return cmp.Compare(left.ID, right.ID)
+	})
 
 	return items, nil
 }
@@ -128,11 +155,11 @@ func addressCursor(q db.ListAddressesQuery) sql.NullInt64 {
 }
 
 // buildAddressPageParams translates a ListAddresses query to
-// ListAddressesByAccount parameters, handling pagination cursors.
+// ListAddressScriptsByAccount parameters, handling pagination cursors.
 func buildAddressPageParams(
-	q db.ListAddressesQuery) sqlc.ListAddressesByAccountParams {
+	q db.ListAddressesQuery) sqlc.ListAddressScriptsByAccountParams {
 
-	return sqlc.ListAddressesByAccountParams{
+	return sqlc.ListAddressScriptsByAccountParams{
 		WalletID:    int64(q.WalletID),
 		Purpose:     int64(q.Scope.Purpose),
 		CoinType:    int64(q.Scope.Coin),

@@ -1002,6 +1002,10 @@ type ListAddressesQuery struct {
 
 	// Page holds the pagination parameters for this query.
 	Page page.Request[uint32]
+
+	// ScriptsOnly requests the cursor ID, script, address type and script
+	// presence. Backends may omit other metadata when this is set.
+	ScriptsOnly bool
 }
 
 // ListAddressBalancesQuery names one account whose per-address balances are

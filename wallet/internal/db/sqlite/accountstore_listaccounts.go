@@ -136,7 +136,7 @@ func (s accountListQueries) AttachAccountBalances(ctx context.Context,
 			rows, err := s.q.AccountBalancesByIDs(
 				ctx, sqlc.AccountBalancesByIDsParams{
 					WalletID:   int64(walletID),
-					AccountIds: accountIDsJSON(ids),
+					AccountIds: rowIDsJSON(ids),
 				},
 			)
 			if err != nil {
@@ -157,11 +157,10 @@ func (s accountListQueries) AttachAccountBalances(ctx context.Context,
 	)
 }
 
-// accountIDsJSON encodes account row IDs as the JSON array that
-// AccountBalancesByIDs expands with json_each. Passing one text argument keeps
-// the statement text fixed, so SQLite reuses its prepared statement instead of
-// compiling a statement with one placeholder per account on every call.
-func accountIDsJSON(ids []int64) string {
+// rowIDsJSON encodes row IDs for prepared queries that expand them with
+// json_each. A single text argument keeps SQLite's statement reusable
+// for different page and account counts.
+func rowIDsJSON(ids []int64) string {
 	const (
 		// maxIDBytes covers a signed 64-bit ID and its separator.
 		maxIDBytes = 21
