@@ -83,17 +83,36 @@ var (
 // TODO(yy): Make this configurable once the address store is fully wired.
 const addressManagerPageLimit = 500
 
-// AddressProperty represents an address and its balance.
-type AddressProperty struct {
-	// Address is the address.
-	Address address.Address
+// AddressQuery specifies filters for listing managed wallet addresses.
+type AddressQuery struct {
+	// Scope optionally selects the HD key scope (including NoChainSync
+	// scopes like purpose 1017). Ignored for "imported".
+	Scope *waddrmgr.KeyScope
 
-	// Balance sums the address's listed unspent outputs, excluding outputs
-	// marked HasConflictingTx. The result can understate available funds.
-	Balance btcutil.Amount
+	// AccountName optionally names the account ("imported" for raw
+	// imports). Empty lists all matching accounts (and raw imports when
+	// Scope is nil).
+	AccountName string
+
+	// AddrType optionally filters returned addresses. With nil Scope and a
+	// named account, it resolves only the scope so BIP-0049+ lists both
+	// branches.
+	AddrType *waddrmgr.AddressType
+
+	// IncludeDetails requests metadata and the current balance.
+	IncludeDetails bool
 }
 
-// AddressInfo describes wallet-owned metadata about one managed address.
+// GetAddressInfoQuery selects an address and controls its balance lookup.
+type GetAddressInfoQuery struct {
+	// Addr identifies the wallet address to look up.
+	Addr address.Address
+
+	// SkipBalance omits the credit sum and leaves Balance zero.
+	SkipBalance bool
+}
+
+// AddressInfo describes a managed address and any requested balance.
 type AddressInfo struct {
 	// Addr is the bitcoin address itself.
 	Addr address.Address
@@ -124,6 +143,16 @@ type AddressInfo struct {
 	// Derivation is set when the account path and root fingerprint are known,
 	// so a complete BIP32 origin can be reported without guessing metadata.
 	Derivation *AddressDerivation
+
+	// ChildPath locates an imported XPub's child when its complete BIP32
+	// origin is unavailable. When Derivation is set, it carries the child
+	// coordinates instead.
+	ChildPath *AddressChildPath
+
+	// Balance sums the address's listed unspent outputs, excluding
+	// outputs affected by conflicting transactions. It is zero when
+	// the caller omits balance calculation.
+	Balance btcutil.Amount
 }
 
 // AddressDerivation captures the wallet derivation metadata for one address.
@@ -143,6 +172,21 @@ type AddressDerivation struct {
 	// MasterKeyFingerprint is the root fingerprint used by
 	// hardware-wallet-aware flows.
 	MasterKeyFingerprint uint32
+}
+
+// AddressChildPath locates an HD child relative to its named wallet account.
+// It omits root origin metadata that public derivation from the XPub does not
+// require.
+type AddressChildPath struct {
+	// KeyScope and AccountName select the owning account.
+	KeyScope    waddrmgr.KeyScope
+	AccountName string
+
+	// Branch selects the receiving or change chain.
+	Branch uint32
+
+	// Index selects the child within Branch.
+	Index uint32
 }
 
 // KeyOrigin records a known fingerprint and derived or declared account path.
@@ -233,18 +277,17 @@ type AddressManager interface {
 	NewAddress(ctx context.Context, selector AccountSelector,
 		internal bool) (AddressInfo, error)
 
-	// GetAddressInfo returns detailed information about a managed address. If
-	// the address is not known to the wallet, the returned error wraps
-	// ErrAddressNotFound for errors.Is matching.
-	GetAddressInfo(ctx context.Context, a address.Address) (AddressInfo, error)
+	// GetAddressInfo returns metadata and, unless skipped, the balance of a
+	// managed address. An unknown address returns ErrAddressNotFound.
+	GetAddressInfo(ctx context.Context,
+		query GetAddressInfoQuery) (AddressInfo, error)
 
-	// ListAddresses lists all addresses for a given account, including
-	// their balances. The account is resolved in the key scope of addrType;
-	// if no such account exists there, the returned error wraps
-	// ErrAccountNotFound. An existing account with no addresses yields an
-	// empty list.
-	ListAddresses(ctx context.Context, accountName string,
-		addrType waddrmgr.AddressType) ([]AddressProperty, error)
+	// ListAddresses sets Addr for each match. IncludeDetails adds metadata
+	// and balance. If a named non-imported account is absent from the
+	// resolved scope, the error wraps ErrAccountNotFound. With neither
+	// Scope nor AddrType, it checks all scopes. Empty accounts yield no rows.
+	ListAddresses(ctx context.Context,
+		query AddressQuery) ([]AddressInfo, error)
 
 	// ImportPublicKey imports a public key for tracking in either root mode.
 	// SQL keeps the raw address accountless, with no HD derivation path or
@@ -330,9 +373,10 @@ func addressPageRequest() (page.Request[uint32], error) {
 }
 
 // addressInfoFromStoreAddress converts one db-native address record into the
-// wallet-owned address metadata shape exposed by the public API.
+// wallet-owned address metadata shape, using the caller's public-key decoder.
 func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
-	chainParams *chaincfg.Params) (AddressInfo, error) {
+	chainParams *chaincfg.Params,
+	parsePubKey func([]byte) (*btcec.PublicKey, error)) (AddressInfo, error) {
 
 	addr := extractAddrFromPKScript(storeAddr.ScriptPubKey, chainParams)
 	if addr == nil {
@@ -357,30 +401,38 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 		Internal:   internal,
 		Compressed: storeAddressPubKeyCompressed(storeAddr.PubKey),
 		Used:       storeAddr.IsUsed,
+		Balance:    storeAddr.Balance,
 	}
 
 	if len(storeAddr.PubKey) == 0 {
 		return info, nil
 	}
 
-	pubKey, err := btcec.ParsePubKey(storeAddr.PubKey)
+	pubKey, err := parsePubKey(storeAddr.PubKey)
 	if err != nil {
 		return AddressInfo{}, fmt.Errorf("parse pubkey: %w", err)
 	}
 
 	info.PubKey = pubKey
 
-	// A complete origin needs both account number and fingerprint. Keep the
-	// public key without inventing root metadata when either is unknown.
+	// An imported HD child can be derived from its named account XPub even
+	// when the wallet cannot report a complete origin. Raw keys have no path.
+	keyScope := waddrmgr.KeyScope(storeAddr.KeyScope)
 	if storeAddr.AccountNumber == nil || storeAddr.MasterKeyFingerprint == nil {
+		if storeAddr.IsImported && storeAddr.HasDerivationPath {
+			info.ChildPath = &AddressChildPath{
+				KeyScope:    keyScope,
+				AccountName: storeAddr.AccountName,
+				Branch:      storeAddr.Branch,
+				Index:       storeAddr.Index,
+			}
+		}
+
 		return info, nil
 	}
 
 	info.Derivation = &AddressDerivation{
-		KeyScope: waddrmgr.KeyScope{
-			Purpose: storeAddr.KeyScope.Purpose,
-			Coin:    storeAddr.KeyScope.Coin,
-		},
+		KeyScope:             keyScope,
 		Account:              *storeAddr.AccountNumber,
 		Branch:               storeAddr.Branch,
 		Index:                storeAddr.Index,
@@ -592,7 +644,7 @@ type newAddressReq struct {
 type getAddressInfoReq struct {
 	reqCtx
 
-	addr     address.Address
+	query    GetAddressInfoQuery
 	respChan chan addressInfoResp
 }
 
@@ -606,14 +658,13 @@ type addressInfoResp struct {
 type listAddressesReq struct {
 	reqCtx
 
-	accountName string
-	addrType    waddrmgr.AddressType
-	respChan    chan listAddressesResp
+	query    AddressQuery
+	respChan chan listAddressesResp
 }
 
 // listAddressesResp returns the list after balance and address iteration end.
 type listAddressesResp struct {
-	addresses []AddressProperty
+	addresses []AddressInfo
 	err       error
 }
 
@@ -804,7 +855,9 @@ func (w *Wallet) handleAllocateNextKey(r allocateNextKeyReq) {
 
 	// Reuse ordinary lookup conversion for the public key and known root
 	// origin. Imported xpub children still retain their stored coordinates.
-	info, err := addressInfoFromStoreAddress(stored, w.cfg.ChainParams)
+	info, err := addressInfoFromStoreAddress(
+		stored, w.cfg.ChainParams, btcec.ParsePubKey,
+	)
 	if err != nil {
 		r.respChan <- allocateNextKeyResp{err: err}
 
@@ -952,7 +1005,9 @@ func (w *Wallet) deliverStoreAddresses(ctx context.Context,
 
 	addrs := make([]address.Address, 0, len(stored))
 	for i := range stored {
-		info, err := addressInfoFromStoreAddress(&stored[i], w.cfg.ChainParams)
+		info, err := addressInfoFromStoreAddress(
+			&stored[i], w.cfg.ChainParams, btcec.ParsePubKey,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1108,7 +1163,9 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 		return AddressInfo{}, bulkAddressErr(err)
 	}
 
-	info, err := addressInfoFromStoreAddress(storeAddr, w.cfg.ChainParams)
+	info, err := addressInfoFromStoreAddress(
+		storeAddr, w.cfg.ChainParams, btcec.ParsePubKey,
+	)
 	if err != nil {
 		return AddressInfo{}, err
 	}
@@ -1125,11 +1182,10 @@ func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 	return info, nil
 }
 
-// GetAddressInfo returns detailed information regarding a wallet address. If
-// the address is not known to the wallet, the returned error wraps
-// ErrAddressNotFound for errors.Is matching.
-func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
-	AddressInfo, error) {
+// GetAddressInfo returns a managed address's metadata and, unless skipped,
+// balance. An unknown address returns an error wrapping ErrAddressNotFound.
+func (w *Wallet) GetAddressInfo(ctx context.Context,
+	query GetAddressInfoQuery) (AddressInfo, error) {
 
 	err := w.state.validateStarted()
 	if err != nil {
@@ -1139,7 +1195,7 @@ func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := getAddressInfoReq{
 		reqCtx:   reqCtx{ctx: ctx},
-		addr:     a,
+		query:    query,
 		respChan: make(chan addressInfoResp, 1),
 	}
 
@@ -1156,21 +1212,20 @@ func (w *Wallet) GetAddressInfo(ctx context.Context, a address.Address) (
 
 // handleGetAddressInfo delivers the result of an accepted component request.
 func (w *Wallet) handleGetAddressInfo(r getAddressInfoReq) {
-	// Reuse metadata lookup shared with nested signing and script queries.
-	info, err := w.getAddressInfo(r.ctx, r.addr)
+	info, err := w.getAddressInfo(r.ctx, r.query.Addr, !r.query.SkipBalance)
 	r.respChan <- addressInfoResp{info: info, err: err}
 }
 
-// getAddressInfo resolves metadata while its outer request owns Store access.
-func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
-	AddressInfo, error) {
+// getAddressInfo resolves the address within the admitted Store request.
+func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address,
+	includeBalance bool) (AddressInfo, error) {
 
 	scriptPubKey, err := txscript.PayToAddrScript(a)
 	if err != nil {
 		return AddressInfo{}, fmt.Errorf("pay to addr script: %w", err)
 	}
 
-	info, err := w.getAddressInfoByScript(ctx, scriptPubKey)
+	info, err := w.getAddressInfoByScript(ctx, scriptPubKey, includeBalance)
 	if errors.Is(err, ErrAddressNotFound) {
 		return AddressInfo{}, fmt.Errorf("%w: addr=%v",
 			ErrAddressNotFound, a)
@@ -1179,16 +1234,16 @@ func (w *Wallet) getAddressInfo(ctx context.Context, a address.Address) (
 	return info, err
 }
 
-// getAddressInfoByScript resolves the metadata of the wallet address paid by
-// scriptPubKey while its outer request owns Store access. A Store miss returns
-// ErrAddressNotFound.
+// getAddressInfoByScript resolves a wallet address by script while its outer
+// request owns Store access. A Store miss returns ErrAddressNotFound.
 func (w *Wallet) getAddressInfoByScript(ctx context.Context,
-	scriptPubKey []byte) (AddressInfo, error) {
+	scriptPubKey []byte, includeBalance bool) (AddressInfo, error) {
 
 	storeAddr, err := w.store.GetAddress(
 		ctx, db.GetAddressQuery{
-			WalletID:     w.id,
-			ScriptPubKey: scriptPubKey,
+			WalletID:       w.id,
+			ScriptPubKey:   scriptPubKey,
+			IncludeBalance: includeBalance,
 		},
 	)
 	if err != nil {
@@ -1202,17 +1257,19 @@ func (w *Wallet) getAddressInfoByScript(ctx context.Context,
 		return AddressInfo{}, err
 	}
 
-	return addressInfoFromStoreAddress(storeAddr, w.cfg.ChainParams)
+	return addressInfoFromStoreAddress(
+		storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
+	)
 }
 
-// ListAddresses lists all addresses for a given account, including their
-// balances. The account is resolved in the key scope of addrType; if no such
-// account exists there, the returned error wraps ErrAccountNotFound. An
-// existing account with no addresses yields an empty list.
-// Address balances use the listed unspent outputs and can differ from
-// account balances.
-func (w *Wallet) ListAddresses(ctx context.Context, accountName string,
-	addrType waddrmgr.AddressType) ([]AddressProperty, error) {
+// ListAddresses lists matching addresses with only Addr set unless
+// IncludeDetails is true. When query.AccountName names a non-imported account
+// and no matching account exists in the resolved scope (or across all scopes
+// when both Scope and AddrType are nil), the returned error wraps
+// ErrAccountNotFound. An existing account with no addresses yields an empty
+// list. Balances use listed UTXOs and can differ from account balances.
+func (w *Wallet) ListAddresses(ctx context.Context,
+	query AddressQuery) ([]AddressInfo, error) {
 
 	err := w.state.validateStarted()
 	if err != nil {
@@ -1221,10 +1278,9 @@ func (w *Wallet) ListAddresses(ctx context.Context, accountName string,
 
 	// Admission keeps dependency access joined through concurrent Stop.
 	r := listAddressesReq{
-		reqCtx:      reqCtx{ctx: ctx},
-		accountName: accountName,
-		addrType:    addrType,
-		respChan:    make(chan listAddressesResp, 1),
+		reqCtx:   reqCtx{ctx: ctx},
+		query:    query,
+		respChan: make(chan listAddressesResp, 1),
 	}
 
 	err = w.sendReq(ctx, r)
@@ -1248,8 +1304,10 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	query, storeAddrType, err := listAddressesQuery(
-		w.id, req, r.accountName, r.addrType,
+	// Resolve store queries and check named-account existence before
+	// loading balances so missing accounts fail fast.
+	queries, storeAddrType, err := w.listAddressQueries(
+		r.ctx, req, r.query,
 	)
 	if err != nil {
 		r.respChan <- listAddressesResp{err: err}
@@ -1257,52 +1315,94 @@ func (w *Wallet) handleListAddresses(r listAddressesReq) {
 		return
 	}
 
-	err = w.checkListAccount(r.ctx, query)
-	if err != nil {
-		r.respChan <- listAddressesResp{err: err}
+	var balances map[string]btcutil.Amount
+	if r.query.IncludeDetails {
+		// Reuse the indexed aggregate for a single resolved account.
+		if len(queries) == 1 {
+			balances, err = w.listAddressBalances(r.ctx, queries[0])
+		} else {
+			balances, err = w.addrBalances(r.ctx)
+		}
 
-		return
-	}
-
-	balances, err := w.listAddressBalances(r.ctx, query)
-	if err != nil {
-		r.respChan <- listAddressesResp{err: err}
-
-		return
-	}
-
-	properties := make([]AddressProperty, 0)
-
-	addresses := w.store.IterAddresses(r.ctx, query)
-	for storeAddr, err := range addresses {
 		if err != nil {
-			r.respChan <- listAddressesResp{
-				err: listAddressesErr(err),
-			}
+			r.respChan <- listAddressesResp{err: err}
 
 			return
 		}
+	}
 
-		if r.accountName == db.DefaultImportedAccountName &&
-			!walletAddressTypeMatches(storeAddr, storeAddrType) {
-
-			continue
-		}
-
-		addr := extractAddrFromPKScript(
-			storeAddr.ScriptPubKey, w.cfg.ChainParams,
+	properties := make([]AddressInfo, 0)
+	for _, query := range queries {
+		properties, err = w.appendListedAddresses(
+			r.ctx, query, storeAddrType, r.query.IncludeDetails,
+			balances, properties,
 		)
-		if addr == nil {
-			continue
-		}
+		if err != nil {
+			r.respChan <- listAddressesResp{err: err}
 
-		properties = append(properties, AddressProperty{
-			Address: addr,
-			Balance: balances[string(storeAddr.ScriptPubKey)],
-		})
+			return
+		}
 	}
 
 	r.respChan <- listAddressesResp{addresses: properties}
+}
+
+// appendListedAddresses streams and filters one store address query, then
+// appends the addresses with details when requested.
+func (w *Wallet) appendListedAddresses(ctx context.Context,
+	query db.ListAddressesQuery, addrTypeFilter *addresstype.StoreType,
+	includeDetails bool, balances map[string]btcutil.Amount,
+	properties []AddressInfo) ([]AddressInfo, error) {
+
+	// The Store only needs scripts and filter fields for address-only
+	// results, so native SQL can skip the metadata joins and usage probe.
+	query.ScriptsOnly = !includeDetails
+
+	for storeAddr, err := range w.store.IterAddresses(ctx, query) {
+		if err != nil {
+			return nil, listAddressesErr(err)
+		}
+
+		if addrTypeFilter != nil &&
+			!walletAddressTypeMatches(storeAddr, *addrTypeFilter) {
+
+			continue
+		}
+
+		// An address-only listing needs only the script's address, so
+		// skip the stored public-key parsing and origin conversion.
+		if !includeDetails {
+			addr := extractAddrFromPKScript(
+				storeAddr.ScriptPubKey, w.cfg.ChainParams,
+			)
+			if addr == nil {
+				continue
+			}
+
+			properties = append(properties, AddressInfo{Addr: addr})
+
+			continue
+		}
+
+		// Decode complete address metadata from the store row so
+		// callers receive derivation, pubkey, and usage fields without
+		// extra per-address lookups.
+		info, err := addressInfoFromStoreAddress(
+			&storeAddr, w.cfg.ChainParams, w.cache.parseAddressPubKey,
+		)
+		if errors.Is(err, ErrUnableToExtractAddress) {
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		info.Balance = balances[string(storeAddr.ScriptPubKey)]
+		properties = append(properties, info)
+	}
+
+	return properties, nil
 }
 
 // checkListAccount rejects a by-account listing whose account is absent from
@@ -1350,41 +1450,109 @@ func walletAddressTypeMatches(info db.AddressInfo,
 		info.HasScript == addrType.HasScript
 }
 
-// listAddressesQuery builds the store query for a wallet-facing account name.
-// The reserved imported alias has no account row in the SQL store, so it uses a
-// wallet-wide query and returns the address type needed for local filtering.
-func listAddressesQuery(walletID uint32, req page.Request[uint32],
-	accountName string, addrType waddrmgr.AddressType) (
-	db.ListAddressesQuery, addresstype.StoreType, error) {
+// listAddressQueries expands AddressQuery into store queries plus an optional
+// concrete address-type filter, validating named-account existence.
+func (w *Wallet) listAddressQueries(ctx context.Context,
+	req page.Request[uint32], q AddressQuery) ([]db.ListAddressesQuery,
+	*addresstype.StoreType, error) {
 
-	query := db.ListAddressesQuery{
-		WalletID: walletID,
-		Page:     req,
-	}
-
-	if accountName == db.DefaultImportedAccountName {
-		storeAddrType, err := addresstype.FromWallet(addrType)
+	// Validate optional AddrType up front for consistent error reporting.
+	var addrTypeFilter *addresstype.StoreType
+	if q.AddrType != nil {
+		storeType, err := addresstype.FromWallet(*q.AddrType)
 		if err != nil {
-			return query, addresstype.StoreType{}, fmt.Errorf(
-				"%w: %v", ErrUnknownAddrType, addrType,
+			return nil, nil, fmt.Errorf(
+				"%w: %v", ErrUnknownAddrType, *q.AddrType,
 			)
 		}
 
-		return query, storeAddrType, nil
+		addrTypeFilter = &storeType
 	}
 
-	keyScope, err := addrType.KeyScope()
+	rawQuery := db.ListAddressesQuery{WalletID: w.id, Page: req}
+
+	// Imported alias targets raw imports without an account row.
+	if q.AccountName == db.DefaultImportedAccountName {
+		return []db.ListAddressesQuery{rawQuery}, addrTypeFilter, nil
+	}
+
+	// Cross-account or unscoped named queries fan out via ListAccounts.
+	if q.AccountName == "" || (q.Scope == nil && q.AddrType == nil) {
+		queries, err := w.listMultiAccountQueries(ctx, req, q)
+
+		return queries, addrTypeFilter, err
+	}
+
+	// Explicit Scope keeps optional AddrType filtering; AddrType-only
+	// resolves scope without filtering branches for BIP-0049+ accounts.
+	var keyScope waddrmgr.KeyScope
+	if q.Scope != nil {
+		keyScope = *q.Scope
+	} else {
+		var err error
+
+		keyScope, err = q.AddrType.KeyScope()
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"%w: %v", ErrUnknownAddrType, *q.AddrType,
+			)
+		}
+
+		addrTypeFilter = nil
+	}
+
+	scope, name := db.KeyScope(keyScope), q.AccountName
+	rawQuery.AccountName, rawQuery.Scope = &name, &scope
+
+	err := w.checkListAccount(ctx, rawQuery)
 	if err != nil {
-		return query, addresstype.StoreType{}, fmt.Errorf(
-			"%w: %v", ErrUnknownAddrType, addrType,
-		)
+		return nil, nil, err
 	}
 
-	scope := db.KeyScope(keyScope)
-	query.AccountName = &accountName
-	query.Scope = &scope
+	return []db.ListAddressesQuery{rawQuery}, addrTypeFilter, nil
+}
 
-	return query, addresstype.StoreType{}, nil
+// listMultiAccountQueries resolves store queries via ListAccounts for
+// cross-account or unscoped named listings, adding raw imports when unscoped.
+func (w *Wallet) listMultiAccountQueries(ctx context.Context,
+	req page.Request[uint32],
+	q AddressQuery) ([]db.ListAddressesQuery, error) {
+
+	acctQuery := db.ListAccountsQuery{WalletID: w.id, SkipBalance: true}
+	if q.Scope != nil {
+		scope := db.KeyScope(*q.Scope)
+		acctQuery.Scope = &scope
+	}
+
+	if q.AccountName != "" {
+		acctQuery.Name = &q.AccountName
+	}
+
+	accounts, err := w.store.ListAccounts(ctx, acctQuery)
+	if err != nil {
+		return nil, listAddressesErr(err)
+	}
+
+	if q.AccountName != "" && len(accounts) == 0 {
+		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, q.AccountName)
+	}
+
+	queries := make([]db.ListAddressesQuery, 0, len(accounts)+1)
+	for i := range accounts {
+		scope, name := accounts[i].KeyScope, accounts[i].AccountName
+		queries = append(queries, db.ListAddressesQuery{
+			WalletID: w.id, AccountName: &name, Scope: &scope,
+			Page: req,
+		})
+	}
+
+	if q.Scope == nil && q.AccountName == "" {
+		queries = append(queries, db.ListAddressesQuery{
+			WalletID: w.id, Page: req,
+		})
+	}
+
+	return queries, nil
 }
 
 // ImportPublicKey imports a public key for tracking in either Wallet root mode.
@@ -1696,7 +1864,7 @@ func (w *Wallet) scriptForOutput(ctx context.Context, output wire.TxOut) (
 			ErrUnableToExtractAddress, output.PkScript)
 	}
 
-	addressInfo, err := w.getAddressInfo(ctx, addr)
+	addressInfo, err := w.getAddressInfo(ctx, addr, false)
 	if err != nil {
 		return OutputScriptInfo{}, fmt.Errorf("unable to get address info "+
 			"for %s: %w", addr.String(), err)
@@ -1818,7 +1986,7 @@ func (w *Wallet) GetDerivationInfo(ctx context.Context,
 // The admitted caller waits for this result before reusing its inputs.
 func (w *Wallet) handleGetDerivationInfo(r getDerivationInfoReq) {
 	// We'll use the address to look up the derivation path.
-	addressInfo, err := w.getAddressInfo(r.ctx, r.addr)
+	addressInfo, err := w.getAddressInfo(r.ctx, r.addr, false)
 	if err != nil {
 		r.respChan <- derivationInfoResp{err: err}
 

@@ -4,6 +4,7 @@ package itest
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -868,9 +869,9 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	)
 
 	// Neither Wallet resolves the other's named-account address.
-	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, secondSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
 
 	// Each Wallet lists only its four canonical default accounts plus its
@@ -888,21 +889,34 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	// The shared default name lists exactly each Wallet's own addresses and
 	// balances: the first Wallet's spent funding address, and the second
 	// Wallet's funding and receiving addresses.
-	firstDefault, err := first.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	defaultQuery := wallet.AddressQuery{
+		AccountName:    waddrmgr.DefaultAccountName,
+		AddrType:       &addrType,
+		IncludeDetails: true,
+	}
+
+	firstInfo, err := getAddressMetadata(ctx, first, firstFunded[0])
+	require.NoError(h, err)
+
+	firstDefault, err := first.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(
-		h, []wallet.AddressProperty{{Address: firstFunded[0]}}, firstDefault,
+		h, []wallet.AddressInfo{firstInfo}, firstDefault,
 	)
 
-	secondDefault, err := second.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	secondFundedInfo, err := getAddressMetadata(ctx, second, secondFunded[0])
 	require.NoError(h, err)
-	require.ElementsMatch(h, []wallet.AddressProperty{
-		{Address: secondFunded[0], Balance: oneBTC},
-		{Address: receiving, Balance: oneBTC - spendFee},
+
+	receivingInfo, err := getAddressMetadata(ctx, second, receiving)
+	require.NoError(h, err)
+
+	secondDefault, err := second.ListAddresses(ctx, defaultQuery)
+	require.NoError(h, err)
+
+	secondFundedInfo.Balance = oneBTC
+	receivingInfo.Balance = oneBTC - spendFee
+	require.ElementsMatch(h, []wallet.AddressInfo{
+		secondFundedInfo, receivingInfo,
 	}, secondDefault)
 
 	// Act: Stop the Manager and start a fresh one over the same database.
@@ -954,27 +968,34 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, secondAccounts, reopenedAccounts)
 
-	reopenedAddresses, err := first.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	reopenedAddresses, err := first.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(h, firstDefault, reopenedAddresses)
-	reopenedAddresses, err = second.ListAddresses(
-		ctx, waddrmgr.DefaultAccountName, addrType,
-	)
+	reopenedAddresses, err = second.ListAddresses(ctx, defaultQuery)
 	require.NoError(h, err)
 	require.Equal(h, secondDefault, reopenedAddresses)
 
 	// Each reopened Wallet still resolves its own named-account address, so
 	// the other Wallet's refusal reflects isolation rather than a lost row.
-	_, err = first.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, firstSavings.Addr)
 	require.NoError(h, err)
-	_, err = second.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, secondSavings.Addr)
 	require.NoError(h, err)
-	_, err = first.GetAddressInfo(ctx, secondSavings.Addr)
+	_, err = getAddressMetadata(ctx, first, secondSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-	_, err = second.GetAddressInfo(ctx, firstSavings.Addr)
+	_, err = getAddressMetadata(ctx, second, firstSavings.Addr)
 	require.ErrorIs(h, err, wallet.ErrAddressNotFound)
+}
+
+// getAddressMetadata reads one address without using the balance calculation
+// that the isolation case checks through ListAddresses.
+func getAddressMetadata(ctx context.Context, w *wallet.Wallet,
+	addr address.Address) (wallet.AddressInfo, error) {
+
+	return w.GetAddressInfo(ctx, wallet.GetAddressInfoQuery{
+		Addr:        addr,
+		SkipBalance: true,
+	})
 }
 
 // testManagerMultiWalletRescanIsolation verifies a historical Rescan in one

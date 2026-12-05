@@ -94,6 +94,10 @@ var allTestCases = []*testCase{
 		TestFunc: testAddressManagerListAddressesAccountMiss,
 	},
 	{
+		Name:     "address manager list addresses query",
+		TestFunc: testAddressManagerListAddressesQuery,
+	},
+	{
 		Name:     "address manager get address info",
 		TestFunc: testAddressManagerGetAddressInfo,
 	},

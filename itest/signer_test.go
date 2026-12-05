@@ -881,7 +881,9 @@ func testUnsafeSignerGetPrivKeyForAddress(h *bwtest.HarnessTest) {
 	// oracle without calling any private-key extraction method.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, signerAddrType)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	// Act: Resolve the owned address through the wallet to compare the
@@ -1097,7 +1099,9 @@ func testSignerSignDigestECDSA(h *bwtest.HarnessTest) {
 	// public address metadata is retained as the independent signing oracle.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	digest := chainhash.HashB([]byte("signer digest"))
@@ -1129,7 +1133,9 @@ func testSignerSignDigestCompact(h *bwtest.HarnessTest) {
 	// so recovery is checked against a key independent of the returned bytes.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	digest := chainhash.HashB([]byte("signer compact digest"))
@@ -1164,7 +1170,9 @@ func testSignerSignDigestSchnorr(h *bwtest.HarnessTest) {
 	// BIP86 tweak. Public point arithmetic supplies the expected key for each.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	digest := chainhash.HashB([]byte("signer schnorr digest"))
@@ -1224,7 +1232,9 @@ func testSignerRejectDigestIntent(h *bwtest.HarnessTest) {
 	// straddle the supported 32-byte boundary covered by successful cases.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	digest := chainhash.HashB([]byte("signer rejected digest"))
@@ -1486,7 +1496,9 @@ func testSignerComputeRawSigLegacy(h *bwtest.HarnessTest) {
 	// path. The transaction fixture supplies a fixed previous output amount.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.PubKeyHash)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -1532,7 +1544,9 @@ func testSignerComputeRawSigSegwit(h *bwtest.HarnessTest) {
 	// than obtaining it or a completed witness from another Wallet signer.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -1587,7 +1601,9 @@ func testSignerComputeRawSigTaproot(h *bwtest.HarnessTest) {
 	// tweak. Raw signing takes a key path, so this output need not be imported.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.TaprootPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	root := chainhash.HashB([]byte("signer raw taproot root"))
@@ -1665,7 +1681,9 @@ func testSignerComputeRawSigTapscript(h *bwtest.HarnessTest) {
 	// key. Only txscript's public tree operations construct the control block.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.TaprootPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	script, err := txscript.NewScriptBuilder().
@@ -1727,7 +1745,9 @@ func testSignerRejectRawSig(h *bwtest.HarnessTest) {
 	// is reached without depending on a missing account or unavailable key.
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.TaprootPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -1841,7 +1861,9 @@ func testSignerRejectLocked(h *bwtest.HarnessTest) {
 	// unlocking.
 	w, _ := h.NewWallet(bwtest.WalletFixture{})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.PubKeyHash)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	pkScript, err := txscript.PayToAddrScript(addr)
@@ -1991,7 +2013,9 @@ func testSignerSignAfterReload(h *bwtest.HarnessTest) {
 	// identity.
 	w, _ := h.NewWallet(bwtest.WalletFixture{})
 	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
-	info, err := w.GetAddressInfo(h.Context(), addr)
+	info, err := w.GetAddressInfo(
+		h.Context(), wallet.GetAddressInfoQuery{Addr: addr, SkipBalance: true},
+	)
 	require.NoError(h, err)
 
 	pkScript, err := txscript.PayToAddrScript(addr)
