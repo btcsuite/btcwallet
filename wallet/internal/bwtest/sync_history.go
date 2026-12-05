@@ -31,16 +31,23 @@ const (
 	syncBenchmarkTxVersion       = 2
 )
 
+// syncBenchmarkTrimmedPayments fits ten lnd units (2,040 transactions, about
+// 1.38M WU) beside about 2.44M WU of background, under the 4M WU block limit.
+const syncBenchmarkTrimmedPayments = 4000
+
 // SyncBenchmarkCase separates block placement from Wallet inventory.
 // HistoryBlocks gives each modeled transaction's one-based catch-up block;
 // an empty schedule requests metadata only, including populated zero-hit cases.
 // WithBackgroundPayments enables the fixed lanes in each catch-up block.
+// A nonzero HitBlockBackgroundPayments caps those lanes in blocks that carry
+// Wallet history; held payments replace their lanes' next payments.
 type SyncBenchmarkCase struct {
-	ID                     string
-	Workload               NodeBenchmarkWorkload
-	Blocks                 int32
-	WithBackgroundPayments bool
-	HistoryBlocks          []int32
+	ID                         string
+	Workload                   NodeBenchmarkWorkload
+	Blocks                     int32
+	WithBackgroundPayments     bool
+	HistoryBlocks              []int32
+	HitBlockBackgroundPayments int
 }
 
 // SyncBenchmarkCases uses the small-node inventory for the placement cases
@@ -166,6 +173,20 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 			WithBackgroundPayments: true,
 		},
 	)
+
+	// Large 1%-hit needs 2,040 Wallet transactions per hit block, which do
+	// not fit beside all lanes. Trimming only its ten hit blocks removes
+	// 20,000 of 6,000,000 background payments.
+	cases = append(cases, SyncBenchmarkCase{
+		ID:                     "large-hits-10",
+		Workload:               NodeBenchmarkCases()[2],
+		Blocks:                 historyBlocks,
+		WithBackgroundPayments: true,
+		HistoryBlocks: syncBenchmarkHistoryBlocks(
+			NodeBenchmarkCases()[2].NumTransactions, periodic,
+		),
+		HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
+	})
 
 	return cases
 }

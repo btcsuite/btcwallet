@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -167,7 +168,7 @@ func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 	addressJSON, err := json.Marshal(addr.EncodeAddress())
 	require.NoError(tb, err)
 
-	var previous []*wire.MsgTx
+	var previous, held []*wire.MsgTx
 	if scenario.WithBackgroundPayments {
 		// The common base ends with exactly the miner fan-out. Later blocks
 		// consume only its rolling change, never a retained full-chain graph.
@@ -185,20 +186,34 @@ func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 	for height := int32(1); height <= scenario.Blocks; height++ {
 		require.NoError(tb, ctx.Err())
 
-		var transactions []*wire.MsgTx
+		var payments []*wire.MsgTx
 		if scenario.WithBackgroundPayments {
-			previous, err = buildSyncBenchmarkBackground(ctx, previous)
+			payments, err = buildSyncBenchmarkBackground(ctx, previous)
 			require.NoError(tb, err)
 
-			transactions = append(transactions, previous...)
+			// Payments held from a capped block spend outputs mined two
+			// blocks ago and stand in for their lanes' new payments.
+			payments = slices.Concat(held, payments)
+			held = nil
 		}
 
-		// Append same-block ancestors before descendants in the shared
+		// Take same-block ancestors before descendants in the shared
 		// graph's original order. Empty controls have no Wallet history.
+		first := next
 		for next < len(history) && scenario.HistoryBlocks[next] == height {
-			transactions = append(transactions, history[next])
 			next++
 		}
+
+		// A capped hit block holds the remaining lanes for the next block,
+		// so every lane continues and later blocks keep their full load.
+		limit := scenario.HitBlockBackgroundPayments
+		if next > first && limit > 0 && len(payments) > limit {
+			held = payments[limit:]
+			payments = payments[:limit]
+		}
+
+		previous = payments
+		transactions := slices.Concat(payments, history[first:next])
 
 		// An allocated empty slice encodes as [], which generateblock
 		// requires for coinbase-only blocks. Mining stays outside timing.

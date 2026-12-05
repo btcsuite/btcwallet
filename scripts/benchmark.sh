@@ -90,9 +90,10 @@ fi
 if [[ "$bench_method" == start-to-synced ]]; then
     case "$bench_workload" in
         smoke|empty|hits-0|hits-1|small-node|hits-100|medium-node|large-node|\
-            medium-empty|large-empty|medium-hits-0|medium-hits-10|large-hits-0)
+            medium-empty|large-empty|medium-hits-0|medium-hits-10|\
+            large-hits-0|large-hits-10)
             bench_duration=${bench_duration:-1x} ;;
-        *) echo 'Select case=smoke|empty|hits-0|hits-1|small-node|hits-100|medium-node|large-node|medium-empty|large-empty|medium-hits-0|medium-hits-10|large-hits-0' >&2; exit 1 ;;
+        *) echo 'Select case=smoke|empty|hits-0|hits-1|small-node|hits-100|medium-node|large-node|medium-empty|large-empty|medium-hits-0|medium-hits-10|large-hits-0|large-hits-10' >&2; exit 1 ;;
     esac
 else
     case "$bench_workload" in
