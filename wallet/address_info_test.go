@@ -221,7 +221,7 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			// Act: Map the Store row through the shared address
 			// converter used by both point and detailed list reads.
 			info, err := addressInfoFromStoreAddress(
-				addr, &chainParams,
+				addr, &chainParams, btcec.ParsePubKey,
 			)
 			require.NoError(t, err)
 

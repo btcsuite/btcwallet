@@ -3418,7 +3418,7 @@ func scriptAddressInfo(t *testing.T, vector sqlScriptVector) AddressInfo {
 		AddrType:     vector.addrType,
 		IsImported:   true,
 		HasScript:    true,
-	}, &chainParams)
+	}, &chainParams, btcec.ParsePubKey)
 	require.NoError(t, err)
 
 	return info
