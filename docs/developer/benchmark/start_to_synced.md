@@ -13,6 +13,8 @@ with the pinned startup resources. Measured sources:
   definitions: medium and large coinbase-only and 0%-hit, and medium 1%-hit.
 - `2dfea5470419ce729ef9f2a1919b4002ce574e11`, which only adds trimmed
   background to fixture mining: large 1%-hit.
+- `b13f6cd824d3870ec392bbe2baeddb8c64f5d1bd`, which only adds a
+  case definition: medium 0.1%-hit.
 
 [Startup datasets and run instructions](https://github.com/btcsuite/btcwallet/pull/1573).
 
@@ -29,7 +31,7 @@ Each comparison uses **legacy kvdb rescan** as the baseline.
   1.25× faster across the four rates; PostgreSQL at 0.1%-hit is level with
   legacy (0.2% slower).
 - **Medium wallet.** Compact filters are 5.22–55.92× faster across the
-  populated rates. Full-block sync ranges from 1.07× slower to 1.33× faster.
+  populated rates. Full-block sync ranges from 1.09× slower to 1.33× faster.
 - **Large wallet.** At 0%-hit, PostgreSQL and SQLite compact filters are
   16.91–18.82× faster and full-block sync is 1.26–1.28× faster, while
   maintained kvdb is 1.64–2.36× slower. Legacy rescan is fastest once wallet
@@ -54,7 +56,7 @@ Each comparison uses **legacy kvdb rescan** as the baseline.
 - [Large node results](#large-node-results)
   - [Full-block results](#large-node-full-block-results)
   - [CFilter results](#large-node-cfilter-results)
-- [Infeasible datasets](#infeasible-datasets)
+- [Block-weight limits](#block-weight-limits)
 
 ## Benchmark Results
 
@@ -165,10 +167,11 @@ The small node covers the coinbase-only control and all four hit rates.
 
 ### Medium node results
 
-The 1%-hit and 10%-hit datasets schedule 2,040 modeled transactions and end
-with 1,010 spendable UTXOs. The coinbase-only and 0%-hit controls schedule
-zero wallet transactions and end with zero spendable UTXOs. For 0.1%-hit,
-see [Infeasible datasets](#infeasible-datasets).
+The 0.1%-hit, 1%-hit and 10%-hit datasets schedule 2,040 modeled
+transactions and end with 1,010 spendable UTXOs. The coinbase-only and 0%-hit
+controls schedule zero wallet transactions and end with zero spendable UTXOs.
+For the trimmed 0.1%-hit background, see
+[Block-weight limits](#block-weight-limits).
 
 #### Medium node full-block results
 
@@ -189,6 +192,15 @@ see [Infeasible datasets](#infeasible-datasets).
 | Maintained kvdb | 44.279 | 🟢 1.07 | 22,684.81 | 🟢 1.17 | 144,596,095 | 🟢 1.75 |
 | PostgreSQL | 49.329 | 🔴 1.04 | 22,105.11 | 🟢 1.20 | 138,475,369 | 🟢 1.83 |
 | SQLite | 41.582 | 🟢 1.14 | 22,588.44 | 🟢 1.18 | 144,522,809 | 🟢 1.75 |
+
+##### 0.1%-hit (trimmed background)
+
+| Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb rescan | 53.378 | ⚪ 1.00 | 29,827.31 | ⚪ 1.00 | 308,128,745 | ⚪ 1.00 |
+| Maintained kvdb | 56.355 | 🔴 1.06 | 26,001.16 | 🟢 1.15 | 198,408,865 | 🟢 1.55 |
+| PostgreSQL | 57.949 | 🔴 1.09 | 22,834.05 | 🟢 1.31 | 143,598,664 | 🟢 2.15 |
+| SQLite | 52.360 | 🟢 1.02 | 23,228.30 | 🟢 1.28 | 150,045,503 | 🟢 2.05 |
 
 ##### 1%-hit
 
@@ -228,6 +240,15 @@ see [Infeasible datasets](#infeasible-datasets).
 | PostgreSQL | 1.122 | 🟢 42.24 | 465.47 | 🟢 57.05 | 1,336,510 | 🟢 189.50 |
 | SQLite | 0.848 | 🟢 55.92 | 457.19 | 🟢 58.08 | 1,351,531 | 🟢 187.40 |
 
+##### 0.1%-hit (trimmed background)
+
+| Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy kvdb rescan | 53.378 | ⚪ 1.00 | 29,827.31 | ⚪ 1.00 | 308,128,745 | ⚪ 1.00 |
+| Maintained kvdb | 6.092 | 🟢 8.76 | 3,933.49 | 🟢 7.58 | 58,735,770 | 🟢 5.25 |
+| PostgreSQL | 6.473 | 🟢 8.25 | 939.43 | 🟢 31.75 | 5,445,502 | 🟢 56.58 |
+| SQLite | 4.521 | 🟢 11.81 | 603.80 | 🟢 49.40 | 3,232,367 | 🟢 95.33 |
+
 ##### 1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
@@ -252,7 +273,7 @@ The 1%-hit and 10%-hit datasets schedule 20,400 modeled transactions and end
 with 10,100 spendable UTXOs. The coinbase-only and 0%-hit controls schedule
 zero wallet transactions and end with zero spendable UTXOs. For the
 0.1%-hit exclusion and the trimmed 1%-hit background, see
-[Infeasible datasets](#infeasible-datasets).
+[Block-weight limits](#block-weight-limits).
 
 #### Large node full-block results
 
@@ -330,7 +351,7 @@ zero wallet transactions and end with zero spendable UTXOs. For the
 | PostgreSQL | 239.347 | 🔴 3.68 | 14,460.11 | 🟢 2.22 | 114,014,781 | 🟢 2.93 |
 | SQLite | 352.519 | 🔴 5.42 | 4,947.28 | 🟢 6.48 | 38,617,229 | 🟢 8.65 |
 
-## Infeasible datasets
+## Block-weight limits
 
 Each populated block carries 6,000 background payments, measured at
 3,657,016 WU on the large-node chain. A block that also carries one
@@ -338,19 +359,18 @@ Each populated block carries 6,000 background payments, measured at
 138,000 WU and a populated block has room for only about two units under the
 4,000,000 WU consensus limit.
 
-| Dataset | Wallet transactions per hit block | Estimated block weight |
-| --- | ---: | --- |
-| Medium 0.1%-hit | 2,040 | ~5.0M WU |
-| Large 0.1%-hit | 20,400 | ~17.4M WU; the wallet transactions alone are ~13.8M WU |
+Large 0.1%-hit would place all 20,400 wallet transactions in one block,
+about 17.4M WU with the background. The wallet transactions alone are about
+13.8M WU, so it cannot be mined at any background load.
 
-Large 0.1%-hit cannot be mined at any background load.
-
-Large 1%-hit would also reach ~5.0M WU with the full background, so its ten
+Medium 0.1%-hit and large 1%-hit place 2,040 wallet transactions, about
+1.38M WU, in each hit block, about 5.0M WU with the full background. Their
 hit blocks carry 4,000 background payments instead of 6,000. The 2,000 held
 payments are mined in the next block in place of their lanes' next payments,
-so every lane continues and every other block keeps its full load. The hit
-blocks hold 6,041 transactions, the heaviest block in the case weighs
-3,816,000 WU, and the case mines 5,980,000 of 6,000,000 background payments.
+so every lane continues and every other block keeps its full load. Each hit
+block holds 6,041 transactions and weighs at most 3,816,000 WU. Medium
+0.1%-hit mines 5,998,000 and large 1%-hit 5,980,000 of 6,000,000 background
+payments.
 
 ## Notes
 
