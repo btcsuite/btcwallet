@@ -255,9 +255,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listAddressTypesStmt, err = db.PrepareContext(ctx, ListAddressTypes); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAddressTypes: %w", err)
 	}
-	if q.listAddressesByAccountStmt, err = db.PrepareContext(ctx, ListAddressesByAccount); err != nil {
-		return nil, fmt.Errorf("error preparing query ListAddressesByAccount: %w", err)
-	}
 	if q.listAddressesByScriptPubKeysStmt, err = db.PrepareContext(ctx, ListAddressesByScriptPubKeys); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAddressesByScriptPubKeys: %w", err)
 	}
@@ -278,9 +275,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.listRawImportedAddressScriptsStmt, err = db.PrepareContext(ctx, ListRawImportedAddressScripts); err != nil {
 		return nil, fmt.Errorf("error preparing query ListRawImportedAddressScripts: %w", err)
-	}
-	if q.listRawImportedAddressesStmt, err = db.PrepareContext(ctx, ListRawImportedAddresses); err != nil {
-		return nil, fmt.Errorf("error preparing query ListRawImportedAddresses: %w", err)
 	}
 	if q.listReplacedTxHashesByReplacementTxHashStmt, err = db.PrepareContext(ctx, ListReplacedTxHashesByReplacementTxHash); err != nil {
 		return nil, fmt.Errorf("error preparing query ListReplacedTxHashesByReplacementTxHash: %w", err)
@@ -729,11 +723,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listAddressTypesStmt: %w", cerr)
 		}
 	}
-	if q.listAddressesByAccountStmt != nil {
-		if cerr := q.listAddressesByAccountStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listAddressesByAccountStmt: %w", cerr)
-		}
-	}
 	if q.listAddressesByScriptPubKeysStmt != nil {
 		if cerr := q.listAddressesByScriptPubKeysStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listAddressesByScriptPubKeysStmt: %w", cerr)
@@ -767,11 +756,6 @@ func (q *Queries) Close() error {
 	if q.listRawImportedAddressScriptsStmt != nil {
 		if cerr := q.listRawImportedAddressScriptsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listRawImportedAddressScriptsStmt: %w", cerr)
-		}
-	}
-	if q.listRawImportedAddressesStmt != nil {
-		if cerr := q.listRawImportedAddressesStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listRawImportedAddressesStmt: %w", cerr)
 		}
 	}
 	if q.listReplacedTxHashesByReplacementTxHashStmt != nil {
@@ -985,7 +969,6 @@ type Queries struct {
 	listAddressDetailsByIDsStmt                   *sql.Stmt
 	listAddressScriptsByAccountStmt               *sql.Stmt
 	listAddressTypesStmt                          *sql.Stmt
-	listAddressesByAccountStmt                    *sql.Stmt
 	listAddressesByScriptPubKeysStmt              *sql.Stmt
 	listConflictingTransactionsStmt               *sql.Stmt
 	listKeyScopesByWalletStmt                     *sql.Stmt
@@ -993,7 +976,6 @@ type Queries struct {
 	listOwnedInputPrevOutputsByTxHashesStmt       *sql.Stmt
 	listOwnedOutputsByTxIDsStmt                   *sql.Stmt
 	listRawImportedAddressScriptsStmt             *sql.Stmt
-	listRawImportedAddressesStmt                  *sql.Stmt
 	listReplacedTxHashesByReplacementTxHashStmt   *sql.Stmt
 	listReplacedTxIDsByReplacementTxIDStmt        *sql.Stmt
 	listReplacementTxHashesByReplacedTxHashStmt   *sql.Stmt
@@ -1096,7 +1078,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listAddressDetailsByIDsStmt:                   q.listAddressDetailsByIDsStmt,
 		listAddressScriptsByAccountStmt:               q.listAddressScriptsByAccountStmt,
 		listAddressTypesStmt:                          q.listAddressTypesStmt,
-		listAddressesByAccountStmt:                    q.listAddressesByAccountStmt,
 		listAddressesByScriptPubKeysStmt:              q.listAddressesByScriptPubKeysStmt,
 		listConflictingTransactionsStmt:               q.listConflictingTransactionsStmt,
 		listKeyScopesByWalletStmt:                     q.listKeyScopesByWalletStmt,
@@ -1104,7 +1085,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listOwnedInputPrevOutputsByTxHashesStmt:       q.listOwnedInputPrevOutputsByTxHashesStmt,
 		listOwnedOutputsByTxIDsStmt:                   q.listOwnedOutputsByTxIDsStmt,
 		listRawImportedAddressScriptsStmt:             q.listRawImportedAddressScriptsStmt,
-		listRawImportedAddressesStmt:                  q.listRawImportedAddressesStmt,
 		listReplacedTxHashesByReplacementTxHashStmt:   q.listReplacedTxHashesByReplacementTxHashStmt,
 		listReplacedTxIDsByReplacementTxIDStmt:        q.listReplacedTxIDsByReplacementTxIDStmt,
 		listReplacementTxHashesByReplacedTxHashStmt:   q.listReplacementTxHashesByReplacedTxHashStmt,

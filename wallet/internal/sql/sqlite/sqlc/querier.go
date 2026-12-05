@@ -427,17 +427,6 @@ type Querier interface {
 	ListAddressScriptsByAccount(ctx context.Context, arg ListAddressScriptsByAccountParams) ([]ListAddressScriptsByAccountRow, error)
 	// Returns all address types ordered by ID.
 	ListAddressTypes(ctx context.Context) ([]AddressType, error)
-	// Lists HD-derived addresses for an account identified by wallet_id, key scope
-	// (purpose/coin_type), and account name, ordered by address ID.
-	//
-	// Performance:
-	// - The scalar subquery resolves the account once, so the page is a range
-	//   scan of idx_derived_addresses_account_address that already yields
-	//   address ID order. The scan stops after page_limit rows instead of joining
-	//   and sorting every derived address in the wallet on each page.
-	// - Address IDs start at 1, so a NULL cursor becomes 0 and keeps the cursor a
-	//   sargable range bound instead of an OR that disables the index range.
-	ListAddressesByAccount(ctx context.Context, arg ListAddressesByAccountParams) ([]ListAddressesByAccountRow, error)
 	// Resolves a batch of script pubkeys to the wallet-owned address rows in a
 	// single query. Returns one row per matching script; scripts with no matching
 	// address are simply absent from the result. The Go caller is responsible for
@@ -482,8 +471,6 @@ type Querier interface {
 	// - Uses the provided tx-id slice to bound the scan to the selected rows.
 	ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error)
 	ListRawImportedAddressScripts(ctx context.Context, arg ListRawImportedAddressScriptsParams) ([]ListRawImportedAddressScriptsRow, error)
-	// Lists raw imported addresses in a wallet, ordered by address ID.
-	ListRawImportedAddresses(ctx context.Context, arg ListRawImportedAddressesParams) ([]ListRawImportedAddressesRow, error)
 	// Lists victim txids for a given replacement txid.
 	//
 	// How:
