@@ -423,6 +423,10 @@ type PsbtManager interface {
 	// recognize; otherwise, it will return an error if any input is not
 	// found in the wallet's transaction store.
 	//
+	// Leased (locked) wallet UTXOs are decorated normally so callers that
+	// already reserved their inputs before constructing a PSBT can enrich
+	// them without releasing their leases first.
+	//
 	// The supplied packet is enriched in place and returned on success. An
 	// error may leave earlier inputs enriched, without returning a packet.
 	//
@@ -547,8 +551,9 @@ type finalizePsbtReq struct {
 // DecorateInputs enriches a PSBT's inputs with UTXO and derivation information.
 //
 // It iterates through all inputs in the PSBT and:
-//  1. Validates ownership: Calls `fetchAndValidateUtxo` to check if the input
-//     references a UTXO owned by the wallet.
+//  1. Validates ownership: Calls `fetchAndValidateUtxo` with `allowLocked`
+//     enabled to check if the input references a UTXO owned by the wallet,
+//     allowing pre-leased wallet UTXOs to be decorated.
 //  2. Enriches: If owned, calls `decorateInput` to add the full previous
 //     transaction (`NonWitnessUtxo`) or output (`WitnessUtxo`), along with
 //     known BIP32 paths (`Bip32Derivation` or `TaprootBip32Derivation`)
@@ -604,8 +609,9 @@ func (w *Wallet) DecorateInputs(ctx context.Context, packet *psbt.Packet,
 
 // handleDecorateInputs delivers the result of an accepted component request.
 func (w *Wallet) handleDecorateInputs(r decorateInputsReq) {
-	// Reuse decoration shared with funding without a second admission.
-	_, err := w.decorateInputs(r.ctx, r.packet, r.skipUnknown)
+	// Reuse decoration shared with funding without a second admission,
+	// permitting already-leased wallet UTXOs on the standalone path.
+	_, err := w.decorateInputs(r.ctx, r.packet, r.skipUnknown, true)
 	if err != nil {
 		r.respChan <- psbtPacketResp{err: err}
 
@@ -617,9 +623,11 @@ func (w *Wallet) handleDecorateInputs(r decorateInputsReq) {
 
 // decorateInputs completes its accepted operation with the caller's packet,
 // in place. It returns how the wallet spends each input, by position, with
-// SpendTypeUnknown for an input it skipped.
+// SpendTypeUnknown for an input it skipped. When allowLocked is true, leased
+// wallet UTXOs are decorated; funding callers pass false to reject locked
+// inputs.
 func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
-	skipUnknown bool) ([]waddrmgr.SpendType, error) {
+	skipUnknown, allowLocked bool) ([]waddrmgr.SpendType, error) {
 
 	spends := make([]waddrmgr.SpendType, len(packet.UnsignedTx.TxIn))
 
@@ -633,7 +641,7 @@ func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
 		// the UTXO. The `fetchAndValidateUtxo` function will return an
 		// `ErrNotMine` error if the UTXO is not found or not owned by
 		// the wallet.
-		tx, utxo, err := w.fetchAndValidateUtxo(ctx, txIn)
+		tx, utxo, err := w.fetchAndValidateUtxo(ctx, txIn, allowLocked)
 		if err != nil {
 			// If the error is `ErrNotMine` and `skipUnknown` is
 			// true, we'll simply continue to the next input, as we
@@ -642,8 +650,8 @@ func (w *Wallet) decorateInputs(ctx context.Context, packet *psbt.Packet,
 				continue
 			}
 
-			// Otherwise, we'll return the error. This includes the
-			// case where the UTXO is locked.
+			// Otherwise, we'll return the error. This includes
+			// ErrUtxoLocked when allowLocked is false.
 			return nil, err
 		}
 
@@ -798,23 +806,23 @@ func checkOriginlessInputDerivations(input *psbt.PInput,
 }
 
 // fetchAndValidateUtxo fetches the wallet-owned UTXO and transaction details
-// for a given input, and ensures the UTXO is not locked.
+// for a given input, and enforces lock rejection when allowLocked is false.
 //
 // This function serves as a crucial pre-check before decorating a PSBT input.
 // It performs three key validation steps:
 //  1. UTXO Lookup: It first attempts to fetch the wallet-owned UTXO using the
 //     input's previous outpoint. If the UTXO is not found, it returns an
 //     `ErrNotMine` error.
-//  2. Lock Status Check: After confirming ownership, it checks if the UTXO has
-//     been locked. If the UTXO is locked, it returns an `ErrUtxoLocked` error.
+//  2. Lock Status Check: When `allowLocked` is false, it checks if the UTXO
+//     has been locked and returns `ErrUtxoLocked` if so.
 //  3. Transaction Lookup: It fetches the full parent transaction details needed
 //     for SegWit v0 PSBT non-witness UTXO data.
 //
 // Only if all these checks pass, the function returns the full parent
 // transaction (`*wire.MsgTx`) and the specific unspent transaction output
 // (`*wire.TxOut`).
-func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn) (
-	*wire.MsgTx, *wire.TxOut, error) {
+func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn,
+	allowLocked bool) (*wire.MsgTx, *wire.TxOut, error) {
 
 	outPoint := txIn.PreviousOutPoint
 
@@ -830,7 +838,9 @@ func (w *Wallet) fetchAndValidateUtxo(ctx context.Context, txIn *wire.TxIn) (
 		return nil, nil, fmt.Errorf("failed to fetch utxo: %w", err)
 	}
 
-	if utxoInfo.IsLocked {
+	// Reject locked UTXOs on strict funding paths while letting standalone
+	// DecorateInputs enrich pre-leased wallet outputs.
+	if !allowLocked && utxoInfo.IsLocked {
 		return nil, nil, fmt.Errorf("%w: %v", ErrUtxoLocked, outPoint)
 	}
 
@@ -1258,10 +1268,10 @@ func (w *Wallet) populatePsbtPacket(ctx context.Context, packet *psbt.Packet,
 	packet.Outputs = outputs
 
 	// With the new inputs in place, we'll decorate them with UTXO and
-	// derivation information from the wallet. We set `skipUnknown` to
-	// false because all inputs in the `authoredTx` must be known to the
-	// wallet.
-	spends, err := w.decorateInputs(ctx, packet, false)
+	// derivation information from the wallet. We set `skipUnknown` and
+	// `allowLocked` to false because funding requires every input in the
+	// `authoredTx` to be known and unlocked.
+	spends, err := w.decorateInputs(ctx, packet, false, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1462,18 +1472,12 @@ func (w *Wallet) createTxIntent(packet *psbt.Packet,
 // It achieves this by:
 //  1. Pre-computation: Creating a `PsbtPrevOutputFetcher` and calculating the
 //     transaction sighashes once for efficiency.
-//  2. Planning: Processing every input to determine if it is owned by the
-//     wallet and ready for signing, enforcing strict rules on derivation
-//     paths (one path per input) to ensure deterministic key selection. No
-//     input is signed until every input is planned, so a problem on any
-//     input is reported first. Planning reads only public keys: a tweaked
-//     Taproot input's base key through the vault and, for FinalizePsbt,
-//     the record key's account key. An input whose output does not commit to
-//     the key the wallet would sign with, or to the script or leaf it would
-//     sign, fails with ErrSigningKeyMismatch, and a legacy or Taproot input
-//     requesting SIGHASH_SINGLE with no output at its index fails with
-//     ErrUnsafeSighash. How a script uses the key is left to the script
-//     engine.
+//  2. Planning: Processing every input before signing any. SignPsbt checks
+//     packet-local invariants first (rejecting disagreeing 1+1 raw pairs up
+//     front), then filters derivations to local spendable keys without
+//     mutating caller slices, skipping foreign, non-BIP44, missing-account,
+//     and watch-only origins. Duplicate local origins, output mismatches,
+//     and unsafe SIGHASH_SINGLE still fail. FinalizePsbt remains strict.
 //  3. Signing: Looking up each planned key and generating the raw ECDSA or
 //     Schnorr signature using the underlying `Signer`.
 //
@@ -1644,6 +1648,10 @@ type psbtSignPlan struct {
 	// derived and tweaked key must be.
 	signer []byte
 
+	// basePub optionally caches the untweaked vault public key resolved
+	// during planning so signing does not repeat a vault PubKey lookup.
+	basePub *btcec.PublicKey
+
 	// apply adds the produced signature to the planned input.
 	apply func(pInput *psbt.PInput, sig RawSignature)
 
@@ -1660,22 +1668,69 @@ func (w *Wallet) planPsbtInputs(ctx context.Context, packet *psbt.Packet,
 	sigHashes *txscript.TxSigHashes, tweaks map[int]KeyTweak,
 	autoFinalize bool) ([]*psbtSignPlan, error) {
 
-	for i := range tweaks {
-		if i < 0 || i >= len(packet.Inputs) {
-			return nil, fmt.Errorf("%w: tweak for input %d of %d",
-				ErrInvalidSignParam, i, len(packet.Inputs))
+	err := validatePsbtTweaks(tweaks, len(packet.Inputs))
+	if err != nil {
+		return nil, err
+	}
+
+	if autoFinalize {
+		return w.planFinalizePsbtInputs(ctx, packet, sigHashes, tweaks)
+	}
+
+	// Pass 1 validates packet-local invariants across every input before
+	// Pass 2 performs any vault key lookups.
+	utxos, err := precheckSignPsbtInputs(packet, tweaks)
+	if err != nil {
+		return nil, err
+	}
+
+	plans := make([]*psbtSignPlan, 0, len(packet.Inputs))
+	for i, utxo := range utxos {
+		if utxo == nil {
+			continue
+		}
+
+		plan, sign, err := w.planFilteredInput(
+			ctx, packet, i, utxo, sigHashes, tweaks[i],
+		)
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+
+		if sign {
+			plans = append(plans, plan)
 		}
 	}
+
+	return plans, nil
+}
+
+// validatePsbtTweaks rejects any InputTweaks entry targeting an out-of-range
+// input index before input planning starts.
+func validatePsbtTweaks(tweaks map[int]KeyTweak, inputCount int) error {
+	for i := range tweaks {
+		if i < 0 || i >= inputCount {
+			return fmt.Errorf("%w: tweak for input %d of %d",
+				ErrInvalidSignParam, i, inputCount)
+		}
+	}
+
+	return nil
+}
+
+// planFinalizePsbtInputs runs strict single-origin planning for FinalizePsbt
+// and verifies derived account keys before any signing occurs.
+func (w *Wallet) planFinalizePsbtInputs(ctx context.Context,
+	packet *psbt.Packet, sigHashes *txscript.TxSigHashes,
+	tweaks map[int]KeyTweak) ([]*psbtSignPlan, error) {
 
 	plans := make([]*psbtSignPlan, 0, len(packet.Inputs))
 	for i := range packet.Inputs {
 		plan, sign, err := w.planPsbtInput(
 			ctx, packet, i, sigHashes, tweaks,
 		)
-		if autoFinalize {
-			sign, err = autoSignable(&packet.Inputs[i], plan, sign, err)
-		}
 
+		sign, err = autoSignable(&packet.Inputs[i], plan, sign, err)
 		if err != nil {
 			return nil, fmt.Errorf("input %d: %w", i, err)
 		}
@@ -1687,11 +1742,259 @@ func (w *Wallet) planPsbtInputs(ctx context.Context, packet *psbt.Packet,
 
 	// Every input is planned before any public key is derived, so an input
 	// FinalizePsbt refuses fails before any key access.
-	if autoFinalize {
-		return w.recordKeyPlans(ctx, plans)
+	return w.recordKeyPlans(ctx, plans)
+}
+
+// precheckSignPsbtInputs runs packet-local prechecks for every SignPsbt input,
+// returning the resolved prevout per candidate input (or nil when skipped).
+func precheckSignPsbtInputs(packet *psbt.Packet,
+	tweaks map[int]KeyTweak) ([]*wire.TxOut, error) {
+
+	utxos := make([]*wire.TxOut, len(packet.Inputs))
+	for i := range packet.Inputs {
+		utxo, keep, err := precheckSignPsbtInput(packet, i, tweaks[i])
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+
+		if keep {
+			utxos[i] = utxo
+		}
 	}
 
-	return plans, nil
+	return utxos, nil
+}
+
+// precheckSignPsbtInput validates packet-local invariants before any vault
+// lookup, returning keep=false when input idx can be skipped immediately.
+func precheckSignPsbtInput(packet *psbt.Packet, idx int,
+	tweak KeyTweak) (*wire.TxOut, bool, error) {
+
+	pInput := &packet.Inputs[idx]
+	if shouldSkipInput(pInput, idx) {
+		return nil, false, nil
+	}
+
+	utxo, err := fetchPsbtUtxo(packet, idx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Refuse disagreeing 1+1 origins before any vault reads.
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	if len(tap) == 1 && len(bip) == 1 && !originsAgree(bip[0], tap[0]) {
+		return nil, false, ErrAmbiguousDerivation
+	}
+
+	err = checkSignPsbtSighash(packet, idx, utxo)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Fast-skip untweaked single-origin inputs that already carry a
+	// signature so repeated SignPsbt calls avoid vault lookups.
+	if tweak == (KeyTweak{}) && singleOriginSigned(pInput, utxo) {
+		return nil, false, nil
+	}
+
+	return utxo, true, nil
+}
+
+// checkSignPsbtSighash rejects unsafe SIGHASH_SINGLE on Taproot or parsed
+// legacy inputs while deferring scriptless foreign inputs to Pass 2.
+func checkSignPsbtSighash(packet *psbt.Packet, idx int,
+	utxo *wire.TxOut) error {
+
+	pInput := &packet.Inputs[idx]
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	isTap := len(bip) == 0 || txscript.IsPayToTaproot(utxo.PkScript)
+
+	if len(tap) > 0 && isTap {
+		return refuseSingleWithoutOutput(packet, idx)
+	}
+
+	if len(bip) > 0 {
+		scriptCtx, err := ecdsaScriptFor(pInput, utxo)
+		if err == nil && !scriptCtx.witness {
+			return refuseSingleWithoutOutput(packet, idx)
+		}
+	}
+
+	return nil
+}
+
+// singleOriginSigned reports whether an untweaked single-origin (or agreeing
+// 1+1) input already carries a signature so Pass 1 skips vault lookup.
+func singleOriginSigned(pInput *psbt.PInput, utxo *wire.TxOut) bool {
+	tap, bip := pInput.TaprootBip32Derivation, pInput.Bip32Derivation
+	if len(tap) > 1 || len(bip) > 1 {
+		return false
+	}
+
+	isTap := len(bip) == 0 || txscript.IsPayToTaproot(utxo.PkScript)
+	if len(tap) == 1 && isTap {
+		if len(tap[0].LeafHashes) == 0 {
+			return len(pInput.TaprootKeySpendSig) > 0
+		}
+
+		return len(tap[0].LeafHashes) == 1 &&
+			checkTaprootScriptSpendSig(
+				pInput, tap[0].XOnlyPubKey,
+				tap[0].LeafHashes[0],
+			) != nil
+	}
+
+	return slices.ContainsFunc(
+		pInput.PartialSigs, func(s *psbt.PartialSig) bool {
+			return bytes.Equal(s.PubKey, bip[0].PubKey)
+		},
+	)
+}
+
+// planFilteredInput resolves spendable local origins for input idx without
+// mutating caller slices and builds a signing plan via shared origin helpers.
+func (w *Wallet) planFilteredInput(ctx context.Context, packet *psbt.Packet,
+	idx int, utxo *wire.TxOut, sigHashes *txscript.TxSigHashes,
+	tweak KeyTweak) (*psbtSignPlan, bool, error) {
+
+	tap, bip, path, pub, err := w.resolveLocalOrigin(ctx, &packet.Inputs[idx])
+	if err != nil || (tap == nil && bip == nil) {
+		return nil, false, err
+	}
+
+	var plan *psbtSignPlan
+	if tap != nil && (bip == nil || txscript.IsPayToTaproot(utxo.PkScript)) {
+		plan, err = w.planTaprootOrigin(
+			ctx, packet, idx, utxo, sigHashes, tap, path, pub, tweak,
+		)
+	} else {
+		plan, err = w.planBip32Origin(
+			packet, idx, utxo, sigHashes, bip, path, pub, tweak,
+		)
+	}
+
+	if err != nil {
+		if shouldSkipSigningError(err, idx) {
+			return nil, false, nil
+		}
+
+		return nil, false, err
+	}
+
+	return plan, true, nil
+}
+
+// resolveLocalOrigin filters Taproot and BIP32 derivation slices to at most
+// one spendable local wallet origin per family without mutating slices.
+func (w *Wallet) resolveLocalOrigin(ctx context.Context,
+	pInput *psbt.PInput) (*psbt.TaprootBip32Derivation,
+	*psbt.Bip32Derivation, BIP32Path, *btcec.PublicKey, error) {
+
+	cache := make(map[BIP32Path]*btcec.PublicKey)
+
+	tap, tapPath, tapPub, err := matchLocalOrigin(
+		ctx, w, pInput.TaprootBip32Derivation,
+		func(d *psbt.TaprootBip32Derivation) ([]uint32, []byte) {
+			return d.Bip32Path, d.XOnlyPubKey
+		}, ErrUnsupportedMultipleTaprootDerivation, cache,
+	)
+	if err != nil {
+		return nil, nil, BIP32Path{}, nil, err
+	}
+
+	bip, bipPath, bipPub, err := matchLocalOrigin(
+		ctx, w, pInput.Bip32Derivation,
+		func(d *psbt.Bip32Derivation) ([]uint32, []byte) {
+			return d.Bip32Path, d.PubKey
+		}, ErrUnsupportedMultipleBip32Derivation, cache,
+	)
+	if err != nil {
+		return nil, nil, BIP32Path{}, nil, err
+	}
+
+	if tap != nil {
+		// originsAgree guarantees matching path and key, so sharing
+		// tapPath and tapPub is lossless for either branch.
+		if bip != nil && !originsAgree(bip, tap) {
+			return nil, nil, BIP32Path{}, nil, ErrAmbiguousDerivation
+		}
+
+		return tap, bip, tapPath, tapPub, nil
+	}
+
+	return nil, bip, bipPath, bipPub, nil
+}
+
+// matchLocalOrigin scans records for spendable local wallet keys, returning
+// the sole match or dupErr when more than one record belongs to this wallet.
+func matchLocalOrigin[T comparable](ctx context.Context, w *Wallet, records []T,
+	fields func(T) ([]uint32, []byte), dupErr error,
+	cache map[BIP32Path]*btcec.PublicKey) (T, BIP32Path, *btcec.PublicKey,
+	error) {
+
+	var (
+		matched, zero T
+		mPath         BIP32Path
+		mPub          *btcec.PublicKey
+	)
+
+	for _, d := range records {
+		rawPath, key := fields(d)
+
+		path, pub, err := w.lookupLocalSigningKey(ctx, rawPath, cache)
+		if err != nil {
+			return zero, BIP32Path{}, nil, err
+		}
+
+		// Filter unowned or unspendable records before duplicate checks.
+		if pub == nil || !recordKeyIs(key, pub) {
+			continue
+		}
+
+		if matched != zero {
+			return zero, BIP32Path{}, nil, dupErr
+		}
+
+		matched, mPath, mPub = d, path, pub
+	}
+
+	return matched, mPath, mPub, nil
+}
+
+// lookupLocalSigningKey resolves raw through the vault, caching results per
+// input (nil for missing or watch-only paths).
+func (w *Wallet) lookupLocalSigningKey(ctx context.Context, raw []uint32,
+	cache map[BIP32Path]*btcec.PublicKey) (BIP32Path, *btcec.PublicKey, error) {
+
+	path, err := w.parseBip32Path(raw)
+	if errors.Is(err, ErrInvalidBip32Path) {
+		return BIP32Path{}, nil, nil
+	}
+
+	if err != nil {
+		return BIP32Path{}, nil, err
+	}
+
+	if pub, ok := cache[path]; ok {
+		return path, pub, nil
+	}
+
+	pub, err := w.signingPubKey(ctx, path)
+	if errors.Is(err, ErrAccountNotInStore) ||
+		errors.Is(err, ErrWatchOnlyAccount) {
+
+		cache[path] = nil
+
+		return path, nil, nil
+	}
+
+	if err != nil {
+		return BIP32Path{}, nil, err
+	}
+
+	cache[path] = pub
+
+	return path, pub, nil
 }
 
 // recordKeyPlans keeps the auto-sign plans whose record names the key the
@@ -1973,6 +2276,18 @@ func shouldSkipSigningError(err error, idx int) bool {
 	return false
 }
 
+// originsAgree reports whether a BIP32 derivation record and a Taproot BIP32
+// derivation record describe the exact same compressed key, BIP32 path, and
+// master key fingerprint.
+func originsAgree(bip *psbt.Bip32Derivation,
+	tap *psbt.TaprootBip32Derivation) bool {
+
+	return len(bip.PubKey) == btcec.PubKeyBytesLenCompressed &&
+		bytes.Equal(bip.PubKey[1:], tap.XOnlyPubKey) &&
+		slices.Equal(bip.Bip32Path, tap.Bip32Path) &&
+		bip.MasterKeyFingerprint == tap.MasterKeyFingerprint
+}
+
 // validateDerivation inspects the derivation information for the input and
 // ensures it conforms to the supported signing modes.
 //
@@ -2004,11 +2319,7 @@ func validateDerivation(pInput *psbt.PInput, idx int) (bool, error) {
 		tap := pInput.TaprootBip32Derivation[0]
 		bip := pInput.Bip32Derivation[0]
 
-		if len(bip.PubKey) != btcec.PubKeyBytesLenCompressed ||
-			!bytes.Equal(bip.PubKey[1:], tap.XOnlyPubKey) ||
-			!slices.Equal(bip.Bip32Path, tap.Bip32Path) ||
-			bip.MasterKeyFingerprint != tap.MasterKeyFingerprint {
-
+		if !originsAgree(bip, tap) {
 			return false, fmt.Errorf("input %d: %w", idx,
 				ErrAmbiguousDerivation)
 		}
@@ -2269,39 +2580,66 @@ func (w *Wallet) planTaprootPsbtInput(ctx context.Context,
 		return nil, err
 	}
 
-	// It is safe to access packet.Inputs[idx] directly here because
-	// SignPsbt calls psbt.InputsReadyToSign before this method, which
-	// ensures that the Inputs slice corresponds to the UnsignedTx inputs.
-	pInput := &packet.Inputs[idx]
-
 	// Fetch the UTXO (Witness or NonWitness) needed for signing.
 	utxo, err := fetchPsbtUtxo(packet, idx)
 	if err != nil {
 		return nil, err
 	}
 
-	tapDerivation := pInput.TaprootBip32Derivation[0]
+	tapDerivation := packet.Inputs[idx].TaprootBip32Derivation[0]
 
 	// Parse and validate the BIP32 derivation path.
 	path, err := w.parseBip32Path(tapDerivation.Bip32Path)
 	if err != nil {
-		// If the derivation path is invalid, we can't sign.
 		return nil, fmt.Errorf("invalid derivation path: %w", err)
 	}
+
+	return w.planTaprootOrigin(
+		ctx, packet, idx, utxo, sigHashes, tapDerivation, path, nil,
+		tweak,
+	)
+}
+
+// planTaprootOrigin validates and constructs a Taproot signing plan for a
+// single resolved origin. When basePub is non-nil, tweaked-key planning and
+// subsequent vault signing reuse it without a redundant PubKey lookup.
+func (w *Wallet) planTaprootOrigin(ctx context.Context,
+	packet *psbt.Packet, idx int, utxo *wire.TxOut,
+	sigHashes *txscript.TxSigHashes,
+	tapDerivation *psbt.TaprootBip32Derivation, path BIP32Path,
+	basePub *btcec.PublicKey, tweak KeyTweak) (*psbtSignPlan, error) {
+
+	// Strict planning has already rejected unsafe sighashes. When SignPsbt
+	// supplies the base key, it may have filtered out every BIP32 record
+	// from a mixed input whose raw records were prechecked as ECDSA.
+	if basePub != nil {
+		err := refuseSingleWithoutOutput(packet, idx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pInput := &packet.Inputs[idx]
 
 	// The record names only an x-only key, so a tweaked key needs the
 	// parity of the key the wallet derives.
 	signer := tapDerivation.XOnlyPubKey
 	if tweak != (KeyTweak{}) {
-		// Signing asks the vault for the same key, so a missing or
-		// watch-only account is skipped here as another signer's.
-		base, err := w.signingPubKey(ctx, path)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errComputeRawSig, err)
+		var err error
+
+		if basePub == nil {
+			// Signing asks the vault for the same key, so a missing
+			// or watch-only account is skipped as another signer's.
+			basePub, err = w.signingPubKey(ctx, path)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"%w: %w", errComputeRawSig, err,
+				)
+			}
 		}
 
 		signer, err = taprootSignerKey(
-			tapDerivation.XOnlyPubKey, base, tweak,
+			tapDerivation.XOnlyPubKey, basePub, tweak,
 		)
 		if err != nil {
 			return nil, err
@@ -2336,9 +2674,10 @@ func (w *Wallet) planTaprootPsbtInput(ctx context.Context,
 	}
 
 	return &psbtSignPlan{
-		idx:    idx,
-		params: params,
-		signer: signer,
+		idx:     idx,
+		params:  params,
+		signer:  signer,
+		basePub: basePub,
 		apply: func(pInput *psbt.PInput, sig RawSignature) {
 			addTaprootSigToPInput(
 				pInput, sig, params.HashType, details, signer,
@@ -2382,24 +2721,34 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 	sigHashes *txscript.TxSigHashes,
 	tweak KeyTweak) (*psbtSignPlan, error) {
 
-	// It is safe to access packet.Inputs[idx] directly here because
-	// SignPsbt calls psbt.InputsReadyToSign before this method, which
-	// ensures that the Inputs slice corresponds to the UnsignedTx inputs.
-	pInput := &packet.Inputs[idx]
-
 	// Fetch the UTXO (Witness or NonWitness) needed for signing.
 	utxo, err := fetchPsbtUtxo(packet, idx)
 	if err != nil {
 		return nil, err
 	}
 
-	derivation := pInput.Bip32Derivation[0]
+	derivation := packet.Inputs[idx].Bip32Derivation[0]
 
 	// Parse and validate the BIP32 derivation path.
 	path, err := w.parseBip32Path(derivation.Bip32Path)
 	if err != nil {
 		return nil, fmt.Errorf("invalid derivation path: %w", err)
 	}
+
+	return w.planBip32Origin(
+		packet, idx, utxo, sigHashes, derivation, path, nil, tweak,
+	)
+}
+
+// planBip32Origin validates and constructs a Legacy/SegWit v0 signing plan for
+// a single resolved BIP32 origin. When basePub is non-nil, subsequent vault
+// signing reuses it without a redundant PubKey lookup.
+func (w *Wallet) planBip32Origin(packet *psbt.Packet, idx int,
+	utxo *wire.TxOut, sigHashes *txscript.TxSigHashes,
+	derivation *psbt.Bip32Derivation, path BIP32Path,
+	basePub *btcec.PublicKey, tweak KeyTweak) (*psbtSignPlan, error) {
+
+	pInput := &packet.Inputs[idx]
 
 	signer, err := ecdsaSignerKey(derivation.PubKey, tweak)
 	if err != nil {
@@ -2445,9 +2794,10 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 	}
 
 	return &psbtSignPlan{
-		idx:    idx,
-		params: params,
-		signer: signer,
+		idx:     idx,
+		params:  params,
+		signer:  signer,
+		basePub: basePub,
 		apply: func(pInput *psbt.PInput, sig RawSignature) {
 			addBip32SigToPInput(
 				pInput, sig, params.HashType, signer,
@@ -2464,7 +2814,9 @@ func (w *Wallet) planBip32PsbtInput(packet *psbt.Packet, idx int,
 func (w *Wallet) signPlannedInput(ctx context.Context, packet *psbt.Packet,
 	plan *psbtSignPlan) (bool, error) {
 
-	sig, err := w.computeRawSigInVault(ctx, plan.params, plan.signer)
+	sig, err := w.computeRawSigInVault(
+		ctx, plan.params, plan.signer, plan.basePub,
+	)
 	if err != nil {
 		err = fmt.Errorf("%w: %w", errComputeRawSig, err)
 		if shouldSkipSigningError(err, plan.idx) {
