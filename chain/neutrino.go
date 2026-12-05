@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -43,12 +44,18 @@ type NeutrinoClient struct {
 	newRescan newRescanFunc
 	rescanMtx sync.Mutex
 
-	enqueueNotification     chan interface{}
-	dequeueNotification     chan interface{}
+	enqueueNotification chan any
+	dequeueNotification chan any
+	eventStream         *chainEventStream
+
+	// legacyNotificationsActive tracks whether this Start() run activated
+	// unbounded legacy buffering via Notifications() or Rescan().
+	legacyNotificationsActive *atomic.Bool
+
 	startTime               time.Time
 	lastProgressSent        bool
 	lastFilteredBlockHeader *wire.BlockHeader
-	currentBlock            chan *waddrmgr.BlockStamp
+	currentBlock            chan blockStampSnapshot
 
 	quit       chan struct{}
 	rescanQuit chan struct{}
@@ -115,20 +122,15 @@ func (s *NeutrinoClient) Start(ctx context.Context) error {
 		// Reset the client state.
 		s.enqueueNotification = make(chan interface{})
 		s.dequeueNotification = make(chan interface{})
-		s.currentBlock = make(chan *waddrmgr.BlockStamp)
+		s.currentBlock = make(chan blockStampSnapshot)
 		s.quit = make(chan struct{})
 		s.started = true
 
-		// Go place a ClientConnected notification onto the queue.
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		// Each client run owns a fresh enrollment and cancellation scope.
+		s.eventStream = newChainEventStream(s.chainParams, s)
 
-			select {
-			case s.enqueueNotification <- ClientConnected{}:
-			case <-s.quit:
-			}
-		}()
+		// Start each run bounded until Notifications() or Rescan().
+		s.legacyNotificationsActive = &atomic.Bool{}
 
 		// Go launch the notification handler.
 		s.wg.Add(1)
@@ -191,8 +193,8 @@ func (s *NeutrinoClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 // if the client has been shut down.
 func (s *NeutrinoClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
 	select {
-	case bs := <-s.currentBlock:
-		return bs, nil
+	case snap := <-s.currentBlock:
+		return snap.current(), nil
 	case <-s.quit:
 		return nil, errors.New("disconnected")
 	}
@@ -216,6 +218,22 @@ func (s *NeutrinoClient) GetBlockHeader(
 // as "current".
 func (s *NeutrinoClient) IsCurrent() bool {
 	return s.CS.IsCurrent()
+}
+
+// GetCFilter returns a compact filter for the given block hash and filter
+// type.
+//
+// NOTE: This is part of the chain.Interface interface.
+func (s *NeutrinoClient) GetCFilter(blockHash *chainhash.Hash,
+	filterType wire.FilterType) (*gcs.Filter, error) {
+
+	filter, err := s.CS.GetCFilter(*blockHash, filterType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get filter from "+
+			"neutrino: %w", err)
+	}
+
+	return filter, nil
 }
 
 // SendRawTransaction replicates the RPC client's SendRawTransaction command.
@@ -414,7 +432,9 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) 
 	return nil, err
 }
 
-// Rescan replicates the RPC client's Rescan command.
+// Rescan replicates the RPC client's Rescan command. Calling Rescan activates
+// unbounded legacy Notifications() buffering for this run; drain
+// Notifications() per its contract.
 //
 //nolint:cyclop
 func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
@@ -431,6 +451,9 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 		return fmt.Errorf("can't do a rescan when the chain client " +
 			"is not started")
 	}
+
+	// Enable unbounded legacy buffering before rescan emits notifications.
+	s.legacyNotificationsActive.Store(true)
 	if s.scanning {
 		// Restart the rescan by killing the existing rescan.
 		close(s.rescanQuit)
@@ -545,6 +568,20 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 		return s.rescan.Update(neutrino.AddAddrs(addrs...))
 	}
 
+	// Release clientMtx around the chain-service lookup while rescanMtx
+	// serializes rescan startup (matching Rescan). Pinning the tip here
+	// prevents ordinary forward blocks past bestBlock from being skipped
+	// before the async rescan goroutine initializes, though rescan startup
+	// and Subscribe(0) remain asynchronous.
+	s.clientMtx.Unlock()
+
+	bestBlock, err := s.CS.BestBlock()
+	if err != nil {
+		return fmt.Errorf("can't get chain service's best block: %w",
+			err)
+	}
+
+	s.clientMtx.Lock()
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
 
@@ -560,6 +597,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 			OnFilteredBlockConnected: s.onFilteredBlockConnected,
 			OnBlockDisconnected:      s.onBlockDisconnected,
 		}),
+		neutrino.StartBlock(bestBlock),
 		neutrino.StartTime(s.startTime),
 		neutrino.QuitChan(s.rescanQuit),
 		neutrino.WatchAddrs(addrs...),
@@ -570,28 +608,162 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 	return nil
 }
 
-// Notifications replicates the RPC client's Notifications method.
-func (s *NeutrinoClient) Notifications() <-chan interface{} {
-	return s.dequeueNotification
+// NotifySpent is a no-op because SPV does not supply mempool spend events.
+// Confirmed spends remain covered by block scanning and Rescan input watches.
+func (s *NeutrinoClient) NotifySpent(_ []*wire.OutPoint) error {
+	return nil
 }
 
-// SetStartTime is a non-interface method to set the birthday of the wallet
-// using this object. Since only a single rescan at a time is currently
-// supported, only one birthday needs to be set. This does not fully restart a
-// running rescan, so should not be used to update a rescan while it is running.
+// WatchAddrsFromTip temporarily routes address registration through the
+// existing Neutrino notification rescan after honoring pre-call cancellation.
+func (s *NeutrinoClient) WatchAddrsFromTip(ctx context.Context,
+	addrs []address.Address) error {
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	// TODO(yy): NotifyReceived can start a birthday-based scan or widen an
+	// active historical rescan. Replace this compatibility shim after the
+	// Neutrino live-watch lifecycle has a dedicated design.
+	return s.NotifyReceived(addrs)
+}
+
+// Notifications replicates the RPC client's Notifications method and activates
+// unbounded legacy buffering for the current run. Call Notifications after
+// each successful Start and before enabling notification producers; it returns
+// nil before Start and resets on restart.
+func (s *NeutrinoClient) Notifications() <-chan interface{} {
+	// Snapshot the current run's channel and activation flag under lock.
+	s.clientMtx.Lock()
+	ch := s.dequeueNotification
+	active := s.legacyNotificationsActive
+	s.clientMtx.Unlock()
+
+	if active != nil {
+		active.Store(true)
+	}
+
+	return ch
+}
+
+// SubscribeChainEvents enrolls a reader on the started NeutrinoClient.
+func (s *NeutrinoClient) SubscribeChainEvents(
+	ctx context.Context) EventSubscription {
+
+	// Release the restart lock before enrolling with this generation.
+	s.clientMtx.Lock()
+	stream := s.eventStream
+	s.clientMtx.Unlock()
+
+	return stream.subscribe(ctx)
+}
+
+// SetStartTime sets the birthday used when the native rescan starts. Once a
+// scan is active, later hints leave its birthday unchanged; they do not restart
+// it. The client currently supports only one rescan at a time.
 // TODO: When factoring out to multiple rescans per Neutrino client, add a
 // birthday per client.
 func (s *NeutrinoClient) SetStartTime(startTime time.Time) {
 	s.clientMtx.Lock()
 	defer s.clientMtx.Unlock()
 
+	// Activation holds this same mutex before callbacks can read startTime.
+	// Readiness and retry hints must not rewrite an already running scan.
+	if s.scanning {
+		return
+	}
+
 	s.startTime = startTime
+}
+
+// GetBlockHashes returns a slice of block hashes for the given height range.
+func (s *NeutrinoClient) GetBlockHashes(startHeight, endHeight int64) (
+	[]chainhash.Hash, error) {
+
+	if startHeight > endHeight {
+		return nil, fmt.Errorf("%w: start height %d, end height %d",
+			ErrInvalidParam, startHeight, endHeight)
+	}
+
+	count := endHeight - startHeight + 1
+
+	hashes := make([]chainhash.Hash, 0, count)
+
+	for h := startHeight; h <= endHeight; h++ {
+		hash, err := s.CS.GetBlockHash(h)
+		if err != nil {
+			return nil, fmt.Errorf("get block hash: %w", err)
+		}
+
+		hashes = append(hashes, *hash)
+	}
+
+	return hashes, nil
+}
+
+// GetCFilters returns a slice of filters for the given block hashes.
+func (s *NeutrinoClient) GetCFilters(hashes []chainhash.Hash,
+	filterType wire.FilterType) ([]*gcs.Filter, error) {
+
+	filters := make([]*gcs.Filter, 0, len(hashes))
+
+	for _, hash := range hashes {
+		filter, err := s.CS.GetCFilter(hash, filterType)
+		if err != nil {
+			return nil, fmt.Errorf("get cfilter: %w", err)
+		}
+
+		filters = append(filters, filter)
+	}
+
+	return filters, nil
+}
+
+// GetBlocks returns a slice of full blocks for the given block hashes.
+func (s *NeutrinoClient) GetBlocks(hashes []chainhash.Hash) (
+	[]*wire.MsgBlock, error) {
+
+	blocks := make([]*wire.MsgBlock, 0, len(hashes))
+
+	for _, hash := range hashes {
+		block, err := s.CS.GetBlock(hash)
+		if err != nil {
+			return nil, fmt.Errorf("get block: %w", err)
+		}
+
+		blocks = append(blocks, block.MsgBlock())
+	}
+
+	return blocks, nil
+}
+
+// GetBlockHeaders returns a slice of block headers for the given block hashes.
+func (s *NeutrinoClient) GetBlockHeaders(hashes []chainhash.Hash) (
+	[]*wire.BlockHeader, error) {
+
+	headers := make([]*wire.BlockHeader, 0, len(hashes))
+
+	for _, hash := range hashes {
+		header, err := s.CS.GetBlockHeader(&hash)
+		if err != nil {
+			return nil, fmt.Errorf("get block header: %w", err)
+		}
+
+		headers = append(headers, header)
+	}
+
+	return headers, nil
 }
 
 // onFilteredBlockConnected sends appropriate notifications to the notification
 // channel.
 func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 	header *wire.BlockHeader, relevantTxs []*btcutil.Tx) {
+	// Preserve header.PrevBlock so subscribers can verify live parent
+	// continuity without issuing a GetBlockHeader lookup that can fail on
+	// discarded orphan headers.
 	ntfn := FilteredBlockConnected{
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{
@@ -600,6 +772,7 @@ func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 			},
 			Time: header.Timestamp,
 		},
+		PrevBlock: header.PrevBlock,
 	}
 	for _, tx := range relevantTxs {
 		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx.MsgTx(),
@@ -754,20 +927,33 @@ func (s *NeutrinoClient) dispatchRescanFinished() {
 	}
 }
 
-// notificationHandler queues and dequeues notifications. There are currently
-// no bounds on the queue, so the dequeue channel should be read continually to
-// avoid running out of memory.
+// notificationHandler queues and dequeues notifications for one Start() run.
+// Before Notifications() or Rescan() activates legacy buffering for the run,
+// it retains at most legacyPreActivationCap unread legacy entries and drops
+// later legacy notifications; once activated, the queue is unbounded and the
+// dequeue channel must be read continually to avoid running out of memory.
 func (s *NeutrinoClient) notificationHandler() {
+	defer s.wg.Done()
+
+	// Capture this run's stream and legacy activation flag under clientMtx
+	// so restarts cannot race with the active handler generation.
+	s.clientMtx.Lock()
+	stream := s.eventStream
+	legacyActive := s.legacyNotificationsActive
+	s.clientMtx.Unlock()
+
+	defer stream.close()
+
 	hash, height, err := s.GetBestBlock()
 	if err != nil {
 		log.Errorf("Failed to get best block from chain service: %s",
 			err)
 		s.Stop()
-		s.wg.Done()
 		return
 	}
 
 	bs := &waddrmgr.BlockStamp{Hash: *hash, Height: height}
+	intakeBS := bs
 
 	// TODO: Rather than leaving this as an unbounded queue for all types of
 	// notifications, try dropping ones where a later enqueued notification
@@ -776,15 +962,19 @@ func (s *NeutrinoClient) notificationHandler() {
 	// need to process earlier blockconnected notifications still waiting
 	// here.
 
-	var notifications []interface{}
+	// Seed the startup marker directly so scheduling cannot publish a
+	// startup event to a live subscriber that enrolled after Start.
+	next := any(ClientConnected{})
+	notifications := []any{next}
 	enqueue := s.enqueueNotification
-	var dequeue chan interface{}
-	var next interface{}
+	dequeue := s.dequeueNotification
+
 out:
 	for {
 		s.clientMtx.Lock()
 		rescanErr := s.rescanErr
 		s.clientMtx.Unlock()
+
 		select {
 		case n, ok := <-enqueue:
 			if !ok {
@@ -796,6 +986,32 @@ out:
 				// nil channel so no more reads can occur.
 				enqueue = nil
 				continue
+			}
+
+			// Offer live events at intake so subscribers do not wait
+			// for a reader of the shared notification queue.
+			if stream.hasSubscribers() {
+				stream.publish(n)
+			}
+
+			// While no legacy consumer is active, advance intakeBS
+			// (after scoped publication) and drop excess legacy
+			// entries past legacyPreActivationCap so scoped-only
+			// callers observe live tip progress without draining
+			// Notifications(). Once activated, BlockStamp serves bs,
+			// which advances only on dequeue to preserve the
+			// legacy-delivery fence.
+			if !legacyActive.Load() {
+				if blk, ok := n.(BlockConnected); ok {
+					intakeBS = &waddrmgr.BlockStamp{
+						Height: blk.Height,
+						Hash:   blk.Hash,
+					}
+				}
+
+				if len(notifications) >= legacyPreActivationCap {
+					continue
+				}
 			}
 			if len(notifications) == 0 {
 				next = n
@@ -829,7 +1045,11 @@ out:
 				log.Errorf("Neutrino rescan ended with error: %s", err)
 			}
 
-		case s.currentBlock <- bs:
+		case s.currentBlock <- blockStampSnapshot{
+			dequeued:     bs,
+			intake:       intakeBS,
+			legacyActive: legacyActive,
+		}:
 
 		case <-s.quit:
 			break out
@@ -838,7 +1058,6 @@ out:
 
 	s.Stop()
 	close(s.dequeueNotification)
-	s.wg.Done()
 }
 
 // MapRPCErr takes an error returned from calling RPC methods from various

@@ -5,10 +5,12 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -24,6 +26,25 @@ import (
 	"github.com/btcsuite/btcwallet/wtxmgr"
 )
 
+// blockStampSnapshot pairs the last-dequeued legacy BlockStamp with the
+// unactivated intake BlockStamp so BlockStamp() selects the active view
+// atomically even when the handler goroutine is already parked in select.
+type blockStampSnapshot struct {
+	dequeued     *waddrmgr.BlockStamp
+	intake       *waddrmgr.BlockStamp
+	legacyActive *atomic.Bool
+}
+
+// current returns the dequeued legacy stamp once legacy notifications are
+// active, or the intake stamp while the legacy queue remains unactivated.
+func (b blockStampSnapshot) current() *waddrmgr.BlockStamp {
+	if b.legacyActive.Load() {
+		return b.dequeued
+	}
+
+	return b.intake
+}
+
 // RPCClient represents a persistent client connection to a bitcoin RPC server
 // for information regarding the current best block chain.
 type RPCClient struct {
@@ -34,17 +55,47 @@ type RPCClient struct {
 
 	enqueueNotification chan interface{}
 	dequeueNotification chan interface{}
-	currentBlock        chan *waddrmgr.BlockStamp
+	eventStream         *chainEventStream
+	currentBlock        chan blockStampSnapshot
+
+	// legacyNotificationsActive enables unbounded legacy buffering once
+	// Notifications() or Rescan() is called.
+	legacyNotificationsActive atomic.Bool
 
 	quit    chan struct{}
 	wg      sync.WaitGroup
 	started bool
 	quitMtx sync.Mutex
+
+	// batchClients provides isolated HTTP POST batch RPC clients so
+	// concurrent callers avoid shared batchList corruption and POST
+	// serialization.
+	batchClients *batchClientPool
 }
 
 // A compile-time check to ensure that RPCClient satisfies the chain.Interface
 // interface.
 var _ Interface = (*RPCClient)(nil)
+
+// notificationHandlers builds the default btcd websocket callbacks shared by
+// NewRPCClient and NewRPCClientWithConfig. The deprecated btcd handlers remain
+// required for legacy chain.Interface notifications and active
+// EventSubscription block-disconnect delivery.
+//
+//nolint:staticcheck // Keep deprecated btcd callbacks for chain notifications.
+func (c *RPCClient) notificationHandlers() *rpcclient.NotificationHandlers {
+	return &rpcclient.NotificationHandlers{
+		OnClientConnected:        c.onClientConnect,
+		OnBlockConnected:         c.onBlockConnected,
+		OnBlockDisconnected:      c.onBlockDisconnected,
+		OnFilteredBlockConnected: c.onFilteredBlockConnected,
+		OnRelevantTxAccepted:     c.onRelevantTxAccepted,
+		OnRecvTx:                 c.onRecvTx,
+		OnRedeemingTx:            c.onRedeemingTx,
+		OnRescanFinished:         c.onRescanFinished,
+		OnRescanProgress:         c.onRescanProgress,
+	}
+}
 
 // NewRPCClient creates a client connection to the server described by the
 // connect string.  If disableTLS is false, the remote RPC certificate must be
@@ -76,23 +127,36 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		reconnectAttempts:   reconnectAttempts,
 		enqueueNotification: make(chan interface{}),
 		dequeueNotification: make(chan interface{}),
-		currentBlock:        make(chan *waddrmgr.BlockStamp),
+		currentBlock:        make(chan blockStampSnapshot),
 		quit:                make(chan struct{}),
 	}
-	ntfnCallbacks := &rpcclient.NotificationHandlers{
-		OnClientConnected:   client.onClientConnect,
-		OnBlockConnected:    client.onBlockConnected,
-		OnBlockDisconnected: client.onBlockDisconnected,
-		OnRecvTx:            client.onRecvTx,
-		OnRedeemingTx:       client.onRedeemingTx,
-		OnRescanFinished:    client.onRescanFinished,
-		OnRescanProgress:    client.onRescanProgress,
-	}
-	rpcClient, err := rpcclient.New(client.connConfig, ntfnCallbacks)
+	client.eventStream = newChainEventStream(chainParams, client)
+
+	rpcClient, err := rpcclient.New(
+		client.connConfig, client.notificationHandlers(),
+	)
 	if err != nil {
 		return nil, err
 	}
+
+	batchConfig := *client.connConfig
+
+	// The batch client is exclusively used for batch RPC calls, which
+	// require HTTP POST mode. Therefore, we explicitly set HTTPPostMode to
+	// true and clear the Endpoint field to ensure the batch client is
+	// correctly configured, regardless of the main client's WebSocket (ws)
+	// or HTTP POST configuration.
+	batchConfig.HTTPPostMode = true
+	batchConfig.Endpoint = ""
+
+	batchClients, err := newBatchClientPool(batchConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create batch client: %w", err)
+	}
+
+	client.batchClients = batchClients
 	client.Client = rpcClient
+
 	return client, nil
 }
 
@@ -170,23 +234,16 @@ func NewRPCClientWithConfig(cfg *RPCClientConfig) (*RPCClient, error) {
 		reconnectAttempts:   cfg.ReconnectAttempts,
 		enqueueNotification: make(chan interface{}),
 		dequeueNotification: make(chan interface{}),
-		currentBlock:        make(chan *waddrmgr.BlockStamp),
+		currentBlock:        make(chan blockStampSnapshot),
 		quit:                make(chan struct{}),
 	}
+	client.eventStream = newChainEventStream(cfg.Chain, client)
 
 	// Use the configed notification callbacks, if not set, default to the
 	// callbacks defined in this package.
 	ntfnCallbacks := cfg.NotificationHandlers
 	if ntfnCallbacks == nil {
-		ntfnCallbacks = &rpcclient.NotificationHandlers{
-			OnClientConnected:   client.onClientConnect,
-			OnBlockConnected:    client.onBlockConnected,
-			OnBlockDisconnected: client.onBlockDisconnected,
-			OnRecvTx:            client.onRecvTx,
-			OnRedeemingTx:       client.onRedeemingTx,
-			OnRescanFinished:    client.onRescanFinished,
-			OnRescanProgress:    client.onRescanProgress,
-		}
+		ntfnCallbacks = client.notificationHandlers()
 	}
 
 	// Create the RPC client using the above config.
@@ -195,7 +252,24 @@ func NewRPCClientWithConfig(cfg *RPCClientConfig) (*RPCClient, error) {
 		return nil, err
 	}
 
+	batchConfig := *cfg.Conn
+
+	// The batch client is exclusively used for batch RPC calls, which
+	// require HTTP POST mode. Therefore, we explicitly set HTTPPostMode to
+	// true and clear the Endpoint field to ensure the batch client is
+	// correctly configured, regardless of the main client's WebSocket (ws)
+	// or HTTP POST configuration.
+	batchConfig.HTTPPostMode = true
+	batchConfig.Endpoint = ""
+
+	batchClients, err := newBatchClientPool(batchConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create batch client: %w", err)
+	}
+
+	client.batchClients = batchClients
 	client.Client = rpcClient
+
 	return client, nil
 }
 
@@ -222,7 +296,7 @@ func (c *RPCClient) SubmitPackage(_ []*wire.MsgTx,
 // sent by the server.  After a limited number of connection attempts, this
 // function gives up, and therefore will not block forever waiting for the
 // connection to be established to a server that may not exist.
-func (c *RPCClient) Start(_ context.Context) error {
+func (c *RPCClient) Start(ctx context.Context) error {
 	err := c.Connect(c.reconnectAttempts)
 	if err != nil {
 		return err
@@ -239,31 +313,78 @@ func (c *RPCClient) Start(_ context.Context) error {
 		return errors.New("mismatched networks")
 	}
 
-	c.quitMtx.Lock()
-	c.started = true
-	c.quitMtx.Unlock()
+	// Query the initial best block before spawning handler(bs) so
+	// notifications enabled immediately after Start() cannot deadlock
+	// rpcclient's websocket reader against an in-flight GetBestBlock RPC.
+	// Bind ctx cancellation to signalShutdown so canceling Start unblocks
+	// the RPC immediately without waiting on an in-flight reconnect
+	// handshake.
+	stopCancel := context.AfterFunc(ctx, c.signalShutdown)
 
+	hash, height, err := c.GetBestBlock()
+	if !stopCancel() {
+		c.signalShutdown()
+
+		return ctx.Err()
+	}
+
+	if err != nil {
+		c.signalShutdown()
+
+		return fmt.Errorf("failed to receive best block from chain "+
+			"server: %w", err)
+	}
+
+	bs := &waddrmgr.BlockStamp{Hash: *hash, Height: height}
+
+	c.quitMtx.Lock()
+	defer c.quitMtx.Unlock()
+
+	// A concurrent Stop may have acquired quitMtx after GetBestBlock
+	// returned and retired the unstarted notification channels. Recheck
+	// quit under the same lock so Start returns ErrClientShutdown instead
+	// of spawning handler to close dequeueNotification a second time.
+	select {
+	case <-c.quit:
+		return rpcclient.ErrClientShutdown
+	default:
+	}
+
+	c.started = true
 	c.wg.Add(1)
-	go c.handler()
+
+	go c.handler(bs)
+
 	return nil
 }
 
-// Stop disconnects the client and signals the shutdown of all goroutines
-// started by Start.
-func (c *RPCClient) Stop() {
+// signalShutdown closes quit, shuts down both underlying RPC clients, and
+// retires unstarted notification channels without waiting for RPC worker
+// goroutines to exit.
+func (c *RPCClient) signalShutdown() {
 	c.quitMtx.Lock()
+	defer c.quitMtx.Unlock()
+
 	select {
 	case <-c.quit:
 	default:
 		close(c.quit)
 		c.Client.Shutdown()
-		c.Client.WaitForShutdown()
+		c.batchClients.Shutdown()
 
 		if !c.started {
+			c.eventStream.close()
 			close(c.dequeueNotification)
 		}
 	}
-	c.quitMtx.Unlock()
+}
+
+// Stop disconnects the client, signals shutdown of all goroutines started by
+// Start, and waits for both underlying RPC clients to exit.
+func (c *RPCClient) Stop() {
+	c.signalShutdown()
+	c.Client.WaitForShutdown()
+	c.batchClients.WaitForShutdown()
 }
 
 // IsCurrent returns whether the chain backend considers its view of the network
@@ -283,9 +404,13 @@ func (c *RPCClient) IsCurrent() bool {
 // Rescan wraps the normal Rescan command with an additional parameter that
 // allows us to map an outpoint to the address in the chain that it pays to.
 // This is useful when using BIP 158 filters as they include the prev pkScript
-// rather than the full outpoint.
+// rather than the full outpoint. Calling Rescan activates unbounded legacy
+// Notifications() buffering; drain Notifications() per its contract.
 func (c *RPCClient) Rescan(startHash *chainhash.Hash, addrs []address.Address,
 	outPoints map[wire.OutPoint]address.Address) error {
+
+	// Enable unbounded legacy buffering before async rescan callbacks fire.
+	c.legacyNotificationsActive.Store(true)
 
 	flatOutpoints := make([]*wire.OutPoint, 0, len(outPoints))
 	for ops := range outPoints {
@@ -297,27 +422,121 @@ func (c *RPCClient) Rescan(startHash *chainhash.Hash, addrs []address.Address,
 	return c.Client.Rescan(startHash, addrs, flatOutpoints) // nolint:staticcheck
 }
 
-// WaitForShutdown blocks until both the client has finished disconnecting
-// and all handlers have exited.
+// NotifyReceived registers addresses with both btcd's legacy notification
+// filter and LoadTxFilter so legacy Notifications() receives matching txns and
+// btcd's shared filter includes them; EventSubscription delivery still
+// requires enrolling watches via EventSubscription.WatchAddrs.
+func (c *RPCClient) NotifyReceived(addrs []address.Address) error {
+	// Keep legacy NotifyReceived for OnRecvTx consumers alongside
+	// LoadTxFilter.
+	//nolint:staticcheck
+	err := c.Client.NotifyReceived(addrs)
+	if err != nil {
+		return err
+	}
+
+	if len(addrs) == 0 {
+		return nil
+	}
+
+	return c.LoadTxFilter(false, addrs, nil)
+}
+
+// NotifySpent registers outpoints with both btcd's legacy notification filter
+// and LoadTxFilter without stealth-enabling NotifyBlocks.
+func (c *RPCClient) NotifySpent(points []*wire.OutPoint) error {
+	flat := make([]wire.OutPoint, len(points))
+	for i, op := range points {
+		if op == nil {
+			return fmt.Errorf("%w: nil outpoint at index %d",
+				ErrInvalidParam, i)
+		}
+
+		flat[i] = *op
+	}
+
+	// Keep legacy NotifySpent for OnRedeemingTx consumers alongside
+	// LoadTxFilter.
+	//nolint:staticcheck
+	err := c.Client.NotifySpent(points)
+	if err != nil {
+		return err
+	}
+
+	if len(flat) == 0 {
+		return nil
+	}
+
+	return c.LoadTxFilter(false, nil, flat)
+}
+
+// WatchAddrsFromTip registers addresses with btcd's transaction notification
+// filters without issuing a rescan. The context is checked before registration
+// so a canceled delivery attempt cannot introduce new watches.
+func (c *RPCClient) WatchAddrsFromTip(ctx context.Context,
+	addrs []address.Address) error {
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	return c.NotifyReceived(addrs)
+}
+
+// GetCFilter returns a compact filter for the given block hash and filter
+// type. It wraps the underlying rpcclient method and converts the result to a
+// *gcs.Filter.
+func (c *RPCClient) GetCFilter(hash *chainhash.Hash,
+	filterType wire.FilterType) (*gcs.Filter, error) {
+
+	rawFilter, err := c.Client.GetCFilter(hash, filterType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get filter: %w", err)
+	}
+
+	filter, err := gcs.FromNBytes(
+		builder.DefaultP, builder.DefaultM, rawFilter.Data,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create filter from bytes: %w",
+			err)
+	}
+
+	return filter, nil
+}
+
+// WaitForShutdown blocks until both underlying RPC clients have finished
+// disconnecting and all handlers have exited.
 func (c *RPCClient) WaitForShutdown() {
 	c.Client.WaitForShutdown()
+	c.batchClients.WaitForShutdown()
 	c.wg.Wait()
 }
 
 // Notifications returns a channel of parsed notifications sent by the remote
-// bitcoin RPC server.  This channel must be continually read or the process
-// may abort for running out memory, as unread notifications are queued for
-// later reads.
+// bitcoin RPC server and activates unbounded legacy buffering; see
+// Interface.Notifications for the pre-activation retention and drain contract.
 func (c *RPCClient) Notifications() <-chan interface{} {
+	// Enable unbounded legacy queuing now that a caller requested it.
+	c.legacyNotificationsActive.Store(true)
+
 	return c.dequeueNotification
+}
+
+// SubscribeChainEvents enrolls a reader on the started RPCClient.
+func (c *RPCClient) SubscribeChainEvents(
+	ctx context.Context) EventSubscription {
+
+	return c.eventStream.subscribe(ctx)
 }
 
 // BlockStamp returns the latest block notified by the client, or an error
 // if the client has been shut down.
 func (c *RPCClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
 	select {
-	case bs := <-c.currentBlock:
-		return bs, nil
+	case snap := <-c.currentBlock:
+		return snap.current(), nil
 	case <-c.quit:
 		return nil, errors.New("disconnected")
 	}
@@ -347,7 +566,9 @@ func (c *RPCClient) FilterBlocks(
 	// the filter returns a positive match, the full block is then requested
 	// and scanned for addresses using the block filterer.
 	for i, blk := range req.Blocks {
-		rawFilter, err := c.GetCFilter(&blk.Hash, wire.GCSFilterRegular)
+		rawFilter, err := c.Client.GetCFilter(
+			&blk.Hash, wire.GCSFilterRegular,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -452,16 +673,83 @@ func (c *RPCClient) onBlockConnected(hash *chainhash.Hash, height int32, time ti
 }
 
 func (c *RPCClient) onBlockDisconnected(hash *chainhash.Hash, height int32, time time.Time) {
-	select {
-	case c.enqueueNotification <- BlockDisconnected{
+	ntfn := BlockDisconnected{
 		Block: wtxmgr.Block{
 			Hash:   *hash,
 			Height: height,
 		},
 		Time: time,
-	}:
+	}
+	if c.eventStream.hasSubscribers() {
+		c.eventStream.publish(ntfn)
+	}
+
+	select {
+	case c.enqueueNotification <- ntfn:
 	case <-c.quit:
 	}
+}
+
+// onFilteredBlockConnected publishes btcd's atomic filtered block notification
+// directly to EventSubscription in websocket wire order.
+func (c *RPCClient) onFilteredBlockConnected(height int32,
+	header *wire.BlockHeader, txs []*btcutil.Tx) {
+
+	if !c.eventStream.hasSubscribers() {
+		return
+	}
+
+	recs := make([]*wtxmgr.TxRecord, 0, len(txs))
+	for _, tx := range txs {
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(
+			tx.MsgTx(), header.Timestamp,
+		)
+		if err != nil {
+			log.Errorf("Cannot create filtered block tx: %v", err)
+			continue
+		}
+
+		recs = append(recs, rec)
+	}
+
+	blk := &wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Hash: header.BlockHash(), Height: height},
+		Time:  header.Timestamp,
+	}
+
+	// Preserve header.PrevBlock so subscribers can verify live parent
+	// continuity without issuing an extra GetBlockHeader RPC.
+	c.eventStream.publish(FilteredBlockConnected{
+		Block:       blk,
+		PrevBlock:   header.PrevBlock,
+		RelevantTxs: recs,
+	})
+}
+
+// onRelevantTxAccepted decodes rawTx via wire.MsgTx so witness txns keep their
+// canonical txid, and publishes an unconfirmed RelevantTx to EventSubscription.
+func (c *RPCClient) onRelevantTxAccepted(rawTx []byte) {
+	if !c.eventStream.hasSubscribers() {
+		return
+	}
+
+	var msgTx wire.MsgTx
+
+	err := msgTx.Deserialize(bytes.NewReader(rawTx))
+	if err != nil {
+		log.Errorf("Cannot deserialize relevant tx: %v", err)
+
+		return
+	}
+
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(&msgTx, time.Now())
+	if err != nil {
+		log.Errorf("Cannot create relevant tx record: %v", err)
+
+		return
+	}
+
+	c.eventStream.publish(RelevantTx{rec, nil})
 }
 
 func (c *RPCClient) onRecvTx(tx *btcutil.Tx, block *btcjson.BlockDetails) {
@@ -504,18 +792,73 @@ func (c *RPCClient) onRescanFinished(hash *chainhash.Hash, height int32, blkTime
 
 }
 
-// handler maintains a queue of notifications and the current state (best
-// block) of the chain.
-func (c *RPCClient) handler() {
-	hash, height, err := c.GetBestBlock()
-	if err != nil {
-		log.Errorf("Failed to receive best block from chain server: %v", err)
-		c.Stop()
-		c.wg.Done()
-		return
+// blockStampFromConnected returns a BlockStamp when n is BlockConnected, or
+// fallback otherwise.
+func blockStampFromConnected(n any,
+	fallback *waddrmgr.BlockStamp) *waddrmgr.BlockStamp {
+
+	if blk, ok := n.(BlockConnected); ok {
+		return &waddrmgr.BlockStamp{
+			Height: blk.Height,
+			Hash:   blk.Hash,
+		}
 	}
 
-	bs := &waddrmgr.BlockStamp{Hash: *hash, Height: height}
+	return fallback
+}
+
+// enqueueLegacyNotification updates intakeBS while unactivated and appends n
+// to notifications unless the pre-activation cap (reserving one slot for the
+// initial async ClientConnected marker) drops it.
+func (c *RPCClient) enqueueLegacyNotification(notifications []any, n any,
+	hasClientConnected *bool, intakeBS **waddrmgr.BlockStamp) []any {
+
+	_, isConnected := n.(ClientConnected)
+	if !c.legacyNotificationsActive.Load() {
+		*intakeBS = blockStampFromConnected(n, *intakeBS)
+
+		limit := legacyPreActivationCap
+		if !*hasClientConnected && !isConnected {
+			limit--
+		}
+
+		if len(notifications) >= limit {
+			return notifications
+		}
+	}
+
+	*hasClientConnected = *hasClientConnected || isConnected
+
+	return append(notifications, n)
+}
+
+// dequeueLegacyNotification removes the delivered head from notifications and
+// returns the remaining slice, next head, updated dequeue channel, and whether
+// the handler loop can exit because enqueue is already closed.
+func dequeueLegacyNotification(notifications []any, dequeue chan any,
+	enqueueClosed bool) ([]any, any, chan any, bool) {
+
+	notifications[0] = nil
+
+	notifications = notifications[1:]
+	if len(notifications) != 0 {
+		return notifications, notifications[0], dequeue, false
+	}
+
+	return notifications, nil, nil, enqueueClosed
+}
+
+// handler delivers native notifications, maintains the last notified block,
+// and buffers legacy notifications up to legacyPreActivationCap (reserving one
+// slot for the initial ClientConnected marker) until Notifications() or
+// Rescan() activates unbounded FIFO buffering that must be drained continually.
+func (c *RPCClient) handler(bs *waddrmgr.BlockStamp) {
+	defer c.wg.Done()
+
+	stream := c.eventStream
+	defer stream.close()
+
+	intakeBS := bs
 
 	// TODO: Rather than leaving this as an unbounded queue for all types of
 	// notifications, try dropping ones where a later enqueued notification
@@ -524,10 +867,15 @@ func (c *RPCClient) handler() {
 	// need to process earlier blockconnected notifications still waiting
 	// here.
 
-	var notifications []interface{}
+	var notifications []any
+
 	enqueue := c.enqueueNotification
-	var dequeue chan interface{}
-	var next interface{}
+
+	var dequeue chan any
+
+	var next any
+
+	hasClientConnected := false
 out:
 	for {
 		select {
@@ -542,43 +890,46 @@ out:
 				enqueue = nil
 				continue
 			}
-			if len(notifications) == 0 {
-				next = n
+
+			// While no legacy consumer is active, advance intakeBS
+			// and bound unread legacy entries. Once activated,
+			// BlockStamp serves bs, which advances only on dequeue
+			// to preserve the legacy-delivery fence.
+			notifications = c.enqueueLegacyNotification(
+				notifications, n, &hasClientConnected,
+				&intakeBS,
+			)
+			if len(notifications) == 1 {
+				next = notifications[0]
 				dequeue = c.dequeueNotification
 			}
-			notifications = append(notifications, n)
 
 		case dequeue <- next:
-			if n, ok := next.(BlockConnected); ok {
-				bs = &waddrmgr.BlockStamp{
-					Height: n.Height,
-					Hash:   n.Hash,
-				}
+			bs = blockStampFromConnected(next, bs)
+
+			var done bool
+
+			notifications, next, dequeue, done =
+				dequeueLegacyNotification(
+					notifications, dequeue, enqueue == nil,
+				)
+			if done {
+				break out
 			}
 
-			notifications[0] = nil
-			notifications = notifications[1:]
-			if len(notifications) != 0 {
-				next = notifications[0]
-			} else {
-				// If no more notifications can be enqueued, the
-				// queue is finished.
-				if enqueue == nil {
-					break out
-				}
-				dequeue = nil
-			}
-
-		case c.currentBlock <- bs:
+		case c.currentBlock <- blockStampSnapshot{
+			dequeued:     bs,
+			intake:       intakeBS,
+			legacyActive: &c.legacyNotificationsActive,
+		}:
 
 		case <-c.quit:
 			break out
 		}
 	}
 
-	c.Stop()
+	c.signalShutdown()
 	close(c.dequeueNotification)
-	c.wg.Done()
 }
 
 // POSTClient creates the equivalent HTTP POST rpcclient.Client.
@@ -653,4 +1004,82 @@ func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx,
 	}
 
 	return txid, nil
+}
+
+// GetBlockHashes returns a slice of block hashes for the given height range.
+func (c *RPCClient) GetBlockHashes(startHeight,
+	endHeight int64) ([]chainhash.Hash, error) {
+
+	return c.batchClients.getBlockHashes(startHeight, endHeight)
+}
+
+// GetCFilters returns a slice of filters for the given block hashes.
+func (c *RPCClient) GetCFilters(hashes []chainhash.Hash,
+	filterType wire.FilterType) ([]*gcs.Filter, error) {
+
+	var filters []*gcs.Filter
+
+	// Run the batch on an isolated client to avoid shared batchList races.
+	err := c.batchClients.withClient(func(client *rpcclient.Client) error {
+		filters = make([]*gcs.Filter, 0, len(hashes))
+		futures := make(
+			[]rpcclient.FutureGetCFilterResult, 0, len(hashes),
+		)
+
+		for _, hash := range hashes {
+			futures = append(
+				futures,
+				client.GetCFilterAsync(&hash, filterType),
+			)
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = c.batchClients.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			msgFilter, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			filter, err := gcs.FromNBytes(
+				builder.DefaultP, builder.DefaultM,
+				msgFilter.Data,
+			)
+			if err != nil {
+				return fmt.Errorf("parse cfilter: %w", err)
+			}
+
+			filters = append(filters, filter)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return filters, nil
+}
+
+// GetBlocks returns a slice of full blocks for the given block hashes.
+func (c *RPCClient) GetBlocks(hashes []chainhash.Hash) (
+	[]*wire.MsgBlock, error) {
+
+	return c.batchClients.getBlocks(hashes)
+}
+
+// GetBlockHeaders returns a slice of block headers for the given block hashes.
+func (c *RPCClient) GetBlockHeaders(hashes []chainhash.Hash) (
+	[]*wire.BlockHeader, error) {
+
+	return c.batchClients.getBlockHeaders(hashes)
 }

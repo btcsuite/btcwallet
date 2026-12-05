@@ -7,9 +7,12 @@ package wtxmgr
 
 import (
 	"fmt"
+	"math"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 )
 
@@ -21,6 +24,9 @@ type CreditRecord struct {
 	Index  uint32
 	Spent  bool
 	Change bool
+
+	// Locked indicates whether the output is locked by the wallet.
+	Locked bool
 }
 
 // DebitRecord contains metadata regarding a transaction debit for a known
@@ -76,6 +82,12 @@ func (s *Store) minedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash, r
 			spent := existsRawUnminedInput(ns, k) != nil
 			credIter.elem.Spent = spent
 		}
+
+		// Check if locked.
+		op := wire.OutPoint{Hash: *txHash, Index: credIter.elem.Index}
+		_, _, locked := isLockedOutput(ns, op, s.clock.Now())
+		credIter.elem.Locked = locked
+
 		details.Credits = append(details.Credits, credIter.elem)
 	}
 	if credIter.err != nil {
@@ -124,6 +136,12 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 
 		// Set the Spent field since this is not done by the iterator.
 		it.elem.Spent = existsRawUnminedInput(ns, it.ck) != nil
+
+		// Check if locked.
+		op := wire.OutPoint{Hash: *txHash, Index: it.elem.Index}
+		_, _, locked := isLockedOutput(ns, op, s.clock.Now())
+		it.elem.Locked = locked
+
 		details.Credits = append(details.Credits, it.elem)
 	}
 	if it.err != nil {
@@ -184,7 +202,7 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 func (s *Store) TxLabel(ns walletdb.ReadBucket, txHash chainhash.Hash) (string,
 	error) {
 
-	label, err := FetchTxLabel(ns, txHash)
+	label, err := s.FetchTxLabel(ns, txHash)
 	switch err {
 	// If there are no saved labels yet (the bucket has not been created) or
 	// there is not a label for this particular tx, we ignore the error.
@@ -201,30 +219,6 @@ func (s *Store) TxLabel(ns walletdb.ReadBucket, txHash chainhash.Hash) (string,
 	// Otherwise, another error occurred while looking uo the label, so we
 	// return it.
 	return "", err
-}
-
-// TxDetails looks up all recorded details regarding a transaction with some
-// hash.  In case of a hash collision, the most recent transaction with a
-// matching hash is returned.
-//
-// Not finding a transaction with this hash is not an error.  In this case,
-// a nil TxDetails is returned.
-func (s *Store) TxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash) (*TxDetails, error) {
-	// First, check whether there exists an unmined transaction with this
-	// hash.  Use it if found.
-	v := existsRawUnmined(ns, txHash[:])
-	if v != nil {
-		return s.unminedTxDetails(ns, txHash, v)
-	}
-
-	// Otherwise, if there exists a mined transaction with this matching
-	// hash, skip over to the newest and begin fetching all details.
-	k, v := latestTxRecord(ns, txHash)
-	if v == nil {
-		// not found
-		return nil, nil
-	}
-	return s.minedTxDetails(ns, txHash, k, v)
 }
 
 // UniqueTxDetails looks up all recorded details for a transaction recorded
@@ -357,38 +351,6 @@ func (s *Store) rangeBlockTransactions(ns walletdb.ReadBucket, begin, end int32,
 	return false, blockIter.err
 }
 
-// RangeTransactions runs the function f on all transaction details between
-// blocks on the best chain over the height range [begin,end].  The special
-// height -1 may be used to also include unmined transactions.  If the end
-// height comes before the begin height, blocks are iterated in reverse order
-// and unmined transactions (if any) are processed first.
-//
-// The function f may return an error which, if non-nil, is propagated to the
-// caller.  Additionally, a boolean return value allows exiting the function
-// early without reading any additional transactions early when true.
-//
-// All calls to f are guaranteed to be passed a slice with more than zero
-// elements.  The slice may be reused for multiple blocks, so it is not safe to
-// use it after the loop iteration it was acquired.
-func (s *Store) RangeTransactions(ns walletdb.ReadBucket, begin, end int32,
-	f func([]TxDetails) (bool, error)) error {
-
-	var addedUnmined bool
-	if begin < 0 {
-		brk, err := s.rangeUnminedTransactions(ns, f)
-		if err != nil || brk {
-			return err
-		}
-		addedUnmined = true
-	}
-
-	brk, err := s.rangeBlockTransactions(ns, begin, end, f)
-	if err == nil && !brk && !addedUnmined && end < 0 {
-		_, err = s.rangeUnminedTransactions(ns, f)
-	}
-	return err
-}
-
 // BlockHash returns the block hash recorded at height, or nil if that height
 // contains no mined wallet transactions. It can be used to distinguish a
 // matching disconnect from a stale notification before rolling back history.
@@ -478,4 +440,160 @@ func (s *Store) PreviousPkScripts(ns walletdb.ReadBucket, rec *TxRecord, block *
 	}
 
 	return pkScripts, nil
+}
+
+// getMinedUtxo constructs a Credit for a mined UTXO from the raw database
+// value.
+func (s *Store) getMinedUtxo(ns walletdb.ReadBucket, outpoint wire.OutPoint,
+	unspentVal []byte) (*Credit, error) {
+
+	var block Block
+	err := readUnspentBlock(unspentVal, &block)
+	if err != nil {
+		return nil, err
+	}
+
+	// We have the block, now fetch the full transaction record.
+	rec, err := fetchTxRecord(ns, &outpoint.Hash, &block)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure the output index is valid for the transaction.
+	if int(outpoint.Index) >= len(rec.MsgTx.TxOut) {
+		str := fmt.Sprintf("mined credit %v references "+
+			"non-existent output index", outpoint)
+		return nil, storeError(ErrData, str, nil)
+	}
+	txOut := rec.MsgTx.TxOut[outpoint.Index]
+
+	blockTime, err := fetchBlockTime(ns, block.Height)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _, locked := isLockedOutput(ns, outpoint, s.clock.Now())
+
+	credit := &Credit{
+		OutPoint: outpoint,
+		BlockMeta: BlockMeta{
+			Block: block,
+			Time:  blockTime,
+		},
+		Amount:       btcutil.Amount(txOut.Value),
+		PkScript:     txOut.PkScript,
+		Received:     rec.Received,
+		FromCoinBase: blockchain.IsCoinBaseTx(&rec.MsgTx),
+		Locked:       locked,
+	}
+	return credit, nil
+}
+
+// getUnminedUtxo constructs a Credit for an unmined UTXO.
+func (s *Store) getUnminedUtxo(ns walletdb.ReadBucket,
+	outpoint wire.OutPoint) (*Credit, error) {
+
+	// The outpoint is an unmined credit. We need to fetch the
+	// full transaction to get all the credit details.
+	recVal := existsRawUnmined(ns, outpoint.Hash[:])
+	if recVal == nil {
+		// This would indicate a store inconsistency.
+		str := fmt.Sprintf("unmined credit %v has no matching "+
+			"unmined tx record", outpoint)
+		return nil, storeError(ErrData, str, nil)
+	}
+
+	var rec TxRecord
+	err := readRawTxRecord(&outpoint.Hash, recVal, &rec)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure the output index is valid for the transaction.
+	if int(outpoint.Index) >= len(rec.MsgTx.TxOut) {
+		str := fmt.Sprintf("unmined credit %v references "+
+			"non-existent output index", outpoint)
+		return nil, storeError(ErrData, str, nil)
+	}
+	txOut := rec.MsgTx.TxOut[outpoint.Index]
+
+	_, _, locked := isLockedOutput(ns, outpoint, s.clock.Now())
+
+	credit := &Credit{
+		OutPoint: outpoint,
+		BlockMeta: BlockMeta{
+			Block: Block{Height: -1},
+		},
+		Amount:       btcutil.Amount(txOut.Value),
+		PkScript:     txOut.PkScript,
+		Received:     rec.Received,
+		FromCoinBase: false, // Unmined can't be coinbase.
+		Locked:       locked,
+	}
+	return credit, nil
+}
+
+// TODO(yy): This method is inefficient as it requires multiple database
+// lookups (unspent, tx records) to construct the full credit. This
+// should be optimized by denormalizing the unspent bucket to include
+// the amount and pkScript directly.
+//
+// TODO(yy): This function only confirms the existence of a UTXO but does
+// not guarantee its spendability. A more comprehensive version should
+// also check the 'unminedInputs' and 'lockedOutputs' buckets.
+//
+// GetUtxo returns the credit for a given outpoint, if it is known to the
+// store as a UTXO. It checks for mined (confirmed) UTXOs first, and then
+// unmined (unconfirmed) credits. If the UTXO is not found, ErrUtxoNotFound is
+// returned. This function does not determine if the UTXO is spent by an
+// unmined transaction or locked.
+func (s *Store) GetUtxo(ns walletdb.ReadBucket,
+	outpoint wire.OutPoint) (*Credit, error) {
+
+	k := canonicalOutPoint(&outpoint.Hash, outpoint.Index)
+
+	// First, check if the UTXO is a mined and unspent credit.
+	unspentVal := ns.NestedReadBucket(bucketUnspent).Get(k)
+	if unspentVal != nil {
+		return s.getMinedUtxo(ns, outpoint, unspentVal)
+	}
+
+	// If not found in mined, check if it's an unconfirmed credit.
+	v := existsRawUnminedCredit(ns, k)
+	if v != nil {
+		return s.getUnminedUtxo(ns, outpoint)
+	}
+
+	// If not found in either bucket, it's not a known UTXO.
+	return nil, ErrUtxoNotFound
+}
+
+// PartitionBlockHistory snapshots mined history at height and above using the
+// caller's canonical-chain predicate. Canonical records before the first orphan
+// are omitted because they need no rollback. Returned slices retain block and
+// transaction order and must be used in the same database transaction.
+func (s *Store) PartitionBlockHistory(ns walletdb.ReadBucket, height int32,
+	isCanonical func(Block) (bool, error)) ([]TxDetails, []TxDetails, error) {
+
+	var canonical, orphaned []TxDetails
+
+	err := s.RangeTransactions(ns, height, math.MaxInt32,
+		func(details []TxDetails) (bool, error) {
+			keep, err := isCanonical(details[0].Block.Block)
+			if err != nil {
+				return false, err
+			}
+
+			// RangeTransactions reuses its slice, so copy every entry
+			// needed after the query finishes, including later survivors.
+			if !keep {
+				orphaned = append(orphaned, details...)
+			} else if len(orphaned) != 0 {
+				canonical = append(canonical, details...)
+			}
+
+			return false, nil
+		})
+
+	return canonical, orphaned, err
 }

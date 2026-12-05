@@ -7,6 +7,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/gcs"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -18,6 +19,10 @@ import (
 // determine if a backend is considered "current", i.e. synced to the tip of
 // the chain.
 const isCurrentDelta = 2 * time.Hour
+
+// legacyPreActivationCap bounds unread legacy Notifications() entries retained
+// before Notifications() or Rescan() activates unbounded legacy buffering.
+const legacyPreActivationCap = 20
 
 // BackEnds returns a list of the available back ends.
 // TODO: Refactor each into a driver and use dynamic registration.
@@ -44,19 +49,97 @@ type Interface interface {
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	IsCurrent() bool
+	GetCFilter(hash *chainhash.Hash,
+		filterType wire.FilterType) (*gcs.Filter, error)
 	FilterBlocks(*FilterBlocksRequest) (*FilterBlocksResponse, error)
 	BlockStamp() (*waddrmgr.BlockStamp, error)
 	SendRawTransaction(*wire.MsgTx, bool) (*chainhash.Hash, error)
+	// Rescan initiates a legacy historical rescan. Calling Rescan activates
+	// unbounded legacy Notifications() buffering for the current run; drain
+	// Notifications() continually per its contract.
 	Rescan(*chainhash.Hash, []address.Address,
 		map[wire.OutPoint]address.Address) error
 	NotifyReceived([]address.Address) error
+
+	// NotifySpent adds outpoints to the full-node transaction watch set.
+	// Notifications may describe unmined or confirmed spends; this does not
+	// promise a complete mempool snapshot. Neutrino treats this as a no-op;
+	// its confirmed spends are discovered by block scanning.
+	NotifySpent([]*wire.OutPoint) error
+
+	// WatchAddrsFromTip requests address notification registration after a
+	// context cancellation preflight. Btcd and bitcoind add only live filter
+	// entries. Neutrino temporarily retains NotifyReceived's legacy historical
+	// behavior until its live-watch lifecycle receives a dedicated design.
+	WatchAddrsFromTip(context.Context, []address.Address) error
 	NotifyBlocks() error
+
+	// Notifications returns the client's shared legacy notification queue.
+	// Before Notifications() or Rescan() is called for the current run,
+	// backends retain at most 20 startup notifications (preserving the
+	// initial ClientConnected marker), permanently drop later legacy
+	// notifications, and advance BlockStamp on BlockConnected intake (on
+	// btcd and Neutrino). Calling Notifications() or Rescan() activates
+	// unbounded FIFO buffering; drain continually once activated, and on
+	// btcd and Neutrino BlockStamp advances on legacy BlockConnected
+	// dequeue. Backends allocating a fresh stream in Start (e.g.
+	// NeutrinoClient, nil before Start and reset on restart) require
+	// calling Notifications() after each Start and before enabling
+	// notification producers for lossless delivery.
+	//
+	// Deprecated: Use [Interface.SubscribeChainEvents] for independent
+	// subscriptions.
 	Notifications() <-chan interface{}
+
+	// SubscribeChainEvents enrolls an independent reader on a started
+	// client, delivering strictly ordered block [Event] values on
+	// [EventSubscription.BlockEvents] and best-effort unconfirmed matching
+	// txns on [EventSubscription.MempoolTxns]. Call NotifyBlocks for block
+	// events and block-confirmed output spend tracking. Use
+	// [EventSubscription.WatchAddrs] and [EventSubscription.WatchOutputs]
+	// for scoped tx watches; local watch routing is retained until
+	// retirement, while backend-wide filter resets (LoadTxFilter) or
+	// Neutrino Rescan replacements clear native coverage unless watches are
+	// re-registered. Overflowing BlockEvents closes both delivery channels
+	// and ends the subscription with [ErrEventSubscriptionBufferFull],
+	// whereas a full MempoolTxns buffer drops incoming mempool txns without
+	// retiring the subscription. Check [EventSubscription.Err] after
+	// [EventSubscription.Done] closes (Cancel and ctx cancellation report
+	// the context error; source shutdown reports nil), and call
+	// [EventSubscription.Cancel] or cancel ctx when finished.
+	SubscribeChainEvents(ctx context.Context) EventSubscription
+
 	BackEnd() string
 	TestMempoolAccept([]*wire.MsgTx, float64) ([]*btcjson.TestMempoolAcceptResult, error)
 	SubmitPackage(txns []*wire.MsgTx,
 		maxFeeRate *float64) (*btcjson.SubmitPackageResult, error)
 	MapRPCErr(err error) error
+
+	// Batching methods for optimized scanning.
+	//
+	// GetBlockHashes returns a slice of block hashes for the given height
+	// range (inclusive).
+	//
+	// NOTE: This is a batching method, designed for optimized scanning.
+	GetBlockHashes(startHeight, endHeight int64) ([]chainhash.Hash, error)
+
+	// GetCFilters returns a slice of compact filters for the given block
+	// hashes and filter type.
+	//
+	// NOTE: This is a batching method, designed for optimized scanning.
+	GetCFilters(hashes []chainhash.Hash,
+		filterType wire.FilterType) ([]*gcs.Filter, error)
+
+	// GetBlocks returns a slice of full blocks for the given block hashes.
+	//
+	// NOTE: This is a batching method, designed for optimized scanning.
+	GetBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock, error)
+
+	// GetBlockHeaders returns a slice of block headers for the given block
+	// hashes.
+	//
+	// NOTE: This is a batching method, designed for optimized scanning.
+	GetBlockHeaders(hashes []chainhash.Hash) ([]*wire.BlockHeader, error)
 }
 
 // Notification types.  These are defined here and processed from from reading
@@ -76,7 +159,12 @@ type (
 	// both block and relevant transaction information in one struct, which
 	// allows atomic updates.
 	FilteredBlockConnected struct {
-		Block       *wtxmgr.BlockMeta
+		Block *wtxmgr.BlockMeta
+
+		// PrevBlock carries the connected block header's parent hash so
+		// subscribers can verify continuity without an extra header RPC.
+		PrevBlock chainhash.Hash
+
 		RelevantTxs []*wtxmgr.TxRecord
 	}
 

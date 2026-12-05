@@ -20,6 +20,7 @@ import (
 	"github.com/btcsuite/btcwallet/walletdb"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/stretchr/testify/require"
 )
 
 // Received transaction output for mainnet outpoint
@@ -2383,7 +2384,7 @@ func TestTxLabel(t *testing.T) {
 
 		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 			var err error
-			label, err = FetchTxLabel(getBucket(tx), labelTx)
+			label, err = store.FetchTxLabel(getBucket(tx), labelTx)
 			return err
 		})
 
@@ -2431,6 +2432,65 @@ func TestTxLabel(t *testing.T) {
 	if err != ErrTxLabelNotFound {
 		t.Fatalf("expected: %v, got: %v", ErrTxLabelNotFound, err)
 	}
+}
+
+// TestDeleteTxLabel tests removing a transaction's label, which is how a
+// transaction with no label is recorded: the entry is absent rather than
+// present and empty, because a stored zero-length label reads back as an
+// error.
+func TestDeleteTxLabel(t *testing.T) {
+	t.Parallel()
+
+	store, db, err := testStore(t)
+	require.NoError(t, err)
+	defer db.Close()
+
+	txid := &chainhash.Hash{3}
+
+	getBucket := func(tx walletdb.ReadWriteTx) walletdb.ReadWriteBucket {
+		testBucket := tx.ReadWriteBucket(namespaceKey)
+		require.NotNil(t, testBucket)
+
+		return testBucket
+	}
+
+	tryDeleteLabel := func() error {
+		return walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return store.DeleteTxLabel(getBucket(tx), *txid)
+		})
+	}
+
+	// Deleting before any label has been written must succeed: the caller
+	// asked for a transaction with no label and already has one.
+	err = tryDeleteLabel()
+	require.NoError(t, err)
+
+	// Write a label, then remove it.
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		return store.PutTxLabel(getBucket(tx), *txid, "test label")
+	})
+	require.NoError(t, err)
+
+	err = tryDeleteLabel()
+	require.NoError(t, err)
+
+	// The label is gone rather than empty, so the lookup that reports a
+	// missing label is what answers now.
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		testBucket := tx.ReadBucket(namespaceKey)
+		require.NotNil(t, testBucket)
+
+		_, err := store.FetchTxLabel(testBucket, *txid)
+		require.ErrorIs(t, err, ErrTxLabelNotFound)
+
+		// The wallet-facing read reports it as no label at all.
+		label, err := store.TxLabel(testBucket, *txid)
+		require.NoError(t, err)
+		require.Empty(t, label)
+
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func assertBalance(t *testing.T, s *Store, ns walletdb.ReadWriteBucket,
@@ -2521,38 +2581,12 @@ func assertOutputLocksExist(t *testing.T, s *Store, ns walletdb.ReadBucket,
 	}
 }
 
-func assertRetainedLock(t *testing.T, s *Store, ns walletdb.ReadBucket,
-	releaseConfs uint32, spendHeight int32) {
-
-	t.Helper()
-
-	locks, err := s.ListLockedOutputs(ns)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(locks) != 1 {
-		t.Fatalf("expected one retained lock, got %d", len(locks))
-	}
-
-	lock := locks[0]
-	if lock.ReleaseAfterSpendConfs != releaseConfs {
-		t.Fatalf("expected maturity %d, got %d", releaseConfs,
-			lock.ReleaseAfterSpendConfs)
-	}
-
-	if lock.ConfirmedSpendHeight != spendHeight {
-		t.Fatalf("expected spend height %d, got %d", spendHeight,
-			lock.ConfirmedSpendHeight)
-	}
-}
-
 func lock(t *testing.T, s *Store, ns walletdb.ReadWriteBucket,
 	id LockID, op wire.OutPoint, exp error) time.Time {
 
 	t.Helper()
 
-	expiry, err := s.LockOutput(ns, id, op, 10*time.Minute)
+	lockedOutput, err := s.LockOutput(ns, id, op, 10*time.Minute)
 	if err != exp {
 		t.Fatalf("expected err %q, got %q", exp, err)
 	}
@@ -2561,7 +2595,12 @@ func lock(t *testing.T, s *Store, ns walletdb.ReadWriteBucket,
 	} else {
 		assertLocked(t, ns, op, s.clock.Now(), true)
 	}
-	return expiry
+
+	if lockedOutput == nil {
+		return time.Time{}
+	}
+
+	return lockedOutput.Expiration
 }
 
 func unlock(t *testing.T, s *Store, ns walletdb.ReadWriteBucket,
@@ -2749,65 +2788,6 @@ func TestOutputLocks(t *testing.T) {
 					t, ns, confirmedOutPoint, s.clock.Now(),
 					false,
 				)
-			},
-		},
-		{
-			// Asserts that a confirmation-controlled lease ignores its
-			// wall-clock expiry but still permits explicit owner release.
-			name: "confirmation lease ignores wall clock",
-			run: func(t *testing.T, s *Store, ns walletdb.ReadWriteBucket) {
-				t.Helper()
-
-				lockID1 := LockID{1}
-				lockID2 := LockID{2}
-
-				expiry, err := s.LockOutput(
-					ns, lockID1, confirmedOutPoint, 10*time.Minute,
-					WithReleaseAfterSpend(3),
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				assertRetainedLock(t, s, ns, 3, 0)
-
-				testClock, ok := s.clock.(*clock.TestClock)
-				if !ok {
-					t.Fatal("expected test clock")
-				}
-
-				testClock.SetTime(expiry)
-				assertLocked(
-					t, ns, confirmedOutPoint, s.clock.Now(), true,
-				)
-
-				err = s.DeleteExpiredLockedOutputs(ns)
-				if err != nil {
-					t.Fatal(err)
-				}
-				assertRetainedLock(t, s, ns, 3, 0)
-
-				_, err = s.LockOutput(
-					ns, lockID2, confirmedOutPoint, 10*time.Minute,
-				)
-				if err != ErrOutputAlreadyLocked {
-					t.Fatalf("expected %v, got %v",
-						ErrOutputAlreadyLocked, err)
-				}
-
-				unlock(
-					t, s, ns, lockID2, confirmedOutPoint,
-					ErrOutputUnlockNotAllowed,
-				)
-				unlock(t, s, ns, lockID1, confirmedOutPoint, nil)
-
-				_, err = s.LockOutput(
-					ns, lockID1, confirmedOutPoint, 10*time.Minute,
-				)
-				if err != nil {
-					t.Fatal(err)
-				}
-				assertRetainedLock(t, s, ns, 0, 0)
 			},
 		},
 		{
@@ -3018,6 +2998,167 @@ func TestDeserializeLegacyLockedOutput(t *testing.T) {
 	}
 }
 
+// TestDeserializeRetainedLockedOutput verifies that lock rows written by
+// btcwallet master with confirmation-controlled leases keep their policy and
+// disconnected-spend marker, and that a new write keeps that layout as its
+// prefix, with the expiry in whole seconds.
+func TestDeserializeRetainedLockedOutput(t *testing.T) {
+	t.Parallel()
+
+	lockID := LockID{4, 5, 6}
+	expiry := time.Unix(123456789, 0)
+
+	// Layout: lock ID, expiry, release depth, spend height (-1).
+	value := make([]byte, len(lockID)+16)
+	copy(value, lockID[:])
+	byteOrder.PutUint64(value[len(lockID):], uint64(expiry.Unix()))
+	byteOrder.PutUint32(value[len(lockID)+8:], 6)
+	byteOrder.PutUint32(value[len(lockID)+12:], 0xffffffff)
+
+	gotID, gotExpiry, releaseConfs, spendHeight :=
+		deserializeLockedOutput(value)
+	require.Equal(t, lockID, gotID)
+	require.True(t, gotExpiry.Equal(expiry))
+	require.Equal(t, uint32(6), releaseConfs)
+	require.Equal(t, int32(-1), spendHeight)
+	require.Equal(t, value, serializeLockedOutput(
+		lockID, expiry.Add(500*time.Millisecond), releaseConfs,
+		spendHeight,
+	)[:len(value)])
+}
+
+// TestLockedOutputSubSecondExpiry verifies that a lock value round-trips the
+// expiry's sub-second part.
+func TestLockedOutputSubSecondExpiry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: An expiry with a sub-second part.
+	lockID := LockID{7, 8, 9}
+	expiry := time.Unix(123456789, 500_000_000)
+
+	// Act: Serialize the lock and decode it.
+	value := serializeLockedOutput(lockID, expiry, 6, -1)
+	gotID, gotExpiry, releaseConfs, spendHeight :=
+		deserializeLockedOutput(value)
+
+	// Assert: Every field, including the full expiry, round-trips.
+	require.Equal(t, lockID, gotID)
+	require.True(t, gotExpiry.Equal(expiry))
+	require.Equal(t, uint32(6), releaseConfs)
+	require.Equal(t, int32(-1), spendHeight)
+}
+
+// TestLockOutputSubSecondDuration verifies that a lease shorter than a second
+// past a whole second stays locked until its full deadline, and that
+// LockOutput returns the deadline that ListLockedOutputs reports.
+func TestLockOutputSubSecondDuration(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A known output and a clock on a whole second.
+	store, db, err := testStore(t)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	start := time.Unix(1_000_000, 0)
+	testClock := clock.NewTestClock(start)
+	store.clock = testClock
+
+	creditBlock := &BlockMeta{
+		Block: Block{
+			Hash:   chainhash.Hash{1},
+			Height: 100,
+		},
+		Time: time.Now(),
+	}
+	creditTx := newCoinBase(btcutil.SatoshiPerBitcoin)
+	insertConfirmedCredit(t, store, db, creditTx, 0, creditBlock)
+	op := wire.OutPoint{Hash: creditTx.TxHash(), Index: 0}
+
+	commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
+		// Act: Lease the output for 1.5 seconds.
+		lockedOutput, err := store.LockOutput(
+			ns, LockID{1}, op, 1500*time.Millisecond,
+		)
+		require.NoError(t, err)
+
+		// Assert: The returned and listed deadlines match, and the
+		// lock holds until that deadline.
+		deadline := start.Add(1500 * time.Millisecond)
+		require.True(t, lockedOutput.Expiration.Equal(deadline))
+
+		locks, err := store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.True(t, locks[0].Expiration.Equal(deadline))
+
+		assertLocked(t, ns, op, start.Add(time.Second), true)
+		assertLocked(t, ns, op, deadline, false)
+	})
+}
+
+// TestOutputLockConfirmationIgnoresWallClock verifies that a
+// confirmation-controlled lock ignores its wall-clock expiry, yet its owner,
+// and only its owner, can still release it.
+func TestOutputLockConfirmationIgnoresWallClock(t *testing.T) {
+	t.Parallel()
+
+	store, db, err := testStore(t)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	testClock := clock.NewTestClock(time.Time{})
+	store.clock = testClock
+
+	creditBlock := &BlockMeta{
+		Block: Block{
+			Hash:   chainhash.Hash{1},
+			Height: 100,
+		},
+		Time: time.Now(),
+	}
+	creditTx := newCoinBase(btcutil.SatoshiPerBitcoin)
+	insertConfirmedCredit(t, store, db, creditTx, 0, creditBlock)
+	op := wire.OutPoint{Hash: creditTx.TxHash(), Index: 0}
+
+	owner := LockID{1}
+	other := LockID{2}
+
+	commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
+		lockedOutput, err := store.LockOutput(
+			ns, owner, op, 10*time.Minute, WithReleaseAfterSpend(3),
+		)
+		require.NoError(t, err)
+
+		// Past its expiry the lock still holds, and expired cleanup keeps
+		// it.
+		testClock.SetTime(lockedOutput.Expiration)
+		assertLocked(t, ns, op, testClock.Now(), true)
+		require.NoError(t, store.DeleteExpiredLockedOutputs(ns))
+
+		locks, err := store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Equal(t, uint32(3), locks[0].ReleaseAfterSpendConfs)
+		require.Zero(t, locks[0].ConfirmedSpendHeight)
+
+		// Another owner can neither take nor release it.
+		_, err = store.LockOutput(ns, other, op, 10*time.Minute)
+		require.ErrorIs(t, err, ErrOutputAlreadyLocked)
+		unlock(t, store, ns, other, op, ErrOutputUnlockNotAllowed)
+
+		// The owner can release it, and a new lock without the option is
+		// timed.
+		unlock(t, store, ns, owner, op, nil)
+		_, err = store.LockOutput(ns, owner, op, 10*time.Minute)
+		require.NoError(t, err)
+
+		locks, err = store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Zero(t, locks[0].ReleaseAfterSpendConfs)
+	})
+}
+
 // TestOutputLockReleaseAfterSpendAcrossReorg verifies that a lock follows the
 // confirmed spend, resets on rollback, and releases only after the
 // re-confirmed spend reaches its requested depth.
@@ -3060,7 +3201,7 @@ func TestOutputLockReleaseAfterSpendAcrossReorg(t *testing.T) {
 	lockID := LockID{1}
 	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(namespaceKey)
-		expiry, err := store.LockOutput(
+		lockedOutput, err := store.LockOutput(
 			ns, lockID, creditOutpoint, 10*time.Minute,
 			WithReleaseAfterSpend(3),
 		)
@@ -3070,17 +3211,29 @@ func TestOutputLockReleaseAfterSpendAcrossReorg(t *testing.T) {
 
 		// The first confirmation may arrive after the wall-clock deadline.
 		// Confirmation-controlled leases must still record that spend.
-		store.clock.(*clock.TestClock).SetTime(expiry.Add(time.Second))
+		store.clock.(*clock.TestClock).SetTime(
+			lockedOutput.Expiration.Add(time.Second),
+		)
 		if err := store.DeleteExpiredLockedOutputs(ns); err != nil {
 			return err
 		}
-		assertRetainedLock(t, store, ns, 3, 0)
+
+		locks, err := store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Equal(t, uint32(3), locks[0].ReleaseAfterSpendConfs)
+		require.Zero(t, locks[0].ConfirmedSpendHeight)
 
 		if err := store.InsertTx(ns, spendRec, spendBlock); err != nil {
 			return err
 		}
 
-		assertRetainedLock(t, store, ns, 3, spendBlock.Height)
+		locks, err = store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Equal(t, uint32(3), locks[0].ReleaseAfterSpendConfs)
+		require.Equal(t, spendBlock.Height, locks[0].ConfirmedSpendHeight)
+
 		assertLocked(t, ns, creditOutpoint, store.clock.Now(), true)
 		if err := store.DeleteMaturedLockedOutputs(ns, 102); err != nil {
 			return err
@@ -3093,14 +3246,21 @@ func TestOutputLockReleaseAfterSpendAcrossReorg(t *testing.T) {
 
 		// Renewing the lease must preserve the disconnected spend state
 		// and its configured release depth.
-		renewedExpiry, err := store.LockOutput(
+		renewed, err := store.LockOutput(
 			ns, lockID, creditOutpoint, 10*time.Minute,
 		)
 		if err != nil {
 			return err
 		}
 
-		assertRetainedLock(t, store, ns, 3, -1)
+		require.Equal(t, uint32(3), renewed.ReleaseAfterSpendConfs)
+		require.Equal(t, int32(-1), renewed.ConfirmedSpendHeight)
+
+		locks, err = store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Equal(t, uint32(3), locks[0].ReleaseAfterSpendConfs)
+		require.Equal(t, int32(-1), locks[0].ConfirmedSpendHeight)
 
 		// An explicit option replaces the release depth without clearing
 		// the disconnected spend state.
@@ -3112,7 +3272,12 @@ func TestOutputLockReleaseAfterSpendAcrossReorg(t *testing.T) {
 			return err
 		}
 
-		assertRetainedLock(t, store, ns, 4, -1)
+		locks, err = store.ListLockedOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, locks, 1)
+		require.Equal(t, uint32(4), locks[0].ReleaseAfterSpendConfs)
+		require.Equal(t, int32(-1), locks[0].ConfirmedSpendHeight)
+
 		if err := store.RemoveUnminedTx(ns, spendRec); err != nil {
 			return err
 		}
@@ -3129,7 +3294,7 @@ func TestOutputLockReleaseAfterSpendAcrossReorg(t *testing.T) {
 		// A lease that has observed a spend must survive its wall clock
 		// expiry while that spend is disconnected.
 		store.clock.(*clock.TestClock).SetTime(
-			renewedExpiry.Add(time.Second),
+			renewed.Expiration.Add(time.Second),
 		)
 		if err := store.DeleteExpiredLockedOutputs(ns); err != nil {
 			return err
