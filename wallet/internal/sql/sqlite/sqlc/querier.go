@@ -16,8 +16,10 @@ type Querier interface {
 	// Performance:
 	// - Confirmed transactions are always eligible and never conflict-affected,
 	//   so the recursive eligibility and conflict views run once per statement
-	//   over the wallet's unconfirmed transactions instead of once per credit and
-	//   claimant.
+	//   over the wallet's unconfirmed transactions for credit creators, and per
+	//   claimant only for unmined claimants.
+	// - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+	//   referenced once; a second reference would scan and evaluate it again.
 	AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error)
 	// AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
 	// account in account_ids, a JSON array of account row IDs, that has
@@ -26,8 +28,10 @@ type Querier interface {
 	// Performance:
 	// - Confirmed transactions are always eligible and never conflict-affected,
 	//   so the recursive eligibility and conflict views run once per statement
-	//   over the wallet's unconfirmed transactions instead of once per credit and
-	//   claimant.
+	//   over the wallet's unconfirmed transactions for credit creators, and per
+	//   claimant only for unmined claimants.
+	// - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+	//   referenced once; a second reference would scan and evaluate it again.
 	AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error)
 	// Acquires or renews a lease for an outpoint and returns the resulting
 	// expiration time.

@@ -90,8 +90,11 @@ WHERE
             AND claimant.tx_status IN (0, 1)
             AND (
                 claimant.block_height IS NOT NULL
-                OR claimant.id IN (
-                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS eligible
+                    WHERE
+                        eligible.wallet_id = claimant.wallet_id
+                        AND eligible.id = claimant.id
                 )
             )
     )
@@ -120,8 +123,10 @@ type AccountBalanceRow struct {
 // Performance:
 //   - Confirmed transactions are always eligible and never conflict-affected,
 //     so the recursive eligibility and conflict views run once per statement
-//     over the wallet's unconfirmed transactions instead of once per credit and
-//     claimant.
+//     over the wallet's unconfirmed transactions for credit creators, and per
+//     claimant only for unmined claimants.
+//   - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+//     referenced once; a second reference would scan and evaluate it again.
 func (q *Queries) AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error) {
 	row := q.queryRow(ctx, q.accountBalanceStmt, AccountBalance, arg.WalletID, arg.AccountID)
 	var i AccountBalanceRow
@@ -219,8 +224,11 @@ WHERE
             AND claimant.tx_status IN (0, 1)
             AND (
                 claimant.block_height IS NOT NULL
-                OR claimant.id IN (
-                    SELECT ue.id FROM unconfirmed_eligible AS ue
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS eligible
+                    WHERE
+                        eligible.wallet_id = claimant.wallet_id
+                        AND eligible.id = claimant.id
                 )
             )
     )
@@ -252,8 +260,10 @@ type AccountBalancesByIDsRow struct {
 // Performance:
 //   - Confirmed transactions are always eligible and never conflict-affected,
 //     so the recursive eligibility and conflict views run once per statement
-//     over the wallet's unconfirmed transactions instead of once per credit and
-//     claimant.
+//     over the wallet's unconfirmed transactions for credit creators, and per
+//     claimant only for unmined claimants.
+//   - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
+//     referenced once; a second reference would scan and evaluate it again.
 func (q *Queries) AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error) {
 	rows, err := q.query(ctx, q.accountBalancesByIDsStmt, AccountBalancesByIDs, arg.WalletID, arg.AccountIds)
 	if err != nil {
