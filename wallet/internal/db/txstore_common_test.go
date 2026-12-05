@@ -259,7 +259,7 @@ func TestListTxDetailsWithOpsUnminedFirst(t *testing.T) {
 
 	// Assert: The helper preserves the unmined-first ordering, loads owned
 	// outputs for both legs and the final row IDs in one call, and attaches
-	// each row's own edges.
+	// each row's own decoded transaction and edges.
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"unmined", "confirmed", "outputs", "inputs",
@@ -267,6 +267,8 @@ func TestListTxDetailsWithOpsUnminedFirst(t *testing.T) {
 	require.Len(t, details, 2)
 	require.Equal(t, unminedTx.TxHash(), details[0].Hash)
 	require.Equal(t, confirmedTx.TxHash(), details[1].Hash)
+	require.Equal(t, unminedTx.TxHash(), details[0].MsgTx.TxHash())
+	require.Equal(t, confirmedTx.TxHash(), details[1].MsgTx.TxHash())
 	require.Equal(t,
 		[]TxOwnedOutput{{Index: 0, Amount: 7}}, details[0].OwnedOutputs,
 	)
@@ -358,6 +360,8 @@ func TestListTxDetailsWithOpsUnminedLast(t *testing.T) {
 	require.Len(t, details, 2)
 	require.Equal(t, confirmedTx.TxHash(), details[0].Hash)
 	require.Equal(t, unminedTx.TxHash(), details[1].Hash)
+	require.Equal(t, confirmedTx.TxHash(), details[0].MsgTx.TxHash())
+	require.Equal(t, unminedTx.TxHash(), details[1].MsgTx.TxHash())
 	require.Equal(t,
 		[]TxOwnedOutput{{Index: 0, Amount: 5}}, details[0].OwnedOutputs,
 	)
@@ -519,6 +523,73 @@ func TestListTxDetailsWithOpsOwnedOutputError(t *testing.T) {
 	// Assert: The wrapped error names the owned-output stage.
 	require.ErrorIs(t, err, errCreateTxTest)
 	require.ErrorContains(t, err, "load tx detail outputs")
+}
+
+// TestTxDetailWorkflowsRejectCorruptRawTx verifies that both detail
+// workflows report a stored transaction that does not decode, before any
+// owned-edge load.
+func TestTxDetailWorkflowsRejectCorruptRawTx(t *testing.T) {
+	t.Parallel()
+
+	// corruptBase returns a base row whose raw transaction is truncated.
+	corruptBase := func(t *testing.T, id int64) TxDetailBase {
+		t.Helper()
+
+		base := testTxDetailBase(
+			t, id, testRegularMsgTxWithSeed(61), testBlock(9),
+			TxStatusPublished, "",
+		)
+		base.RawTx = base.RawTx[:4]
+
+		return base
+	}
+
+	t.Run("list", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Return one corrupt row. The mock has no owned-edge
+		// expectations, so any later load fails the test.
+		ops := &mockListTxDetailsOps{}
+		t.Cleanup(func() {
+			ops.AssertExpectations(t)
+		})
+
+		ops.On("ListConfirmed", mock.Anything, uint32(14), int32(9),
+			int32(9), false).Return(
+			[]TxDetailBase{corruptBase(t, 111)}, nil,
+		).Once()
+
+		// Act: Run the shared list-detail workflow.
+		_, err := ListTxDetailsWithOps(
+			context.Background(), ListTxDetailsQuery{
+				WalletID: 14, StartHeight: 9, EndHeight: 9,
+			}, ops,
+		)
+
+		// Assert: The decode failure names the row.
+		require.ErrorContains(t, err, "decode tx detail 111")
+	})
+
+	t.Run("get", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Return one corrupt row from the base load.
+		query := GetTxDetailQuery{WalletID: 15}
+		ops := &mockGetTxDetailOps{}
+		t.Cleanup(func() {
+			ops.AssertExpectations(t)
+		})
+
+		ops.On("LoadBase", mock.Anything, query).Return(
+			corruptBase(t, 112), nil,
+		).Once()
+
+		// Act: Run the shared get-detail workflow.
+		_, err := GetTxDetailWithOps(context.Background(), query, ops)
+
+		// Assert: The decode failure names the row.
+		require.ErrorContains(t, err, "decode tx detail 112")
+	})
 }
 
 // TestSerializeMsgTxNil verifies that serializeMsgTx rejects a missing
