@@ -542,11 +542,14 @@ type Querier interface {
 	// - Includes the active unmined set (`pending` and `published`) together with
 	//   retained invalid history such as `failed`, `replaced`, or `orphaned`
 	//   rows.
-	// - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-	//   so sqlc preserves the nullable block columns while the row shape stays
-	//   aligned with the confirmed query below.
+	// - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+	//   which never matches a NULL `block_height`, so sqlc preserves the nullable
+	//   block columns while the row shape stays aligned with the confirmed query
+	//   below.
 	// Performance:
 	// - Matches the dedicated no-confirming-block history index.
+	// - The block-key join is one index probe per row; a constant-false join
+	//   condition makes SQLite scan every wallet block per row.
 	ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error)
 	// Lists the wallet transactions that still belong to the active unmined set.
 	//
@@ -555,12 +558,15 @@ type Querier interface {
 	//   in unmined `pending` or `published` status.
 	// - Excludes orphaned/replaced/failed history so delete and rollback logic do
 	//   not treat retained invalid rows as active mempool spends.
-	// - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-	//   so sqlc preserves the nullable block columns while the row shape stays
-	//   aligned with other transaction queries.
+	// - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+	//   which never matches a NULL `block_height`, so sqlc preserves the nullable
+	//   block columns while the row shape stays aligned with other transaction
+	//   queries.
 	// Performance:
 	// - Matches the dedicated unmined-history index while the more selective
 	//   live-only partial index stays available for conflict paths.
+	// - The block-key join is one index probe per row; a constant-false join
+	//   condition makes SQLite scan every wallet block per row.
 	ListUnminedTransactions(ctx context.Context, walletID int64) ([]ListUnminedTransactionsRow, error)
 	// Lists unspent UTXOs that match the provided filters.
 	//

@@ -535,7 +535,10 @@ SELECT
     t.tx_status,
     t.tx_label
 FROM transactions AS t
-LEFT JOIN wallet_blocks AS b ON 1 = 0
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
 WHERE
     t.wallet_id = ?
     AND t.block_height IS NULL
@@ -562,12 +565,15 @@ type ListTransactionsWithoutBlockRow struct {
 //   - Includes the active unmined set (`pending` and `published`) together with
 //     retained invalid history such as `failed`, `replaced`, or `orphaned`
 //     rows.
-//   - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-//     so sqlc preserves the nullable block columns while the row shape stays
-//     aligned with the confirmed query below.
+//   - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+//     which never matches a NULL `block_height`, so sqlc preserves the nullable
+//     block columns while the row shape stays aligned with the confirmed query
+//     below.
 //
 // Performance:
-// - Matches the dedicated no-confirming-block history index.
+//   - Matches the dedicated no-confirming-block history index.
+//   - The block-key join is one index probe per row; a constant-false join
+//     condition makes SQLite scan every wallet block per row.
 func (q *Queries) ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error) {
 	rows, err := q.query(ctx, q.listTransactionsWithoutBlockStmt, ListTransactionsWithoutBlock, walletID)
 	if err != nil {
@@ -615,7 +621,10 @@ SELECT
     t.tx_status,
     t.tx_label
 FROM transactions AS t
-LEFT JOIN wallet_blocks AS b ON 1 = 0
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
 WHERE
     t.wallet_id = ?
     AND t.block_height IS NULL
@@ -643,13 +652,16 @@ type ListUnminedTransactionsRow struct {
 //     in unmined `pending` or `published` status.
 //   - Excludes orphaned/replaced/failed history so delete and rollback logic do
 //     not treat retained invalid rows as active mempool spends.
-//   - Projects typed NULL block metadata through `LEFT JOIN wallet_blocks AS b ON 1 = 0`
-//     so sqlc preserves the nullable block columns while the row shape stays
-//     aligned with other transaction queries.
+//   - Projects typed NULL block metadata through a LEFT JOIN on the block key,
+//     which never matches a NULL `block_height`, so sqlc preserves the nullable
+//     block columns while the row shape stays aligned with other transaction
+//     queries.
 //
 // Performance:
 //   - Matches the dedicated unmined-history index while the more selective
 //     live-only partial index stays available for conflict paths.
+//   - The block-key join is one index probe per row; a constant-false join
+//     condition makes SQLite scan every wallet block per row.
 func (q *Queries) ListUnminedTransactions(ctx context.Context, walletID int64) ([]ListUnminedTransactionsRow, error) {
 	rows, err := q.query(ctx, q.listUnminedTransactionsStmt, ListUnminedTransactions, walletID)
 	if err != nil {
