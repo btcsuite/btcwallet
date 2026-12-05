@@ -578,6 +578,179 @@ func (q *Queries) ListAddressBalancesByAccount(ctx context.Context, arg ListAddr
 	return items, nil
 }
 
+const ListAddressDetailsByIDs = `-- name: ListAddressDetailsByIDs :many
+SELECT
+    a.id,
+    a.derived_address_id,
+    a.account_id,
+    a.account_number,
+    a.no_chain_sync,
+    a.purpose,
+    a.coin_type,
+    a.script_type_id,
+    a.address_branch,
+    a.address_index,
+    a.is_derived,
+    a.account_is_derived,
+    a.script_pub_key,
+    a.pub_key,
+    a.created_at,
+    a.master_fingerprint,
+    a.account_name,
+    a.has_script,
+    a.is_used,
+    a.is_watch_only
+FROM address_metadata AS a
+WHERE a.wallet_id = $1 AND a.id = any($2::BIGINT [])
+ORDER BY a.id
+`
+
+type ListAddressDetailsByIDsParams struct {
+	WalletID   int64
+	AddressIds []int64
+}
+
+type ListAddressDetailsByIDsRow struct {
+	ID                int64
+	DerivedAddressID  sql.NullInt64
+	AccountID         sql.NullInt64
+	AccountNumber     sql.NullInt64
+	NoChainSync       sql.NullBool
+	Purpose           sql.NullInt64
+	CoinType          sql.NullInt64
+	ScriptTypeID      int16
+	AddressBranch     sql.NullInt16
+	AddressIndex      sql.NullInt64
+	IsDerived         bool
+	AccountIsDerived  sql.NullBool
+	ScriptPubKey      []byte
+	PubKey            []byte
+	CreatedAt         time.Time
+	MasterFingerprint sql.NullInt64
+	AccountName       sql.NullString
+	HasScript         bool
+	IsUsed            bool
+	IsWatchOnly       bool
+}
+
+// Enrich an already selected address page without reapplying its cursor.
+func (q *Queries) ListAddressDetailsByIDs(ctx context.Context, arg ListAddressDetailsByIDsParams) ([]ListAddressDetailsByIDsRow, error) {
+	rows, err := q.db.Query(ctx, ListAddressDetailsByIDs, arg.WalletID, arg.AddressIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAddressDetailsByIDsRow
+	for rows.Next() {
+		var i ListAddressDetailsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DerivedAddressID,
+			&i.AccountID,
+			&i.AccountNumber,
+			&i.NoChainSync,
+			&i.Purpose,
+			&i.CoinType,
+			&i.ScriptTypeID,
+			&i.AddressBranch,
+			&i.AddressIndex,
+			&i.IsDerived,
+			&i.AccountIsDerived,
+			&i.ScriptPubKey,
+			&i.PubKey,
+			&i.CreatedAt,
+			&i.MasterFingerprint,
+			&i.AccountName,
+			&i.HasScript,
+			&i.IsUsed,
+			&i.IsWatchOnly,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListAddressScriptsByAccount = `-- name: ListAddressScriptsByAccount :many
+SELECT
+    a.id,
+    a.script_pub_key,
+    a.script_type_id,
+    (s.encrypted_script IS NOT NULL)::BOOLEAN AS has_script
+FROM derived_addresses AS da
+INNER JOIN addresses AS a ON da.address_id = a.id
+LEFT JOIN address_secrets AS s ON a.id = s.address_id
+WHERE
+    da.account_id = (
+        SELECT target.id
+        FROM accounts AS target
+        INNER JOIN key_scopes AS target_scope
+            ON target.scope_id = target_scope.id
+        WHERE
+            target.wallet_id = $1
+            AND target_scope.wallet_id = $1
+            AND target_scope.purpose = $2
+            AND target_scope.coin_type = $3
+            AND target.account_name = $4
+    )
+    AND da.address_id > coalesce($5::BIGINT, 0) -- noqa: RF02
+    AND a.id > coalesce($5::BIGINT, 0) -- noqa: RF02
+ORDER BY da.address_id -- Keep the script-only page in cursor order.
+LIMIT $6::BIGINT
+`
+
+type ListAddressScriptsByAccountParams struct {
+	WalletID    int64
+	Purpose     int64
+	CoinType    int64
+	AccountName string
+	CursorID    sql.NullInt64
+	PageLimit   int64
+}
+
+type ListAddressScriptsByAccountRow struct {
+	ID           int64
+	ScriptPubKey []byte
+	ScriptTypeID int16
+	HasScript    bool
+}
+
+func (q *Queries) ListAddressScriptsByAccount(ctx context.Context, arg ListAddressScriptsByAccountParams) ([]ListAddressScriptsByAccountRow, error) {
+	rows, err := q.db.Query(ctx, ListAddressScriptsByAccount,
+		arg.WalletID,
+		arg.Purpose,
+		arg.CoinType,
+		arg.AccountName,
+		arg.CursorID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAddressScriptsByAccountRow
+	for rows.Next() {
+		var i ListAddressScriptsByAccountRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScriptPubKey,
+			&i.ScriptTypeID,
+			&i.HasScript,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListAddressesByAccount = `-- name: ListAddressesByAccount :many
 SELECT
     a.id,
@@ -841,6 +1014,63 @@ func (q *Queries) ListAddressesByScriptPubKeys(ctx context.Context, arg ListAddr
 			&i.HasScript,
 			&i.IsUsed,
 			&i.IsWatchOnly,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListRawImportedAddressScripts = `-- name: ListRawImportedAddressScripts :many
+SELECT
+    a.id,
+    a.script_pub_key,
+    a.script_type_id,
+    (s.encrypted_script IS NOT NULL)::BOOLEAN AS has_script
+FROM addresses AS a
+LEFT JOIN address_secrets AS s ON a.id = s.address_id
+WHERE
+    a.wallet_id = $1
+    AND a.is_derived = FALSE
+    AND (
+        $2::BIGINT IS NULL -- noqa: RF02
+        OR a.id > $2::BIGINT -- noqa: RF02
+    )
+ORDER BY a.id -- Keep the script-only page in cursor order.
+LIMIT $3::BIGINT
+`
+
+type ListRawImportedAddressScriptsParams struct {
+	WalletID  int64
+	CursorID  sql.NullInt64
+	PageLimit int64
+}
+
+type ListRawImportedAddressScriptsRow struct {
+	ID           int64
+	ScriptPubKey []byte
+	ScriptTypeID int16
+	HasScript    bool
+}
+
+func (q *Queries) ListRawImportedAddressScripts(ctx context.Context, arg ListRawImportedAddressScriptsParams) ([]ListRawImportedAddressScriptsRow, error) {
+	rows, err := q.db.Query(ctx, ListRawImportedAddressScripts, arg.WalletID, arg.CursorID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRawImportedAddressScriptsRow
+	for rows.Next() {
+		var i ListRawImportedAddressScriptsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScriptPubKey,
+			&i.ScriptTypeID,
+			&i.HasScript,
 		); err != nil {
 			return nil, err
 		}
