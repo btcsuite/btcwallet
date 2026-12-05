@@ -227,6 +227,10 @@ type SignDigestIntent struct {
 	// compact, recoverable format. This is only valid for ECDSA signatures.
 	CompactSig bool
 
+	// Tweak modifies the derived key before signing and before any
+	// Taproot tweak. Its zero value leaves the derived key unchanged.
+	Tweak KeyTweak
+
 	// TaprootTweak is an optional private key tweak to be applied before
 	// signing. This is only valid for Schnorr signatures.
 	TaprootTweak []byte

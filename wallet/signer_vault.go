@@ -58,13 +58,17 @@ func (w *Wallet) signingPubKey(ctx context.Context,
 // signDigest signs a validated intent with the key at path through the vault.
 //
 // For a Taproot tweak, Wallet folds the BIP-341 output tweak into the vault's
-// scalar pair from the key's public key, so the vault applies no Taproot
+// scalar pair from the tweaked public key, so the vault applies no Taproot
 // rules. The signature must then verify under the output key, or the call
 // returns ErrSigningKeyMismatch.
 func (w *Wallet) signDigest(ctx context.Context, path BIP32Path,
 	intent *SignDigestIntent) (Signature, error) {
 
 	req := intent.digestRequest(path)
+
+	// The caller owns the intent. Clear this request's copy because
+	// its tweak may include a secret scalar.
+	defer req.Tweak.Zero()
 
 	if intent.SigType != SigTypeSchnorr || intent.TaprootTweak == nil {
 		sig, err := w.keyVault.SignDigest(ctx, req)
@@ -83,7 +87,7 @@ func (w *Wallet) signDigest(ctx context.Context, path BIP32Path,
 	var outputKey *btcec.PublicKey
 
 	req.Tweak, outputKey, err = keyPathTweak(
-		KeyTweak{}, base, intent.TaprootTweak,
+		req.Tweak, base, intent.TaprootTweak,
 	)
 	if err != nil {
 		return nil, err
@@ -124,14 +128,15 @@ func verifySignature(sig Signature, digest []byte,
 }
 
 // digestRequest returns the vault request that signs a validated intent with
-// the key at path. It carries no tweak: Wallet folds any Taproot tweak into
-// the request after it has the key's public key.
+// the key at path. Wallet composes any Taproot tweak with the supplied
+// scalar pair after deriving the public key.
 func (intent *SignDigestIntent) digestRequest(
 	path BIP32Path) signing.DigestRequest {
 
 	req := signing.DigestRequest{
-		Key:  signing.DerivedKey(path),
-		Mode: signing.ModeECDSA,
+		Key:   signing.DerivedKey(path),
+		Mode:  signing.ModeECDSA,
+		Tweak: intent.Tweak,
 	}
 	copy(req.Digest[:], intent.Digest)
 
