@@ -133,7 +133,8 @@ WHERE
     AND NOT (
         t.block_height IS NULL
         AND EXISTS (
-            SELECT 1 FROM conflict_affected_transactions AS affected
+            -- The funding predicate already establishes the creator's eligibility.
+            SELECT 1 FROM unconfirmed_conflict_candidates AS affected
             WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
         )
     );
