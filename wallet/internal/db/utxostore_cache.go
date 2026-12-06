@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"golang.org/x/sync/semaphore"
 )
@@ -72,6 +74,43 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 	if rawWatchOnly {
 		spendable := false
 		r.Info.Spendable = &spendable
+	}
+
+	return nil
+}
+
+// Load hydrates the cache before the Store can admit reads and writes.
+func (c *UtxoCache) Load(ctx context.Context,
+	wallets func(context.Context,
+		ListWalletsQuery) iter.Seq2[WalletInfo, error],
+	load func(context.Context, uint32) (UtxoUpdate, error)) error {
+
+	// Iterate in bounded pages, keeping the existing Store's wallet ordering.
+	const walletPageSize = 100
+
+	req, err := page.NewRequest[uint32](walletPageSize)
+	if err != nil {
+		return err
+	}
+
+	c.wallets = make(map[uint32]*walletUtxoView)
+	for info, err := range wallets(ctx, ListWalletsQuery{Page: req}) {
+		if err != nil {
+			return err
+		}
+
+		update, err := load(ctx, info.ID)
+		if err != nil {
+			return fmt.Errorf("load utxos for wallet %d: %w", info.ID, err)
+		}
+
+		update.prepareRows()
+		c.wallets[info.ID] = &walletUtxoView{
+			writer: semaphore.NewWeighted(1),
+			rows:   update.Rows,
+			points: update.points,
+			tip:    update.Tip,
+		}
 	}
 
 	return nil
