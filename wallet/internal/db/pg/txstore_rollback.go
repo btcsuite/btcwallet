@@ -18,7 +18,7 @@ const maxSQLBlockHeight = int32(1<<31 - 1)
 func (s *Store) RewindWallet(ctx context.Context,
 	params db.RewindWalletParams) error {
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) error {
 		// Rewind can orphan coinbases and remove their descendants. Lock
 		// before graph reads so concurrent children cannot escape removal.
 		err := lockTxGraph(ctx, qtx, int64(params.WalletID))
@@ -36,11 +36,15 @@ func (s *Store) RewindWallet(ctx context.Context,
 			SyncedTo: &params.Block,
 		}, updateWalletOps{q: qtx})
 		if err != nil {
-			return fmt.Errorf("update wallet sync tip: %w", err)
+			return fmt.Errorf(
+				"update wallet sync tip: %w", err,
+			)
 		}
 
 		return nil
-	})
+	}
+
+	return s.execUtxoRefresh(ctx, params.WalletID, write)
 }
 
 // rewindWalletTransactions detaches one wallet's confirmed transactions above
@@ -113,7 +117,7 @@ func (s *Store) DisconnectBlock(ctx context.Context, walletID uint32,
 	block db.Block, previous *db.Block,
 	canonical map[uint32]*chainhash.Hash) error {
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) error {
 		err := lockTxGraph(ctx, qtx, int64(walletID))
 		if err != nil {
 			return err
@@ -126,7 +130,9 @@ func (s *Store) DisconnectBlock(ctx context.Context, walletID uint32,
 				walletID: walletID,
 			},
 		)
-	})
+	}
+
+	return s.execUtxoRefresh(ctx, walletID, write)
 }
 
 // rollbackToBlockOps adapts postgres sqlc queries to the shared disconnect

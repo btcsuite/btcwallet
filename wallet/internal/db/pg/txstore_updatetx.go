@@ -20,18 +20,27 @@ import (
 func (s *Store) UpdateTx(ctx context.Context,
 	params db.UpdateTxParams) error {
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		// Lock the wallet before a status/block change so this check sees
-		// preceding conflict updates. A label-only change needs no such lock.
-		if params.State != nil {
-			err := lockTxGraph(ctx, qtx, int64(params.WalletID))
-			if err != nil {
-				return err
-			}
+	// Labels never enter the UTXO view.
+	if params.State == nil {
+		return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+			return db.UpdateTxWithOps(
+				ctx, params, &updateTxOps{qtx: qtx},
+			)
+		})
+	}
+
+	write := func(qtx *sqlc.Queries) error {
+		// Lock before reading the graph so this status change sees
+		// preceding conflict updates.
+		err := lockTxGraph(ctx, qtx, int64(params.WalletID))
+		if err != nil {
+			return err
 		}
 
 		return db.UpdateTxWithOps(ctx, params, &updateTxOps{qtx: qtx})
-	})
+	}
+
+	return s.execUtxoRefresh(ctx, params.WalletID, write)
 }
 
 // updateTxOps adapts postgres sqlc queries to the shared UpdateTx flow.

@@ -28,7 +28,7 @@ func (s *Store) CreateTx(ctx context.Context,
 		return err
 	}
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) error {
 		// Lock before graph reads so a concurrent write cannot add a child
 		// after conflict handling reads the descendants.
 		err := lockTxGraph(ctx, qtx, int64(params.WalletID))
@@ -41,7 +41,9 @@ func (s *Store) CreateTx(ctx context.Context,
 				qtx: qtx,
 			},
 		})
-	})
+	}
+
+	return s.execUtxoRefresh(ctx, params.WalletID, write)
 }
 
 // createTxOps adapts postgres sqlc queries to the shared CreateTx flow.
