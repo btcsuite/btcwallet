@@ -1543,10 +1543,8 @@ type UtxoInfo struct {
 	Spendable *bool
 
 	// IsLocked is true when the UTXO has an active (non-expired) lease.
-	// Sourced from LEFT JOIN utxo_leases with the lease-expiration
-	// comparison done in SQL against a caller-supplied UTC timestamp; the
-	// API still models leases separately from UTXO existence, but the
-	// pre-computed flag lets the wallet skip a per-row lease lookup.
+	// SQL Stores compare the cached lease deadline with the reference time
+	// for the read so the wallet can skip a per-row lease lookup.
 	IsLocked bool
 
 	// HasConflictingTx reports a known unconfirmed double spend affecting
@@ -1564,9 +1562,9 @@ type UtxoInfo struct {
 	// BIP0084).
 	KeyScope KeyScope
 
-	// SyncedHeight carries the wallet's synced tip height read from
-	// wallet_sync_states in the same SQL snapshot as the UTXO row. SQL
-	// backends set -1 when the wallet is unsynced or its checkpoint
+	// SyncedHeight carries the synced tip from the same committed wallet
+	// view as the UTXO. SQL backends set -1 when the wallet is unsynced
+	// or its checkpoint
 	// exceeds math.MaxInt32.
 	SyncedHeight int32
 }
