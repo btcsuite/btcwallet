@@ -319,12 +319,6 @@ func TestAccountBalancesExcludeCorruptRawAddressChild(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	err = insertCorruptDerivedAddressChildRaw(
-		t, store.DB(), walletID, scopeID, accountID, int64(imported.ID),
-		0, 0,
-	)
-	require.NoError(t, err)
-
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
 		[]*wire.TxOut{{Value: 33000, PkScript: badScript}},
@@ -337,6 +331,14 @@ func TestAccountBalancesExcludeCorruptRawAddressChild(t *testing.T) {
 			Status:   db.TxStatusPending,
 			Credits:  map[uint32]address.Address{0: nil},
 		},
+	)
+	require.NoError(t, err)
+
+	// Corrupt the fixture only after the credit has committed. The balance
+	// queries must filter the malformed stored ownership even then.
+	err = insertCorruptDerivedAddressChildRaw(
+		t, store.DB(), walletID, scopeID, accountID, int64(imported.ID),
+		0, 0,
 	)
 	require.NoError(t, err)
 

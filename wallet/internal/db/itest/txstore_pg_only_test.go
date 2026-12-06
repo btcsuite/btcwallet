@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,7 +121,7 @@ func TestTxGraphChildBeforeConflictPostgres(t *testing.T) {
 			return store.CreateTx(ctx, childParams)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), childCall, 1)
+	waitTxGraphCall(t, ctx, store.DB(), childCall)
 	require.NoError(
 		t, store.CreateTx(
 			ctx, db.CreateTxParams{
@@ -131,12 +132,14 @@ func TestTxGraphChildBeforeConflictPostgres(t *testing.T) {
 			},
 		),
 	)
+	waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
 	winnerCall := startTxGraphCall(
 		t, cancel, func() error {
-			return store.CreateTx(ctx, winnerParams)
+			return store.CreateTx(waitingCtx, winnerParams)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), winnerCall, 2)
+
+	waitForAdmission()
 	require.NoError(t, barrier.Rollback())
 	require.NoError(t, <-childCall)
 	require.NoError(t, <-winnerCall)
@@ -210,13 +213,15 @@ func TestTxGraphConflictBeforeChildPostgres(t *testing.T) {
 			return store.CreateTx(ctx, winnerParams)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), winnerCall, 1)
+	waitTxGraphCall(t, ctx, store.DB(), winnerCall)
+	waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
 	childCall := startTxGraphCall(
 		t, cancel, func() error {
-			return store.CreateTx(ctx, childParams)
+			return store.CreateTx(waitingCtx, childParams)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), childCall, 2)
+
+	waitForAdmission()
 	require.NoError(t, barrier.Rollback())
 	require.NoError(t, <-winnerCall)
 
@@ -402,16 +407,18 @@ func TestTxGraphChildBeforeRollbackPostgres(t *testing.T) {
 			)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), childCall, 1)
+	waitTxGraphCall(t, ctx, store.DB(), childCall)
+	waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
 	rollbackCall := startTxGraphCall(
 		t, cancel, func() error {
 			return store.DisconnectBlock(
-				ctx, walletID, block, nil,
+				waitingCtx, walletID, block, nil,
 				map[uint32]*chainhash.Hash{block.Height: nil},
 			)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), rollbackCall, 2)
+
+	waitForAdmission()
 	require.NoError(t, barrier.Rollback())
 	require.NoError(t, <-childCall)
 	require.NoError(t, <-rollbackCall)
@@ -525,10 +532,51 @@ func startTxGraphCall(t *testing.T, cancel context.CancelFunc,
 	return result
 }
 
+// txGraphWaitContext signals the test when a Store call begins waiting. The
+// context otherwise retains its parent deadline and cancellation behavior.
+//
+//nolint:containedctx // Wrap the real cancellation channel for test ordering.
+type txGraphWaitContext struct {
+	context.Context
+
+	waiting func()
+}
+
+// Done reports admission's first use of the cancellation channel.
+func (c txGraphWaitContext) Done() <-chan struct{} {
+	c.waiting()
+
+	return c.Context.Done()
+}
+
+// trackTxGraphAdmission lets a test release its SQL barrier after the next
+// writer has entered the Store without requiring it to be a SQL lock waiter.
+func trackTxGraphAdmission(t *testing.T, ctx context.Context) (
+	context.Context, func()) {
+
+	t.Helper()
+
+	waiting := make(chan struct{})
+	watched := txGraphWaitContext{
+		Context: ctx,
+		waiting: sync.OnceFunc(func() { close(waiting) }),
+	}
+
+	return watched, func() {
+		t.Helper()
+
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatalf("writer did not enter admission: %v", ctx.Err())
+		}
+	}
+}
+
 // waitTxGraphCall uses SQL activity to place overlapping writes. Public graph
 // results, rather than lock counts, determine whether the test passes.
 func waitTxGraphCall(t *testing.T, ctx context.Context, raw *sql.DB,
-	result <-chan error, waiting int) {
+	result <-chan error) {
 
 	t.Helper()
 
@@ -548,7 +596,7 @@ func waitTxGraphCall(t *testing.T, ctx context.Context, raw *sql.DB,
 			AND wait_event_type = 'Lock'`,
 			).Scan(&count)
 
-			return err == nil && count >= waiting
+			return err == nil && count > 0
 		}, 10*time.Second, 10*time.Millisecond,
 	)
 }
@@ -634,7 +682,7 @@ func TestConcurrentTxAdmissionPostgres(t *testing.T) {
 					})
 				}
 			})
-			waitTxGraphCall(t, ctx, store.DB(), result, 1)
+			waitTxGraphCall(t, ctx, store.DB(), result)
 			require.NoError(t, barrier.Commit(ctx))
 
 			admissionErr := <-result
@@ -690,11 +738,12 @@ func TestUpdateTxConcurrentConfirmationPostgres(t *testing.T) {
 			return store.CreateTx(ctx, winnerParams)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), winnerCall, 1)
+	waitTxGraphCall(t, ctx, store.DB(), winnerCall)
+	waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
 	patchCall := startTxGraphCall(
 		t, cancel, func() error {
 			return store.UpdateTx(
-				ctx, db.UpdateTxParams{
+				waitingCtx, db.UpdateTxParams{
 					WalletID: walletID, Txid: rootHash, Label: &label,
 					State: &db.UpdateTxState{
 						Block: winnerParams.Block, Status: db.TxStatusPublished,
@@ -703,7 +752,8 @@ func TestUpdateTxConcurrentConfirmationPostgres(t *testing.T) {
 			)
 		},
 	)
-	waitTxGraphCall(t, ctx, store.DB(), patchCall, 2)
+
+	waitForAdmission()
 	require.NoError(t, barrier.Rollback())
 	require.NoError(t, <-winnerCall)
 
@@ -807,11 +857,12 @@ func TestLeaseAcquisitionConcurrentConfirmationPostgres(t *testing.T) {
 						return err
 					},
 				)
-				waitTxGraphCall(t, ctx, store.DB(), leaseCall, 1)
+				waitTxGraphCall(t, ctx, store.DB(), leaseCall)
+				waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
 				confirmation := startTxGraphCall(
 					t, cancel, func() error {
 						return store.CreateTx(
-							ctx, db.CreateTxParams{
+							waitingCtx, db.CreateTxParams{
 								WalletID: walletID,
 								Tx:       spend,
 								Received: time.Unix(1, 0),
@@ -820,7 +871,8 @@ func TestLeaseAcquisitionConcurrentConfirmationPostgres(t *testing.T) {
 						)
 					},
 				)
-				waitTxGraphCall(t, ctx, store.DB(), confirmation, 2)
+
+				waitForAdmission()
 				require.NoError(t, barrier.Rollback())
 				require.NoError(t, <-leaseCall)
 				require.NoError(t, <-confirmation)
