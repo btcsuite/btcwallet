@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
@@ -134,7 +137,7 @@ func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 		if ok {
 			info := new(UtxoInfo)
 			view.rows[i].copyUtxoInfo(info, view.tip, now)
-			info.PkScript = slices.Clone(info.PkScript)
+			info.setOutputScript(slices.Clone(info.PkScript))
 
 			return info, nil
 		}
@@ -190,10 +193,10 @@ func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
 		// result. Clone empty scripts to preserve their nilness.
 		if size > 0 {
 			copy(scripts, info.PkScript)
-			info.PkScript = scripts[:size:size]
+			info.setOutputScript(scripts[:size:size])
 			scripts = scripts[size:]
 		} else {
-			info.PkScript = slices.Clone(info.PkScript)
+			info.setOutputScript(slices.Clone(info.PkScript))
 		}
 
 		matched++
@@ -323,8 +326,78 @@ func (u *UtxoUpdate) prepareRows() {
 
 	u.points = make(map[wire.OutPoint]int, len(u.Rows))
 	for i := range u.Rows {
-		u.points[u.Rows[i].Info.OutPoint] = i
+		info := &u.Rows[i].Info
+		info.prepareAddress()
+		u.points[info.OutPoint] = i
 	}
+}
+
+// prepareAddress extracts the first script destination while the replacement
+// row is private. Only raw destination bytes survive, so the parser's network
+// is immaterial. Leave scripts without a destination on the read-time path.
+func (u *UtxoInfo) prepareAddress() {
+	class, addrs, _, err := txscript.ExtractPkScriptAddrs(
+		u.PkScript, &chaincfg.MainNetParams,
+	)
+	if err == nil && len(addrs) > 0 {
+		u.addressClass = class
+		u.addressPayload = addrs[0].ScriptAddress()
+	}
+}
+
+// setOutputScript attaches the result's owned script. The three witness
+// constructors retain the trailing program, so point them into that same copy.
+func (u *UtxoInfo) setOutputScript(script []byte) {
+	u.PkScript = script
+	if u.addressClass == txscript.WitnessV0PubKeyHashTy ||
+		u.addressClass == txscript.WitnessV0ScriptHashTy ||
+		u.addressClass == txscript.WitnessV1TaprootTy {
+
+		u.addressPayload = script[len(script)-len(u.addressPayload):]
+	}
+}
+
+// OutputAddress returns the first output destination for the caller's network,
+// or nil if the script has none. The returned address belongs to the caller.
+func (u *UtxoInfo) OutputAddress(net *chaincfg.Params) (address.Address,
+	error) {
+
+	var (
+		addr address.Address
+		err  error
+	)
+
+	// Hash constructors copy their input. Witness programs already belong
+	// to this result and can be passed to their constructors directly.
+	switch u.addressClass {
+	case txscript.PubKeyHashTy:
+		addr, err = address.NewAddressPubKeyHash(u.addressPayload, net)
+	case txscript.ScriptHashTy:
+		addr, err = address.NewAddressScriptHashFromHash(u.addressPayload, net)
+	case txscript.WitnessV0PubKeyHashTy:
+		addr, err = address.NewAddressWitnessPubKeyHash(u.addressPayload, net)
+	case txscript.WitnessV0ScriptHashTy:
+		addr, err = address.NewAddressWitnessScriptHash(u.addressPayload, net)
+	case txscript.WitnessV1TaprootTy:
+		addr, err = address.NewAddressTaproot(u.addressPayload, net)
+	case txscript.PayToAnchorTy:
+		addr, err = address.NewAddressPayToAnchor(net)
+	case txscript.PubKeyTy, txscript.MultiSigTy:
+		addr, err = address.NewAddressPubKey(u.addressPayload, net)
+	case txscript.NonStandardTy, txscript.NullDataTy,
+		txscript.WitnessUnknownTy:
+
+		// KVDB supplies only the original script. Keep its first
+		// destination selection for rows without a cached address.
+		var addrs []address.Address
+
+		_, addrs, _, err = txscript.ExtractPkScriptAddrs(u.PkScript, net)
+		if len(addrs) > 0 {
+			addr = addrs[0]
+		}
+	}
+
+	return addr, err
 }
 
 // WriteWithUtxoCache orders same-wallet writes before they begin and publishes

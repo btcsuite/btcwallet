@@ -79,7 +79,18 @@ func testListUnspent(h *bwtest.HarnessTest) {
 		)
 	}
 
-	// The account filter matches only the default account.
+	// A caller can edit a listed witness program. A subsequent point read
+	// must still return the original address from the committed UTXO.
+	listed := utxos[0]
+	wantAddress := listed.Address.EncodeAddress()
+	listed.Address.ScriptAddress()[0] ^= 0xff
+	point, err := w.GetUtxo(h.Context(), listed.OutPoint)
+	require.NoError(h, err)
+	require.Equal(h, wantAddress, point.Address.EncodeAddress())
+
+	// The point result also owns its program. The next default-account
+	// listing must still include the same funded address.
+	point.Address.ScriptAddress()[0] ^= 0xff
 	utxos, err = w.ListUnspent(h.Context(), wallet.UtxoQuery{
 		Account:  waddrmgr.DefaultAccountName,
 		MinConfs: 0,
@@ -87,6 +98,7 @@ func testListUnspent(h *bwtest.HarnessTest) {
 	})
 	require.NoError(h, err, "failed to list unspent by account")
 	require.Len(h, utxos, 3, "default account filter hid UTXOs")
+	require.Equal(h, wantAddress, utxos[0].Address.EncodeAddress())
 
 	utxos, err = w.ListUnspent(h.Context(), wallet.UtxoQuery{
 		Account:  "no-such-account",

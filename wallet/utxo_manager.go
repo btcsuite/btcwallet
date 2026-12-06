@@ -363,7 +363,12 @@ func walletUtxoAccountName(info *db.UtxoInfo) string {
 func (w *Wallet) buildWalletUtxoFromStore(info *db.UtxoInfo,
 	accountName string, currentHeight int32) (*Utxo, error) {
 
-	addr := extractAddrFromPKScript(info.PkScript, w.cfg.ChainParams)
+	addr, err := info.OutputAddress(w.cfg.ChainParams)
+	if err != nil {
+		return nil, fmt.Errorf("%w: outpoint %v: %w",
+			errUtxoScriptNoAddress, info.OutPoint, err)
+	}
+
 	if addr == nil {
 		return nil, fmt.Errorf("%w: outpoint %v", errUtxoScriptNoAddress,
 			info.OutPoint)
