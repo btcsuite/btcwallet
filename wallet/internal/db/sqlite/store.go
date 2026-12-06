@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,6 +24,9 @@ type Store struct {
 
 	// deriveAddress derives address data for SQL-derived address rows.
 	deriveAddress db.AddressDerivationFunc
+
+	// cache owns the UTXO view for the lifetime of this Store.
+	cache db.UtxoCache
 
 	// runtimeStats tracks shared runtime counters and unhealthy state.
 	runtimeStats dbruntime.Stats
@@ -59,11 +63,8 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
-	maxConns := db.DefaultMaxConnections
-	if cfg.MaxConnections > 0 {
-		maxConns = cfg.MaxConnections
-	}
-
+	// Use the configured limit for open and idle connections.
+	maxConns := cmp.Or(cfg.MaxConnections, db.DefaultMaxConnections)
 	dbConn.SetMaxOpenConns(maxConns)
 	dbConn.SetMaxIdleConns(maxConns)
 	dbConn.SetConnMaxIdleTime(db.DefaultConnIdleLifetime)
@@ -107,17 +108,34 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 		return nil, fmt.Errorf("prepare queries: %w", err)
 	}
 
-	return &Store{
+	store := &Store{
 		db:            dbConn,
 		queries:       queries,
 		deriveAddress: cfg.DeriveAddress,
-	}, nil
+	}
+
+	// Hydrate before publishing the Store so its first UTXO read can use
+	// the same complete view as subsequent reads.
+	err = store.cache.Load(ctx, store.IterWallets,
+		func(ctx context.Context, id uint32) (db.UtxoUpdate, error) {
+			return store.loadUtxoView(ctx, store.queries, id)
+		},
+	)
+	if err != nil {
+		_ = store.Close()
+
+		return nil, fmt.Errorf("load utxo cache: %w", err)
+	}
+
+	return store, nil
 }
 
 // Close releases the prepared statements and then closes the database
 // connection. It always attempts both steps and returns every failure joined,
 // so a statement error is not lost when closing the database also fails.
 func (s *Store) Close() error {
+	s.cache.Close()
+
 	// Release prepared statements before their connections close.
 	var stmtErr error
 
