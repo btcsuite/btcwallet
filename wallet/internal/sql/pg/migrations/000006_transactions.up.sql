@@ -272,15 +272,14 @@ WHERE
         )
     );
 
--- Unconfirmed transactions whose inputs, or whose unconfirmed ancestors'
--- inputs, compete with another eligible unconfirmed transaction. Keep their
--- outputs discoverable while excluding conflicting branches from safe totals.
-CREATE VIEW conflict_affected_transactions AS
+-- Find unconfirmed branches that compete with an eligible unconfirmed peer.
+-- Callers that already established the creator's eligibility can use this
+-- predicate without traversing its ancestry a second time.
+CREATE VIEW unconfirmed_conflict_candidates AS
 SELECT
     t.wallet_id,
     t.id
 FROM transactions AS t
-INNER JOIN eligible_transactions AS eligible ON t.wallet_id = eligible.wallet_id AND t.id = eligible.id
 WHERE
     t.block_height IS NULL
     AND EXISTS (
@@ -305,3 +304,12 @@ WHERE
         INNER JOIN eligible_transactions AS live ON peer.wallet_id = live.wallet_id AND peer.id = live.id
         WHERE peer.block_height IS NULL
     );
+
+-- General conflict reads also require the candidate itself to be eligible.
+CREATE VIEW conflict_affected_transactions AS
+SELECT
+    candidate.wallet_id,
+    candidate.id
+FROM unconfirmed_conflict_candidates AS candidate
+INNER JOIN eligible_transactions AS eligible
+    ON candidate.wallet_id = eligible.wallet_id AND candidate.id = eligible.id;
