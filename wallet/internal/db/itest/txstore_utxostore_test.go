@@ -2372,17 +2372,15 @@ func TestGetUtxoNotFound(t *testing.T) {
 	require.ErrorIs(t, err, db.ErrUtxoNotFound)
 }
 
-// TestGetUtxoConfirmedFastPathAndFallback exercises both the view-free fast
-// path (unsynced/synced confirmed unspent credits and confirmed spends) and
-// the view fallback (unconfirmed credits and confirmed credits reserved by a
-// live unconfirmed spender).
-func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
+// TestGetUtxoReflectsConfirmedAndPendingSpends verifies that both types
+// of eligible spend remove the funding output and leave owned change visible.
+func TestGetUtxoReflectsConfirmedAndPendingSpends(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Create two confirmed credits in block 100 while the wallet sync
-	// tip is NULL so the initial fast-path read observes SyncedHeight -1.
+	// tip is NULL so the initial point read observes SyncedHeight -1.
 	store := NewTestStore(t)
-	walletID := newWallet(t, store, "wallet-get-utxo-fast-fallback")
+	walletID := newWallet(t, store, "wallet-get-utxo-spends")
 	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
 	addr := newDerivedAddress(
 		t, store, walletID, db.KeyScopeBIP0084, "default", false,
@@ -2414,7 +2412,7 @@ func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
 		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
 	)
 
-	// Assert: The fast path reports the unsynced sentinel and mined height.
+	// Assert: The point read reports the unsynced sentinel and mined height.
 	require.NoError(t, err)
 	require.Equal(t, int32(-1), utxo.SyncedHeight)
 	require.Equal(t, uint32(100), utxo.Height)
@@ -2432,12 +2430,12 @@ func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
 		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
 	)
 
-	// Assert: The fast path now reports the synced tip height.
+	// Assert: The point read now reports the synced tip height.
 	require.NoError(t, err)
 	require.Equal(t, int32(101), utxo.SyncedHeight)
 
-	// Arrange: Spend op0 with an unconfirmed published tx (claim_state=1
-	// fallback) and op1 in block 101 (claim_state=2 fast-path spend).
+	// Arrange: Spend op0 with an unconfirmed published transaction and
+	// spend op1 in block 101.
 	unconfSpend := newRegularTx(
 		[]wire.OutPoint{op0},
 		[]*wire.TxOut{{Value: 14000, PkScript: addr.ScriptPubKey}},
@@ -2465,8 +2463,7 @@ func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Act: Query all three outputs to exercise live-unconfirmed fallback,
-	// confirmed-spend fast rejection, and unconfirmed-creator fallback.
+	// Act: Query the two spent outputs and the unconfirmed change.
 	_, errUnconfSpent := store.GetUtxo(
 		t.Context(), db.GetUtxoQuery{WalletID: walletID, OutPoint: op0},
 	)
@@ -2481,7 +2478,7 @@ func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
 	)
 
 	// Assert: Both spent outputs return ErrUtxoNotFound and the unconfirmed
-	// change output returns the synced tip height from the fallback query.
+	// change output returns the latest committed tip height.
 	require.ErrorIs(t, errUnconfSpent, db.ErrUtxoNotFound)
 	require.ErrorIs(t, errConfSpent, db.ErrUtxoNotFound)
 	require.NoError(t, err)
@@ -2494,9 +2491,9 @@ func TestGetUtxoConfirmedFastPathAndFallback(t *testing.T) {
 func TestListUTXOsReturnsCurrentWalletOutputs(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Record two published controls under one owned script so the
+	// Arrange: Record two confirmed controls under one owned script so the
 	// ordinary amount ordering and unrelated credit remain observable.
-	store := NewTestStore(t)
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
 	walletID := newWallet(t, store, "wallet-list-utxos")
 	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
 	addr := newDerivedAddress(
@@ -2511,11 +2508,14 @@ func TestListUTXOsReturnsCurrentWalletOutputs(t *testing.T) {
 		[]wire.OutPoint{randomOutPoint()},
 		[]*wire.TxOut{{Value: 12000, PkScript: addr.ScriptPubKey}},
 	)
+
+	block := CreateBlockFixture(t, store.Queries(), walletID, 100)
 	for _, tx := range []*wire.MsgTx{txOne, txTwo} {
 		err := store.CreateTx(t.Context(), db.CreateTxParams{
 			WalletID: walletID,
 			Tx:       tx,
 			Received: time.Unix(1710001500, 0),
+			Block:    &block,
 			Status:   db.TxStatusPublished,
 			Credits:  map[uint32]address.Address{0: nil},
 		})
@@ -2530,6 +2530,21 @@ func TestListUTXOsReturnsCurrentWalletOutputs(t *testing.T) {
 	require.Len(t, utxos, 2)
 	require.Equal(t, txTwo.TxHash(), utxos[0].OutPoint.Hash)
 	require.Equal(t, txOne.TxHash(), utxos[1].OutPoint.Hash)
+
+	// Act: Modify the first result and append a byte that would corrupt
+	// the adjacent script if the two slices shared writable capacity.
+	utxos[0].PkScript[0] ^= 0xff
+	utxos[0].PkScript = append(utxos[0].PkScript, ^addr.ScriptPubKey[0])
+	original, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: utxos[0].OutPoint,
+	})
+
+	// Assert: The sibling and the Store still expose the owned script
+	// recorded for both outputs, independent of the caller's edits.
+	require.NoError(t, err)
+	require.Equal(t, addr.ScriptPubKey, utxos[1].PkScript)
+	require.Equal(t, addr.ScriptPubKey, original.PkScript)
 
 	// Arrange: A pending parent spends the first control; its child names
 	// that unpublished credit directly, without relying on discovery.
@@ -2561,11 +2576,28 @@ func TestListUTXOsReturnsCurrentWalletOutputs(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	utxos, err = store.ListUTXOs(t.Context(), query)
+	// Reopen before reading the prepared view. The new owner's first point
+	// reads cover pending, confirmed and spent outputs before any listing.
+	require.NoError(t, store.Close())
+	store = reopen()
+	pending, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: wire.OutPoint{Hash: child.TxHash()},
+	})
 	require.NoError(t, err)
+	require.Equal(t, db.UnminedHeight, pending.Height)
+	confirmed, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: wire.OutPoint{Hash: txTwo.TxHash()},
+	})
+	require.NoError(t, err)
+	require.Equal(t, block.Height, confirmed.Height)
 	_, fundingErr := store.GetUtxo(t.Context(), db.GetUtxoQuery{
 		WalletID: walletID, OutPoint: funding,
 	})
+
+	utxos, err = store.ListUTXOs(t.Context(), query)
+	require.NoError(t, err)
 
 	// Assert: Pending credits are hidden, but their recorded inputs still
 	// reserve funding. The unrelated published control remains discoverable.
@@ -3171,6 +3203,24 @@ func TestListUTXOsFiltersByAccountName(t *testing.T) {
 		AccountName: &name,
 	})
 
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, txSavings.TxHash(), utxos[0].OutPoint.Hash)
+
+	// Rename the credited account through the Store, then use the new name
+	// in the scoped listing, which reads the updated account metadata.
+	newName := "renamed savings"
+	require.NoError(t, store.RenameAccount(t.Context(), db.RenameAccountParams{
+		WalletID: walletID,
+		Scope:    scope,
+		OldName:  name,
+		NewName:  newName,
+	}))
+	utxos, err = store.ListUTXOs(t.Context(), db.ListUtxosQuery{
+		WalletID:    walletID,
+		Scope:       &scope,
+		AccountName: &newName,
+	})
 	require.NoError(t, err)
 	require.Len(t, utxos, 1)
 	require.Equal(t, txSavings.TxHash(), utxos[0].OutPoint.Hash)
@@ -4123,6 +4173,19 @@ func TestApplyTxBatchChildBeforeParent(t *testing.T) {
 	require.True(t, walletUtxoSpent(t, store, walletID, wire.OutPoint{
 		Hash: parentTx.TxHash(), Index: 0,
 	}))
+
+	// Verify the point read reflects both changes in the committed batch.
+	childOutput, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: wire.OutPoint{Hash: childTx.TxHash()},
+	})
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(childTx.TxOut[0].Value), childOutput.Amount)
+	_, err = store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: wire.OutPoint{Hash: parentTx.TxHash()},
+	})
+	require.ErrorIs(t, err, db.ErrUtxoNotFound)
 }
 
 // TestApplyTxBatchResolvesCreditCandidates verifies ApplyTxBatch resolves
