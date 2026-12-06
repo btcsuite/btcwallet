@@ -168,6 +168,11 @@ type RecoveryState struct {
 	// at the end to manage memory.
 	outpoints map[wire.OutPoint][]byte
 
+	// outpointUndo logs the changes filterTx makes to outpoints while one
+	// block is filtered, so ProcessBlock can restore the pre-block set
+	// before a same-block rerun.
+	outpointUndo []outpointChange
+
 	// addrFilters maps canonical witness scripts and other encoded addresses
 	// to their derivation info. Initialize prepares it for a batch scan.
 	addrFilters map[string]AddrEntry
@@ -522,15 +527,15 @@ func (rs *RecoveryState) ProcessBlock(block *wire.MsgBlock) (
 	// A same-block lookahead rerun happens when this block pays to an
 	// already-watched lookahead address and expandHorizons derives more
 	// addresses before the block is filtered again. filterTx mutates
-	// rs.outpoints in place during each pass, so restore the pre-block set
-	// before every pass. Otherwise a spent watched outpoint deleted during
-	// the first pass would be missing from the second pass, and a spend-only
-	// transaction could be dropped from the final overwritten result.
-	outpointsSnapshot := copyOutpointMap(rs.outpoints)
+	// rs.outpoints in place during each pass and logs each change, so a
+	// rerun first restores the pre-block set. Otherwise a spent watched
+	// outpoint deleted during the first pass would be missing from the
+	// second pass, and a spend-only transaction could be dropped from the
+	// final overwritten result. Logging only the changes avoids copying the
+	// whole set for every block.
+	rs.outpointUndo = rs.outpointUndo[:0]
 
 	for {
-		rs.outpoints = copyOutpointMap(outpointsSnapshot)
-
 		relevantTxs, foundScopes, relevantOutputs = rs.filterBlock(
 			block,
 		)
@@ -550,6 +555,8 @@ func (rs *RecoveryState) ProcessBlock(block *wire.MsgBlock) (
 		}
 
 		expanded = true
+
+		rs.undoOutpoints()
 	}
 
 	return &BlockProcessResult{
@@ -576,14 +583,42 @@ func (rs *RecoveryState) setAccountID(scope waddrmgr.KeyScope,
 	}] = &id
 }
 
-// copyOutpointMap returns a shallow copy of the watched outpoint set.
-func copyOutpointMap(src map[wire.OutPoint][]byte) map[wire.OutPoint][]byte {
-	dst := make(map[wire.OutPoint][]byte, len(src))
-	for op, script := range src {
-		dst[op] = script
+// outpointChange is the state one watched outpoint had before filterTx
+// changed it during the current block.
+type outpointChange struct {
+	// op is the changed watched outpoint.
+	op wire.OutPoint
+
+	// script is the outpoint's previous script when it was watched.
+	script []byte
+
+	// existed reports whether the outpoint was watched before the change.
+	existed bool
+}
+
+// logOutpoint records op's current watched state before filterTx changes it.
+func (rs *RecoveryState) logOutpoint(op wire.OutPoint) {
+	script, ok := rs.outpoints[op]
+	rs.outpointUndo = append(rs.outpointUndo, outpointChange{
+		op:      op,
+		script:  script,
+		existed: ok,
+	})
+}
+
+// undoOutpoints restores the watched outpoints to their state before the
+// current block was filtered and clears the change log.
+func (rs *RecoveryState) undoOutpoints() {
+	for i := len(rs.outpointUndo) - 1; i >= 0; i-- {
+		change := rs.outpointUndo[i]
+		if change.existed {
+			rs.outpoints[change.op] = change.script
+		} else {
+			delete(rs.outpoints, change.op)
+		}
 	}
 
-	return dst
+	rs.outpointUndo = rs.outpointUndo[:0]
 }
 
 // initAccountState initializes the recovery state for a specific account by
@@ -774,6 +809,7 @@ func (rs *RecoveryState) filterTx(tx *wire.MsgTx,
 		if _, ok := rs.outpoints[txIn.PreviousOutPoint]; ok {
 			isRelevant = true
 
+			rs.logOutpoint(txIn.PreviousOutPoint)
 			delete(rs.outpoints, txIn.PreviousOutPoint)
 		}
 	}
@@ -798,6 +834,7 @@ func (rs *RecoveryState) filterTx(tx *wire.MsgTx,
 			// Add new output to map immediately to catch
 			// intra-block spends.
 			op := wire.OutPoint{Hash: tx.TxHash(), Index: idx}
+			rs.logOutpoint(op)
 			rs.outpoints[op] = txOut.PkScript
 		}
 	}
