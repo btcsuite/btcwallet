@@ -35,9 +35,9 @@ func TestUtxoInfoFromSqliteRowInvalidBlockHeight(t *testing.T) {
 	require.ErrorContains(t, err, "utxo block height")
 }
 
-// TestListUtxosQueryPlanScopedToWallet guards against scanning other
+// TestLoadUtxoViewQueryPlanScopedToWallet guards against scanning other
 // wallets' credits before checking which wallet owns each transaction.
-func TestListUtxosQueryPlanScopedToWallet(t *testing.T) {
+func TestLoadUtxoViewQueryPlanScopedToWallet(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Use the migrated schema without planner statistics. This
@@ -45,17 +45,15 @@ func TestListUtxosQueryPlanScopedToWallet(t *testing.T) {
 	store, closeStore := newTestStore(t)
 	t.Cleanup(closeStore)
 
-	// Act: Explain the prepared listing with a wallet ID and the
-	// confirmation bounds used by an unfiltered Wallet request.
+	// Act: Explain the complete view query used for hydration and
+	// transactional refresh, supplying the wallet it must start from.
 	rows, err := store.db.QueryContext(
-		t.Context(), "EXPLAIN QUERY PLAN "+sqlc.ListUtxos,
-		leaseNow(time.Now().UTC()), int64(2), nil, nil, nil, nil,
-		int64(0), int64(2147483647),
+		t.Context(), "EXPLAIN QUERY PLAN "+sqlc.LoadUtxoCacheRows, int64(2),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rows.Close()) })
 
-	// Assert: The outer listing starts with wallet-keyed transactions.
+	// Assert: The outer projection starts with wallet-keyed transactions.
 	// An unrestricted credit scan visits other wallets before filtering.
 	var walletSearch bool
 	for rows.Next() {

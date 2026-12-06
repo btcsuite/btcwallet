@@ -55,12 +55,10 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 	tables, scripts := generateBenchmarkFixtureTables(
 		tb, workload, "start-to-synced-benchmark", false,
 	)
-	func() {
-		_, closeStore := native.openStore(tb)
-		defer func() { require.NoError(tb, closeStore()) }()
-
-		native.loadBenchmarkFixtureRows(tb, tables)
-	}()
+	// Close the schema Store before loading the fixture outside the Store.
+	_, closeStore := native.openStore(tb)
+	require.NoError(tb, closeStore())
+	native.loadBenchmarkFixtureRows(tb, tables)
 
 	dir, node, rpc, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
 	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, tb, node)
@@ -174,19 +172,24 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 			tb, workload, "list-unspent-benchmark", true,
 		)
 
-		// Close the native Store and Manager before taking the snapshot.
+		// Release the schema owner before the raw load. The Manager and
+		// census Store each hydrate from the completed fixture in turn.
+		_, closeStore := native.openStore(tb)
+		require.NoError(tb, closeStore())
+
+		native.loadBenchmarkFixtureRows(tb, tables)
+		manager, wallets := startSQLBenchmarkManager(tb.Context(), tb, config)
+		walletID := wallets[0].ID()
+
+		require.NoError(tb, manager.Stop())
+
 		func() {
 			store, closeStore := native.openStore(tb)
 			defer func() { require.NoError(tb, closeStore()) }()
 
-			native.loadBenchmarkFixtureRows(tb, tables)
-			manager, wallets := startSQLBenchmarkManager(
-				tb.Context(), tb, config,
-			)
 			bwtest.AssertNodeBenchmarkWallet(
-				tb, store, wallets[0].ID(), workload,
+				tb, store, walletID, workload,
 			)
-			require.NoError(tb, manager.Stop())
 		}()
 
 		saveSQLBenchmarkFixture(tb, native, fixture)

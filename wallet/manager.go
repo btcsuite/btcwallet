@@ -188,6 +188,10 @@ type Manager struct {
 // Start once, then Stop after successful startup. Failed startup closes the
 // owned resources; discard the Manager after failure or Stop. The legacy kvdb
 // backend remains single-wallet until it is removed.
+//
+// A SQL database must have one owning Store, including across processes.
+// Wallet APIs through that Manager can be called concurrently. Reopen the
+// Manager after an indeterminate UTXO write or after replacing the database.
 func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 	err := cfg.validate()
 	if err != nil {

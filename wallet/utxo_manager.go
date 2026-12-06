@@ -279,9 +279,8 @@ func (w *Wallet) handleListUnspent(r listUnspentReq) {
 	minConfs := r.query.MinConfs
 	maxConfs := r.query.MaxConfs
 
-	// Query the store before resolving the tip so errors and empty results
-	// skip extra wallet lookups and SQL wallets reuse the synced height
-	// returned in the same query snapshot.
+	// Resolve the tip only for a nonempty result so empty lists need
+	// no wallet lookup.
 	infos, err := w.store.ListUTXOs(
 		r.ctx, db.ListUtxosQuery{
 			WalletID: w.id,
@@ -301,9 +300,8 @@ func (w *Wallet) handleListUnspent(r listUnspentReq) {
 		return
 	}
 
-	// SQL stores populate SyncedHeight on every returned row from one
-	// wallet_sync_states snapshot; KVDB wallets keep reading their
-	// in-memory address store.
+	// SQL rows carry the tip of their committed UTXO view. KVDB keeps
+	// its synced height in the address store.
 	currentHeight := infos[0].SyncedHeight
 	if w.addrStore != nil {
 		currentHeight = w.addrStore.SyncedTo().Height
@@ -458,8 +456,7 @@ func (w *Wallet) GetUtxo(ctx context.Context,
 // handleGetUtxo resolves the output and tip within its accepted request.
 // The admitted caller waits for this result before reusing its inputs.
 func (w *Wallet) handleGetUtxo(r getUtxoReq) {
-	// Query the store before resolving the tip so misses return without an
-	// extra wallet lookup and SQL hits reuse the inline synced height.
+	// Resolve the tip only on a hit so misses need no wallet lookup.
 	info, err := w.store.GetUtxo(r.ctx, db.GetUtxoQuery{
 		WalletID: w.id,
 		OutPoint: r.prevOut,
@@ -479,8 +476,8 @@ func (w *Wallet) handleGetUtxo(r getUtxoReq) {
 		return
 	}
 
-	// SQL stores populate SyncedHeight from wallet_sync_states in the same
-	// snapshot; KVDB wallets keep reading their in-memory address store.
+	// SQL returns the tip from the output's committed view. KVDB
+	// keeps its synced height in the address store.
 	currentHeight := info.SyncedHeight
 	if w.addrStore != nil {
 		currentHeight = w.addrStore.SyncedTo().Height

@@ -253,8 +253,8 @@ graph TD
     Regular --> Claims[Eligible claims keep funding reserved]
     Block --> Coinbase[Coinbase becomes Orphaned]
     Coinbase --> Descendants[Unconfirmed descendants become Failed]
-    Regular --> Reads[Recompute eligibility and conflict flags]
-    Descendants --> Reads
+    Regular --> View[Rebuild the wallet UTXO view during disconnect]
+    Descendants --> View
 ```
 
 Disconnect removes the best-chain association and clears block heights. Regular
@@ -262,8 +262,9 @@ transactions remain `published` and unconfirmed; their retained inputs still
 reserve funding while eligible. Coinbase status changes atomically with block
 removal, and its unconfirmed descendants become `failed`. Losing confirmation
 alone does not release an otherwise eligible regular spend or revive its
-terminal competitors. Reads recompute eligibility and conflict flags from the
-resulting state.
+terminal competitors. During disconnect, the SQL Store rebuilds the wallet's
+UTXO view from the updated transaction graph. After commit, `GetUtxo` and
+`ListUTXOs` see the resulting eligibility and conflict flags.
 
 With Wallet-owned SQL history, a disconnect atomically detaches the Wallet's
 affected transactions and orphans its coinbases. Other Wallets keep their
