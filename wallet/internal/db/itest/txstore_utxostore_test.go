@@ -3026,15 +3026,12 @@ func TestAccountNumberFiltersExcludeImportedAccounts(t *testing.T) {
 	require.Zero(t, balance.Total)
 }
 
-// TestUTXOReadsRejectMalformedDerivedAddressShape verifies that per-row UTXO
-// reads reject malformed derived address shape instead of silently reporting
-// the output under the raw imported alias. Balance aggregation should exclude
-// the malformed row and still count well-formed UTXOs.
-func TestUTXOReadsRejectMalformedDerivedAddressShape(t *testing.T) {
+// TestUtxoRefreshRejectsMalformedDerivedAddress verifies that a malformed
+// credit cannot enter a rebuilt view. Balance still excludes that stored row.
+func TestUtxoRefreshRejectsMalformedDerivedAddress(t *testing.T) {
 	t.Parallel()
 
 	store := NewTestStore(t)
-	queries := store.Queries()
 	walletID := newWallet(t, store, "wallet-utxo-malformed-address")
 	accountName := defaultAccountName
 	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, accountName)
@@ -3042,13 +3039,11 @@ func TestUTXOReadsRejectMalformedDerivedAddressShape(t *testing.T) {
 	goodAddr := newDerivedAddress(
 		t, store, walletID, db.KeyScopeBIP0084, accountName, false,
 	)
-	scopeID := GetKeyScopeID(t, queries, walletID, db.KeyScopeBIP0084)
-	accountID := GetAccountID(t, queries, scopeID, accountName)
-	badScript := RandomBytes(22)
-	_, err := createDerivedAddressParentRaw(
-		t, queries, walletID, accountID, badScript,
+	// Arrange valid credits before using raw SQL to simulate stored damage.
+	badAddr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, accountName, false,
 	)
-	require.NoError(t, err)
+	badScript := badAddr.ScriptPubKey
 
 	goodTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
@@ -3059,7 +3054,7 @@ func TestUTXOReadsRejectMalformedDerivedAddressShape(t *testing.T) {
 		[]*wire.TxOut{{Value: 42000, PkScript: badScript}},
 	)
 
-	err = store.CreateTx(t.Context(), db.CreateTxParams{
+	err := store.CreateTx(t.Context(), db.CreateTxParams{
 		WalletID: walletID,
 		Tx:       goodTx,
 		Received: time.Unix(1710001660, 0),
@@ -3077,18 +3072,33 @@ func TestUTXOReadsRejectMalformedDerivedAddressShape(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = store.GetUtxo(t.Context(), db.GetUtxoQuery{
-		WalletID: walletID,
-		OutPoint: wire.OutPoint{Hash: badTx.TxHash(), Index: 0},
-	})
-	require.Error(t, err)
-	require.ErrorContains(t, err, "address subtype invariant violated")
+	// Remove the subtype fixture row after committing its credit. Use an
+	// unrelated incoming transaction to trigger the next complete reload.
+	_, err = store.DB().ExecContext(t.Context(),
+		"DELETE FROM derived_addresses WHERE address_id = $1",
+		int64(badAddr.ID),
+	)
+	require.NoError(t, err)
 
-	_, err = store.ListUTXOs(t.Context(), db.ListUtxosQuery{
+	incoming := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()}, goodTx.TxOut,
+	)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
 		WalletID: walletID,
+		Tx:       incoming,
+		Received: time.Unix(1710001680, 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
-	require.Error(t, err)
+
+	// The failed refresh must roll back the unrelated incoming transaction.
+	// Balance still excludes the malformed credit that was already stored.
 	require.ErrorContains(t, err, "address subtype invariant violated")
+	_, err = store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     incoming.TxHash(),
+	})
+	require.ErrorIs(t, err, db.ErrTxNotFound)
 
 	balance, err := store.Balance(t.Context(), db.BalanceParams{
 		WalletID: walletID,
