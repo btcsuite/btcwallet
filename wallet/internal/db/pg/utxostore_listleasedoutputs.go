@@ -62,17 +62,27 @@ func (s *Store) DeleteExpiredLeases(ctx context.Context,
 
 	nowUTC := time.Now().UTC()
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		_, err := qtx.DeleteExpiredUtxoLeases(
+	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+		rows, err := qtx.DeleteExpiredUtxoLeases(
 			ctx, sqlc.DeleteExpiredUtxoLeasesParams{
 				WalletID: int64(walletID),
 				NowUtc:   nowUTC,
 			},
 		)
 		if err != nil {
-			return fmt.Errorf("delete expired utxo leases: %w", err)
+			return db.UtxoUpdate{}, fmt.Errorf(
+				"delete expired utxo leases: %w", err,
+			)
 		}
 
-		return nil
-	})
+		if rows == 0 {
+			return db.UtxoUpdate{}, nil
+		}
+
+		// Reconcile only after the native deletion commits, using the
+		// same reference time as the SQL expiry predicate.
+		return db.UtxoUpdate{ExpiredBy: nowUTC}, nil
+	}
+
+	return s.execUtxoWrite(ctx, &walletID, prepare)
 }
