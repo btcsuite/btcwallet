@@ -40,6 +40,39 @@ type UtxoCacheRow struct {
 	ExpiresAt sql.NullTime  // Deadline for a lease that can expire.
 }
 
+// SetAddress resolves the joined scope and custody fields shared by the two
+// SQL row decoders. Invalid persisted ownership aborts preparation.
+func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
+	purpose, coinType sql.NullInt64, rawWatchOnly bool) error {
+
+	err := ValidateUtxoAddressShape(shape)
+	if err != nil {
+		return err
+	}
+
+	r.Info.AddrType, err = IDToAddressType(typeID)
+	if err != nil {
+		return fmt.Errorf("addr type: %w", err)
+	}
+
+	r.Info.KeyScope, r.HasScope, err = KeyScopeFromNullIDs(purpose, coinType)
+	if err != nil {
+		return fmt.Errorf("key scope: %w", err)
+	}
+
+	if shape.IsDerived && !r.HasScope {
+		return fmt.Errorf("key scope: %w", ErrInvalidListAddressesQuery)
+	}
+
+	r.Info.Spendable = shape.SpendabilityOverride()
+	if rawWatchOnly {
+		spendable := false
+		r.Info.Spendable = &spendable
+	}
+
+	return nil
+}
+
 // GetUtxo returns a copy of one output, including credits from pending
 // transactions.
 func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
@@ -67,6 +100,65 @@ func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	return nil, fmt.Errorf("utxo %s: %w", query.OutPoint, ErrUtxoNotFound)
 }
 
+// ListUTXOs returns published outputs matching the validated Store query.
+func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
+	now time.Time) ([]UtxoInfo, error) {
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	view, err := c.readView(ctx, query.WalletID)
+	if err != nil {
+		return nil, fmt.Errorf("list utxos: %w", err)
+	}
+
+	if view == nil {
+		return []UtxoInfo{}, nil
+	}
+
+	// Fill each matching slot in order to avoid copying a completed row
+	// again. The read lock keeps its tip and lease fields consistent.
+	var scripts []byte
+
+	utxos := make([]UtxoInfo, len(view.rows))
+	matched := 0
+
+	for i := range view.rows {
+		row := &view.rows[i]
+		if !row.matches(query, view.tip) {
+			continue
+		}
+
+		info := &utxos[matched]
+		row.copyUtxoInfo(info, view.tip, now)
+
+		size := len(info.PkScript)
+		if size > len(scripts) {
+			// Share at most 4 KiB across results so retaining one
+			// script cannot pin a wallet-sized allocation. A larger
+			// script gets its own buffer.
+			const blockSize = 4096
+
+			count := min(len(view.rows)-i, max(1, blockSize/size))
+			scripts = make([]byte, size*count)
+		}
+
+		// Limit capacity so appending cannot overwrite a neighboring
+		// result. Clone empty scripts to preserve their nilness.
+		if size > 0 {
+			copy(scripts, info.PkScript)
+			info.PkScript = scripts[:size:size]
+			scripts = scripts[size:]
+		} else {
+			info.PkScript = slices.Clone(info.PkScript)
+		}
+
+		matched++
+	}
+
+	return utxos[:matched], nil
+}
+
 // readView checks cancellation after the read lock, which may wait for a
 // native commit to finish. The caller holds the cache lock.
 func (c *UtxoCache) readView(ctx context.Context, walletID uint32) (
@@ -78,6 +170,63 @@ func (c *UtxoCache) readView(ctx context.Context, walletID uint32) (
 	}
 
 	return c.wallets[walletID], c.err
+}
+
+// matches selects published credits under the caller's scope and filters.
+func (r *UtxoCacheRow) matches(q ListUtxosQuery, tip sql.NullInt64) bool {
+	if !r.Published {
+		return false
+	}
+
+	if q.Scope != nil && (!r.HasScope || r.Info.KeyScope != *q.Scope) {
+		return false
+	}
+
+	if q.Account != nil &&
+		(!r.Account.Valid || r.Account.Int64 != int64(*q.Account)) {
+
+		return false
+	}
+
+	if q.AccountName != nil &&
+		r.Info.AccountName != *q.AccountName {
+
+		return false
+	}
+
+	return r.matchesConfirmations(q, tip)
+}
+
+// matchesConfirmations mirrors SQL's NULL, unmined and bounded-tip cases.
+func (r *UtxoCacheRow) matchesConfirmations(q ListUtxosQuery,
+	tip sql.NullInt64) bool {
+
+	var minimum int64
+	if q.MinConfs != nil {
+		minimum = int64(*q.MinConfs)
+	}
+
+	if minimum == 0 && q.MaxConfs == nil {
+		return true
+	}
+
+	// Unmined credits have zero confirmations even before a wallet has
+	// a tip. Confirmed credits preserve SQL's NULL comparison behavior.
+	var confirmations int64
+	if r.Confirmed {
+		height := int64(r.Info.Height)
+		if !tip.Valid || height > tip.Int64 {
+			return false
+		}
+
+		confirmations = tip.Int64 - height + 1
+	}
+
+	if confirmations < minimum {
+		return false
+	}
+
+	return q.MaxConfs == nil || confirmations <= int64(*q.MaxConfs)
 }
 
 // copyUtxoInfo fills the result with current lease, tip and custody facts.
