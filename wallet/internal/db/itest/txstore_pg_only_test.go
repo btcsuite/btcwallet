@@ -1184,3 +1184,48 @@ func TestDeleteSpentLeasesAnalyzedPlanMaterializesSpentUtxosPostgres(
 		require.GreaterOrEqual(t, count, 1, rel)
 	}
 }
+
+// TestUtxoViewRetainsOverlappingCommits checks that the later write retains
+// the wallet credit committed by the earlier in-flight write.
+func TestUtxoViewRetainsOverlappingCommits(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use the existing child-credit barrier. The second write
+	// creates a separate credit without spending the first writer's output.
+	store, first, second := newTxGraphConflict(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	credit := first.Tx.TxIn[1].PreviousOutPoint
+	barrier := lockTxGraphCreditAddress(
+		t, ctx, store.DB(), first.WalletID, credit,
+	)
+	second.Tx = newRegularTx([]wire.OutPoint{randomOutPoint()}, first.Tx.TxOut)
+	second.Block = nil
+	second.Credits = first.Credits
+
+	// Act: Place the first writer at its credit insertion before starting
+	// the second writer for the same wallet. Release the first and join both.
+	firstCall := startTxGraphCall(t, cancel, func() error {
+		return store.CreateTx(ctx, first)
+	})
+	waitTxGraphCall(t, ctx, store.DB(), firstCall)
+	waitingCtx, waitForAdmission := trackTxGraphAdmission(t, ctx)
+	secondCall := startTxGraphCall(t, cancel, func() error {
+		return store.CreateTx(waitingCtx, second)
+	})
+
+	waitForAdmission()
+	require.NoError(t, barrier.Rollback())
+	require.NoError(t, <-firstCall)
+	require.NoError(t, <-secondCall)
+
+	// Assert: Both outputs remain visible from the final committed view.
+	for _, params := range []db.CreateTxParams{first, second} {
+		_, err := store.GetUtxo(ctx, db.GetUtxoQuery{
+			WalletID: params.WalletID,
+			OutPoint: wire.OutPoint{Hash: params.Tx.TxHash()},
+		})
+		require.NoError(t, err)
+	}
+}
