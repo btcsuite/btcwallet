@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -13,6 +14,9 @@ import (
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"golang.org/x/sync/semaphore"
 )
+
+// ErrUtxoCacheUnavailable requires reopening the Store after a lost commit.
+var ErrUtxoCacheUnavailable = errors.New("utxo cache unavailable: reopen store")
 
 // UtxoCache stores the complete committed UTXO view for a native SQL Store.
 type UtxoCache struct {
@@ -281,6 +285,152 @@ func (u *UtxoUpdate) prepareRows() {
 	u.points = make(map[wire.OutPoint]int, len(u.Rows))
 	for i := range u.Rows {
 		u.points[u.Rows[i].Info.OutPoint] = i
+	}
+}
+
+// WriteWithUtxoCache orders same-wallet writes before they begin and publishes
+// the prepared update under the native commit lock. A nil walletID is used by
+// CreateWallet, whose ID comes from the transaction.
+func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
+	walletID *uint32, hooks dbruntime.WriteHooks,
+	ops dbruntime.WriteTxOps[Tx, Q],
+	prepare func(Q) (UtxoUpdate, error)) error {
+
+	cache.mu.RLock()
+
+	var wallet *walletUtxoView
+	if walletID != nil {
+		wallet = cache.wallets[*walletID]
+	}
+
+	err := cache.err
+	cache.mu.RUnlock()
+
+	if err != nil {
+		return err
+	}
+
+	// Enter before Begin so a waiting PostgreSQL writer cannot take an
+	// older snapshot, then keep the gate through commit or rollback.
+	if wallet != nil {
+		err := wallet.writer.Acquire(ctx, 1)
+		if err != nil {
+			return err
+		}
+		defer wallet.writer.Release(1)
+	}
+
+	// Reuse the native transaction runner and publish through its commit hook.
+	commit := ops.Commit
+
+	var update UtxoUpdate
+
+	ops.Commit = func(tx Tx) error {
+		// Order the prepared rows before taking the shared commit lock.
+		update.prepareRows()
+
+		return cache.commit(ctx, walletID, wallet, update, func() error {
+			return commit(tx)
+		})
+	}
+
+	_, err = dbruntime.Write(ctx, hooks, ops, func(q Q) (struct{}, error) {
+		var err error
+
+		update, err = prepare(q)
+
+		return struct{}{}, err
+	})
+
+	return err
+}
+
+// commit keeps readers behind both the durable commit and the corresponding
+// memory change. A definite rollback leaves the previous view in place.
+func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
+	wallet *walletUtxoView, update UtxoUpdate, commit func() error) error {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Another wallet may have disabled the cache while this write ran.
+	if c.err != nil {
+		return c.err
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if walletID != nil && wallet == nil && c.wallets[*walletID] != nil {
+		// A caller can supply an ID still being created. Reject a write
+		// that saw the new row from a transaction without its writer gate.
+		return fmt.Errorf("admit utxo write for wallet %d: %w",
+			*walletID, ErrWalletNotFound)
+	}
+
+	err = commit()
+	if errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
+		c.err = ErrUtxoCacheUnavailable
+	}
+
+	if err == nil {
+		if walletID == nil {
+			c.wallets[update.NewWalletID] = &walletUtxoView{
+				writer: semaphore.NewWeighted(1),
+			}
+		} else if wallet != nil {
+			wallet.apply(update)
+		}
+	}
+
+	return err
+}
+
+// apply reconciles facts already persisted by the committing transaction.
+func (v *walletUtxoView) apply(update UtxoUpdate) {
+	if update.Rows != nil {
+		v.rows = update.Rows
+		v.points = update.points
+		v.tip = update.Tip
+
+		return
+	}
+
+	if update.Tip.Valid {
+		v.tip = update.Tip
+	}
+
+	// A physical lease may concern a credit hidden by an eligible claimant.
+	// Its persisted lease will be loaded if a later graph change exposes it.
+	for _, lease := range update.Leases {
+		if i, ok := v.points[lease.OutPoint]; ok {
+			row := &v.rows[i]
+			row.HasLease = true
+			row.ExpiresAt = sql.NullTime{
+				Time:  lease.Expiration,
+				Valid: !lease.NoExpiry,
+			}
+		}
+	}
+
+	if update.Released != nil {
+		if i, ok := v.points[*update.Released]; ok {
+			row := &v.rows[i]
+			row.HasLease = false
+			row.ExpiresAt = sql.NullTime{}
+		}
+	}
+
+	if !update.ExpiredBy.IsZero() {
+		for i := range v.rows {
+			row := &v.rows[i]
+			if row.leaseExpired(update.ExpiredBy) {
+				row.HasLease = false
+				row.ExpiresAt = sql.NullTime{}
+			}
+		}
 	}
 }
 
