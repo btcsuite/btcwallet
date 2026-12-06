@@ -22,25 +22,28 @@ func (s *Store) LeaseOutput(ctx context.Context,
 
 	var lease *db.LeasedOutput
 
-	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
 		// Take the wallet lock so this lease decision waits for concurrent
 		// transaction recording, confirmation and lease cleanup.
 		err := lockTxGraph(ctx, qtx, int64(params.WalletID))
 		if err != nil {
-			return err
+			return db.UtxoUpdate{}, err
 		}
 
 		acquiredLease, err := db.LeaseOutputWithOps(
 			ctx, params, &leaseOutputOps{qtx: qtx},
 		)
 		if err != nil {
-			return err
+			return db.UtxoUpdate{}, err
 		}
 
 		lease = acquiredLease
 
-		return nil
-	})
+		// The native lease result carries the persisted deadline.
+		return db.UtxoUpdate{Leases: []db.LeasedOutput{*lease}}, nil
+	}
+
+	err := s.execUtxoWrite(ctx, &params.WalletID, prepare)
 	if err != nil {
 		return nil, err
 	}

@@ -19,17 +19,42 @@ import (
 func (s *Store) ReleaseOutput(ctx context.Context,
 	params db.ReleaseOutputParams) error {
 
+	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+		ops := &releaseOutputOps{qtx: qtx}
+
+		err := db.ReleaseOutputWithOps(ctx, params, ops)
+		if err != nil {
+			return db.UtxoUpdate{}, err
+		}
+
+		// The native workflow can succeed without deleting an expired
+		// lease owned by a different lock. Only apply real deletions.
+		if !ops.released {
+			return db.UtxoUpdate{}, nil
+		}
+
+		return db.UtxoUpdate{Released: &params.OutPoint}, nil
+	}
+
+	err := s.execUtxoWrite(ctx, &params.WalletID, prepare)
+	if !errors.Is(err, db.ErrUtxoCacheUnavailable) {
+		return err
+	}
+
+	// Cache refusal means this release never committed. Run the same
+	// ownership check and deletion in SQL without publishing a cache update.
 	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		return db.ReleaseOutputWithOps(
-			ctx, params, &releaseOutputOps{qtx: qtx},
-		)
+		_, err := prepare(qtx)
+
+		return err
 	})
 }
 
 // releaseOutputOps adapts postgres sqlc queries to the shared ReleaseOutput
 // workflow.
 type releaseOutputOps struct {
-	qtx *sqlc.Queries
+	qtx      *sqlc.Queries
+	released bool
 }
 
 var _ db.ReleaseOutputOps = (*releaseOutputOps)(nil)
@@ -77,6 +102,8 @@ func (o *releaseOutputOps) Release(ctx context.Context, walletID uint32,
 	if err != nil {
 		return 0, fmt.Errorf("release lease row: %w", err)
 	}
+
+	o.released = rows != 0
 
 	return rows, nil
 }
