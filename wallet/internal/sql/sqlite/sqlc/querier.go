@@ -257,6 +257,7 @@ type Querier interface {
 	GetTransactionMetaByHash(ctx context.Context, arg GetTransactionMetaByHashParams) (GetTransactionMetaByHashRow, error)
 	// Check recorded inputs for invalid known parents or a confirmed competitor.
 	// An unknown parent is allowed; its credit need not be discovered first.
+	// The competitor check binds claims first, as ListConflictingTransactions does.
 	GetTxInputValidity(ctx context.Context, arg GetTxInputValidityParams) (GetTxInputValidityRow, error)
 	// Retrieves a single unspent UTXO by its outpoint.
 	//
@@ -434,6 +435,8 @@ type Querier interface {
 	ListAddressesByScriptPubKeys(ctx context.Context, arg ListAddressesByScriptPubKeysParams) ([]ListAddressesByScriptPubKeysRow, error)
 	// Lists unconfirmed transactions that share an input with this transaction.
 	// Parent credits need not be known: the lookup matches retained prevouts.
+	// CROSS JOIN binds this transaction's claims before competing inputs so SQLite
+	// probes complete prevout keys instead of scanning wallet-wide input prefixes.
 	ListConflictingTransactions(ctx context.Context, arg ListConflictingTransactionsParams) ([]ListConflictingTransactionsRow, error)
 	// Lists all key scopes for a wallet, ordered by ID.
 	ListKeyScopesByWallet(ctx context.Context, walletID int64) ([]ListKeyScopesByWalletRow, error)

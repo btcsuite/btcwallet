@@ -23,12 +23,14 @@ WHERE
 -- name: ListConflictingTransactions :many
 -- Lists unconfirmed transactions that share an input with this transaction.
 -- Parent credits need not be known: the lookup matches retained prevouts.
+-- CROSS JOIN binds this transaction's claims before competing inputs so SQLite
+-- probes complete prevout keys instead of scanning wallet-wide input prefixes.
 SELECT DISTINCT
     peer.id,
     peer.tx_hash
 FROM transactions AS t
-INNER JOIN tx_inputs AS claim ON t.wallet_id = claim.wallet_id AND t.id = claim.tx_id
-INNER JOIN tx_inputs AS other
+CROSS JOIN tx_inputs AS claim ON t.wallet_id = claim.wallet_id AND t.id = claim.tx_id
+CROSS JOIN tx_inputs AS other
     ON
         claim.wallet_id = other.wallet_id AND claim.prev_tx_hash = other.prev_tx_hash
         AND claim.prev_output_index = other.prev_output_index AND claim.tx_id != other.tx_id
@@ -41,6 +43,7 @@ ORDER BY peer.id;
 -- name: GetTxInputValidity :one
 -- Check recorded inputs for invalid known parents or a confirmed competitor.
 -- An unknown parent is allowed; its credit need not be discovered first.
+-- The competitor check binds claims first, as ListConflictingTransactions does.
 SELECT
     cast(EXISTS (
         SELECT 1 FROM tx_inputs AS claim
@@ -55,7 +58,7 @@ SELECT
     ) AS BOOLEAN) AS has_invalid_parent,
     cast(EXISTS (
         SELECT 1 FROM tx_inputs AS claim
-        INNER JOIN tx_inputs AS other
+        CROSS JOIN tx_inputs AS other
             ON
                 claim.wallet_id = other.wallet_id AND claim.prev_tx_hash = other.prev_tx_hash
                 AND claim.prev_output_index = other.prev_output_index AND claim.tx_id != other.tx_id
