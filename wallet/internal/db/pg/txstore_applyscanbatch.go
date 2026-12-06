@@ -11,6 +11,14 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/pg/sqlc"
 )
 
+// scanBatchAnalyzeEvery is the number of transactions a scan batch applies
+// between planner statistics refreshes. Batches of at most this many
+// transactions never refresh, so small catch-up and live commits run no
+// ANALYZE. Each refresh holds a SHARE UPDATE EXCLUSIVE lock on the analyzed
+// tables until the batch commits, so concurrent large batches of other
+// Wallets in the same database wait for it.
+const scanBatchAnalyzeEvery = 2000
+
 // ApplyScanBatch atomically records recovery scan writes for one wallet.
 //
 // In a single write transaction it extends every reported address horizon
@@ -74,6 +82,17 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		txs := db.SortTxBatchParentsFirst(params.Transactions)
 
 		for i := range txs {
+			// Autovacuum cannot sample this transaction's uncommitted
+			// rows, so a large catch-up would keep planning against the
+			// statistics taken before it began. Refresh them as the graph
+			// grows so cached prepared plans are replanned.
+			if i > 0 && i%scanBatchAnalyzeEvery == 0 {
+				err = qtx.AnalyzeTxGraph(ctx)
+				if err != nil {
+					return fmt.Errorf("analyze tx graph: %w", err)
+				}
+			}
+
 			err = applyBatchTransaction(ctx, qtx, txs[i])
 			if err != nil {
 				return fmt.Errorf("create tx %d: %w", i, err)

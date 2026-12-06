@@ -69,6 +69,9 @@ type Querier interface {
 	// monotonic so a slower concurrent writer cannot regress it below an
 	// already-recorded index.
 	AdvanceNextInternalIndex(ctx context.Context, arg AdvanceNextInternalIndexParams) error
+	// Refresh planner statistics for the transaction graph inside a long scan
+	// batch, whose uncommitted rows autovacuum cannot sample.
+	AnalyzeTxGraph(ctx context.Context) error
 	// Returns the total and locked value represented by the wallet's current
 	// unspent UTXO set.
 	//

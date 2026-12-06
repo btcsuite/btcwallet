@@ -87,3 +87,8 @@ SELECT cast(EXISTS (
             )
         )
 ) AS BOOLEAN) AS requires_reconciliation;
+
+-- name: AnalyzeTxGraph :exec
+-- Refresh planner statistics for the transaction graph inside a long scan
+-- batch, whose uncommitted rows autovacuum cannot sample.
+ANALYZE transactions, tx_inputs, utxos;

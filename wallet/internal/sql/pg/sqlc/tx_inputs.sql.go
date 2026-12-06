@@ -10,6 +10,17 @@ import (
 	"database/sql"
 )
 
+const AnalyzeTxGraph = `-- name: AnalyzeTxGraph :exec
+ANALYZE transactions, tx_inputs, utxos
+`
+
+// Refresh planner statistics for the transaction graph inside a long scan
+// batch, whose uncommitted rows autovacuum cannot sample.
+func (q *Queries) AnalyzeTxGraph(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, AnalyzeTxGraph)
+	return err
+}
+
 const GetTxInputValidity = `-- name: GetTxInputValidity :one
 SELECT
     cast(EXISTS (
