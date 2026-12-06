@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"math"
 	"testing"
 	"time"
@@ -899,6 +900,38 @@ func TestWatchOutputFromRowIndexAboveMaxInt32(t *testing.T) {
 	// int(index) < len bounds check.
 	_, err := WatchOutputFromRow(hash[:], math.MaxInt32+1, buf.Bytes())
 	require.ErrorIs(t, err, ErrInvalidParam)
+}
+
+// TestUtxoCacheReadsTimedLease checks that a cached lease expires at its
+// deadline even when no write removes the lease.
+func TestUtxoCacheReadsTimedLease(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a committed credit with a timed lease. Both reads use the
+	// same view so only the reference time can change its lock status.
+	deadline := time.Unix(1710001500, 0)
+	query := GetUtxoQuery{WalletID: 1, OutPoint: testLeaseOutPoint()}
+	update := UtxoUpdate{Rows: []UtxoCacheRow{
+		{
+			Info:      UtxoInfo{OutPoint: query.OutPoint},
+			HasLease:  true,
+			ExpiresAt: sql.NullTime{Time: deadline, Valid: true},
+		},
+	}}
+	update.prepareRows()
+
+	cache := UtxoCache{wallets: map[uint32]*walletUtxoView{query.WalletID: {}}}
+	cache.wallets[query.WalletID].apply(update)
+
+	// Act by reading either side of the expiry boundary without cleanup.
+	before, err := cache.GetUtxo(t.Context(), query, deadline.Add(-time.Second))
+	require.NoError(t, err)
+	atExpiry, err := cache.GetUtxo(t.Context(), query, deadline)
+	require.NoError(t, err)
+
+	// Assert that the credit is locked until the instant its lease expires.
+	require.True(t, before.IsLocked)
+	require.False(t, atExpiry.IsLocked)
 }
 
 // TestDecodeSyncedHeight verifies that nullable SQL synced heights map NULL
