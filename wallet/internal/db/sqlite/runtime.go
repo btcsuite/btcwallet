@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dberr "github.com/btcsuite/btcwallet/wallet/internal/db/err"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
@@ -52,33 +53,45 @@ func (s *Store) execRead(ctx context.Context,
 func (s *Store) execWrite(ctx context.Context,
 	fn func(*sqlc.Queries) error) error {
 
-	// Bind one transaction to the existing runtime so outcome accounting
-	// and deferred cleanup stay identical for both SQL drivers.
-	// Commit marks unknown outcomes before shared error classification.
 	_, err := dbruntime.Write(
-		ctx, s, dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries]{
-			Begin: func(ctx context.Context) (*sql.Tx, error) {
-				return s.db.BeginTx(ctx, nil)
-			},
-			Bind: s.queries.WithTx,
-			Commit: func(tx *sql.Tx) error {
-				err := tx.Commit()
-				if isCommitAmbiguous(err) {
-					return &dbruntime.AmbiguousTxCommitError{Err: err}
-				}
-
-				return err
-			},
-			Rollback: func(tx *sql.Tx) error {
-				return tx.Rollback()
-			},
-		},
+		ctx, s, s.writeTxOps(),
 		func(qtx *sqlc.Queries) (struct{}, error) {
 			return struct{}{}, fn(qtx)
 		},
 	)
 
 	return err
+}
+
+// execUtxoWrite binds the cache commit path to the native transaction.
+func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
+	prepare func(*sqlc.Queries) (db.UtxoUpdate, error)) error {
+
+	return db.WriteWithUtxoCache(
+		ctx, &s.cache, walletID, s, s.writeTxOps(), prepare,
+	)
+}
+
+// writeTxOps keeps native commit classification and cleanup identical for
+// ordinary and cache-maintaining writes.
+func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
+	return dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries]{
+		Begin: func(ctx context.Context) (*sql.Tx, error) {
+			return s.db.BeginTx(ctx, nil)
+		},
+		Bind: s.queries.WithTx,
+		Commit: func(tx *sql.Tx) error {
+			err := tx.Commit()
+			if isCommitAmbiguous(err) {
+				return &dbruntime.AmbiguousTxCommitError{Err: err}
+			}
+
+			return err
+		},
+		Rollback: func(tx *sql.Tx) error {
+			return tx.Rollback()
+		},
+	}
 }
 
 // defaultReadConfig returns the SQLite read retry policy.

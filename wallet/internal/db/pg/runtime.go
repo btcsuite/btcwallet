@@ -56,35 +56,49 @@ func (s *Store) execRead(ctx context.Context,
 func (s *Store) execWrite(ctx context.Context,
 	fn func(*sqlc.Queries) error) error {
 
-	// Keep all native transaction outcomes in the shared runtime; cleanup
-	// uses an independent deadline even when the request was canceled.
-	// Commit marks unknown outcomes before shared error classification.
 	_, err := dbruntime.Write(
-		ctx, s, dbruntime.WriteTxOps[pgx.Tx, *sqlc.Queries]{
-			Begin: func(ctx context.Context) (pgx.Tx, error) {
-				return s.pool.Begin(ctx)
-			},
-			Bind: func(tx pgx.Tx) *sqlc.Queries {
-				return s.queries.WithTx(tx)
-			},
-			Commit: func(tx pgx.Tx) error {
-				err := tx.Commit(ctx)
-				if isCommitAmbiguous(err) {
-					return &dbruntime.AmbiguousTxCommitError{Err: err}
-				}
-
-				return err
-			},
-			Rollback: func(tx pgx.Tx) error {
-				return rollbackTx(ctx, tx.Rollback)
-			},
-		},
+		ctx, s, s.writeTxOps(ctx),
 		func(qtx *sqlc.Queries) (struct{}, error) {
 			return struct{}{}, fn(qtx)
 		},
 	)
 
 	return err
+}
+
+// execUtxoWrite binds the cache commit path to the native transaction.
+func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
+	prepare func(*sqlc.Queries) (db.UtxoUpdate, error)) error {
+
+	return db.WriteWithUtxoCache(
+		ctx, &s.cache, walletID, s, s.writeTxOps(ctx), prepare,
+	)
+}
+
+// writeTxOps keeps native commit classification and cleanup identical for
+// ordinary and cache-maintaining writes.
+func (s *Store) writeTxOps(ctx context.Context) dbruntime.WriteTxOps[
+	pgx.Tx, *sqlc.Queries] {
+
+	return dbruntime.WriteTxOps[pgx.Tx, *sqlc.Queries]{
+		Begin: func(ctx context.Context) (pgx.Tx, error) {
+			return s.pool.Begin(ctx)
+		},
+		Bind: func(tx pgx.Tx) *sqlc.Queries {
+			return s.queries.WithTx(tx)
+		},
+		Commit: func(tx pgx.Tx) error {
+			err := tx.Commit(ctx)
+			if isCommitAmbiguous(err) {
+				return &dbruntime.AmbiguousTxCommitError{Err: err}
+			}
+
+			return err
+		},
+		Rollback: func(tx pgx.Tx) error {
+			return rollbackTx(ctx, tx.Rollback)
+		},
+	}
 }
 
 // lockTxGraph orders a Wallet's graph writes until the SQL transaction ends.
