@@ -42,7 +42,11 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 			return err
 		}
 
-		err = applyBatchSyncTip(ctx, qtx, params)
+		// The cache assumes this transaction never deletes or rewrites
+		// block and address rows, so rollback must not run inside it.
+		cache := db.NewBatchWriteCache()
+
+		err = applyBatchSyncTip(ctx, qtx, cache, params)
 		if err != nil {
 			return err
 		}
@@ -53,7 +57,7 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 		txs := db.SortTxBatchParentsFirst(params.Transactions)
 
 		for i := range txs {
-			err = applyBatchTransaction(ctx, qtx, txs[i])
+			err = applyBatchTransaction(ctx, qtx, cache, txs[i])
 			if err != nil {
 				return fmt.Errorf("create tx %d: %w", i, err)
 			}
@@ -65,9 +69,9 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 
 // applyBatchTransaction records one transaction from a runtime batch.
 func applyBatchTransaction(ctx context.Context, qtx *sqlc.Queries,
-	params db.CreateTxParams) error {
+	cache *db.BatchWriteCache, params db.CreateTxParams) error {
 
-	params, err := resolveCreditCandidates(ctx, qtx, params)
+	params, err := resolveCreditCandidates(ctx, qtx, cache, params)
 	if err != nil {
 		return fmt.Errorf("resolve credit candidates: %w", err)
 	}
@@ -81,6 +85,7 @@ func applyBatchTransaction(ctx context.Context, qtx *sqlc.Queries,
 		invalidateUnminedTxOps: invalidateUnminedTxOps{
 			qtx: qtx,
 		},
+		cache: cache,
 	}
 
 	// A confirmed tx may reference a block the batch never advanced the
@@ -88,10 +93,13 @@ func applyBatchTransaction(ctx context.Context, qtx *sqlc.Queries,
 	// notifications. Ensure that confirming block row exists before
 	// ApplyBatchTxWithOps validates it during PrepareBlock, otherwise the
 	// confirmed insert fails with ErrBlockNotFound. This only inserts the
-	// block row; advancing the wallet sync tip stays the sole
-	// responsibility of applyBatchSyncTip.
+	// block row; the batch's sync-tip step (applyBatchSyncTip or
+	// db.ApplySyncedBlocks) alone advances the wallet sync tip.
 	if params.Block != nil {
-		err = ensureBlockExists(ctx, qtx, params.WalletID, params.Block)
+		err = db.EnsureBatchBlock(
+			ctx, updateWalletOps{q: qtx}, cache, params.WalletID,
+			params.Block,
+		)
 		if err != nil {
 			return fmt.Errorf("ensure tx block: %w", err)
 		}
@@ -105,6 +113,7 @@ func applyBatchTransaction(ctx context.Context, qtx *sqlc.Queries,
 // resolveCreditCandidates resolves notification credit candidates inside the
 // batch write transaction and promotes owned outputs into Credits.
 func resolveCreditCandidates(ctx context.Context, qtx *sqlc.Queries,
+	cache *db.BatchWriteCache,
 	params db.CreateTxParams) (db.CreateTxParams, error) {
 
 	if len(params.CreditCandidates) == 0 {
@@ -132,7 +141,7 @@ func resolveCreditCandidates(ctx context.Context, qtx *sqlc.Queries,
 		outputScript := params.Tx.TxOut[index].PkScript
 
 		owned, err := creditScriptOwned(
-			ctx, qtx, params.WalletID, outputScript,
+			ctx, qtx, cache, params.WalletID, outputScript,
 		)
 		if err != nil {
 			return params, fmt.Errorf("lookup output script %d: %w", index,
@@ -145,7 +154,7 @@ func resolveCreditCandidates(ctx context.Context, qtx *sqlc.Queries,
 		}
 
 		ownedAddr, err := ownedCreditCandidate(
-			ctx, qtx, params.WalletID, outputScript, candidates,
+			ctx, qtx, cache, params.WalletID, outputScript, candidates,
 		)
 		if err != nil {
 			return params, fmt.Errorf("lookup candidate %d: %w", index, err)
@@ -164,7 +173,7 @@ func resolveCreditCandidates(ctx context.Context, qtx *sqlc.Queries,
 
 // ownedCreditCandidate returns the first candidate address owned by the wallet.
 func ownedCreditCandidate(ctx context.Context, qtx *sqlc.Queries,
-	walletID uint32, outputScript []byte,
+	cache *db.BatchWriteCache, walletID uint32, outputScript []byte,
 	candidates []address.Address) (address.Address, error) {
 
 	for _, candidate := range candidates {
@@ -184,7 +193,7 @@ func ownedCreditCandidate(ctx context.Context, qtx *sqlc.Queries,
 		}
 
 		owned, err := creditScriptOwned(
-			ctx, qtx, walletID, candidateScript,
+			ctx, qtx, cache, walletID, candidateScript,
 		)
 		if err != nil {
 			return nil, err
@@ -201,8 +210,8 @@ func ownedCreditCandidate(ctx context.Context, qtx *sqlc.Queries,
 // creditScriptOwned reports whether script is eligible for automatic credits.
 // Raw imports remain eligible; key-only accounts retain ownership without
 // admitting outputs merely because another output made the tx relevant.
-func creditScriptOwned(ctx context.Context, qtx *sqlc.Queries, walletID uint32,
-	script []byte) (bool, error) {
+func creditScriptOwned(ctx context.Context, qtx *sqlc.Queries,
+	cache *db.BatchWriteCache, walletID uint32, script []byte) (bool, error) {
 
 	row, err := qtx.GetAddressByScriptPubKey(
 		ctx, sqlc.GetAddressByScriptPubKeyParams{
@@ -217,6 +226,9 @@ func creditScriptOwned(ctx context.Context, qtx *sqlc.Queries, walletID uint32,
 	if err != nil {
 		return false, err
 	}
+
+	// insertCredit resolves the same owner when it stores the credit.
+	cache.RecordAddressID(script, row.ID)
 
 	return !row.NoChainSync.Bool, nil
 }
@@ -309,33 +321,27 @@ func promotableBatchDuplicate(ctx context.Context, qtx *sqlc.Queries,
 
 // applyBatchSyncTip applies the optional sync-tip update within a batch.
 func applyBatchSyncTip(ctx context.Context, qtx *sqlc.Queries,
-	params db.TxBatchParams) error {
+	cache *db.BatchWriteCache, params db.TxBatchParams) error {
 
 	if params.SyncedTo == nil {
 		return nil
 	}
 
-	err := ensureBlockExists(ctx, qtx, params.WalletID, params.SyncedTo)
+	ops := updateWalletOps{q: qtx}
+
+	err := db.EnsureBatchBlock(
+		ctx, ops, cache, params.WalletID, params.SyncedTo,
+	)
 	if err != nil {
 		return fmt.Errorf("ensure synced block: %w", err)
 	}
 
-	syncParams, err := buildUpdateSyncParams(db.UpdateWalletParams{
+	err = ops.UpdateWalletSyncState(ctx, db.UpdateWalletParams{
 		WalletID: params.WalletID,
 		SyncedTo: params.SyncedTo,
 	})
 	if err != nil {
-		return err
-	}
-
-	rowsAffected, err := qtx.UpdateWalletSyncState(ctx, syncParams)
-	if err != nil {
 		return fmt.Errorf("update wallet sync state: %w", err)
-	}
-
-	if rowsAffected == 0 {
-		return fmt.Errorf("wallet sync state for wallet %d: %w",
-			params.WalletID, db.ErrWalletNotFound)
 	}
 
 	return nil

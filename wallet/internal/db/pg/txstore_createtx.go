@@ -49,6 +49,10 @@ type createTxOps struct {
 	invalidateUnminedTxOps
 
 	blockHeight sql.NullInt32
+
+	// cache holds rows the enclosing batch write already verified. It is nil
+	// outside batch writes.
+	cache *db.BatchWriteCache
 }
 
 var _ db.CreateTxOps = (*createTxOps)(nil)
@@ -120,8 +124,8 @@ func (o *createTxOps) ConfirmExisting(ctx context.Context,
 	req db.CreateTxRequest,
 	_ db.CreateTxExistingTarget) error {
 
-	blockHeight, err := requireBlockMatches(
-		ctx, o.qtx, req.Params.WalletID, req.Params.Block,
+	blockHeight, err := o.confirmingBlockHeight(
+		ctx, req.Params.WalletID, req.Params.Block,
 	)
 	if err != nil {
 		return fmt.Errorf("require confirming block: %w", err)
@@ -157,8 +161,8 @@ func (o *createTxOps) PrepareBlock(ctx context.Context,
 		return nil
 	}
 
-	height, err := requireBlockMatches(
-		ctx, o.qtx, req.Params.WalletID, req.Params.Block,
+	height, err := o.confirmingBlockHeight(
+		ctx, req.Params.WalletID, req.Params.Block,
 	)
 	if err != nil {
 		return err
@@ -167,6 +171,24 @@ func (o *createTxOps) PrepareBlock(ctx context.Context,
 	o.blockHeight = sql.NullInt32{Int32: height, Valid: true}
 
 	return nil
+}
+
+// confirmingBlockHeight returns the stored height of a transaction's
+// confirming block after checking that the stored row matches it. A batch
+// write has already ensured the block, so its cached check is reused.
+func (o *createTxOps) confirmingBlockHeight(ctx context.Context,
+	walletID uint32, block *db.Block) (int32, error) {
+
+	if o.cache.BlockVerified(block) {
+		height, err := db.Uint32ToInt32(block.Height)
+		if err != nil {
+			return 0, fmt.Errorf("convert block height: %w", err)
+		}
+
+		return height, nil
+	}
+
+	return requireBlockMatches(ctx, o.qtx, walletID, block)
 }
 
 // ListConflictTxns returns unconfirmed transactions sharing inputs with req.
@@ -364,7 +386,7 @@ func insertCredits(ctx context.Context, ops *createTxOps,
 	params db.CreateTxParams, txID int64) error {
 
 	for index := range params.Credits {
-		err := insertCredit(ctx, ops.qtx, params, txID, index)
+		err := insertCredit(ctx, ops.qtx, ops.cache, params, txID, index)
 		if err != nil {
 			return err
 		}
@@ -376,7 +398,8 @@ func insertCredits(ctx context.Context, ops *createTxOps,
 // insertCredit inserts or validates one wallet-owned UTXO row for a credited
 // output.
 func insertCredit(ctx context.Context, qtx *sqlc.Queries,
-	params db.CreateTxParams, txID int64, index uint32) error {
+	cache *db.BatchWriteCache, params db.CreateTxParams, txID int64,
+	index uint32) error {
 
 	lookupScript, err := creditLookupScript(params, index)
 	if err != nil {
@@ -399,11 +422,8 @@ func insertCredit(ctx context.Context, qtx *sqlc.Queries,
 		return nil
 	}
 
-	addrRow, err := qtx.GetAddressByScriptPubKey(
-		ctx, sqlc.GetAddressByScriptPubKeyParams{
-			ScriptPubKey: lookupScript,
-			WalletID:     int64(params.WalletID),
-		},
+	addressID, err := creditAddressID(
+		ctx, qtx, cache, params.WalletID, lookupScript,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -424,7 +444,7 @@ func insertCredit(ctx context.Context, qtx *sqlc.Queries,
 		TxID:        txID,
 		OutputIndex: outputIndex,
 		Amount:      params.Tx.TxOut[index].Value,
-		AddressID:   addrRow.ID,
+		AddressID:   addressID,
 	})
 	if err != nil {
 		return fmt.Errorf("insert credit output %d: %w", index, err)
@@ -463,4 +483,28 @@ func creditExists(ctx context.Context, qtx *sqlc.Queries,
 	}
 
 	return true, row, nil
+}
+
+// creditAddressID returns the address row that owns script, reusing the owner
+// the enclosing batch resolved for its credit candidates.
+func creditAddressID(ctx context.Context, qtx *sqlc.Queries,
+	cache *db.BatchWriteCache, walletID uint32, script []byte) (int64, error) {
+
+	if id, ok := cache.AddressID(script); ok {
+		return id, nil
+	}
+
+	row, err := qtx.GetAddressByScriptPubKey(
+		ctx, sqlc.GetAddressByScriptPubKeyParams{
+			ScriptPubKey: script,
+			WalletID:     int64(walletID),
+		},
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	cache.RecordAddressID(script, row.ID)
+
+	return row.ID, nil
 }

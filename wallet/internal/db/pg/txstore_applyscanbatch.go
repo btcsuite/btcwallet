@@ -58,6 +58,12 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 			return err
 		}
 
+		// Blocks and owners verified here are reused by every
+		// transaction in the batch. The cache assumes this transaction
+		// never deletes or rewrites block and address rows, so rollback
+		// must not run inside it.
+		cache := db.NewBatchWriteCache()
+
 		ops := scanHorizonOps{qtx: qtx, walletID: params.WalletID}
 		for i := range params.Horizons {
 			err := db.ExtendScanHorizon(
@@ -73,7 +79,10 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		// created. CreateTxWithOps needs the confirming block row during
 		// PrepareBlock, so creating transactions first would fail with
 		// ErrBlockNotFound.
-		err = applyBatchSyncedBlocks(ctx, qtx, params)
+		err = db.ApplySyncedBlocks(
+			ctx, updateWalletOps{q: qtx}, cache, params.WalletID,
+			params.SyncedBlocks,
+		)
 		if err != nil {
 			return err
 		}
@@ -83,14 +92,14 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		// their existing recorded or unknown-parent interpretation.
 		txs := db.SortTxBatchParentsFirst(params.Transactions)
 
-		return applyScanBatchTransactions(ctx, qtx, txs)
+		return applyScanBatchTransactions(ctx, qtx, cache, txs)
 	})
 }
 
 // applyScanBatchTransactions records a scan batch's transactions in the given
 // parents-first order, refreshing planner statistics as the batch grows.
 func applyScanBatchTransactions(ctx context.Context, qtx *sqlc.Queries,
-	txs []db.CreateTxParams) error {
+	cache *db.BatchWriteCache, txs []db.CreateTxParams) error {
 
 	nextAnalyze := scanBatchAnalyzeFirst
 	for i := range txs {
@@ -107,45 +116,9 @@ func applyScanBatchTransactions(ctx context.Context, qtx *sqlc.Queries,
 			nextAnalyze *= 2
 		}
 
-		err := applyBatchTransaction(ctx, qtx, txs[i])
+		err := applyBatchTransaction(ctx, qtx, cache, txs[i])
 		if err != nil {
 			return fmt.Errorf("create tx %d: %w", i, err)
-		}
-	}
-
-	return nil
-}
-
-// applyBatchSyncedBlocks connects the scan batch's discovered synced blocks,
-// advancing the wallet sync tip to the final block. Targeted rescans report no
-// blocks and leave the sync tip untouched.
-func applyBatchSyncedBlocks(ctx context.Context, qtx *sqlc.Queries,
-	params db.ScanBatchParams) error {
-
-	for i := range params.SyncedBlocks {
-		block := &params.SyncedBlocks[i]
-
-		err := ensureBlockExists(ctx, qtx, params.WalletID, block)
-		if err != nil {
-			return fmt.Errorf("ensure synced block %d: %w", i, err)
-		}
-
-		syncParams, err := buildUpdateSyncParams(db.UpdateWalletParams{
-			WalletID: params.WalletID,
-			SyncedTo: block,
-		})
-		if err != nil {
-			return err
-		}
-
-		rowsAffected, err := qtx.UpdateWalletSyncState(ctx, syncParams)
-		if err != nil {
-			return fmt.Errorf("update wallet sync state: %w", err)
-		}
-
-		if rowsAffected == 0 {
-			return fmt.Errorf("wallet sync state for wallet %d: %w",
-				params.WalletID, db.ErrWalletNotFound)
 		}
 	}
 
