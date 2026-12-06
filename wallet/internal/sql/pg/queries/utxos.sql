@@ -420,6 +420,116 @@ WHERE
     )
 ORDER BY e.amount, e.tx_hash, e.output_index;
 
+-- name: LoadUtxoCacheRows :many
+-- Loads the wallet's complete point-visible view for startup or a write.
+-- Keep pending credits for explicit chaining and carry lease deadlines so
+-- the Store can apply listing and expiration rules from the same view.
+-- Resolve eligible pending claims before enriching the surviving outputs.
+-- Confirmed transactions are published by constraint.
+WITH unconfirmed_eligible AS MATERIALIZED (
+    SELECT t.id
+    FROM transactions AS t
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        AND t.block_height IS NULL
+        AND t.tx_status IN (0, 1)
+        AND EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
+),
+
+unspent AS (
+    SELECT
+        t.id AS tx_id,
+        t.tx_hash,
+        u.id AS utxo_id,
+        u.output_index,
+        u.amount,
+        u.address_id,
+        t.received_time,
+        t.is_coinbase,
+        t.block_height,
+        t.tx_status
+    FROM transactions AS t
+    INNER JOIN utxos AS u ON t.id = u.tx_id
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        -- Pending credits support explicit chaining without entering discovery.
+        AND t.tx_status IN (0, 1)
+        AND (
+            t.block_height IS NOT NULL
+            OR t.id IN (SELECT ue.id FROM unconfirmed_eligible AS ue)
+        )
+        -- All eligible claimants reserve the credit, even without prior
+        -- ownership.
+        AND NOT EXISTS (
+            SELECT 1 FROM tx_inputs AS claim
+            INNER JOIN transactions AS spender
+                ON
+                    claim.wallet_id = spender.wallet_id
+                    AND claim.tx_id = spender.id
+            WHERE
+                claim.wallet_id = sqlc.arg('wallet_id')
+                AND claim.prev_tx_hash = t.tx_hash
+                AND claim.prev_output_index = u.output_index
+                AND (
+                    spender.block_height IS NOT NULL
+                    OR (
+                        spender.tx_status IN (0, 1)
+                        AND spender.id IN (
+                            SELECT ue.id FROM unconfirmed_eligible AS ue
+                        )
+                    )
+                )
+        )
+
+)
+
+SELECT
+    u.tx_hash,
+    u.output_index,
+    u.amount,
+    a.script_pub_key,
+    u.received_time,
+    u.is_coinbase,
+    u.block_height,
+    a.is_derived AS address_is_derived,
+    da.address_id AS derived_address_id,
+    da.account_id,
+    acc.is_derived AS account_is_derived,
+    acc.account_number,
+    a.script_type_id AS type_id,
+    ks.purpose,
+    ks.coin_type,
+    acc.account_name,
+    l.expires_at,
+    (u.tx_status = 1)::BOOLEAN AS is_published,
+    (asec.encrypted_script IS NOT NULL)::BOOLEAN AS has_script,
+    (
+        NOT a.is_derived
+        AND coalesce(octet_length(asec.encrypted_priv_key), 0) = 0
+    )::BOOLEAN AS raw_is_watch_only,
+    -- A NULL deadline can also belong to a lease that never expires.
+    (l.utxo_id IS NOT NULL)::BOOLEAN AS has_lease,
+    (
+        u.block_height IS NULL
+        AND EXISTS (
+            SELECT 1 FROM conflict_affected_transactions AS affected
+            WHERE
+                affected.wallet_id = sqlc.arg('wallet_id')
+                AND affected.id = u.tx_id
+        )
+    )::BOOLEAN AS has_conflicting_tx
+FROM unspent AS u
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
+LEFT JOIN utxo_leases AS l ON u.utxo_id = l.utxo_id
+LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+WHERE a.wallet_id = sqlc.arg('wallet_id');
+
 -- name: Balance :one
 -- Returns the total and locked value represented by the wallet's current
 -- unspent UTXO set.
