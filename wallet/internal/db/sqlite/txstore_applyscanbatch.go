@@ -39,7 +39,7 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		return err
 	}
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
 		// Blocks and owners verified here are reused by every
 		// transaction in the batch. The cache assumes this transaction
 		// never deletes or rewrites block and address rows, so rollback
@@ -52,7 +52,7 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 				ctx, ops, s.deriveAddress, params.Horizons[i],
 			)
 			if err != nil {
-				return fmt.Errorf("horizon %d: %w", i, err)
+				return db.UtxoUpdate{}, fmt.Errorf("horizon %d: %w", i, err)
 			}
 		}
 
@@ -66,7 +66,7 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 			params.SyncedBlocks,
 		)
 		if err != nil {
-			return err
+			return db.UtxoUpdate{}, err
 		}
 
 		// Make in-batch parents available to each child's input validation,
@@ -77,12 +77,29 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		for i := range txs {
 			err = applyBatchTransaction(ctx, qtx, cache, txs[i])
 			if err != nil {
-				return fmt.Errorf("create tx %d: %w", i, err)
+				return db.UtxoUpdate{}, fmt.Errorf("create tx %d: %w", i, err)
 			}
 		}
 
-		return nil
-	})
+		// The existing tip write supplies all cache changes for a
+		// batch without transactions.
+		if len(txs) != 0 {
+			return s.loadUtxoView(ctx, qtx, params.WalletID)
+		}
+
+		if len(params.SyncedBlocks) != 0 {
+			tip := params.SyncedBlocks[len(params.SyncedBlocks)-1]
+
+			return db.UtxoUpdate{Tip: sql.NullInt64{
+				Int64: int64(tip.Height),
+				Valid: true,
+			}}, nil
+		}
+
+		return db.UtxoUpdate{}, nil
+	}
+
+	return s.execUtxoWrite(ctx, &params.WalletID, write)
 }
 
 // scanHorizonOps adapts the SQLite sqlc queries to the shared horizon

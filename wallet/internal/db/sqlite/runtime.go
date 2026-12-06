@@ -72,6 +72,23 @@ func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
 	)
 }
 
+// execUtxoRefresh reloads the wallet's view with the same transaction that
+// changed it. A failed mutation or projection leaves the previous view intact.
+func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
+	write func(*sqlc.Queries) error) error {
+
+	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+		err := write(qtx)
+		if err != nil {
+			return db.UtxoUpdate{}, err
+		}
+
+		return s.loadUtxoView(ctx, qtx, walletID)
+	}
+
+	return s.execUtxoWrite(ctx, &walletID, prepare)
+}
+
 // writeTxOps keeps native commit classification and cleanup identical for
 // ordinary and cache-maintaining writes.
 func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
