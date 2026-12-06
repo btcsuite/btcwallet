@@ -34,14 +34,14 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 		return err
 	}
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
 		// The cache assumes this transaction never deletes or rewrites
 		// block and address rows, so rollback must not run inside it.
 		cache := db.NewBatchWriteCache()
 
 		err := applyBatchSyncTip(ctx, qtx, cache, params)
 		if err != nil {
-			return err
+			return db.UtxoUpdate{}, err
 		}
 
 		// Make in-batch parents available to each child's input validation,
@@ -52,12 +52,27 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 		for i := range txs {
 			err = applyBatchTransaction(ctx, qtx, cache, txs[i])
 			if err != nil {
-				return fmt.Errorf("create tx %d: %w", i, err)
+				return db.UtxoUpdate{}, fmt.Errorf("create tx %d: %w", i, err)
 			}
 		}
 
-		return nil
-	})
+		// The existing tip write supplies all cache changes for a
+		// batch without transactions.
+		if len(txs) != 0 {
+			return s.loadUtxoView(ctx, qtx, params.WalletID)
+		}
+
+		if params.SyncedTo != nil {
+			return db.UtxoUpdate{Tip: sql.NullInt64{
+				Int64: int64(params.SyncedTo.Height),
+				Valid: true,
+			}}, nil
+		}
+
+		return db.UtxoUpdate{}, nil
+	}
+
+	return s.execUtxoWrite(ctx, &params.WalletID, write)
 }
 
 // applyBatchTransaction records one transaction from a runtime batch.
