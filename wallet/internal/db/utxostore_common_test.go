@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -984,6 +987,95 @@ func TestDecodeSyncedHeight(t *testing.T) {
 			// Assert: Decoded height matches the wallet tip sentinel
 			// or int32 checkpoint exactly.
 			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+// TestUtxoOutputAddress checks that a prepared destination retains the
+// script parser's concrete address type and binds to the reading network.
+func TestUtxoOutputAddress(t *testing.T) {
+	t.Parallel()
+
+	// Arrange standard payment scripts and a bare multisig whose two
+	// distinct compressed keys make selection of its first key observable.
+	const x = "79be667ef9dcbbac55a06295ce870b07" +
+		"029bfcdb2dce28d959f2815b16f81798"
+
+	key, second := "02"+x, "03"+x
+	hash := hex.EncodeToString(bytes.Repeat([]byte{0x11}, 20))
+	program := hex.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
+	tests := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "pubkey hash",
+			script: "76a914" + hash + "88ac",
+		},
+		{
+			name:   "script hash",
+			script: "a914" + hash + "87",
+		},
+		{
+			name:   "witness pubkey hash",
+			script: "0014" + hash,
+		},
+		{
+			name:   "witness script hash",
+			script: "0020" + program,
+		},
+		{
+			name:   "taproot",
+			script: "5120" + program,
+		},
+		{
+			name:   "anchor",
+			script: hex.EncodeToString(txscript.PayToAnchorScript),
+		},
+		{
+			name:   "public key",
+			script: "21" + key + "ac",
+		},
+		{
+			name:   "bare multisig",
+			script: "5121" + key + "21" + second + "52ae",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange the reference destination on regtest. Native
+			// cache preparation has no access to this network.
+			net := &chaincfg.RegressionNetParams
+			script, err := hex.DecodeString(tc.script)
+			require.NoError(t, err)
+			_, want, _, err := txscript.ExtractPkScriptAddrs(
+				script, net,
+			)
+			require.NoError(t, err)
+			require.NotEmpty(t, want)
+
+			update := UtxoUpdate{Rows: make([]UtxoCacheRow, 1)}
+			update.Rows[0].Info.PkScript = script
+
+			// Act through the same prepared view and point read as a
+			// native Store before binding its returned bytes to regtest.
+			update.prepareRows()
+
+			cache := UtxoCache{wallets: map[uint32]*walletUtxoView{0: {}}}
+			cache.wallets[0].apply(update)
+			info, err := cache.GetUtxo(
+				t.Context(), GetUtxoQuery{}, time.Now(),
+			)
+			require.NoError(t, err)
+			got, err := info.OutputAddress(net)
+			require.NoError(t, err)
+
+			// Assert the full concrete value, including key format,
+			// network and first destination, matches direct extraction.
+			require.Equal(t, want[0], got)
 		})
 	}
 }

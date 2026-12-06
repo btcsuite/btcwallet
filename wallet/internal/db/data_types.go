@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 )
@@ -1508,12 +1509,19 @@ type UtxoInfo struct {
 	// PkScript is the public key script of the UTXO.
 	PkScript []byte
 
+	// addressPayload holds the first destination's network-independent bytes.
+	addressPayload []byte
+
 	// Received is the timestamp when the UTXO was received.
 	Received time.Time
 
 	// FromCoinBase indicates whether the UTXO is from a coinbase
 	// transaction.
 	FromCoinBase bool
+
+	// addressClass selects the network-specific address constructor. The
+	// zero value leaves uncached rows on the ordinary script parser.
+	addressClass txscript.ScriptClass
 
 	// Height is the block height of the UTXO.
 	//
