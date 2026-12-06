@@ -3,13 +3,16 @@ package pg
 import (
 	"context"
 	"io"
+	"iter"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dberr "github.com/btcsuite/btcwallet/wallet/internal/db/err"
+	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/pg/sqlc"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -274,4 +277,122 @@ func TestListSyncedBlocksRejectsHugeRange(t *testing.T) {
 		EndHeight:   math.MaxInt32 + 1,
 	})
 	require.ErrorIs(t, err, db.ErrCastingOverflow)
+}
+
+// mockUtxoLeaseCommit seeds one cached credit and lets its reservation reach
+// the configurable native commit reply.
+func mockUtxoLeaseCommit(t *testing.T, commitErr error) (*Store,
+	*mockWalletSecretsPool, db.LeaseOutputsParams) {
+
+	t.Helper()
+
+	store, pool, tx, _ := newMockWalletSecretsStore(t)
+	reservation := db.LeaseOutputsParams{
+		WalletID:  1,
+		ID:        db.LockID{3},
+		OutPoints: []wire.OutPoint{{Hash: chainhash.Hash{1}}},
+		Duration:  time.Minute,
+	}
+	require.NoError(t, store.cache.Load(t.Context(),
+		func(context.Context,
+			db.ListWalletsQuery) iter.Seq2[db.WalletInfo, error] {
+
+			return func(yield func(db.WalletInfo, error) bool) {
+				yield(db.WalletInfo{ID: reservation.WalletID}, nil)
+			}
+		},
+		func(context.Context, uint32) (db.UtxoUpdate, error) {
+			return db.UtxoUpdate{Rows: []db.UtxoCacheRow{
+				{
+					Info: db.UtxoInfo{OutPoint: reservation.OutPoints[0]},
+				},
+			}}, nil
+		},
+	))
+
+	// The write acquires the lease in SQL before its native reply varies.
+	pool.On("Begin", mock.Anything).Return(tx, nil).Once()
+	pool.On("Close").Return().Once()
+	tx.On("QueryRow", mock.Anything,
+		sqlc.GetWalletForAccountCreation, []any{int64(1)},
+	).Return(newMockWalletSecretsRow(t, []any{false})).Once()
+	tx.On("QueryRow", mock.Anything,
+		sqlc.AcquireUtxoLease, mock.Anything,
+	).Return(newMockWalletSecretsRow(t, []any{
+		time.Now().Add(reservation.Duration),
+	})).Once()
+	tx.On("Commit", mock.Anything).Return(commitErr).Once()
+	tx.On("Rollback", mock.Anything).Return(pgx.ErrTxClosed).Once()
+
+	return store, pool, reservation
+}
+
+// TestUtxoCacheRollbackKeepsView checks that a definite rollback leaves the
+// cached output available and unleased.
+func TestUtxoCacheRollbackKeepsView(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A native rollback reply makes the lease outcome definite.
+	store, _, params := mockUtxoLeaseCommit(t, pgx.ErrTxCommitRollback)
+
+	// Act: Reserve the output, then read the surviving cached credit.
+	_, err := store.LeaseOutputs(t.Context(), params)
+	output, readErr := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: params.WalletID,
+		OutPoint: params.OutPoints[0],
+	})
+
+	// Assert: SQL rejected the reservation and the cache still has the
+	// original output without the attempted lease.
+	require.ErrorIs(t, err, pgx.ErrTxCommitRollback)
+	require.NoError(t, readErr)
+	require.Equal(t, params.OutPoints[0], output.OutPoint)
+	require.False(t, output.IsLocked)
+}
+
+// TestUtxoCacheLostCommitReplyAllowsRelease checks that an unknown commit
+// disables cached operations while its owner can still compensate in SQL.
+func TestUtxoCacheLostCommitReplyAllowsRelease(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Lose the reservation's COMMIT reply. Only the compensating
+	// release should start a second transaction, and it must match the owner.
+	store, pool, params := mockUtxoLeaseCommit(t, io.ErrUnexpectedEOF)
+	outPoint := params.OutPoints[0]
+	releaseTx := &mockWalletSecretsTx{}
+	releaseTx.Test(t)
+	t.Cleanup(func() { releaseTx.AssertExpectations(t) })
+	pool.On("Begin", mock.Anything).Return(releaseTx, nil).Once()
+	releaseTx.On("QueryRow", mock.Anything,
+		sqlc.GetUtxoIDByOutpoint, []any{
+			int64(1), outPoint.Hash[:], int32(0),
+		},
+	).Return(newMockWalletSecretsRow(t, []any{int64(7)})).Once()
+	releaseTx.On("Exec", mock.Anything, sqlc.ReleaseUtxoLease, []any{
+		int64(1), int64(7), params.ID[:],
+	}).Return(pgconn.NewCommandTag("DELETE 1"), nil).Once()
+	releaseTx.On("Commit", mock.Anything).Return(nil).Once()
+	releaseTx.On("Rollback", mock.Anything).Return(pgx.ErrTxClosed).Once()
+
+	// Act: Reserve the input, attempt another reservation, and compensate
+	// using the original lock ID. Check the cache after the SQL release.
+	_, err := store.LeaseOutputs(t.Context(), params)
+	_, nextErr := store.LeaseOutputs(t.Context(), params)
+	releaseErr := store.ReleaseOutput(t.Context(), db.ReleaseOutputParams{
+		WalletID: params.WalletID,
+		ID:       params.ID,
+		OutPoint: outPoint,
+	})
+	_, readErr := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: params.WalletID,
+		OutPoint: outPoint,
+	})
+
+	// Assert: Only the original reservation has an unknown outcome. The
+	// later reservation and cache read fail closed, and SQL releases the lease.
+	require.ErrorIs(t, err, dbruntime.ErrAmbiguousTxCommit)
+	require.ErrorIs(t, nextErr, db.ErrUtxoCacheUnavailable)
+	require.NotErrorIs(t, nextErr, db.ErrIndeterminateCommit)
+	require.NoError(t, releaseErr)
+	require.ErrorIs(t, readErr, db.ErrUtxoCacheUnavailable)
 }
