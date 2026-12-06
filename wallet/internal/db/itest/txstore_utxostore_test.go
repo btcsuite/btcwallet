@@ -4966,6 +4966,79 @@ func TestApplyScanBatchConfirmsTxInNewBlock(t *testing.T) {
 	require.Equal(t, lateBlock.Hash, walletInfo.SyncedTo.Hash)
 }
 
+// TestApplyScanBatchRecordsLargeBatch verifies that a catch-up-sized scan
+// batch commits every transaction and credit. Its 600 transactions pass the
+// point where PostgreSQL refreshes planner statistics inside the batch, and
+// they repeat confirming blocks and an owner address, so later transactions
+// reuse the block and owner checks the batch already made.
+func TestApplyScanBatchRecordsLargeBatch(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: 600 transactions paying one address, spread over three newly
+	// synced blocks.
+	const numTxns = 600
+
+	store := NewTestStore(t)
+	walletName := "wallet-apply-scan-batch-large"
+	walletID := newWallet(t, store, walletName)
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+	blocks := []db.Block{
+		NewBlockFixture(230), NewBlockFixture(231), NewBlockFixture(232),
+	}
+
+	txns := make([]db.CreateTxParams, 0, numTxns)
+	for i := range numTxns {
+		tx := newRegularTx(
+			[]wire.OutPoint{randomOutPoint()},
+			[]*wire.TxOut{{
+				Value: int64(1000 + i), PkScript: addr.ScriptPubKey,
+			}},
+		)
+		txns = append(txns, db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       tx,
+			Received: time.Unix(1710001000, 0),
+			Block:    &blocks[i%len(blocks)],
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		})
+	}
+
+	// Act: Apply the whole batch in one write transaction.
+	err := store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		WalletID:     walletID,
+		Transactions: txns,
+		SyncedBlocks: blocks,
+	})
+
+	// Assert: Every transaction landed in its block with its credit, and the
+	// sync tip advanced to the final block.
+	require.NoError(t, err)
+
+	for i, params := range txns {
+		info, err := store.GetTx(t.Context(), db.GetTxQuery{
+			WalletID: walletID,
+			Txid:     params.Tx.TxHash(),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, info.Block)
+		require.Equal(t, blocks[i%len(blocks)].Height, info.Block.Height)
+		require.True(t, walletUtxoExists(t, store, walletID, wire.OutPoint{
+			Hash: params.Tx.TxHash(), Index: 0,
+		}))
+	}
+
+	walletInfo, err := store.GetWallet(t.Context(), walletName)
+	require.NoError(t, err)
+	require.NotNil(t, walletInfo.SyncedTo)
+	require.Equal(t, blocks[2].Height, walletInfo.SyncedTo.Height)
+	require.Equal(t, blocks[2].Hash, walletInfo.SyncedTo.Hash)
+}
+
 // TestApplyScanBatchReplaysLabeledTx verifies that absent chain labels preserve
 // user metadata while replayed credits and the sync tip commit or fail
 // together.
