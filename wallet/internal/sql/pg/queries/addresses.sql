@@ -229,8 +229,8 @@ LIMIT sqlc.arg('page_limit')::BIGINT;
 -- Sums the current credits of each address in one account.
 --
 -- How:
--- - Counts the same credits as ListUtxos for this account: published
---   creators that are eligible and not claimed by an eligible spender.
+-- - Starts with the account's published, eligible credits visible to
+--   Store.ListUTXOs. An eligible spend claim excludes a credit.
 -- - Drops credits whose creator is conflict-affected, matching the
 --   has_conflicting_tx exclusion applied by ListAddresses balances.
 -- - Addresses without counted credits produce no row.
