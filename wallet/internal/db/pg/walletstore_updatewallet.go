@@ -16,11 +16,31 @@ import (
 func (s *Store) UpdateWallet(ctx context.Context,
 	params db.UpdateWalletParams) error {
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) error {
 		return db.UpdateWalletWithOps(
 			ctx, params, updateWalletOps{q: qtx},
 		)
-	})
+	}
+
+	// Birthday metadata cannot change any cached output or confirmation.
+	if params.SyncedTo == nil {
+		return s.execWrite(ctx, write)
+	}
+
+	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+		err := write(qtx)
+		if err != nil {
+			return db.UtxoUpdate{}, err
+		}
+
+		// A valid sync update already carries the persisted tip.
+		return db.UtxoUpdate{Tip: sql.NullInt64{
+			Int64: int64(params.SyncedTo.Height),
+			Valid: true,
+		}}, nil
+	}
+
+	return s.execUtxoWrite(ctx, &params.WalletID, prepare)
 }
 
 // updateWalletOps adapts PostgreSQL sqlc queries to the shared UpdateWallet
