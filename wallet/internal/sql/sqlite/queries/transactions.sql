@@ -7,9 +7,14 @@
 --   block reference.
 -- - Expects the caller to supply the initial status explicitly so unmined rows
 --   do not have to guess between `pending` and `published`.
+-- - Assigns confirmed_order after the rows already in the same Wallet block.
+--   Readers order confirmed rows by block first, so the token only needs to
+--   be monotonic within a block.
 -- Performance:
 -- - Single-row insert. The cost is dominated by the wallet/hash uniqueness
 --   checks and any optional block foreign-key validation.
+-- - The block-scoped confirmed_order lookup uses the confirmed-height index
+--   instead of scanning every transaction row.
 INSERT INTO transactions (
     wallet_id,
     tx_hash,
@@ -30,6 +35,9 @@ INSERT INTO transactions (
         ELSE (
             SELECT coalesce(max(confirmed_order), 0) + 1
             FROM transactions
+            WHERE
+                wallet_id = sqlc.arg('wallet_id')
+                AND block_height = cast(sqlc.narg('block_height') AS INTEGER)
         )
     END,
     sqlc.arg('tx_status'),
@@ -267,6 +275,7 @@ WHERE
 --   state independently or together inside one SQL transaction.
 -- - Expects callers to validate any required block reference and state
 --   invariants before issuing the update.
+-- - A newly confirmed row is ordered after rows already in that Wallet block.
 -- Performance:
 -- - Updates at most one row through the wallet-scoped unique tx-hash lookup.
 UPDATE transactions
@@ -278,8 +287,11 @@ SET
             AND transactions.confirmed_order IS NOT NULL
             THEN transactions.confirmed_order
         ELSE (
-            SELECT coalesce(max(confirmed_order), 0) + 1
-            FROM transactions
+            SELECT coalesce(max(peer.confirmed_order), 0) + 1
+            FROM transactions AS peer
+            WHERE
+                peer.wallet_id = sqlc.arg('wallet_id')
+                AND peer.block_height = cast(sqlc.narg('block_height') AS INTEGER)
         )
     END,
     block_height = cast(sqlc.narg('block_height') AS INTEGER),

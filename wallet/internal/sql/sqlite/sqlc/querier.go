@@ -333,9 +333,14 @@ type Querier interface {
 	//   block reference.
 	// - Expects the caller to supply the initial status explicitly so unmined rows
 	//   do not have to guess between `pending` and `published`.
+	// - Assigns confirmed_order after the rows already in the same Wallet block.
+	//   Readers order confirmed rows by block first, so the token only needs to
+	//   be monotonic within a block.
 	// Performance:
 	// - Single-row insert. The cost is dominated by the wallet/hash uniqueness
 	//   checks and any optional block foreign-key validation.
+	// - The block-scoped confirmed_order lookup uses the confirmed-height index
+	//   instead of scanning every transaction row.
 	InsertTransaction(ctx context.Context, arg InsertTransactionParams) (int64, error)
 	// Retain immutable prevout facts independently of wallet credit discovery.
 	// Replaying the same input position preserves the existing indexed fact.
@@ -610,6 +615,7 @@ type Querier interface {
 	//   state independently or together inside one SQL transaction.
 	// - Expects callers to validate any required block reference and state
 	//   invariants before issuing the update.
+	// - A newly confirmed row is ordered after rows already in that Wallet block.
 	// Performance:
 	// - Updates at most one row through the wallet-scoped unique tx-hash lookup.
 	UpdateTransactionStateByHash(ctx context.Context, arg UpdateTransactionStateByHashParams) (int64, error)
