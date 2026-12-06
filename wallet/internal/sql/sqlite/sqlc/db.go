@@ -306,6 +306,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listWalletsStmt, err = db.PrepareContext(ctx, ListWallets); err != nil {
 		return nil, fmt.Errorf("error preparing query ListWallets: %w", err)
 	}
+	if q.loadUtxoCacheRowsStmt, err = db.PrepareContext(ctx, LoadUtxoCacheRows); err != nil {
+		return nil, fmt.Errorf("error preparing query LoadUtxoCacheRows: %w", err)
+	}
 	if q.loadWatchSetStmt, err = db.PrepareContext(ctx, LoadWatchSet); err != nil {
 		return nil, fmt.Errorf("error preparing query LoadWatchSet: %w", err)
 	}
@@ -811,6 +814,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listWalletsStmt: %w", cerr)
 		}
 	}
+	if q.loadUtxoCacheRowsStmt != nil {
+		if cerr := q.loadUtxoCacheRowsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing loadUtxoCacheRowsStmt: %w", cerr)
+		}
+	}
 	if q.loadWatchSetStmt != nil {
 		if cerr := q.loadWatchSetStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing loadWatchSetStmt: %w", cerr)
@@ -994,6 +1002,7 @@ type Queries struct {
 	listUnminedTransactionsStmt                   *sql.Stmt
 	listUtxosStmt                                 *sql.Stmt
 	listWalletsStmt                               *sql.Stmt
+	loadUtxoCacheRowsStmt                         *sql.Stmt
 	loadWatchSetStmt                              *sql.Stmt
 	releaseUtxoLeaseStmt                          *sql.Stmt
 	rewindWalletReferencesForDisconnectStmt       *sql.Stmt
@@ -1104,6 +1113,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listUnminedTransactionsStmt:                   q.listUnminedTransactionsStmt,
 		listUtxosStmt:                                 q.listUtxosStmt,
 		listWalletsStmt:                               q.listWalletsStmt,
+		loadUtxoCacheRowsStmt:                         q.loadUtxoCacheRowsStmt,
 		loadWatchSetStmt:                              q.loadWatchSetStmt,
 		releaseUtxoLeaseStmt:                          q.releaseUtxoLeaseStmt,
 		rewindWalletReferencesForDisconnectStmt:       q.rewindWalletReferencesForDisconnectStmt,
