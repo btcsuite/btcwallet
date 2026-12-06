@@ -13,10 +13,13 @@ import (
 func (s *Store) RenameAccount(ctx context.Context,
 	params db.RenameAccountParams) error {
 
-	return s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries) error {
 		renameOps := accountRenameOps{q: qtx}
+
 		return db.RenameAccountWithOps(ctx, params, renameOps)
-	})
+	}
+
+	return s.execUtxoRefresh(ctx, params.WalletID, write)
 }
 
 // accountRenameOps implements db.RenameAccountOps for PostgreSQL.
