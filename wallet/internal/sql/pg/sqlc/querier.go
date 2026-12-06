@@ -572,6 +572,12 @@ type Querier interface {
 	// from the beginning; otherwise returns wallets with id > cursor_id. Returns up
 	// to page_limit rows.
 	ListWallets(ctx context.Context, arg ListWalletsParams) ([]ListWalletsRow, error)
+	// Loads the wallet's complete point-visible view for startup or a write.
+	// Keep pending credits for explicit chaining and carry lease deadlines so
+	// the Store can apply listing and expiration rules from the same view.
+	// Resolve eligible pending claims before enriching the surviving outputs.
+	// Confirmed transactions are published by constraint.
+	LoadUtxoCacheRows(ctx context.Context, walletID int64) ([]LoadUtxoCacheRowsRow, error)
 	// One statement loads both collections from the same snapshot without a
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs

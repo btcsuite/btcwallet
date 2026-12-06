@@ -920,3 +920,163 @@ func (q *Queries) ListUtxos(ctx context.Context, arg ListUtxosParams) ([]ListUtx
 	}
 	return items, nil
 }
+
+const LoadUtxoCacheRows = `-- name: LoadUtxoCacheRows :many
+SELECT
+    t.tx_hash,
+    u.output_index,
+    u.amount,
+    a.script_pub_key,
+    t.received_time,
+    t.is_coinbase,
+    t.block_height,
+    -- Enrichment columns derived from the ownership joins below.
+    a.is_derived AS address_is_derived,
+    da.address_id AS derived_address_id,
+    da.account_id,
+    acc.is_derived AS account_is_derived,
+    acc.account_number,
+    a.script_type_id AS type_id,
+    ks.purpose,
+    ks.coin_type,
+    acc.account_name,
+    l.expires_at,
+    -- Raw custody depends on address key material; HD custody is resolved in Go.
+    cast(
+        NOT a.is_derived
+        AND coalesce(length(asec.encrypted_priv_key), 0) = 0
+        AS BOOLEAN
+    ) AS raw_is_watch_only,
+    -- Confirmed creators are never conflict-affected, so skip the view for them.
+    cast(
+        t.block_height IS NULL
+        AND EXISTS (
+            SELECT 1 FROM conflict_affected_transactions AS affected
+            WHERE affected.wallet_id = t.wallet_id AND affected.id = t.id
+        ) AS BOOLEAN
+    ) AS has_conflicting_tx,
+    t.tx_status = 1 AS is_published,
+    -- has_script: the credited address has a persisted encrypted script (e.g. a
+    -- P2WSH script-only import). LEFT JOIN, so addresses with no secret report
+    -- FALSE instead of being dropped.
+    asec.encrypted_script IS NOT NULL AS has_script,
+    -- A NULL deadline can also belong to a lease that never expires.
+    l.utxo_id IS NOT NULL AS has_lease
+FROM utxos AS u
+INNER JOIN transactions AS t ON u.tx_id = t.id
+INNER JOIN addresses AS a ON u.address_id = a.id
+LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+LEFT JOIN key_scopes AS ks ON acc.scope_id = ks.id
+LEFT JOIN utxo_leases AS l ON u.id = l.utxo_id
+LEFT JOIN address_secrets AS asec ON a.id = asec.address_id
+WHERE
+    t.wallet_id = ?1
+    AND a.wallet_id = ?1
+    -- Pending credits support explicit chaining without entering discovery.
+    AND t.tx_status IN (0, 1)
+    -- Confirmed rows are unconditionally eligible; only check views for unmined.
+    AND (
+        t.block_height IS NOT NULL
+        OR EXISTS (
+            SELECT 1 FROM eligible_transactions AS eligible
+            WHERE eligible.wallet_id = t.wallet_id AND eligible.id = t.id
+        )
+    )
+    -- All eligible claimants reserve the credit, even without prior ownership.
+    AND NOT EXISTS (
+        SELECT 1 FROM tx_inputs AS claim
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+            AND spender.tx_status IN (0, 1)
+            AND (
+                spender.block_height IS NOT NULL
+                OR EXISTS (
+                    SELECT 1 FROM eligible_transactions AS claimant
+                    WHERE
+                        claimant.wallet_id = claim.wallet_id
+                        AND claimant.id = claim.tx_id
+                )
+            )
+    )
+`
+
+type LoadUtxoCacheRowsRow struct {
+	TxHash           []byte
+	OutputIndex      int64
+	Amount           int64
+	ScriptPubKey     []byte
+	ReceivedTime     time.Time
+	IsCoinbase       bool
+	BlockHeight      sql.NullInt64
+	AddressIsDerived bool
+	DerivedAddressID sql.NullInt64
+	AccountID        sql.NullInt64
+	AccountIsDerived sql.NullBool
+	AccountNumber    sql.NullInt64
+	TypeID           int64
+	Purpose          sql.NullInt64
+	CoinType         sql.NullInt64
+	AccountName      sql.NullString
+	ExpiresAt        sql.NullTime
+	RawIsWatchOnly   bool
+	HasConflictingTx bool
+	IsPublished      bool
+	HasScript        bool
+	HasLease         bool
+}
+
+// Loads the wallet's complete point-visible view for startup or a write.
+// Keep pending credits for explicit chaining and carry lease deadlines so
+// the Store can apply listing and expiration rules from the same view.
+// Resolve eligible pending claims before enriching the surviving outputs.
+// Confirmed transactions are published by constraint.
+func (q *Queries) LoadUtxoCacheRows(ctx context.Context, walletID int64) ([]LoadUtxoCacheRowsRow, error) {
+	rows, err := q.query(ctx, q.loadUtxoCacheRowsStmt, LoadUtxoCacheRows, walletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []LoadUtxoCacheRowsRow
+	for rows.Next() {
+		var i LoadUtxoCacheRowsRow
+		if err := rows.Scan(
+			&i.TxHash,
+			&i.OutputIndex,
+			&i.Amount,
+			&i.ScriptPubKey,
+			&i.ReceivedTime,
+			&i.IsCoinbase,
+			&i.BlockHeight,
+			&i.AddressIsDerived,
+			&i.DerivedAddressID,
+			&i.AccountID,
+			&i.AccountIsDerived,
+			&i.AccountNumber,
+			&i.TypeID,
+			&i.Purpose,
+			&i.CoinType,
+			&i.AccountName,
+			&i.ExpiresAt,
+			&i.RawIsWatchOnly,
+			&i.HasConflictingTx,
+			&i.IsPublished,
+			&i.HasScript,
+			&i.HasLease,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
