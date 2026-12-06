@@ -159,6 +159,11 @@ type TxReplacement struct {
 	CreatedAt       time.Time
 }
 
+type UnconfirmedConflictCandidate struct {
+	WalletID int64
+	ID       int64
+}
+
 type Utxo struct {
 	ID          int64
 	TxID        int64
