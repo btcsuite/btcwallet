@@ -46,17 +46,6 @@ var (
 	)
 )
 
-const (
-	// UtxoClaimNone means no pending or published input claims the output.
-	UtxoClaimNone = 0
-
-	// UtxoClaimUnconfirmed means only unconfirmed live input(s) claim it.
-	UtxoClaimUnconfirmed = 1
-
-	// UtxoClaimConfirmed means a confirmed tx claims the output.
-	UtxoClaimConfirmed = 2
-)
-
 // DecodeSyncedHeight converts a nullable SQL synced_height column to an int32
 // tip height, mapping SQL NULL and heights above math.MaxInt32 to -1 to match
 // Wallet.SyncedTo(). The wallet_blocks foreign key guarantees height >= 0.
@@ -203,8 +192,8 @@ func ValidateUtxoAddressShape(shape UtxoAddressShape) error {
 
 // BuildUtxoInfo converts the normalized base SQL result fields into the public
 // UtxoInfo shape by value so callers decoding slices avoid per-row heap
-// allocations. Backends set per-row enrichment fields (AccountName, AddrType,
-// HasScript, IsLocked, KeyScope, SyncedHeight) directly on the returned value.
+// allocations. The cache reader supplies the committed tip and evaluates the
+// lease deadline when returning the output.
 func BuildUtxoInfo(hash []byte, outputIndex uint32, amount int64,
 	pkScript []byte, received time.Time, isCoinbase bool,
 	blockHeight *uint32) (UtxoInfo, error) {

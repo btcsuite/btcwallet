@@ -2728,10 +2728,9 @@ func TestUTXOEnrichmentFields(t *testing.T) {
 	require.False(t, *got.Spendable)
 }
 
-// TestListUTXOsSyncedHeightAndFilters verifies that rewritten ListUtxos queries
-// populate SyncedHeight (-1 unsynced and real synced tip), exclude outputs
-// claimed by confirmed or unconfirmed live spenders, and preserve confirmation
-// range filtering.
+// TestListUTXOsSyncedHeightAndFilters verifies that the Store returns the
+// committed tip, excludes outputs claimed by confirmed or unconfirmed live
+// spenders, and applies the requested confirmation range.
 func TestListUTXOsSyncedHeightAndFilters(t *testing.T) {
 	t.Parallel()
 
@@ -5037,6 +5036,60 @@ func TestApplyScanBatchRecordsLargeBatch(t *testing.T) {
 	require.NotNil(t, walletInfo.SyncedTo)
 	require.Equal(t, blocks[2].Height, walletInfo.SyncedTo.Height)
 	require.Equal(t, blocks[2].Hash, walletInfo.SyncedTo.Hash)
+}
+
+// TestApplyScanBatchPublishesTipWithoutTransactions checks that a scan
+// checkpoint updates the tip used to report existing credits.
+func TestApplyScanBatchPublishesTipWithoutTransactions(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a confirmed credit before advancing the scan. The credit
+	// remains in the same block while the wallet's synced height changes.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-scan-batch-tip-only")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+	block := CreateBlockFixture(t, store.Queries(), walletID, 230)
+	funding := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{
+			{
+				Value:    6000,
+				PkScript: addr.ScriptPubKey,
+			},
+		},
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       funding,
+		Received: time.Unix(1710000400, 0),
+		Block:    &block,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	}))
+
+	// Act: Scan two blocks with no wallet transactions. The batch commits
+	// a higher tip without replacing the wallet's credits.
+	last := NewBlockFixture(232)
+	err := store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		WalletID: walletID,
+		SyncedBlocks: []db.Block{
+			NewBlockFixture(231),
+			last,
+		},
+	})
+	require.NoError(t, err)
+
+	// Assert that a point read of the same credit uses the final synced
+	// height, which is the tip callers use to compute confirmations.
+	utxo, err := store.GetUtxo(t.Context(), db.GetUtxoQuery{
+		WalletID: walletID,
+		OutPoint: wire.OutPoint{Hash: funding.TxHash()},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(last.Height), utxo.SyncedHeight)
 }
 
 // TestApplyScanBatchReplaysLabeledTx verifies that absent chain labels preserve
