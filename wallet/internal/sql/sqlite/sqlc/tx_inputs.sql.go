@@ -92,7 +92,7 @@ SELECT cast(EXISTS (
                 (t.block_height IS NULL) != (cast(?3 AS INTEGER) IS NULL)
                 AND EXISTS (
                     SELECT 1 FROM tx_inputs AS claim
-                    INNER JOIN tx_inputs AS other
+                    CROSS JOIN tx_inputs AS other
                         ON
                             claim.wallet_id = other.wallet_id AND claim.prev_tx_hash = other.prev_tx_hash
                             AND claim.prev_output_index = other.prev_output_index AND claim.tx_id != other.tx_id
@@ -111,6 +111,9 @@ type HasTxGraphStateChangeParams struct {
 
 // Report whether the requested status/block change involves terminal history
 // or competing input claims, so UpdateTx can reject it before writing metadata.
+// The competing-claim check binds claims first, as ListConflictingTransactions
+// does, so SQLite probes complete prevout keys instead of scanning wallet-wide
+// input prefixes.
 func (q *Queries) HasTxGraphStateChange(ctx context.Context, arg HasTxGraphStateChangeParams) (bool, error) {
 	row := q.queryRow(ctx, q.hasTxGraphStateChangeStmt, HasTxGraphStateChange, arg.WalletID, arg.TxHash, arg.BlockHeight)
 	var requires_reconciliation bool

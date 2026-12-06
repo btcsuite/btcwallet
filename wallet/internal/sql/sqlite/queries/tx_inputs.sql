@@ -71,6 +71,9 @@ WHERE t.wallet_id = sqlc.arg('wallet_id') AND t.tx_hash = sqlc.arg('tx_hash');
 -- name: HasTxGraphStateChange :one
 -- Report whether the requested status/block change involves terminal history
 -- or competing input claims, so UpdateTx can reject it before writing metadata.
+-- The competing-claim check binds claims first, as ListConflictingTransactions
+-- does, so SQLite probes complete prevout keys instead of scanning wallet-wide
+-- input prefixes.
 SELECT cast(EXISTS (
     SELECT 1 FROM transactions AS t
     WHERE
@@ -81,7 +84,7 @@ SELECT cast(EXISTS (
                 (t.block_height IS NULL) != (cast(sqlc.narg('block_height') AS INTEGER) IS NULL)
                 AND EXISTS (
                     SELECT 1 FROM tx_inputs AS claim
-                    INNER JOIN tx_inputs AS other
+                    CROSS JOIN tx_inputs AS other
                         ON
                             claim.wallet_id = other.wallet_id AND claim.prev_tx_hash = other.prev_tx_hash
                             AND claim.prev_output_index = other.prev_output_index AND claim.tx_id != other.tx_id

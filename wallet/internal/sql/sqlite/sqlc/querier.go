@@ -314,6 +314,9 @@ type Querier interface {
 	GetWalletSecrets(ctx context.Context, walletID int64) (WalletSecret, error)
 	// Report whether the requested status/block change involves terminal history
 	// or competing input claims, so UpdateTx can reject it before writing metadata.
+	// The competing-claim check binds claims first, as ListConflictingTransactions
+	// does, so SQLite probes complete prevout keys instead of scanning wallet-wide
+	// input prefixes.
 	HasTxGraphStateChange(ctx context.Context, arg HasTxGraphStateChangeParams) (bool, error)
 	// Inserts address secret information (private key and/or script) for imported
 	// addresses.
