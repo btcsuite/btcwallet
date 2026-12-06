@@ -1,6 +1,7 @@
 package pg
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -38,6 +39,9 @@ type Store struct {
 	// deriveAddress derives address data for SQL-derived address rows.
 	deriveAddress db.AddressDerivationFunc
 
+	// cache owns the UTXO view for the lifetime of this Store.
+	cache db.UtxoCache
+
 	// runtimeStats tracks shared runtime counters and unhealthy state.
 	runtimeStats dbruntime.Stats
 }
@@ -68,12 +72,10 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 	// so JIT compilation dominates those reads instead of speeding them up.
 	poolConfig.ConnConfig.RuntimeParams["jit"] = "off"
 
-	maxConns := db.DefaultMaxConnections
-	if cfg.MaxConnections > 0 {
-		maxConns = cfg.MaxConnections
-	}
+	// A zero config uses the shared default. Convert the result for the
+	// native pool's int32 limit.
+	maxConns := cmp.Or(cfg.MaxConnections, db.DefaultMaxConnections)
 
-	// Use the shared checked conversion for the native pool's int32 limit.
 	poolConfig.MaxConns, err = db.Int64ToInt32(int64(maxConns))
 	if err != nil {
 		return nil, fmt.Errorf("max connections: %w", err)
@@ -120,15 +122,32 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 		return nil, fmt.Errorf("close migration database: %w", err)
 	}
 
-	return &Store{
+	store := &Store{
 		pool:          pool,
 		queries:       sqlc.New(pool),
 		deriveAddress: cfg.DeriveAddress,
-	}, nil
+	}
+
+	// Hydrate before publishing the Store so its first UTXO read can use
+	// the same complete view as subsequent reads.
+	err = store.cache.Load(ctx, store.IterWallets,
+		func(ctx context.Context, id uint32) (db.UtxoUpdate, error) {
+			return store.loadUtxoView(ctx, store.queries, id)
+		},
+	)
+	if err != nil {
+		_ = store.Close()
+
+		return nil, fmt.Errorf("load utxo cache: %w", err)
+	}
+
+	return store, nil
 }
 
 // Close closes the database connection.
 func (s *Store) Close() error {
+	s.cache.Close()
+
 	s.pool.Close()
 
 	return nil
