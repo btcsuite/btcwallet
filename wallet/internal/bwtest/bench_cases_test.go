@@ -57,14 +57,25 @@ func TestSyncHistoryBuildsValidSpends(t *testing.T) {
 	funding.AddTxIn(wire.NewTxIn(&wire.OutPoint{
 		Index: ^uint32(0),
 	}, []byte{1, 1}, nil))
+	funding.AddTxOut(wire.NewTxOut(1_000_000, minerScript))
 	funding.AddTxOut(wire.NewTxOut(5_000_000_000, minerScript))
+
+	fundingOutputs := []syncBenchmarkFundingOutput{
+		{
+			outPoint: wire.OutPoint{
+				Hash:  funding.TxHash(),
+				Index: 1,
+			},
+			txOut: funding.TxOut[1],
+		},
+	}
 
 	// Act: sign the materialized graph with its selected modes and known keys
 	// so the script engine can verify it without starting a wallet.
 	history, err := buildSyncBenchmarkHistory(
-		t.Context(), workload, scripts,
-		[]*wire.MsgTx{funding}, func(_ context.Context, tx *wire.MsgTx,
-			index int, output *wire.TxOut, hashes *txscript.TxSigHashes,
+		t.Context(), workload, scripts, fundingOutputs,
+		func(_ context.Context, tx *wire.MsgTx, index int,
+			output *wire.TxOut, hashes *txscript.TxSigHashes,
 			hashType txscript.SigHashType) (wire.TxWitness, error) {
 
 			if txscript.IsPayToTaproot(output.PkScript) {
@@ -85,7 +96,7 @@ func TestSyncHistoryBuildsValidSpends(t *testing.T) {
 	// Assert: every input must already exist, conserve value and execute under
 	// standard script flags. This includes the multi-parent mixed-input sweep.
 	prevouts := txscript.NewMultiPrevOutFetcher(nil)
-	prevouts.AddPrevOut(wire.OutPoint{Hash: funding.TxHash()}, funding.TxOut[0])
+	prevouts.AddPrevOut(fundingOutputs[0].outPoint, fundingOutputs[0].txOut)
 
 	contracts := make(map[string]bool)
 
@@ -373,6 +384,96 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			SyncBenchmarkExpectedUTXOs(scenario),
 		)
 	}
+}
+
+// TestSyncBenchmarkUniqueSeedsAndScripts verifies that every startup case
+// owns a distinct deterministic seed and derives pairwise-disjoint ordinary
+// payment scripts so wallets on a shared chain discover only their own txns.
+func TestSyncBenchmarkUniqueSeedsAndScripts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: obtain the read-benchmark baseline seed and the full sync
+	// case list, plus a compact single-channel workload template for fast
+	// cross-case script checks across all 15 seeds under the race detector.
+	readSeed := NodeBenchmarkCases()[0].Seed
+	cases := SyncBenchmarkCases()
+	template := NodeBenchmarkWorkload{
+		ID:              "template",
+		NumFundingUTXOs: 1,
+		NumChannels:     1,
+		NumAddresses:    5,
+	}
+
+	// Act: derive complete ordinary script sets for populated small-node
+	// cases and representative branch scripts for remaining cases without
+	// asserting isolation invariants inside derivation setup.
+	scriptsByCase := make(map[string][][]byte, len(cases))
+	fullKeyCounts := make(map[string]int)
+
+	for _, scenario := range cases {
+		target := template
+		target.Seed = scenario.Workload.Seed
+
+		isFull := scenario.TargetID == syncBenchmarkTargetPopulated &&
+			scenario.Workload.ID == "small-node"
+		if isFull {
+			target = scenario.Workload
+		}
+
+		scripts, privKeys, zero, err := deriveSyncBenchmarkKeys(target)
+		require.NoError(t, err)
+
+		scriptsByCase[scenario.ID] = scripts
+		if isFull {
+			fullKeyCounts[scenario.ID] = len(privKeys)
+		}
+
+		zero()
+	}
+
+	// Assert: distinct seeds and pairwise-disjoint derived ordinary scripts
+	// establish cross-case wallet isolation on shared chain targets.
+	const expectedFullCases = 4
+
+	seenSeeds := make(map[string]string, len(cases))
+	seenScripts := make(map[string]string)
+
+	for _, scenario := range cases {
+		require.Len(t, scenario.Workload.Seed, len(readSeed))
+		require.NotEqual(t, readSeed, scenario.Workload.Seed)
+
+		seedKey := string(scenario.Workload.Seed)
+		prevCase, duplicateSeed := seenSeeds[seedKey]
+		require.False(
+			t, duplicateSeed, "seed shared by %s and %s",
+			prevCase, scenario.ID,
+		)
+		seenSeeds[seedKey] = scenario.ID
+
+		scripts := scriptsByCase[scenario.ID]
+		if keyCount, full := fullKeyCounts[scenario.ID]; full {
+			addrCount := int(scenario.Workload.NumAddresses)
+			require.Len(t, scripts, addrCount)
+			require.Equal(t, addrCount, keyCount)
+		}
+
+		for _, script := range scripts {
+			owner, conflict := seenScripts[string(script)]
+			require.False(
+				t, conflict,
+				"script overlaps %s and %s",
+				owner, scenario.ID,
+			)
+			seenScripts[string(script)] = scenario.ID
+		}
+	}
+
+	expectedScripts := expectedFullCases*
+		int(NodeBenchmarkCases()[0].NumAddresses) +
+		(len(cases)-expectedFullCases)*int(template.NumAddresses)
+	require.Len(t, seenSeeds, len(cases))
+	require.Len(t, fullKeyCounts, expectedFullCases)
+	require.Len(t, seenScripts, expectedScripts)
 }
 
 // TestSyncBackgroundBuildsValidSpends checks two successive real payment blocks

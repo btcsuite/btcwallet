@@ -11,10 +11,13 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/stretchr/testify/require"
 )
 
@@ -302,6 +305,112 @@ func SyncBenchmarkExpectedUTXOs(scenario SyncBenchmarkCase) int {
 	return int(scenario.Workload.NumUTXOs)
 }
 
+// deriveSyncBenchmarkKeys derives all ordinary receiving, change, and closing
+// payment scripts and their private keys from workload.Seed, matching the
+// native key derivation order without opening a Wallet database.
+func deriveSyncBenchmarkKeys(workload NodeBenchmarkWorkload) ([][]byte,
+	map[string]*btcec.PrivateKey, func(), error) {
+
+	root, err := hdkeychain.NewMaster(
+		workload.Seed, &chaincfg.RegressionNetParams,
+	)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("derive master key: %w", err)
+	}
+	defer root.Zero()
+
+	scripts := make([][]byte, 0, workload.NumAddresses)
+	privKeys := make(map[string]*btcec.PrivateKey, workload.NumAddresses)
+	zero := func() {
+		for _, privKey := range privKeys {
+			privKey.Zero()
+		}
+	}
+
+	channelScope := NodeBenchmarkChannelScope()
+	for _, batch := range workload.AddressBatches() {
+		// Channel scope keys are internal protocol keys, not ordinary
+		// payment scripts credited in modeled transactions.
+		if batch.Scope == channelScope {
+			continue
+		}
+
+		err := deriveSyncBenchmarkBatch(
+			root, batch, &scripts, privKeys,
+		)
+		if err != nil {
+			zero()
+			return nil, nil, nil, err
+		}
+	}
+
+	return scripts, privKeys, zero, nil
+}
+
+// deriveSyncBenchmarkBatch derives one ordinary scope/branch address batch
+// using keyvault.DeriveAccountKey and appends scripts and keys in order.
+func deriveSyncBenchmarkBatch(root *hdkeychain.ExtendedKey,
+	batch NodeBenchmarkAddressBatch, scripts *[][]byte,
+	privKeys map[string]*btcec.PrivateKey) error {
+
+	schema := waddrmgr.ScopeAddrMap[batch.Scope]
+
+	branch, addrType := uint32(0), schema.ExternalAddrType
+	if batch.Internal {
+		branch, addrType = 1, schema.InternalAddrType
+	}
+
+	accountKey, err := keyvault.DeriveAccountKey(
+		root, batch.Scope, batch.Account,
+	)
+	if err != nil {
+		return fmt.Errorf("derive account key: %w", err)
+	}
+	defer accountKey.Zero()
+
+	branchKey, err := keyvault.DeriveChild(accountKey, branch)
+	if err != nil {
+		return fmt.Errorf("derive branch key: %w", err)
+	}
+	defer branchKey.Zero()
+
+	for index := range batch.Count {
+		childKey, err := keyvault.DeriveChild(branchKey, index)
+		if err != nil {
+			return fmt.Errorf("derive child key: %w", err)
+		}
+
+		privKey, err := childKey.ECPrivKey()
+		if err != nil {
+			childKey.Zero()
+			return fmt.Errorf("extract private key: %w", err)
+		}
+
+		childKey.Zero()
+
+		pubBytes := privKey.PubKey().SerializeCompressed()
+
+		addr, err := addrType.AddrFromPubKeyBytes(
+			pubBytes, &chaincfg.RegressionNetParams,
+		)
+		if err != nil {
+			privKey.Zero()
+			return fmt.Errorf("derive address: %w", err)
+		}
+
+		script, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			privKey.Zero()
+			return fmt.Errorf("pay to address script: %w", err)
+		}
+
+		*scripts = append(*scripts, script)
+		privKeys[string(script)] = privKey
+	}
+
+	return nil
+}
+
 // SyncBenchmarkPreparationCase returns the runner's explicit fixture case.
 // Ordinary tests skip, and unknown requests fail before opening a backend.
 func SyncBenchmarkPreparationCase(tb testing.TB) SyncBenchmarkCase {
@@ -338,10 +447,42 @@ func syncBenchmarkHistoryBlocks(transactions uint32,
 	return heights
 }
 
-// buildSyncBenchmarkHistory materializes the graph with a coinbase per deposit
-// in model order. The unlocked wallet signs owned inputs in the supplied mode.
+// syncBenchmarkFundingOutput pairs a funding outpoint with its prevout.
+type syncBenchmarkFundingOutput struct {
+	outPoint wire.OutPoint
+	txOut    *wire.TxOut
+}
+
+// signSyncBenchmarkHistory signs modeled inputs with seed-derived keys.
+func signSyncBenchmarkHistory(ctx context.Context, w NodeBenchmarkWorkload,
+	funding []syncBenchmarkFundingOutput) ([]*wire.MsgTx, error) {
+
+	scripts, privKeys, zero, err := deriveSyncBenchmarkKeys(w)
+	if err != nil {
+		return nil, err
+	}
+	defer zero()
+
+	return buildSyncBenchmarkHistory(ctx, w, scripts, funding,
+		func(_ context.Context, tx *wire.MsgTx, i int, out *wire.TxOut,
+			h *txscript.TxSigHashes,
+			ht txscript.SigHashType) (wire.TxWitness, error) {
+
+			k, p, v := privKeys[string(out.PkScript)], out.PkScript, out.Value
+			if txscript.IsPayToTaproot(p) {
+				return txscript.TaprootWitnessSignature(tx, h, i, v, p, ht, k)
+			}
+
+			return txscript.WitnessSignature(tx, h, i, v, p, ht, k, true)
+		},
+	)
+}
+
+// buildSyncBenchmarkHistory materializes the graph with an explicit funding
+// output per deposit and signs owned inputs using sign.
 func buildSyncBenchmarkHistory(ctx context.Context,
-	workload NodeBenchmarkWorkload, scripts [][]byte, funding []*wire.MsgTx,
+	workload NodeBenchmarkWorkload, scripts [][]byte,
+	funding []syncBenchmarkFundingOutput,
 	sign func(context.Context, *wire.MsgTx, int, *wire.TxOut,
 		*txscript.TxSigHashes, txscript.SigHashType) (wire.TxWitness,
 		error)) ([]*wire.MsgTx, error) {
@@ -358,11 +499,10 @@ func buildSyncBenchmarkHistory(ctx context.Context,
 	parents := make(map[chainhash.Hash]chainhash.Hash)
 	prevouts := txscript.NewMultiPrevOutFetcher(nil)
 
-	minerInputs := make(map[wire.OutPoint]bool)
-	for _, coinbase := range funding {
-		point := wire.OutPoint{Hash: coinbase.TxHash()}
-		prevouts.AddPrevOut(point, coinbase.TxOut[0])
-		minerInputs[point] = true
+	minerInputs := make(map[wire.OutPoint]bool, len(funding))
+	for _, deposit := range funding {
+		prevouts.AddPrevOut(deposit.outPoint, deposit.txOut)
+		minerInputs[deposit.outPoint] = true
 	}
 
 	history := make([]*wire.MsgTx, 0, len(records))
@@ -437,20 +577,16 @@ func syncBenchmarkWalletSigHash(script []byte) txscript.SigHashType {
 // materializeSyncBenchmarkTransaction replaces synthetic parent identities.
 // Ordinary model scripts are P2WPKH/P2TR; all P2WSH outputs are foreign.
 func materializeSyncBenchmarkTransaction(original *wire.MsgTx,
-	root chainhash.Hash, funding []*wire.MsgTx,
+	root chainhash.Hash, funding []syncBenchmarkFundingOutput,
 	parents map[chainhash.Hash]chainhash.Hash) *wire.MsgTx {
 
 	tx := original.Copy()
 	for _, input := range tx.TxIn {
 		point := input.PreviousOutPoint
 		if point.Hash == root {
-			coinbase := funding[point.Index]
-			input.PreviousOutPoint = wire.OutPoint{
-				Hash: coinbase.TxHash(),
-			}
-			// The wallet deposit stays fixed; miner change absorbs
-			// the real coinbase value and a fixed preparation fee.
-			tx.TxOut[1].Value = coinbase.TxOut[0].Value -
+			deposit := funding[point.Index]
+			input.PreviousOutPoint = deposit.outPoint
+			tx.TxOut[1].Value = deposit.txOut.Value -
 				tx.TxOut[0].Value - syncBenchmarkDepositFee
 		} else {
 			input.PreviousOutPoint.Hash = parents[point.Hash]
