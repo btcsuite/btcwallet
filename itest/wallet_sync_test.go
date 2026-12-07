@@ -209,3 +209,29 @@ func testWalletSyncRollback(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, confirmed, reopenedConfirmed)
 }
+
+// testWalletSyncCoinbasePayments verifies that consecutive blocks whose
+// coinbase pays the Wallet keep it synced to the tip with each coinbase
+// confirmed. A Wallet that mines to itself must not need sync retries, whose
+// growing backoff would leave it further behind with every block.
+func testWalletSyncCoinbasePayments(h *bwtest.HarnessTest) {
+	// Arrange: one Wallet address receives every coinbase. A regression
+	// still records each coinbase through its block, so it shows only as
+	// sync-loop restarts whose retry delay doubles per block. Eight blocks
+	// push that delay past the harness sync timeout, so a regression fails
+	// here rather than passing slowly. The deterministic guard for the
+	// mempool coinbase drop is TestSyncerProcessMempoolTxDropsCoinbase.
+	w, _ := h.NewWallet(bwtest.WalletFixture{})
+	addr := h.NewWalletAddress(w)
+
+	for range 8 {
+		// Act: mining joins the Wallet's sync to the new block.
+		block := h.MineBlockToAddress(addr)
+
+		// Assert: the coinbase is confirmed in that block at once.
+		coinbase, err := w.GetTx(h.Context(), block.Transactions[0].TxHash())
+		require.NoError(h, err)
+		require.NotNil(h, coinbase.Block)
+		require.Equal(h, block.BlockHash(), coinbase.Block.Hash)
+	}
+}
