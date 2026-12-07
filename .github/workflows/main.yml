@@ -114,13 +114,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          # Isolate the check-commits Go cache from narrower jobs (such as
+          # itest-db and static-check) that otherwise save a partial cache
+          # under the shared default key, and rotate the cache whenever
+          # commit-check build settings or unit-test build tags change.
+          cache-dependency-path: |
+            **/go.sum
+            scripts/check-commit.sh
+            make/testing_flags.mk
 
       - name: fetch and rebase on the PR base
         id: rebase

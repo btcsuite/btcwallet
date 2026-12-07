@@ -145,6 +145,11 @@ unit-bench:
 	@$(call print, "Running benchmark tests.")
 	$(UNIT_BENCH)
 
+#? unit-compile: Compile packages and type-check unit tests without linking
+unit-compile:
+	@$(call print, "Compiling packages and type-checking unit tests.")
+	$(UNIT_COMPILE)
+
 #? bench: Run Docker benchmarks (method=<read>, or set BENCH_PACKAGE/BENCH_CASE)
 #? bench (vars): db=legacy|kvdb|sqlite|postgres|all case="smoke|small-node|medium-node|large-node ..." profile=cpu|mem|all duration=<value> out=<path>
 # Default to one tiny smoke iteration; full cases require explicit selection.
@@ -383,6 +388,7 @@ sql:
 	unit-race \
 	unit-debug \
 	unit-bench \
+	unit-compile \
 	itest \
 	itest-db \
 	itest-db-race \
