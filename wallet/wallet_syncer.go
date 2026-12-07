@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil/v2/gcs"
 	"github.com/btcsuite/btcd/btcutil/v2/gcs/builder"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -2609,6 +2610,16 @@ func (s *syncer) processBlockEvent(ctx context.Context,
 // superseded transaction is ignored rather than restarting the sync loop.
 func (s *syncer) processMempoolTx(ctx context.Context,
 	rec *wtxmgr.TxRecord) error {
+
+	// A coinbase exists only inside its block, but bitcoind's raw
+	// transaction stream also carries block transactions. Drop such an
+	// unconfirmed coinbase: the Store rejects it, which would abort the sync
+	// loop, while its block event still records it as confirmed.
+	if blockchain.IsCoinBaseTx(&rec.MsgTx) {
+		log.Debugf("Ignoring unconfirmed coinbase %v", rec.Hash)
+
+		return nil
+	}
 
 	matches := prepareTxMatches([]*wtxmgr.TxRecord{rec}, s.cfg.ChainParams)
 
