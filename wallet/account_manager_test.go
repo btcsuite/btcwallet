@@ -351,7 +351,9 @@ func TestAccountInfoFromStoreRejectsInvalidSchema(t *testing.T) {
 	}, nil).Once()
 
 	// Act: Read through the public API, including Store result conversion.
-	got, err := w.GetAccount(t.Context(), scope, name)
+	got, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(scope, name),
+	)
 
 	// Assert: Retain diagnostics without an internal identity or partial data.
 	require.ErrorContains(t, err, "external account address schema")
@@ -784,7 +786,8 @@ func TestGetAccount(t *testing.T) {
 	}, nil).Once()
 
 	// Act: read the account through the public API and its Store snapshot.
-	info, err := w.GetAccount(t.Context(), scope, name)
+	selector := NewAccountSelectorByName(scope, name)
+	info, err := w.GetAccount(t.Context(), selector)
 
 	// Assert: policy, identity, and balances survive the Wallet conversion,
 	// and the single expected Store read supplies the complete result.
@@ -805,10 +808,75 @@ func TestGetAccount(t *testing.T) {
 	cancel()
 
 	// Act: Retry through this method's independent admission boundary.
-	_, err = w.GetAccount(ctx, scope, name)
+	_, err = w.GetAccount(ctx, selector)
 
 	// Assert: Admission preserves cancellation without another Store call.
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// TestGetAccountByNumber verifies GetAccount forwards a numeric selector as
+// an account-number db.GetAccountQuery and returns the complete snapshot.
+func TestGetAccountByNumber(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Expect a numeric lookup query with Name unset and return a
+	// populated Store snapshot for account number 1.
+	w, deps := createStartedWalletWithMocks(t)
+	scope := waddrmgr.KeyScopeBIP0084
+	dbScope := db.KeyScope(scope)
+	rawNum := uint32(1)
+	num := AccountNumber(rawNum)
+	name := testAccountName
+
+	deps.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
+		WalletID:      0,
+		Scope:         dbScope,
+		AccountNumber: &rawNum,
+	}).Return(&db.AccountInfo{
+		AccountNumber:      &rawNum,
+		AccountName:        name,
+		KeyScope:           dbScope,
+		PublicKey:          testRawXPub(t, w.cfg.ChainParams),
+		ConfirmedBalance:   100,
+		UnconfirmedBalance: 23,
+	}, nil).Once()
+
+	// Act: Query the account through a numeric selector to exercise the
+	// request-to-Store db.GetAccountQuery construction and AccountInfo
+	// conversion path.
+	info, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByNumber(scope, num),
+	)
+
+	// Assert: The returned snapshot matches the numeric Store entry.
+	require.NoError(t, err)
+	require.NotNil(t, info.AccountNumber)
+	require.Equal(t, num, *info.AccountNumber)
+	require.Equal(t, name, info.AccountName)
+	require.Equal(t, scope, info.KeyScope)
+	require.Equal(t, btcutil.Amount(100), info.ConfirmedBalance)
+	require.Equal(t, btcutil.Amount(23), info.UnconfirmedBalance)
+}
+
+// TestGetAccountInvalidSelector verifies an invalid AccountSelector is rejected
+// with ErrInvalidParam wrapping ErrInvalidAccountSelector before lifecycle or
+// Store access.
+func TestGetAccountInvalidSelector(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use an unstarted Wallet with no Store expectations so passing
+	// validation or reaching Store fails immediately.
+	w, _ := createTestWalletWithMocks(t)
+
+	// Act: Invoke GetAccount with a zero-value selector on an unstarted
+	// Wallet so a valid pass or Store access would fail lifecycle checks.
+	account, err := w.GetAccount(t.Context(), AccountSelector{})
+
+	// Assert: Validation rejects the selector before lifecycle checks.
+	require.Nil(t, account)
+	require.ErrorIs(t, err, ErrInvalidParam)
+	require.ErrorIs(t, err, ErrInvalidAccountSelector)
+	require.NotErrorIs(t, err, ErrStateForbidden)
 }
 
 // TestGetAccountIncludesImportedPseudoAccount verifies that the AccountInfo
@@ -838,7 +906,7 @@ func TestGetAccountIncludesImportedPseudoAccount(t *testing.T) {
 	}, nil).Once()
 
 	account, err := w.GetAccount(
-		t.Context(), scope, name,
+		t.Context(), NewAccountSelectorByName(scope, name),
 	)
 	require.NoError(t, err)
 	require.Equal(t, waddrmgr.ImportedAddrAccountName, account.AccountName)
@@ -899,7 +967,10 @@ func TestGetAccountErrors(t *testing.T) {
 
 			// Act: Route the lookup through mainLoop and its concurrent
 			// account handler.
-			_, err := w.GetAccount(t.Context(), scope, name)
+			_, err := w.GetAccount(
+				t.Context(),
+				NewAccountSelectorByName(scope, name),
+			)
 
 			// Assert: Known outcomes use wallet identities while unknown
 			// failures retain only their diagnostic text.
@@ -929,9 +1000,10 @@ func TestGetAccountLifecycle(t *testing.T) {
 
 	// Act: Attempt a lookup before Start, then make the Wallet terminal and
 	// attempt the same lookup through the retained pointer.
-	_, initializedErr := w.GetAccount(t.Context(), scope, testAccountName)
+	selector := NewAccountSelectorByName(scope, testAccountName)
+	_, initializedErr := w.GetAccount(t.Context(), selector)
 	require.NoError(t, w.stop())
-	_, stoppedErr := w.GetAccount(t.Context(), scope, testAccountName)
+	_, stoppedErr := w.GetAccount(t.Context(), selector)
 
 	// Assert: Initialized retains the broad state error, terminal access
 	// gains the specific sentinel, and neither attempt reaches Store.
@@ -968,10 +1040,13 @@ func TestGetAccountConcurrentDrain(t *testing.T) {
 		PublicKey:     testRawXPub(t, w.cfg.ChainParams),
 	}, nil).Twice()
 
+	selector := NewAccountSelectorByName(scope, name)
+
 	results := make(chan accountResp, 2)
+
 	for range 2 {
 		go func() {
-			info, err := w.GetAccount(t.Context(), scope, name)
+			info, err := w.GetAccount(t.Context(), selector)
 			results <- accountResp{info: info, err: err}
 		}()
 	}
@@ -992,7 +1067,7 @@ func TestGetAccountConcurrentDrain(t *testing.T) {
 	}()
 
 	<-w.lifetimeCtx.Done()
-	_, lateErr := w.GetAccount(t.Context(), scope, name)
+	_, lateErr := w.GetAccount(t.Context(), selector)
 
 	// Assert: The late call is rejected and Stop remains blocked until both
 	// accepted handlers deliver ordinary results.
@@ -1044,7 +1119,9 @@ func TestGetAccountCanceledCallerDrains(t *testing.T) {
 	callResult := make(chan error, 1)
 
 	go func() {
-		_, err := w.GetAccount(ctx, scope, name)
+		_, err := w.GetAccount(
+			ctx, NewAccountSelectorByName(scope, name),
+		)
 		callResult <- err
 	}()
 
@@ -3084,7 +3161,9 @@ func TestImportAccountNumberedKVDB(t *testing.T) {
 	require.Equal(t, scope, info.KeyScope)
 	require.Equal(t, waddrmgr.ScopeAddrMap[scope], info.AddrSchema)
 	require.Equal(t, MasterFingerprint(0), *info.MasterKeyFingerprint)
-	stored, err := w.GetAccount(t.Context(), scope, testAccountName)
+	stored, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(scope, testAccountName),
+	)
 	require.NoError(t, err)
 	require.Equal(t, info, stored)
 }

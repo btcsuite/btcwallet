@@ -78,10 +78,11 @@ func testCreateTransactionSelectCoins(h *bwtest.HarnessTest) {
 		AccountName: waddrmgr.DefaultAccountName,
 		KeyScope:    scope,
 	}
-
-	before, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
+	selector := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
 	)
+
+	before, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 
 	authored, err := w.CreateTransaction(h.Context(), &wallet.TxIntent{
@@ -141,9 +142,7 @@ func testCreateTransactionSelectCoins(h *bwtest.HarnessTest) {
 	)
 
 	// Kept change commits exactly one change address.
-	after, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
-	)
+	after, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 	require.Equal(
 		h, before.InternalKeyCount+1, after.InternalKeyCount,
@@ -598,14 +597,16 @@ func testCreateTransactionOmitChange(h *bwtest.HarnessTest) {
 		Unlocked: true,
 	})
 
+	selector := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
+
 	for i, tc := range testCases {
 		payment := deriveWalletPayment(
 			h, w, txCreatorFundingType, tc.payment,
 		)
 
-		before, err := w.GetAccount(
-			h.Context(), scope, waddrmgr.DefaultAccountName,
-		)
+		before, err := w.GetAccount(h.Context(), selector)
 		require.NoError(h, err, "failed to read account")
 
 		authored, err := w.CreateTransaction(
@@ -644,9 +645,7 @@ func testCreateTransactionOmitChange(h *bwtest.HarnessTest) {
 		)
 
 		// The omitted change commits no change address.
-		after, err := w.GetAccount(
-			h.Context(), scope, waddrmgr.DefaultAccountName,
-		)
+		after, err := w.GetAccount(h.Context(), selector)
 		require.NoError(h, err, "failed to read account")
 		require.Equal(
 			h, before.InternalKeyCount, after.InternalKeyCount,
@@ -1217,9 +1216,10 @@ func testCreateTransactionConcurrentChange(h *bwtest.HarnessTest) {
 		)
 	}
 
-	before, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
+	selector := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
 	)
+	before, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 
 	// Act: Author every payment concurrently, each from its own coin.
@@ -1266,9 +1266,7 @@ func testCreateTransactionConcurrentChange(h *bwtest.HarnessTest) {
 		h, changeScripts, concurrentAuthors, "change address reused",
 	)
 
-	after, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
-	)
+	after, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 	require.Equal(
 		h, before.InternalKeyCount+concurrentAuthors,
@@ -1319,6 +1317,9 @@ func testFundPsbtDeferChange(h *bwtest.HarnessTest) {
 		Amounts:  []btcutil.Amount{coin, coin},
 		Unlocked: true,
 	})
+	selector := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
 
 	for i, tc := range testCases {
 		// Arrange: Build a packet paying a fresh wallet address from the
@@ -1337,9 +1338,7 @@ func testFundPsbtDeferChange(h *bwtest.HarnessTest) {
 		packet, err := psbt.NewFromUnsignedTx(tx)
 		require.NoError(h, err, "failed to create packet")
 
-		before, err := w.GetAccount(
-			h.Context(), scope, waddrmgr.DefaultAccountName,
-		)
+		before, err := w.GetAccount(h.Context(), selector)
 		require.NoError(h, err, "failed to read account")
 
 		// Act: Fund the packet.
@@ -1357,9 +1356,7 @@ func testFundPsbtDeferChange(h *bwtest.HarnessTest) {
 		require.NoError(h, err, tc.name)
 		require.EqualValues(h, -1, result.ChangeIndex, tc.name)
 
-		after, err := w.GetAccount(
-			h.Context(), scope, waddrmgr.DefaultAccountName,
-		)
+		after, err := w.GetAccount(h.Context(), selector)
 		require.NoError(h, err, "failed to read account")
 		require.Equal(
 			h, before.InternalKeyCount, after.InternalKeyCount,
@@ -1392,9 +1389,10 @@ func testFundPsbtCommitChange(h *bwtest.HarnessTest) {
 	packet, err := psbt.NewFromUnsignedTx(tx)
 	require.NoError(h, err, "failed to create packet")
 
-	before, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
+	selector := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
 	)
+	before, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 
 	// Act: Fund the packet.
@@ -1412,9 +1410,7 @@ func testFundPsbtCommitChange(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to fund packet")
 	require.GreaterOrEqual(h, result.ChangeIndex, int32(0), "change not kept")
 
-	after, err := w.GetAccount(
-		h.Context(), scope, waddrmgr.DefaultAccountName,
-	)
+	after, err := w.GetAccount(h.Context(), selector)
 	require.NoError(h, err, "failed to read account")
 	require.Equal(
 		h, before.InternalKeyCount+1, after.InternalKeyCount,
@@ -1575,9 +1571,10 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 
 	// Derive the expected change key from the imported XPub and current
 	// internal cursor so the packet cannot supply its own expected origin.
-	changeAccount, err := w.GetAccount(
-		h.Context(), keys.scope, waddrmgr.DefaultAccountName,
+	changeSel := wallet.NewAccountSelectorByName(
+		keys.scope, waddrmgr.DefaultAccountName,
 	)
+	changeAccount, err := w.GetAccount(h.Context(), changeSel)
 	require.NoError(h, err)
 
 	wantChange := createTestAddressInfo(

@@ -186,7 +186,11 @@ func testAccountManagerQueryListSpendable(h *bwtest.HarnessTest) {
 
 	defaults := make(map[waddrmgr.KeyScope]wallet.AccountInfo)
 	for _, scope := range waddrmgr.DefaultKeyScopes {
-		account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+		account, err := w.GetAccount(
+			ctx, wallet.NewAccountSelectorByName(
+				scope, waddrmgr.DefaultAccountName,
+			),
+		)
 		require.NoError(h, err)
 
 		defaults[scope] = *account
@@ -236,7 +240,11 @@ func testAccountManagerQueryScopeSpendable(h *bwtest.HarnessTest) {
 
 	defaults := make(map[waddrmgr.KeyScope]wallet.AccountInfo)
 	for _, scope := range waddrmgr.DefaultKeyScopes {
-		account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+		account, err := w.GetAccount(
+			ctx, wallet.NewAccountSelectorByName(
+				scope, waddrmgr.DefaultAccountName,
+			),
+		)
 		require.NoError(h, err)
 
 		defaults[scope] = *account
@@ -296,7 +304,11 @@ func testAccountManagerQueryNameSpendable(h *bwtest.HarnessTest) {
 
 	defaults := make(map[waddrmgr.KeyScope]wallet.AccountInfo)
 	for _, scope := range waddrmgr.DefaultKeyScopes {
-		account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+		account, err := w.GetAccount(
+			ctx, wallet.NewAccountSelectorByName(
+				scope, waddrmgr.DefaultAccountName,
+			),
+		)
 		require.NoError(h, err)
 
 		defaults[scope] = *account
@@ -379,7 +391,11 @@ func testAccountManagerQueryGetSpendable(h *bwtest.HarnessTest) {
 	// List and point reads share conversion code. These fixture facts must
 	// remain independent of both reads so a shared projection bug fails.
 	for _, scope := range waddrmgr.DefaultKeyScopes {
-		result, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+		result, err := w.GetAccount(
+			ctx, wallet.NewAccountSelectorByName(
+				scope, waddrmgr.DefaultAccountName,
+			),
+		)
 
 		require.NoError(h, err)
 		require.Equal(h, defaults[scope], *result)
@@ -393,18 +409,28 @@ func testAccountManagerQueryGetSpendable(h *bwtest.HarnessTest) {
 		require.Zero(h, result.UnconfirmedBalance)
 	}
 
+	byNum := wallet.NewAccountSelectorByNumber
+
 	want := []wallet.AccountInfo{
 		named.bip84Shared, named.bip44Shared, named.bip84Suffix,
 	}
 	for _, account := range want {
-		// Act: look up each scope/name pair individually.
-		result, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+		// Arrange: build named and numeric selectors for this account.
+		require.NotNil(h, account.AccountNumber)
+		nameSel := wallet.NewAccountSelectorByName(
+			account.KeyScope, account.AccountName,
 		)
+		numSel := byNum(account.KeyScope, *account.AccountNumber)
 
-		// Assert: match the full raw setup or creation response.
-		require.NoError(h, err)
-		require.Equal(h, account, *result)
+		// Act: query the account through both selectors.
+		byNameRes, byNameErr := w.GetAccount(ctx, nameSel)
+		byNumRes, byNumErr := w.GetAccount(ctx, numSel)
+
+		// Assert: both recover the fixture's persisted snapshot.
+		require.NoError(h, byNameErr)
+		require.Equal(h, account, *byNameRes)
+		require.NoError(h, byNumErr)
+		require.Equal(h, account, *byNumRes)
 	}
 
 	for _, scope := range waddrmgr.DefaultKeyScopes {
@@ -415,14 +441,22 @@ func testAccountManagerQueryGetSpendable(h *bwtest.HarnessTest) {
 	w = h.ReloadWallet(w)
 
 	for _, account := range want {
-		// Act: repeat each point lookup after reopening.
-		durable, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+		// Arrange: build named and numeric selectors for the reopened read.
+		require.NotNil(h, account.AccountNumber)
+		nameSel := wallet.NewAccountSelectorByName(
+			account.KeyScope, account.AccountName,
 		)
+		numSel := byNum(account.KeyScope, *account.AccountNumber)
 
-		// Assert: named creations and default expectations survive.
-		require.NoError(h, err)
-		require.Equal(h, account, *durable)
+		// Act: repeat both lookups after reopening from storage.
+		byNameRes, byNameErr := w.GetAccount(ctx, nameSel)
+		byNumRes, byNumErr := w.GetAccount(ctx, numSel)
+
+		// Assert: both recover the fixture's persisted snapshot.
+		require.NoError(h, byNameErr)
+		require.Equal(h, account, *byNameRes)
+		require.NoError(h, byNumErr)
+		require.Equal(h, account, *byNumRes)
 	}
 }
 
@@ -555,7 +589,9 @@ func testAccountManagerQueryGetWatchOnly(h *bwtest.HarnessTest) {
 	for _, account := range want {
 		// Act: look up each scope/name pair individually.
 		result, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+			ctx, wallet.NewAccountSelectorByName(
+				account.KeyScope, account.AccountName,
+			),
 		)
 
 		// Assert: match the complete raw import response.
@@ -569,7 +605,9 @@ func testAccountManagerQueryGetWatchOnly(h *bwtest.HarnessTest) {
 	for _, account := range want {
 		// Act: repeat each point lookup after reopening.
 		durable, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+			ctx, wallet.NewAccountSelectorByName(
+				account.KeyScope, account.AccountName,
+			),
 		)
 
 		// Assert: import responses and raw serialization survive.
@@ -631,7 +669,9 @@ func testAccountManagerQueryNoChainSyncImported(h *bwtest.HarnessTest) {
 
 		// Act: read the account by its scope and name.
 		got, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+			ctx, wallet.NewAccountSelectorByName(
+				account.KeyScope, account.AccountName,
+			),
 		)
 
 		// Assert: the single-account query must match the import result.
@@ -667,7 +707,9 @@ func testAccountManagerQueryNoChainSyncImported(h *bwtest.HarnessTest) {
 
 		// Act: repeat the single-account query after ReloadWallet.
 		got, err := w.GetAccount(
-			ctx, account.KeyScope, account.AccountName,
+			ctx, wallet.NewAccountSelectorByName(
+				account.KeyScope, account.AccountName,
+			),
 		)
 
 		// Assert: compare the full stored result with the original import.
@@ -786,32 +828,40 @@ func testAccountManagerQueryMissingAccount(h *bwtest.HarnessTest) {
 		require.NoError(h, err)
 	}
 
+	scope84 := waddrmgr.KeyScopeBIP0084
+	byNum := wallet.NewAccountSelectorByNumber
 	control, err := w.GetAccount(
-		ctx, waddrmgr.KeyScopeBIP0084, "query shared",
+		ctx, wallet.NewAccountSelectorByName(scope84, "query shared"),
 	)
 	require.NoError(h, err)
 	require.Equal(h, "query shared", control.AccountName)
 
-	missingQueries := []struct {
-		scope waddrmgr.KeyScope
-		name  string
-	}{
-		{waddrmgr.KeyScopeBIP0084, "query absent"},
-		{waddrmgr.KeyScopeBIP0084, ""},
-		{waddrmgr.KeyScopeBIP0084, "QUERY SHARED"},
-		{waddrmgr.KeyScopeBIP0044, "query shared"},
-		{waddrmgr.KeyScope{Purpose: 1017, Coin: 0}, "query shared"},
-		{waddrmgr.KeyScope{Purpose: 84, Coin: 1}, "query shared"},
+	missingQueries := []wallet.AccountSelector{
+		wallet.NewAccountSelectorByName(scope84, "query absent"),
+		wallet.NewAccountSelectorByName(scope84, ""),
+		wallet.NewAccountSelectorByName(scope84, "QUERY SHARED"),
+		wallet.NewAccountSelectorByName(
+			waddrmgr.KeyScopeBIP0044, "query shared",
+		),
+		wallet.NewAccountSelectorByName(
+			waddrmgr.KeyScope{Purpose: 1017, Coin: 0},
+			"query shared",
+		),
+		wallet.NewAccountSelectorByName(
+			waddrmgr.KeyScope{Purpose: 84, Coin: 1}, "query shared",
+		),
+		byNum(scope84, wallet.AccountNumber(999)),
+		byNum(waddrmgr.KeyScope{Purpose: 1017, Coin: 0}, 0),
 	}
 
-	for _, query := range missingQueries {
-		// Act: look up a missing scope/name pair.
-		got, err := w.GetAccount(ctx, query.scope, query.name)
+	for _, selector := range missingQueries {
+		// Act: look up a missing name or number selector.
+		got, err := w.GetAccount(ctx, selector)
 
 		// Assert: every miss exposes the same public not-found error.
 		require.ErrorIs(
-			h, err, wallet.ErrAccountNotFound, "scope %v name %q",
-			query.scope, query.name,
+			h, err, wallet.ErrAccountNotFound, "selector %v",
+			selector,
 		)
 		require.Nil(h, got)
 	}
@@ -871,7 +921,8 @@ func testAccountManagerCreateAccount(h *bwtest.HarnessTest) {
 		"derived account has no master key fingerprint",
 	)
 
-	got, err := w.GetAccount(ctx, scope, accountName)
+	sel := wallet.NewAccountSelectorByName(scope, accountName)
+	got, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read created account")
 	require.Equal(h, *created, *got)
 
@@ -886,16 +937,17 @@ func testAccountManagerCreateAccount(h *bwtest.HarnessTest) {
 	})
 	require.NoError(h, err, "failed to create derived bip49 account")
 	requireSLIP0132Key(h, bip49Scope, createdBIP49.PublicKey)
-	gotBIP49, err := w.GetAccount(ctx, bip49Scope, bip49Name)
+	bip49Sel := wallet.NewAccountSelectorByName(bip49Scope, bip49Name)
+	gotBIP49, err := w.GetAccount(ctx, bip49Sel)
 	require.NoError(h, err, "failed to read created bip49 account")
 	require.Equal(h, *createdBIP49, *gotBIP49)
 
 	w = h.ReloadWallet(w)
-	durable, err := w.GetAccount(ctx, scope, accountName)
+	durable, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read account after reload")
 	require.Equal(h, *created, *durable)
 
-	durableBIP49, err := w.GetAccount(ctx, bip49Scope, bip49Name)
+	durableBIP49, err := w.GetAccount(ctx, bip49Sel)
 	require.NoError(h, err, "failed to read bip49 account after reload")
 	require.Equal(h, *createdBIP49, *durableBIP49)
 }
@@ -1007,7 +1059,8 @@ func testAccountManagerCreateExactAccount(h *bwtest.HarnessTest) {
 
 	want.PublicKey = canonicalAccountKey(h, want.PublicKey)
 	durable, err := w.GetAccount(
-		h.Context(), params.Scope, params.Name,
+		h.Context(),
+		wallet.NewAccountSelectorByName(params.Scope, params.Name),
 	)
 	require.NoError(h, err)
 	durable.PublicKey = canonicalAccountKey(h, durable.PublicKey)
@@ -1188,7 +1241,11 @@ func testAccountManagerCreateCustomScopeAccount(h *bwtest.HarnessTest) {
 			require.NoError(h, err)
 			require.Equal(h, []wallet.AccountInfo{*created}, durableByName)
 
-			durable, err := w.GetAccount(ctx, scope, accountName)
+			sel := wallet.NewAccountSelectorByName(
+				scope, accountName,
+			)
+
+			durable, err := w.GetAccount(ctx, sel)
 			require.NoError(h, err)
 			require.Equal(h, created, durable)
 		})
@@ -1922,9 +1979,13 @@ func testAccountManagerEnforceAccountCreationLifecycle(h *bwtest.HarnessTest) {
 	// account set is unchanged.
 	require.ErrorIs(h, err, wallet.ErrWalletStopped)
 	w = h.ReloadWallet(live)
-	_, err = w.GetAccount(ctx, scope, lockedName)
+	_, err = w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(scope, lockedName),
+	)
 	require.ErrorIs(h, err, wallet.ErrAccountNotFound)
-	_, err = w.GetAccount(ctx, scope, stoppedName)
+	_, err = w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(scope, stoppedName),
+	)
 	require.ErrorIs(h, err, wallet.ErrAccountNotFound)
 
 	accounts, err := w.ListAccounts(ctx)
@@ -2026,7 +2087,9 @@ func testAccountManagerRenameDerivedAccount(h *bwtest.HarnessTest) {
 	})
 	require.NoError(h, err, "failed to create derived rename source")
 
-	source, err := w.GetAccount(ctx, scope, sourceName)
+	sourceSel := wallet.NewAccountSelectorByName(scope, sourceName)
+	renamedSel := wallet.NewAccountSelectorByName(scope, renamedName)
+	source, err := w.GetAccount(ctx, sourceSel)
 	require.NoError(h, err, "failed to read derived rename source")
 
 	wantRenamed := *source
@@ -2036,9 +2099,9 @@ func testAccountManagerRenameDerivedAccount(h *bwtest.HarnessTest) {
 	err = w.RenameAccount(ctx, scope, sourceName, renamedName)
 
 	require.NoError(h, err, "failed to rename derived account")
-	_, err = w.GetAccount(ctx, scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old derived account name still resolves")
-	renamed, err := w.GetAccount(ctx, scope, renamedName)
+	renamed, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(h, err, "failed to read renamed derived account")
 
 	renamedInfo := *renamed
@@ -2046,9 +2109,9 @@ func testAccountManagerRenameDerivedAccount(h *bwtest.HarnessTest) {
 	require.Equal(h, wantRenamed, renamedInfo)
 
 	w = h.ReloadWallet(w)
-	_, err = w.GetAccount(ctx, scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old derived account name resolves after reload")
-	durable, err := w.GetAccount(ctx, scope, renamedName)
+	durable, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(h, err, "failed to read renamed account after reload")
 
 	durableInfo := *durable
@@ -2078,7 +2141,12 @@ func testAccountManagerRenameDefaultAccount(h *bwtest.HarnessTest) {
 		},
 	)
 
-	source, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+	source, err := w.GetAccount(
+		ctx,
+		wallet.NewAccountSelectorByName(
+			scope, waddrmgr.DefaultAccountName,
+		),
+	)
 	require.NoError(h, err, "failed to read default account")
 	require.NotNil(h, source.AccountNumber, "default account has no number")
 	require.Zero(
@@ -2094,7 +2162,9 @@ func testAccountManagerRenameDefaultAccount(h *bwtest.HarnessTest) {
 	)
 
 	require.NoError(h, err, "failed to rename default account")
-	renamed, err := w.GetAccount(ctx, scope, renamedName)
+
+	renamedSel := wallet.NewAccountSelectorByName(scope, renamedName)
+	renamed, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(h, err, "failed to read renamed default account")
 	require.NotNil(
 		h, renamed.AccountNumber, "renamed default account has no number",
@@ -2109,7 +2179,7 @@ func testAccountManagerRenameDefaultAccount(h *bwtest.HarnessTest) {
 	require.Equal(h, wantRenamed, renamedInfo)
 
 	w = h.ReloadWallet(w)
-	durable, err := w.GetAccount(ctx, scope, renamedName)
+	durable, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(
 		h, err, "failed to read renamed default account after reload",
 	)
@@ -2150,7 +2220,9 @@ func testAccountManagerRenameImportedAccount(h *bwtest.HarnessTest) {
 			}},
 		},
 	)
-	source, err := w.GetAccount(ctx, keys.scope, sourceName)
+	sourceSel := wallet.NewAccountSelectorByName(keys.scope, sourceName)
+	renamedSel := wallet.NewAccountSelectorByName(keys.scope, renamedName)
+	source, err := w.GetAccount(ctx, sourceSel)
 	require.NoError(h, err, "failed to read imported account")
 
 	wantRenamed := *source
@@ -2160,16 +2232,16 @@ func testAccountManagerRenameImportedAccount(h *bwtest.HarnessTest) {
 	err = w.RenameAccount(ctx, keys.scope, sourceName, renamedName)
 
 	require.NoError(h, err, "failed to rename imported account")
-	_, err = w.GetAccount(ctx, keys.scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old imported account name still resolves")
-	renamed, err := w.GetAccount(ctx, keys.scope, renamedName)
+	renamed, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(h, err, "failed to read renamed imported account")
 	require.Equal(h, wantRenamed, *renamed)
 
 	w = h.ReloadWallet(w)
-	_, err = w.GetAccount(ctx, keys.scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old imported account name resolves after reload")
-	durable, err := w.GetAccount(ctx, keys.scope, renamedName)
+	durable, err := w.GetAccount(ctx, renamedSel)
 	require.NoError(h, err, "failed to read renamed import after reload")
 	require.Equal(h, wantRenamed, *durable)
 }
@@ -2293,7 +2365,9 @@ func testAccountManagerEnforceAccountRenameLifecycle(h *bwtest.HarnessTest) {
 	// Reload to reach the started but locked state this rename must be
 	// admitted in, not to re-check that the source persisted.
 	w = h.ReloadWallet(w)
-	source, err := w.GetAccount(ctx, scope, sourceName)
+	sourceSel := wallet.NewAccountSelectorByName(scope, sourceName)
+	lockedSel := wallet.NewAccountSelectorByName(scope, lockedName)
+	source, err := w.GetAccount(ctx, sourceSel)
 	require.NoError(h, err, "failed to read lifecycle source")
 
 	wantLockedRename := *source
@@ -2305,9 +2379,9 @@ func testAccountManagerEnforceAccountRenameLifecycle(h *bwtest.HarnessTest) {
 	err = w.RenameAccount(ctx, scope, sourceName, lockedName)
 
 	require.NoError(h, err, "locked wallet rejected metadata rename")
-	_, err = w.GetAccount(ctx, scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old locked rename name still resolves")
-	locked, err := w.GetAccount(ctx, scope, lockedName)
+	locked, err := w.GetAccount(ctx, lockedSel)
 	require.NoError(h, err, "failed to read locked rename")
 
 	lockedInfo := *locked
@@ -2315,9 +2389,9 @@ func testAccountManagerEnforceAccountRenameLifecycle(h *bwtest.HarnessTest) {
 	require.Equal(h, wantLockedRename, lockedInfo)
 
 	w = h.ReloadWallet(w)
-	_, err = w.GetAccount(ctx, scope, sourceName)
+	_, err = w.GetAccount(ctx, sourceSel)
 	require.Error(h, err, "old locked rename name resolves after reload")
-	durable, err := w.GetAccount(ctx, scope, lockedName)
+	durable, err := w.GetAccount(ctx, lockedSel)
 	require.NoError(h, err, "failed to read locked rename after reload")
 
 	durableInfo := *durable
@@ -2338,12 +2412,14 @@ func testAccountManagerEnforceAccountRenameLifecycle(h *bwtest.HarnessTest) {
 	// unchanged across a reopen.
 	require.ErrorIs(h, err, wallet.ErrWalletStopped)
 	w = h.ReloadWallet(live)
-	_, err = w.GetAccount(ctx, scope, stoppedName)
+	_, err = w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(scope, stoppedName),
+	)
 	require.ErrorIs(
 		h, err, wallet.ErrAccountNotFound,
 		"stopped rename created a target account",
 	)
-	unchanged, err := w.GetAccount(ctx, scope, lockedName)
+	unchanged, err := w.GetAccount(ctx, lockedSel)
 	require.NoError(h, err, "failed to read source after stopped rename")
 
 	unchangedInfo := *unchanged
@@ -2420,12 +2496,13 @@ func testAccountManagerImportAccount(h *bwtest.HarnessTest) {
 		*imported.MasterKeyFingerprint,
 	)
 	want := *imported
-	got, err := w.GetAccount(ctx, keys.scope, accountName)
+	acctSel := wallet.NewAccountSelectorByName(keys.scope, accountName)
+	got, err := w.GetAccount(ctx, acctSel)
 	require.NoError(h, err, "failed to read imported account")
 	require.Equal(h, want, *got)
 
 	w = h.ReloadWallet(w)
-	durable, err := w.GetAccount(ctx, keys.scope, accountName)
+	durable, err := w.GetAccount(ctx, acctSel)
 	require.NoError(h, err, "failed to read imported account after reload")
 	require.Equal(h, want, *durable)
 }
@@ -2560,10 +2637,10 @@ func testAccountManagerPreserveImportedSchema(h *bwtest.HarnessTest) {
 			require.NoError(h, err)
 			internal, err := w.NewAddress(ctx, selector, true)
 			require.NoError(h, err)
-			before, err := w.GetAccount(ctx, tc.scope, accountName)
+			before, err := w.GetAccount(ctx, selector)
 			require.NoError(h, err)
 			w = h.ReloadWallet(w)
-			durable, err := w.GetAccount(ctx, tc.scope, accountName)
+			durable, err := w.GetAccount(ctx, selector)
 			require.NoError(h, err)
 			reopenedExternal, err := w.NewAddress(ctx, selector, false)
 			require.NoError(h, err)
@@ -2653,7 +2730,8 @@ func testAccountManagerImportAccountZeroFingerprint(h *bwtest.HarnessTest) {
 	)
 
 	want := *imported
-	got, err := w.GetAccount(ctx, keys.scope, accountName)
+	acctSel := wallet.NewAccountSelectorByName(keys.scope, accountName)
+	got, err := w.GetAccount(ctx, acctSel)
 	require.NoError(h, err, "failed to read zero fingerprint account")
 	require.NotNil(
 		h, got.MasterKeyFingerprint,
@@ -2667,7 +2745,9 @@ func testAccountManagerImportAccountZeroFingerprint(h *bwtest.HarnessTest) {
 	// The seeded account keeps its non-zero fingerprint, so a present-zero
 	// identity is distinguishable from a present-nonzero one in the same
 	// wallet rather than from a backend-wide default.
-	existing, err := w.GetAccount(ctx, keys.scope, existingName)
+	existing, err := w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(keys.scope, existingName),
+	)
 	require.NoError(h, err, "failed to read seeded imported account")
 	require.NotNil(
 		h, existing.MasterKeyFingerprint,
@@ -2679,7 +2759,7 @@ func testAccountManagerImportAccountZeroFingerprint(h *bwtest.HarnessTest) {
 	)
 
 	w = h.ReloadWallet(w)
-	durable, err := w.GetAccount(ctx, keys.scope, accountName)
+	durable, err := w.GetAccount(ctx, acctSel)
 	require.NoError(
 		h, err, "failed to read zero fingerprint account after reload",
 	)
@@ -2742,7 +2822,9 @@ func testAccountManagerPreviewAccountImport(h *bwtest.HarnessTest) {
 		h, wallet.MasterFingerprint(keys.masterKeyFingerprint),
 		*preview.MasterKeyFingerprint,
 	)
-	_, err = w.GetAccount(ctx, keys.scope, accountName)
+	_, err = w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(keys.scope, accountName),
+	)
 	require.Error(h, err, "preview materialized an account")
 }
 
@@ -3178,7 +3260,9 @@ func testAccountManagerEnforceAccountImportLifecycle(h *bwtest.HarnessTest) {
 	// absent across a reopen and the account set is unchanged.
 	require.ErrorIs(h, err, wallet.ErrWalletStopped)
 	w = h.ReloadWallet(live)
-	_, err = w.GetAccount(ctx, keys.scope, accountName)
+	_, err = w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(keys.scope, accountName),
+	)
 	require.ErrorIs(
 		h, err, wallet.ErrAccountNotFound, "stopped import created an account",
 	)
@@ -3231,7 +3315,8 @@ func testAccountManagerRejectAccountIdentity(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, before, after)
 
-	owner, err := w.GetAccount(ctx, keys.scope, "owner")
+	ownerSel := wallet.NewAccountSelectorByName(keys.scope, "owner")
+	owner, err := w.GetAccount(ctx, ownerSel)
 	require.NoError(h, err)
 	require.Zero(h, owner.ExternalKeyCount)
 	require.Zero(h, owner.InternalKeyCount)
@@ -3251,7 +3336,10 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.NotNil(h, local.Derivation)
 	localAccount, err := w.GetAccount(
-		ctx, local.Derivation.KeyScope, waddrmgr.DefaultAccountName,
+		ctx, wallet.NewAccountSelectorByName(
+			local.Derivation.KeyScope,
+			waddrmgr.DefaultAccountName,
+		),
 	)
 	require.NoError(h, err)
 	require.False(h, localAccount.IsWatchOnly)
@@ -3338,22 +3426,11 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 		outputs[i] = wire.NewTxOut(int64(cases[i].amount), cases[i].script)
 	}
 
-	txid := h.SendOutputs(outputs, bwtest.MinerFeeRate)
-	funding := h.AssertTxInMempool(*txid)
-	h.MineBlockWithTx(funding)
-
+	outpoints := fundCustodyOutputs(h, outputs)
 	for i := range cases {
 		// Both custodial addresses received confirmed outputs in funding.
 		cases[i].address.Used = true
-
-		for index, output := range funding.TxOut {
-			if bytes.Equal(output.PkScript, cases[i].script) {
-				cases[i].outpoint = wire.OutPoint{
-					Hash:  *txid,
-					Index: uint32(index),
-				}
-			}
-		}
+		cases[i].outpoint = outpoints[i]
 	}
 
 	for phase := range 2 {
@@ -3376,9 +3453,10 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 		require.Len(h, listed, 2)
 
 		for _, tc := range cases {
-			account, err := w.GetAccount(
-				ctx, tc.account.KeyScope, tc.account.AccountName,
+			sel := wallet.NewAccountSelectorByName(
+				tc.account.KeyScope, tc.account.AccountName,
 			)
+			account, err := w.GetAccount(ctx, sel)
 			require.NoError(h, err)
 			require.Equal(h, tc.watchOnly, account.IsWatchOnly)
 			require.Equal(h, tc.account.AccountNumber, account.AccountNumber)
@@ -3497,6 +3575,31 @@ func custodyParams(tx *wire.MsgTx,
 	}
 }
 
+// fundCustodyOutputs mines outputs and returns each confirmed outpoint.
+func fundCustodyOutputs(h *bwtest.HarnessTest,
+	outputs []*wire.TxOut) []wire.OutPoint {
+
+	h.Helper()
+
+	txid := h.SendOutputs(outputs, bwtest.MinerFeeRate)
+	funding := h.AssertTxInMempool(*txid)
+	h.MineBlockWithTx(funding)
+
+	outpoints := make([]wire.OutPoint, len(outputs))
+	for i, want := range outputs {
+		for idx, out := range funding.TxOut {
+			if bytes.Equal(out.PkScript, want.PkScript) {
+				outpoints[i] = wire.OutPoint{
+					Hash:  *txid,
+					Index: uint32(idx),
+				}
+			}
+		}
+	}
+
+	return outpoints
+}
+
 // testAccountManagerDerivePathBoundAddress preserves imported BIP49 paths,
 // received balance and public UTXO account identity through reopening.
 func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
@@ -3557,7 +3660,9 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 	}, bwtest.MinerFeeRate)
 	funding := h.AssertTxInMempool(*txid)
 	h.MineBlockWithTx(funding)
-	before, err := w.GetAccount(h.Context(), scope, params.Name)
+
+	acctSel := wallet.NewAccountSelectorByName(scope, params.Name)
+	before, err := w.GetAccount(h.Context(), acctSel)
 	require.NoError(h, err)
 	require.Equal(h, &number, before.AccountNumber)
 	require.Equal(h, []byte(params.XPub.String()), before.PublicKey)
@@ -3644,7 +3749,7 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 
 	// Assert: account identity, both branch children and the credited balance
 	// survive the same reopen observed by the UTXO queries above.
-	after, err := w.GetAccount(h.Context(), scope, params.Name)
+	after, err := w.GetAccount(h.Context(), acctSel)
 	require.NoError(h, err)
 	require.Equal(h, before, after)
 
@@ -3724,7 +3829,10 @@ func testAccountManagerAllocatePathBoundKey(h *bwtest.HarnessTest) {
 		if index == 0 {
 			// Read the actual declared identity before reopening so agreeing
 			// reads alone cannot hide a lost scope, number or fingerprint.
-			before, err := w.GetAccount(h.Context(), scope, params.Name)
+			nameSel := wallet.NewAccountSelectorByName(
+				scope, params.Name,
+			)
+			before, err := w.GetAccount(h.Context(), nameSel)
 			require.NoError(h, err)
 			require.Equal(h, &number, before.AccountNumber)
 			require.Equal(h, scope, before.KeyScope)
@@ -3732,7 +3840,7 @@ func testAccountManagerAllocatePathBoundKey(h *bwtest.HarnessTest) {
 			require.Equal(h, &fingerprint, before.MasterKeyFingerprint)
 			require.True(h, before.IsImported)
 			w = h.ReloadWallet(w)
-			after, err := w.GetAccount(h.Context(), scope, params.Name)
+			after, err := w.GetAccount(h.Context(), nameSel)
 			require.NoError(h, err)
 			require.Equal(h, before, after)
 		}

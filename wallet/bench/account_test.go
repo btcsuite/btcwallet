@@ -21,12 +21,12 @@ func BenchmarkGetAccount(b *testing.B) {
 			// Resolve request inputs before timing;
 			// repeat only the native API operation.
 			ctx := b.Context()
+			selector := wallet.NewAccountSelectorByName(
+				waddrmgr.KeyScopeBIP0086, "default",
+			)
 
 			return func() error {
-				result, err := w.GetAccount(
-					ctx, waddrmgr.KeyScopeBIP0086,
-					"default",
-				)
+				result, err := w.GetAccount(ctx, selector)
 
 				// Retain the complete result so the
 				// call includes its construction.
@@ -58,11 +58,21 @@ func prepareGetAccount(b *testing.B, w *wallet.Wallet,
 	scopes, names := bwtest.NodeBenchmarkAccountReadTargets(
 		b, workload, count, missing,
 	)
+
+	// Pre-build selectors before timing so the benchmark measures completed
+	// native lookups rather than selector construction.
+	selectors := make([]wallet.AccountSelector, len(scopes))
+	for i := range scopes {
+		selectors[i] = wallet.NewAccountSelectorByName(
+			scopes[i], names[i],
+		)
+	}
+
 	ctx := b.Context()
 
 	// Retain the native result so its construction is part of the read.
 	return func(i int) error {
-		result, err := w.GetAccount(ctx, scopes[i], names[i])
+		result, err := w.GetAccount(ctx, selectors[i])
 		runtime.KeepAlive(result)
 
 		return err

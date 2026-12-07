@@ -1392,12 +1392,16 @@ func TestManagerCreatePreservesInitialAccountIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, accounts, len(params.InitialAccounts))
 
-	strict, err := w.GetAccount(t.Context(), bip49Scope, "first")
+	strict, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(bip49Scope, "first"),
+	)
 	require.NoError(t, err)
 	require.Equal(t, waddrmgr.KeyScopeBIP0049AddrSchema, strict.AddrSchema)
 	require.Nil(t, strict.MasterKeyFingerprint)
 
-	hybrid, err := w.GetAccount(t.Context(), bip49Scope, "third")
+	hybrid, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(bip49Scope, "third"),
+	)
 	require.NoError(t, err)
 	require.Equal(t, waddrmgr.ScopeAddrMap[bip49Scope], hybrid.AddrSchema)
 	require.Equal(t, &fingerprint, hybrid.MasterKeyFingerprint)
@@ -2459,7 +2463,9 @@ func TestManagerCreateImportsDeclaredAccount(t *testing.T) {
 	// then inspect the returned account through the started public interface.
 	w, err := m.Create(params)
 	require.NoError(t, err)
-	info, err := w.GetAccount(t.Context(), scope, testAccountName)
+	info, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(scope, testAccountName),
+	)
 
 	// Assert: initial import retains declared identity and a present-zero
 	// fingerprint, effective witness schema and persisted SQL chain exclusion.
@@ -2498,7 +2504,9 @@ func TestManagerCreateImportsDeclaredKVDBAccount(t *testing.T) {
 	// Act: create and start the Wallet with its declared import before startup.
 	w, err := m.Create(params)
 	require.NoError(t, err)
-	info, err := w.GetAccount(t.Context(), scope, testAccountName)
+	info, err := w.GetAccount(
+		t.Context(), NewAccountSelectorByName(scope, testAccountName),
+	)
 
 	// Assert: declaration metadata survives Manager preflight and native kvdb
 	// persistence, including account zero and its caller-supplied fingerprint.

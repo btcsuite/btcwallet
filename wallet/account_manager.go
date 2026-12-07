@@ -390,9 +390,13 @@ type AccountManager interface {
 	ListAccountsByName(ctx context.Context, name string) (
 		[]AccountInfo, error)
 
-	// GetAccount returns the snapshot for a specific account, looked up
-	// by its key scope and unique name within that scope.
-	GetAccount(ctx context.Context, scope waddrmgr.KeyScope, name string) (
+	// GetAccount returns the snapshot for a specific account identified by
+	// selector (key scope plus either account name or account number). An
+	// invalid selector returns ErrInvalidParam wrapping
+	// ErrInvalidAccountSelector, and either kind of miss (including
+	// querying a numberless imported account by number) returns
+	// ErrAccountNotFound.
+	GetAccount(ctx context.Context, selector AccountSelector) (
 		*AccountInfo, error)
 
 	// RenameAccount renames an existing account. To uniquely identify the
@@ -1045,18 +1049,26 @@ type accountResp struct {
 type getAccountReq struct {
 	reqCtx
 
-	scope waddrmgr.KeyScope
-	name  string
-	resp  chan accountResp
+	selector AccountSelector
+	resp     chan accountResp
 }
 
-// GetAccount returns the account for a given account name and key scope.
-// The account snapshot, including the running balance, is fetched in a
-// single Store read.
-func (w *Wallet) GetAccount(ctx context.Context, scope waddrmgr.KeyScope,
-	name string) (*AccountInfo, error) {
+// GetAccount returns the account snapshot identified by selector (key scope
+// plus either account name or account number), including its running balance
+// fetched in a single Store read. An invalid selector returns ErrInvalidParam
+// wrapping ErrInvalidAccountSelector before checking wallet lifecycle state,
+// and missing accounts (including numberless imported accounts queried by
+// number) return ErrAccountNotFound.
+func (w *Wallet) GetAccount(ctx context.Context,
+	selector AccountSelector) (*AccountInfo, error) {
 
-	err := w.state.validateStarted()
+	// Reject malformed selectors before touching lifecycle state or Store.
+	err := selector.validate()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidParam, err)
+	}
+
+	err = w.state.validateStarted()
 	if err != nil {
 		return nil, err
 	}
@@ -1068,10 +1080,9 @@ func (w *Wallet) GetAccount(ctx context.Context, scope waddrmgr.KeyScope,
 	}
 
 	req := getAccountReq{
-		reqCtx: reqCtx{ctx: ctx},
-		scope:  scope,
-		name:   name,
-		resp:   make(chan accountResp, 1),
+		reqCtx:   reqCtx{ctx: ctx},
+		selector: selector,
+		resp:     make(chan accountResp, 1),
 	}
 
 	err = w.sendReq(ctx, req)
@@ -1097,9 +1108,10 @@ func (w *Wallet) GetAccount(ctx context.Context, scope waddrmgr.KeyScope,
 // sends exactly one buffered response so shutdown never depends on a receiver.
 func (w *Wallet) handleGetAccount(req getAccountReq) {
 	info, err := w.cache.GetAccount(req.ctx, db.GetAccountQuery{
-		WalletID: w.id,
-		Scope:    db.KeyScope(req.scope),
-		Name:     &req.name,
+		WalletID:      w.id,
+		Scope:         db.KeyScope(req.selector.keyScope),
+		Name:          req.selector.accountName,
+		AccountNumber: (*uint32)(req.selector.accountNumber),
 	})
 	if err != nil {
 		req.resp <- accountResp{err: err}

@@ -805,9 +805,10 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 		points = append(points, point)
 	}
 
-	accountBefore, err := w.GetAccount(
-		h.Context(), account.KeyScope, account.AccountName,
+	accountSel := wallet.NewAccountSelectorByName(
+		account.KeyScope, account.AccountName,
 	)
+	accountBefore, err := w.GetAccount(h.Context(), accountSel)
 	require.NoError(h, err, "failed to get the receiving account")
 
 	addrBefore, err := w.GetAddressInfo(
@@ -932,9 +933,7 @@ func testTxReaderDurableReopen(h *bwtest.HarnessTest) {
 		)
 	}
 
-	accountAfter, err := w.GetAccount(
-		h.Context(), account.KeyScope, account.AccountName,
-	)
+	accountAfter, err := w.GetAccount(h.Context(), accountSel)
 	require.NoError(h, err, "failed to get the account after reopen")
 	require.Equal(
 		h, accountBefore, accountAfter,

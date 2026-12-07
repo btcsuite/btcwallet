@@ -45,7 +45,10 @@ func testSignerDerivePubKeyPaths(h *bwtest.HarnessTest) {
 	w, _ := h.NewWallet(bwtest.WalletFixture{})
 	firstAddr := h.NewWalletAddressOfType(w, signerAddrType)
 
-	account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+	sel := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read the default account")
 
 	accountKey, err := hdkeychain.NewKeyFromString(string(account.PublicKey))
@@ -320,7 +323,8 @@ func testSignerDerivePubKeyWatchOnly(h *bwtest.HarnessTest) {
 		}},
 	})
 
-	account, err := w.GetAccount(ctx, keys.scope, accountName)
+	sel := wallet.NewAccountSelectorByName(keys.scope, accountName)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read the watch-only account")
 	require.True(h, account.IsWatchOnly, "account is not watch-only")
 
@@ -563,7 +567,8 @@ func testSignerECDHWatchOnly(h *bwtest.HarnessTest) {
 		}},
 	})
 
-	account, err := w.GetAccount(ctx, keys.scope, accountName)
+	sel := wallet.NewAccountSelectorByName(keys.scope, accountName)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read the watch-only account")
 	require.True(h, account.IsWatchOnly, "account is not watch-only")
 
@@ -767,7 +772,8 @@ func testSignerDeriveImportedXPub(h *bwtest.HarnessTest) {
 		}},
 	})
 
-	account, err := w.GetAccount(ctx, keys.scope, accountName)
+	sel := wallet.NewAccountSelectorByName(keys.scope, accountName)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read the imported account")
 	require.True(h, account.IsImported, "the account is not imported")
 	require.Nil(

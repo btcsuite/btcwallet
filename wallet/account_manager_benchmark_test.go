@@ -501,13 +501,15 @@ func BenchmarkGetAccountAPI(b *testing.B) {
 				},
 			)
 
+			selector := NewAccountSelectorByName(
+				scopes[0], accountName,
+			)
+
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for b.Loop() {
-				_, err := w.GetAccount(
-					b.Context(), scopes[0], accountName,
-				)
+				_, err := w.GetAccount(b.Context(), selector)
 				require.NoError(b, err)
 			}
 		})
@@ -544,11 +546,13 @@ func BenchmarkGetAccountAPI(b *testing.B) {
 				// Resolve request inputs before timing;
 				// repeat only the native API operation.
 				ctx := b.Context()
+				selector := NewAccountSelectorByName(
+					waddrmgr.KeyScopeBIP0086, "default",
+				)
 
 				return func() error {
 					result, err := w.GetAccount(
-						ctx, waddrmgr.KeyScopeBIP0086,
-						"default",
+						ctx, selector,
 					)
 
 					// Retain the complete result so the
@@ -837,9 +841,16 @@ func prepareGetAccount(b *testing.B, w *Wallet,
 
 	ctx := b.Context()
 
+	// Pre-build selectors before timing so the benchmark measures completed
+	// native lookups rather than selector construction.
+	selectors := make([]AccountSelector, len(scopes))
+	for i := range scopes {
+		selectors[i] = NewAccountSelectorByName(scopes[i], names[i])
+	}
+
 	// Use the maintained API with its native context and miss sentinel.
 	return func(i int) error {
-			result, err := w.GetAccount(ctx, scopes[i], names[i])
+			result, err := w.GetAccount(ctx, selectors[i])
 			runtime.KeepAlive(result)
 
 			return err

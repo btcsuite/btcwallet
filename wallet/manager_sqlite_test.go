@@ -716,7 +716,8 @@ func TestPendingOutputVisibilitySQLite(t *testing.T) {
 	})
 	require.NoError(t, err)
 	account, err := w.GetAccount(
-		t.Context(), waddrmgr.KeyScopeBIP0084, "funding",
+		t.Context(),
+		NewAccountSelectorByName(waddrmgr.KeyScopeBIP0084, "funding"),
 	)
 	require.NoError(t, err)
 	funded, fundErr := w.FundPsbt(t.Context(), &FundIntent{

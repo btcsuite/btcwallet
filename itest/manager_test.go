@@ -567,9 +567,10 @@ func testManagerLiveWatchRecoveredAddress(h *bwtest.HarnessTest) {
 
 	// Derive without a receiving API: that API could register the child and
 	// hide a missing registration after scan-time materialization.
-	account, err := w.GetAccount(
-		h.Context(), waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
+	sel := wallet.NewAccountSelectorByName(
+		waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
 	)
+	account, err := w.GetAccount(h.Context(), sel)
 	require.NoError(h, err, "failed to read account public key")
 
 	xpub, err := hdkeychain.NewKeyFromString(string(account.PublicKey))

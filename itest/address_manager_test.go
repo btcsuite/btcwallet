@@ -759,7 +759,8 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 			})
 			require.NoError(h, err)
 
-			account, err := w.GetAccount(ctx, scope, accountName)
+			selector := wallet.NewAccountSelectorByName(scope, accountName)
+			account, err := w.GetAccount(ctx, selector)
 			require.NoError(h, err)
 			require.NotZero(h, *account.MasterKeyFingerprint)
 			require.Zero(h, account.ExternalKeyCount)
@@ -773,7 +774,6 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 			want := createTestAddressInfos(
 				h, account, tc.internal, tc.count+1,
 			)
-			selector := wallet.NewAccountSelectorByName(scope, accountName)
 
 			// Act: one public call must deliver the entire usable batch.
 			batch, err := w.NewBulkAddresses(
@@ -818,7 +818,7 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 				require.NoError(h, err)
 				require.ElementsMatch(h, wantList, listed)
 
-				gotAccount, err := w.GetAccount(ctx, scope, accountName)
+				gotAccount, err := w.GetAccount(ctx, selector)
 				require.NoError(h, err)
 				require.Equal(h, wantAccount, *gotAccount)
 			}
@@ -900,7 +900,8 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 			})
 			require.NoError(h, err)
 
-			before, err := w.GetAccount(ctx, scope, accountName)
+			selector := wallet.NewAccountSelectorByName(scope, accountName)
+			before, err := w.GetAccount(ctx, selector)
 			require.NoError(h, err)
 			require.Equal(h, tc.noChainSync, before.NoChainSync)
 			require.Zero(h, before.ExternalKeyCount)
@@ -922,8 +923,7 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 
 			// Act: submit the count against the persisted receiving policy.
 			batch, err := w.NewBulkAddresses(
-				ctx, wallet.NewAccountSelectorByName(scope, accountName),
-				false, tc.count,
+				ctx, selector, false, tc.count,
 			)
 
 			// Assert: the stable refusal exposes no partial batch, and direct
@@ -950,7 +950,7 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 				require.NoError(h, err)
 				require.Empty(h, listed)
 
-				after, err := w.GetAccount(ctx, scope, accountName)
+				after, err := w.GetAccount(ctx, selector)
 				require.NoError(h, err)
 				require.Equal(h, before, after)
 			}
@@ -1162,7 +1162,10 @@ func testAddressManagerRotateUsedAddress(h *bwtest.HarnessTest) {
 		Unlocked: true,
 	})
 
-	account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+	sel := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err)
 	want := createTestAddressInfos(h, account, false, 2)
 
@@ -1214,7 +1217,7 @@ func testAddressManagerOldestUnusedAddress(h *bwtest.HarnessTest) {
 	selector := wallet.NewAccountSelectorByName(scope, accountName)
 	_, err := w.NewBulkAddresses(ctx, selector, false, uint32(len(want)))
 	require.NoError(h, err)
-	before, err := w.GetAccount(ctx, scope, accountName)
+	before, err := w.GetAccount(ctx, selector)
 	require.NoError(h, err)
 	w = h.ReloadWallet(w)
 
@@ -1230,7 +1233,7 @@ func testAddressManagerOldestUnusedAddress(h *bwtest.HarnessTest) {
 	}
 
 	// The same key counts show that the wallet did not make other children.
-	after, err := w.GetAccount(ctx, scope, accountName)
+	after, err := w.GetAccount(ctx, selector)
 	require.NoError(h, err)
 	require.Equal(h, before.ExternalKeyCount, after.ExternalKeyCount)
 	require.Equal(h, before.InternalKeyCount, after.InternalKeyCount)
@@ -1255,7 +1258,7 @@ func testAddressManagerOldestUnusedAddress(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, want[1], info)
 
-	after, err = w.GetAccount(ctx, scope, accountName)
+	after, err = w.GetAccount(ctx, selector)
 	require.NoError(h, err)
 	require.Equal(h, before.ExternalKeyCount, after.ExternalKeyCount)
 	require.Equal(h, before.InternalKeyCount, after.InternalKeyCount)
@@ -1297,7 +1300,7 @@ func testAddressManagerForceNextAddress(h *bwtest.HarnessTest) {
 
 	// The key counts before the wallet opens again must show two external
 	// children. The wallet must not make an internal child.
-	before, err := w.GetAccount(ctx, scope, accountName)
+	before, err := w.GetAccount(ctx, selector)
 	require.NoError(h, err)
 	require.Equal(h, uint32(2), before.ExternalKeyCount)
 	require.Zero(h, before.InternalKeyCount)
@@ -1312,7 +1315,7 @@ func testAddressManagerForceNextAddress(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, withoutFingerprint(want[2]), withoutFingerprint(info))
 
-	after, err := w.GetAccount(ctx, scope, accountName)
+	after, err := w.GetAccount(ctx, selector)
 	require.NoError(h, err)
 	require.Equal(h, uint32(3), after.ExternalKeyCount)
 	require.Zero(h, after.InternalKeyCount)
@@ -1333,7 +1336,10 @@ func testAddressManagerListAddresses(h *bwtest.HarnessTest) {
 		Unlocked: true,
 	})
 
-	account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+	sel := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err)
 	external := createTestAddressInfos(h, account, false, 1)[0]
 	external.Used = true
@@ -1482,7 +1488,10 @@ func testAddressManagerListAddressesQuery(h *bwtest.HarnessTest) {
 	})
 
 	bip84Acct, err := w.GetAccount(
-		ctx, bip84Scope, waddrmgr.DefaultAccountName,
+		ctx,
+		wallet.NewAccountSelectorByName(
+			bip84Scope, waddrmgr.DefaultAccountName,
+		),
 	)
 	require.NoError(h, err)
 
@@ -1617,7 +1626,10 @@ func testAddressManagerGetAddressInfo(h *bwtest.HarnessTest) {
 		Unlocked: true,
 	})
 
-	account, err := w.GetAccount(ctx, scope, waddrmgr.DefaultAccountName)
+	sel := wallet.NewAccountSelectorByName(
+		scope, waddrmgr.DefaultAccountName,
+	)
+	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err)
 	wantInfo := []wallet.AddressInfo{
 		createTestAddressInfos(h, account, false, 1)[0],
@@ -1729,7 +1741,9 @@ func testAddressManagerNewAddressFingerprint(h *bwtest.HarnessTest) {
 	scope := waddrmgr.KeyScopeBIP0084
 	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
 	h.CreateTestAccount(w, scope, accountName)
-	account, err := w.GetAccount(ctx, scope, accountName)
+	account, err := w.GetAccount(
+		ctx, wallet.NewAccountSelectorByName(scope, accountName),
+	)
 	require.NoError(h, err)
 	require.NotZero(h, *account.MasterKeyFingerprint)
 	want := createTestAddressInfos(h, account, false, 1)[0]
