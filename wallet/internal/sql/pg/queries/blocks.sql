@@ -32,6 +32,20 @@ VALUES (
 )
 ON CONFLICT DO NOTHING;
 
+-- name: InsertWalletBlocks :exec
+-- Bulk insert for scan batches; callers verify the rows with
+-- GetWalletBlocksInRange in the same write transaction. The equal-length
+-- arrays unnest in parallel, one row per block.
+INSERT INTO wallet_blocks (
+    wallet_id, block_height, header_hash, block_timestamp
+)
+SELECT
+    sqlc.arg('wallet_id')::BIGINT AS wallet_id,
+    unnest(sqlc.arg('block_heights')::INTEGER []) AS block_height,
+    unnest(sqlc.arg('header_hashes')::BYTEA []) AS header_hash,
+    unnest(sqlc.arg('block_timestamps')::BIGINT []) AS block_timestamp
+ON CONFLICT DO NOTHING;
+
 -- name: DeleteWalletBlockByHeight :execrows
 -- Delete only a proven orphan; higher current-chain observations stay owned.
 DELETE FROM wallet_blocks

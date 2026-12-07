@@ -131,3 +131,35 @@ func (q *Queries) InsertWalletBlock(ctx context.Context, arg InsertWalletBlockPa
 	)
 	return err
 }
+
+const InsertWalletBlocks = `-- name: InsertWalletBlocks :exec
+INSERT INTO wallet_blocks (
+    wallet_id, block_height, header_hash, block_timestamp
+)
+SELECT
+    $1::BIGINT AS wallet_id,
+    unnest($2::INTEGER []) AS block_height,
+    unnest($3::BYTEA []) AS header_hash,
+    unnest($4::BIGINT []) AS block_timestamp
+ON CONFLICT DO NOTHING
+`
+
+type InsertWalletBlocksParams struct {
+	WalletID        int64
+	BlockHeights    []int32
+	HeaderHashes    [][]byte
+	BlockTimestamps []int64
+}
+
+// Bulk insert for scan batches; callers verify the rows with
+// GetWalletBlocksInRange in the same write transaction. The equal-length
+// arrays unnest in parallel, one row per block.
+func (q *Queries) InsertWalletBlocks(ctx context.Context, arg InsertWalletBlocksParams) error {
+	_, err := q.db.Exec(ctx, InsertWalletBlocks,
+		arg.WalletID,
+		arg.BlockHeights,
+		arg.HeaderHashes,
+		arg.BlockTimestamps,
+	)
+	return err
+}

@@ -220,28 +220,9 @@ func (o rollbackToBlockOps) GetDisconnectCheckpoint(ctx context.Context) (
 func (o rollbackToBlockOps) ListDisconnectBlocks(ctx context.Context,
 	start, end uint32) ([]db.Block, error) {
 
-	rows, err := o.qtx.GetWalletBlocksInRange(
-		ctx, sqlc.GetWalletBlocksInRangeParams{
-			WalletID:    int64(o.walletID),
-			StartHeight: int64(start), EndHeight: int64(end),
-		},
-	)
+	blocks, err := listBlocksInRange(ctx, o.qtx, o.walletID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("read committed disconnect history: %w", err)
-	}
-
-	blocks := make([]db.Block, 0, len(rows))
-	for _, row := range rows {
-		block, err := buildBlock(
-			sql.NullInt64{Int64: row.BlockHeight, Valid: true},
-			row.HeaderHash,
-			sql.NullInt64{Int64: row.BlockTimestamp, Valid: true},
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		blocks = append(blocks, *block)
 	}
 
 	return blocks, nil

@@ -88,30 +88,98 @@ func EnsureBatchBlock(ctx context.Context, ops UpdateWalletOps,
 	return nil
 }
 
+// SyncedBlocksOps abstracts the backend queries ApplySyncedBlocks uses to
+// ensure many block rows at once.
+type SyncedBlocksOps interface {
+	UpdateWalletOps
+
+	// InsertBlocks inserts a row for each block, skipping any block that
+	// conflicts with an existing row and leaving that row untouched.
+	// Implementations return ErrWalletNotFound when the wallet is missing.
+	InsertBlocks(ctx context.Context, walletID uint32, blocks []Block) error
+
+	// ListBlocksInRange returns the wallet's stored block rows with heights
+	// from startHeight through endHeight inclusive.
+	ListBlocksInRange(ctx context.Context, walletID uint32, startHeight,
+		endHeight uint32) ([]Block, error)
+}
+
 // ApplySyncedBlocks ensures every synced block's row and advances the
 // Wallet's sync tip to the final block. The batch commits atomically, so the
 // intermediate tips are never observable and the tip is written once. An empty
 // list leaves the sync tip untouched.
-func ApplySyncedBlocks(ctx context.Context, ops UpdateWalletOps,
+//
+// The rows are ensured in bulk: one insert that skips existing rows, then one
+// range read that checks every block against its stored row, which reports
+// the same ErrBlockNotFound and ErrBlockMismatch outcomes as ensuring each
+// block on its own.
+func ApplySyncedBlocks(ctx context.Context, ops SyncedBlocksOps,
 	cache *BatchWriteCache, walletID uint32, blocks []Block) error {
 
 	if len(blocks) == 0 {
 		return nil
 	}
 
-	for i := range blocks {
-		err := EnsureBatchBlock(ctx, ops, cache, walletID, &blocks[i])
-		if err != nil {
-			return fmt.Errorf("ensure synced block %d: %w", i, err)
-		}
+	err := ensureSyncedBlocks(ctx, ops, cache, walletID, blocks)
+	if err != nil {
+		return err
 	}
 
-	err := ops.UpdateWalletSyncState(ctx, UpdateWalletParams{
+	err = ops.UpdateWalletSyncState(ctx, UpdateWalletParams{
 		WalletID: walletID,
 		SyncedTo: &blocks[len(blocks)-1],
 	})
 	if err != nil {
 		return fmt.Errorf("update wallet sync state: %w", err)
+	}
+
+	return nil
+}
+
+// ensureSyncedBlocks inserts the blocks, skipping rows that already exist,
+// then checks each block against the stored row at its height and records
+// the matches in cache.
+func ensureSyncedBlocks(ctx context.Context, ops SyncedBlocksOps,
+	cache *BatchWriteCache, walletID uint32, blocks []Block) error {
+
+	startHeight, endHeight := blocks[0].Height, blocks[0].Height
+	for i := range blocks {
+		startHeight = min(startHeight, blocks[i].Height)
+		endHeight = max(endHeight, blocks[i].Height)
+	}
+
+	err := ops.InsertBlocks(ctx, walletID, blocks)
+	if err != nil {
+		return fmt.Errorf("ensure synced blocks: %w", err)
+	}
+
+	rows, err := ops.ListBlocksInRange(ctx, walletID, startHeight, endHeight)
+	if err != nil {
+		return fmt.Errorf("ensure synced blocks: list blocks: %w", err)
+	}
+
+	stored := make(map[uint32]Block, len(rows))
+	for _, row := range rows {
+		stored[row.Height] = row
+	}
+
+	// Check in the caller's order, so the first failing block is the one
+	// a block-by-block ensure would have reported.
+	for i := range blocks {
+		row, ok := stored[blocks[i].Height]
+		if !ok {
+			return fmt.Errorf("ensure synced block %d: block %d: %w", i,
+				blocks[i].Height, ErrBlockNotFound)
+		}
+
+		err := CheckStoredBlock(
+			&blocks[i], row.Hash[:], row.Timestamp.Unix(),
+		)
+		if err != nil {
+			return fmt.Errorf("ensure synced block %d: %w", i, err)
+		}
+
+		cache.recordBlock(&blocks[i])
 	}
 
 	return nil

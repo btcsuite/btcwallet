@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -21,33 +22,65 @@ func testBatchBlock(height uint32) Block {
 	}
 }
 
-// TestApplySyncedBlocksWritesTipOnce verifies that a scan batch checks each
-// synced block once and writes only its final sync tip, the saving that keeps
-// a 1,000-block catch-up from issuing 1,000 tip updates.
+// mockSyncedBlocksOps is a mock implementation of SyncedBlocksOps.
+type mockSyncedBlocksOps struct {
+	mockUpdateWalletOps
+}
+
+// Ensure mockSyncedBlocksOps implements SyncedBlocksOps at compile time.
+var _ SyncedBlocksOps = (*mockSyncedBlocksOps)(nil)
+
+// InsertBlocks implements SyncedBlocksOps.
+func (m *mockSyncedBlocksOps) InsertBlocks(ctx context.Context,
+	walletID uint32, blocks []Block) error {
+
+	args := m.Called(ctx, walletID, blocks)
+	return args.Error(0)
+}
+
+// ListBlocksInRange implements SyncedBlocksOps.
+func (m *mockSyncedBlocksOps) ListBlocksInRange(ctx context.Context,
+	walletID uint32, startHeight, endHeight uint32) ([]Block, error) {
+
+	args := m.Called(ctx, walletID, startHeight, endHeight)
+	blocks, _ := args.Get(0).([]Block)
+
+	return blocks, args.Error(1)
+}
+
+// TestApplySyncedBlocksWritesTipOnce verifies that a scan batch ensures its
+// synced blocks with one insert and one range read, and writes only its final
+// sync tip, the saving that keeps a 1,000-block catch-up from issuing 1,000
+// block checks and tip updates.
 func TestApplySyncedBlocksWritesTipOnce(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Three synced blocks, each expected to be ensured once, and
+	// Arrange: Three synced blocks, inserted and read back together, and
 	// one tip update to the last of them.
 	ctx := t.Context()
 	blocks := []Block{testBatchBlock(1), testBatchBlock(2), testBatchBlock(3)}
+	cache := NewBatchWriteCache()
 
-	ops := &mockUpdateWalletOps{}
-	for i := range blocks {
-		ops.On("EnsureBlock", ctx, uint32(7), &blocks[i]).Return(nil).Once()
-	}
-
+	ops := &mockSyncedBlocksOps{}
+	ops.On("InsertBlocks", ctx, uint32(7), blocks).Return(nil).Once()
+	ops.On("ListBlocksInRange", ctx, uint32(7), uint32(1), uint32(3)).
+		Return(blocks, nil).Once()
 	ops.On("UpdateWalletSyncState", ctx, UpdateWalletParams{
 		WalletID: 7,
 		SyncedTo: &blocks[2],
 	}).Return(nil).Once()
 
 	// Act: Apply the synced blocks with a fresh batch cache.
-	err := ApplySyncedBlocks(ctx, ops, NewBatchWriteCache(), 7, blocks)
+	err := ApplySyncedBlocks(ctx, ops, cache, 7, blocks)
 
-	// Assert: Every block was ensured and the tip written exactly once.
+	// Assert: The blocks were ensured together, recorded as verified,
+	// and the tip written exactly once.
 	require.NoError(t, err)
 	ops.AssertExpectations(t)
+
+	for i := range blocks {
+		require.True(t, cache.BlockVerified(&blocks[i]))
+	}
 }
 
 // TestApplySyncedBlocksNoBlocksLeavesTip verifies that a batch without synced
@@ -56,7 +89,7 @@ func TestApplySyncedBlocksNoBlocksLeavesTip(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: A mock that fails the test on any call.
-	ops := &mockUpdateWalletOps{}
+	ops := &mockSyncedBlocksOps{}
 
 	// Act: Apply an empty synced block list.
 	err := ApplySyncedBlocks(t.Context(), ops, NewBatchWriteCache(), 7, nil)
@@ -66,32 +99,79 @@ func TestApplySyncedBlocksNoBlocksLeavesTip(t *testing.T) {
 	ops.AssertExpectations(t)
 }
 
-// TestApplySyncedBlocksEnsureErrorKeepsTip verifies that a block check failure
-// stops the batch before the sync tip moves, and that the failed block is not
-// treated as verified afterwards.
-func TestApplySyncedBlocksEnsureErrorKeepsTip(t *testing.T) {
+// TestApplySyncedBlocksErrorKeepsTip verifies that a failed block check stops
+// the batch before the sync tip moves, reports the first failing block's
+// position, and leaves that block unverified.
+func TestApplySyncedBlocksErrorKeepsTip(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: The second block fails its row check.
-	ctx := t.Context()
 	blocks := []Block{testBatchBlock(1), testBatchBlock(2), testBatchBlock(3)}
+
+	otherHash := blocks[1]
+	otherHash.Hash = chainhash.Hash{0xff}
+
+	tests := []struct {
+		name    string
+		stored  []Block
+		listErr error
+		wantErr error
+		wantMsg string
+	}{{
+		name:    "hash mismatch",
+		stored:  []Block{blocks[0], otherHash, blocks[2]},
+		wantErr: ErrBlockMismatch,
+		wantMsg: "ensure synced block 1: block 2 header hash",
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: The insert succeeds and the range read reports
+			// the case's stored rows or failure. No tip update is
+			// expected.
+			ctx := t.Context()
+			cache := NewBatchWriteCache()
+			ops := &mockSyncedBlocksOps{}
+			ops.On("InsertBlocks", ctx, uint32(7), blocks).
+				Return(nil).Once()
+			ops.On("ListBlocksInRange", ctx, uint32(7), uint32(1),
+				uint32(3)).Return(tc.stored, tc.listErr).Once()
+
+			// Act: Apply the synced blocks.
+			err := ApplySyncedBlocks(ctx, ops, cache, 7, blocks)
+
+			// Assert: The failure is reported, the tip was never
+			// written and the failing block is not cached.
+			require.ErrorIs(t, err, tc.wantErr)
+			require.ErrorContains(t, err, tc.wantMsg)
+			ops.AssertExpectations(t)
+			require.False(t, cache.BlockVerified(&blocks[1]))
+		})
+	}
+}
+
+// TestApplySyncedBlocksInsertErrorKeepsTip verifies that a failed bulk insert
+// stops the batch before any range read or sync tip update, leaving every
+// block unverified.
+func TestApplySyncedBlocksInsertErrorKeepsTip(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The insert fails; no other backend call is expected.
+	ctx := t.Context()
+	blocks := []Block{testBatchBlock(1), testBatchBlock(2)}
 	cache := NewBatchWriteCache()
-	ops := &mockUpdateWalletOps{}
-	ops.On("EnsureBlock", ctx, uint32(7), &blocks[0]).Return(nil).Once()
-	ops.On("EnsureBlock", ctx, uint32(7), &blocks[1]).
+	ops := &mockSyncedBlocksOps{}
+	ops.On("InsertBlocks", ctx, uint32(7), blocks).
 		Return(errBatchBlock).Once()
 
 	// Act: Apply the synced blocks.
 	err := ApplySyncedBlocks(ctx, ops, cache, 7, blocks)
 
-	// Assert: The failure is reported with its block position, the later
-	// block and the tip were never written, and only the first block is
-	// cached.
+	// Assert: The insert failure is reported and nothing was cached.
 	require.ErrorIs(t, err, errBatchBlock)
-	require.ErrorContains(t, err, "ensure synced block 1")
 	ops.AssertExpectations(t)
-	require.True(t, cache.BlockVerified(&blocks[0]))
-	require.False(t, cache.BlockVerified(&blocks[1]))
+	require.False(t, cache.BlockVerified(&blocks[0]))
 }
 
 // TestEnsureBatchBlockSkipsVerifiedBlock verifies that a transaction confirmed
@@ -104,8 +184,10 @@ func TestEnsureBatchBlockSkipsVerifiedBlock(t *testing.T) {
 	ctx := t.Context()
 	block := testBatchBlock(5)
 	cache := NewBatchWriteCache()
-	ops := &mockUpdateWalletOps{}
-	ops.On("EnsureBlock", ctx, uint32(7), &block).Return(nil).Once()
+	ops := &mockSyncedBlocksOps{}
+	ops.On("InsertBlocks", ctx, uint32(7), []Block{block}).Return(nil).Once()
+	ops.On("ListBlocksInRange", ctx, uint32(7), uint32(5), uint32(5)).
+		Return([]Block{block}, nil).Once()
 	ops.On("UpdateWalletSyncState", ctx, UpdateWalletParams{
 		WalletID: 7,
 		SyncedTo: &block,
