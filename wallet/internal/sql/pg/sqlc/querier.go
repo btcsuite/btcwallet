@@ -289,6 +289,10 @@ type Querier interface {
 	// permits foreign-key checks while holding the lock until the write completes.
 	GetWalletForAccountCreation(ctx context.Context, id int64) (bool, error)
 	GetWalletSecrets(ctx context.Context, walletID int64) (WalletSecret, error)
+	// Reports which parts of the wallet's transaction graph hold any rows, so a
+	// scan batch can skip lookups that cannot match. Each check stops at the
+	// first row of an existing index.
+	GetWalletTxGraphPresence(ctx context.Context, walletID int64) (GetWalletTxGraphPresenceRow, error)
 	// Report whether the requested status/block change involves terminal history
 	// or competing input claims, so UpdateTx can reject it before writing metadata.
 	HasTxGraphStateChange(ctx context.Context, arg HasTxGraphStateChangeParams) (bool, error)

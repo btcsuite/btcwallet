@@ -190,6 +190,40 @@ func (q *Queries) GetTransactionMetaByHash(ctx context.Context, arg GetTransacti
 	return i, err
 }
 
+const GetWalletTxGraphPresence = `-- name: GetWalletTxGraphPresence :one
+SELECT
+    cast(EXISTS (
+        SELECT 1 FROM transactions AS t
+        WHERE t.wallet_id = ?1
+    ) AS BOOLEAN) AS has_transactions,
+    cast(EXISTS (
+        SELECT 1 FROM transactions AS t
+        WHERE
+            t.wallet_id = ?1
+            AND t.block_height IS NULL AND t.tx_status IN (0, 1)
+    ) AS BOOLEAN) AS has_unmined,
+    cast(EXISTS (
+        SELECT 1 FROM utxo_leases AS l
+        WHERE l.wallet_id = ?1
+    ) AS BOOLEAN) AS has_leases
+`
+
+type GetWalletTxGraphPresenceRow struct {
+	HasTransactions bool
+	HasUnmined      bool
+	HasLeases       bool
+}
+
+// Reports which parts of the wallet's transaction graph hold any rows, so a
+// scan batch can skip lookups that cannot match. Each check stops at the
+// first row of an existing index.
+func (q *Queries) GetWalletTxGraphPresence(ctx context.Context, walletID int64) (GetWalletTxGraphPresenceRow, error) {
+	row := q.queryRow(ctx, q.getWalletTxGraphPresenceStmt, GetWalletTxGraphPresence, walletID)
+	var i GetWalletTxGraphPresenceRow
+	err := row.Scan(&i.HasTransactions, &i.HasUnmined, &i.HasLeases)
+	return i, err
+}
+
 const InsertTransaction = `-- name: InsertTransaction :one
 INSERT INTO transactions (
     wallet_id,

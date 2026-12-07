@@ -3,12 +3,19 @@ package db
 import (
 	"context"
 	"fmt"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
 )
 
 // BatchWriteCache remembers rows that one batch write transaction has already
 // verified, so later transactions in the same batch skip repeating those
 // reads. A recorded row cannot change before the transaction commits: batch
 // writes insert blocks and addresses but never delete or rewrite them.
+//
+// It can also hold which parts of the wallet's transaction graph were empty
+// when the batch began. A batch only inserts transactions, confirms or
+// invalidates unmined ones and deletes leases, so an empty part stays empty
+// until the batch itself inserts into it, which the cache tracks.
 //
 // A nil cache verifies and records nothing, so single-transaction writes can
 // share the batch code paths and always consult the database.
@@ -19,13 +26,88 @@ type BatchWriteCache struct {
 
 	// addressIDs maps a script_pub_key to the address row that owns it.
 	addressIDs map[string]int64
+
+	// noTxns reports that the wallet had no transaction rows when the
+	// batch began.
+	noTxns bool
+
+	// noUnminedTxns reports that the wallet has no pending or published
+	// unmined transactions: none when the batch began, and the batch has
+	// inserted none since.
+	noUnminedTxns bool
+
+	// noLeases reports that the wallet had no UTXO leases when the batch
+	// began. A batch never creates leases.
+	noLeases bool
+
+	// insertedTxns holds the hashes of the transaction rows this batch
+	// inserted, which exist even when noTxns is set.
+	insertedTxns map[chainhash.Hash]struct{}
 }
 
 // NewBatchWriteCache returns an empty cache for one batch write transaction.
 func NewBatchWriteCache() *BatchWriteCache {
 	return &BatchWriteCache{
-		blocks:     make(map[uint32]Block),
-		addressIDs: make(map[string]int64),
+		blocks:       make(map[uint32]Block),
+		addressIDs:   make(map[string]int64),
+		insertedTxns: make(map[chainhash.Hash]struct{}),
+	}
+}
+
+// SetGraphPresence records which parts of the wallet's transaction graph
+// held rows when the batch began. Callers must read them inside the batch's
+// write transaction, before recording any transaction, while holding the
+// write serialization that keeps other writers from adding transactions or
+// leases until the batch commits.
+func (c *BatchWriteCache) SetGraphPresence(hasTxns, hasUnmined,
+	hasLeases bool) {
+
+	if c == nil {
+		return
+	}
+
+	c.noTxns = !hasTxns
+	c.noUnminedTxns = !hasUnmined
+	c.noLeases = !hasLeases
+}
+
+// TxAbsent reports whether the wallet certainly has no row for hash: it had
+// no transactions when the batch began and the batch has not inserted hash.
+func (c *BatchWriteCache) TxAbsent(hash chainhash.Hash) bool {
+	if c == nil || !c.noTxns {
+		return false
+	}
+
+	_, inserted := c.insertedTxns[hash]
+
+	return !inserted
+}
+
+// NoUnminedTxns reports whether the wallet certainly has no pending or
+// published unmined transaction, so no unmined transaction can conflict.
+func (c *BatchWriteCache) NoUnminedTxns() bool {
+	return c != nil && c.noUnminedTxns
+}
+
+// NoLeases reports whether the wallet certainly has no UTXO lease.
+func (c *BatchWriteCache) NoLeases() bool {
+	return c != nil && c.noLeases
+}
+
+// RecordInsertedTx remembers a transaction row this batch inserted. An
+// unmined pending or published row can conflict with later transactions, so
+// it ends NoUnminedTxns.
+func (c *BatchWriteCache) RecordInsertedTx(hash chainhash.Hash,
+	status TxStatus, block *Block) {
+
+	if c == nil {
+		return
+	}
+
+	c.insertedTxns[hash] = struct{}{}
+
+	if block == nil && IsUnminedStatus(status) {
+		c.noUnminedTxns = false
 	}
 }
 
