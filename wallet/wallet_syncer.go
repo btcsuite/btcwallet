@@ -3059,8 +3059,8 @@ func keylessImportedAccount(info db.AccountInfo) bool {
 	return info.IsImported && len(info.PublicKey) == 0
 }
 
-// storeScanAddresses loads active scan addresses through the store, paging per
-// (key scope, account) pair because ListAddresses is scoped to a single pair.
+// storeScanAddresses loads active scan addresses through the Store, one
+// traversal per (key scope, account) pair.
 //
 // For KVDB, this reproduces the legacy ForEachRelevantActiveAddress filtering
 // used by the old scan-data reader: for default scopes every active address is
@@ -3133,7 +3133,7 @@ func (s *syncer) storeScanAddressRelevant(isRawImported, isDefaultScope bool,
 	return info.Branch == waddrmgr.InternalBranch
 }
 
-// storeAccountScanAddresses pages through a single account's addresses,
+// storeAccountScanAddresses traverses a single account's addresses,
 // converting each stored script into its wallet address. KVDB mirrors legacy
 // ForEachRelevantActiveAddress filtering: addresses in default key scopes are
 // all relevant, while non-default key scopes only contribute their
@@ -3166,37 +3166,30 @@ func (s *syncer) storeAccountScanAddresses(ctx context.Context,
 		query.AccountName = &accountName
 	}
 
-	var addrs []address.Address
-	for {
-		result, err := s.store.ListAddresses(ctx, query)
+	var addrs []address.Address //nolint:prealloc // No count in the iterator.
+	// The KVDB iterator reuses one materialized account across pages.
+	for info, err := range s.store.IterAddresses(ctx, query) {
 		if err != nil {
 			return nil, fmt.Errorf("list scan addresses: %w", err)
 		}
 
-		for _, info := range result.Items {
-			// Retain legacy branch relevance only for KVDB. SQL must
-			// watch persisted external children in custom scopes too.
-			if !s.storeScanAddressRelevant(
-				isRawImported, isDefaultScope, info,
-			) {
+		// SQL also watches persisted external children in custom scopes.
+		if !s.storeScanAddressRelevant(
+			isRawImported, isDefaultScope, info,
+		) {
 
-				continue
-			}
-
-			addr, err := s.watchAddress(info.ScriptPubKey)
-			if err != nil {
-				return nil, fmt.Errorf("scan address script: %w", err)
-			}
-
-			addrs = append(addrs, addr)
+			continue
 		}
 
-		if result.Next == nil {
-			return addrs, nil
+		addr, err := s.watchAddress(info.ScriptPubKey)
+		if err != nil {
+			return nil, fmt.Errorf("scan address script: %w", err)
 		}
 
-		query.Page.After = result.Next
+		addrs = append(addrs, addr)
 	}
+
+	return addrs, nil
 }
 
 // storeScanUnspent loads UTXOs that recovery scans should watch through the

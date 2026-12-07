@@ -17,7 +17,6 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
-	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
@@ -37,9 +36,7 @@ const (
 // expectEmptyAccountRescanState configures mock store expectations for an
 // empty imported-bucket account rescan state load repeated count times.
 func expectEmptyAccountRescanState(store *walletmock.Store, count int) {
-	expectAccountRescanStatePage(
-		store, count, page.Result[db.AddressInfo, uint32]{},
-	)
+	expectAccountRescanState(store, count)
 }
 
 // expectSyncedBlockLookup registers a single-height ListSyncedBlocks mock
@@ -54,18 +51,15 @@ func expectSyncedBlockLookup(store *walletmock.Store, block *db.Block,
 	}).Return([]db.Block{*block}, nil).Times(times)
 }
 
-// expectAccountRescanStatePage configures mock store expectations for count
-// imported-bucket account rescan state loads returning addressPage.
-func expectAccountRescanStatePage(store *walletmock.Store, count int,
-	addressPage page.Result[db.AddressInfo, uint32]) {
+// expectAccountRescanState configures count imported-bucket state loads.
+func expectAccountRescanState(store *walletmock.Store, count int,
+	addrs ...db.AddressInfo) {
 
 	store.On("ListAccounts", mock.Anything, mock.Anything).
 		Return([]db.AccountInfo(nil), nil).Times(count * 2)
 
 	for range count {
-		expectImportedScanAddressPage(
-			store, testRescanWalletID, addressPage,
-		)
+		expectImportedScanAddresses(store, testRescanWalletID, addrs...)
 	}
 
 	store.On("ListOutputsToWatch", mock.Anything, testRescanWalletID).
@@ -328,15 +322,12 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	watchedScript, err := txscript.PayToAddrScript(watchedAddr)
 	require.NoError(t, err)
 
-	watchedPage := page.Result[db.AddressInfo, uint32]{
-		Items: []db.AddressInfo{{
-			ID:           1,
-			KeyScope:     db.KeyScope(waddrmgr.KeyScopeBIP0084),
-			IsImported:   true,
-			ScriptPubKey: watchedScript,
-		}},
-	}
-	expectAccountRescanStatePage(store, 3, watchedPage)
+	expectAccountRescanState(store, 3, db.AddressInfo{
+		ID:           1,
+		KeyScope:     db.KeyScope(waddrmgr.KeyScopeBIP0084),
+		IsImported:   true,
+		ScriptPubKey: watchedScript,
+	})
 
 	store.On("LoadWatchSet", mock.Anything, testRescanWalletID).
 		Return(db.WatchSet{

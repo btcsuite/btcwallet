@@ -28,7 +28,6 @@ import (
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/kvdb"
-	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -1292,9 +1291,8 @@ func TestSyncerLoadScanState(t *testing.T) {
 		KeyScope:      db.KeyScopeBIP0084,
 	}}, nil).Twice()
 
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil,
-	).Maybe()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Maybe()
 
 	store.On(
 		"ListOutputsToWatch", mock.Anything, walletID,
@@ -1521,9 +1519,8 @@ func TestScanBatch(t *testing.T) {
 			KeyScope:  db.KeyScopeBIP0084,
 		}}, nil,
 	).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil,
-	).Twice()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Twice()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		[]db.UtxoInfo(nil), nil,
 	).Once()
@@ -1666,9 +1663,8 @@ func TestAdvanceChainSync(t *testing.T) {
 			KeyScope:      db.KeyScopeBIP0084,
 		}}, nil,
 	).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil,
-	).Maybe()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Maybe()
 	store.On("ListOutputsToWatch", mock.Anything, walletID).Return(
 		[]db.UtxoInfo(nil), nil,
 	).Once()
@@ -3978,19 +3974,19 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 	require.True(t, importedProps.IsWatchOnly)
 }
 
-// expectImportedScanAddressPage expects the Store scan path to page raw imports
+// expectImportedScanAddresses expects the Store scan path to load raw imports
 // using the accountless imported-address query shape.
-func expectImportedScanAddressPage(store *walletmock.Store,
-	walletID uint32, result page.Result[db.AddressInfo, uint32]) {
+func expectImportedScanAddresses(store *walletmock.Store,
+	walletID uint32, items ...db.AddressInfo) {
 
-	store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 		func(query db.ListAddressesQuery) bool {
 			return query.WalletID == walletID &&
 				query.AccountName == nil &&
 				query.Scope == nil &&
 				query.Page.Limit() == scanAddressPageLimit
 		},
-	)).Return(result, nil).Once()
+	)).Return(addressIter(items...)).Once()
 }
 
 // TestResolveScanTargetsDoesNotUseSQLAccountID verifies that a matching SQL
@@ -4311,7 +4307,7 @@ func TestStoreScanAddresses(t *testing.T) {
 		},
 	)).Return(accounts, nil).Once()
 
-	store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 		func(query db.ListAddressesQuery) bool {
 			return query.WalletID == walletID &&
 				query.AccountName != nil &&
@@ -4320,12 +4316,8 @@ func TestStoreScanAddresses(t *testing.T) {
 				*query.Scope == db.KeyScopeBIP0084 &&
 				query.Page.Limit() == scanAddressPageLimit
 		},
-	)).Return(page.Result[db.AddressInfo, uint32]{
-		Items: []db.AddressInfo{{ScriptPubKey: pkScript}},
-	}, nil).Once()
-	expectImportedScanAddressPage(
-		store, walletID, page.Result[db.AddressInfo, uint32]{},
-	)
+	)).Return(addressIter(db.AddressInfo{ScriptPubKey: pkScript})).Once()
+	expectImportedScanAddresses(store, walletID)
 
 	// Act: Load scan addresses from the store.
 	addrs, err := s.storeScanAddresses(t.Context())
@@ -4373,7 +4365,7 @@ func TestStoreScanAddressesIncludesImportedAlias(t *testing.T) {
 		},
 	)).Return(accounts, nil).Once()
 
-	store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 		func(query db.ListAddressesQuery) bool {
 			return query.WalletID == walletID &&
 				query.AccountName != nil &&
@@ -4381,11 +4373,9 @@ func TestStoreScanAddressesIncludesImportedAlias(t *testing.T) {
 				query.Scope != nil &&
 				*query.Scope == db.KeyScopeBIP0084
 		},
-	)).Return(page.Result[db.AddressInfo, uint32]{}, nil).Once()
-	expectImportedScanAddressPage(
-		store, walletID, page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{{ScriptPubKey: pkScript}},
-		},
+	)).Return(addressIter()).Once()
+	expectImportedScanAddresses(
+		store, walletID, db.AddressInfo{ScriptPubKey: pkScript},
 	)
 
 	// Act: Load scan addresses from the store.
@@ -4429,10 +4419,8 @@ func TestStoreScanAddressesIncludesRawImportOnlyScope(t *testing.T) {
 		},
 	)).Return([]db.AccountInfo(nil), nil).Once()
 
-	expectImportedScanAddressPage(
-		store, walletID, page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{{ScriptPubKey: pkScript}},
-		},
+	expectImportedScanAddresses(
+		store, walletID, db.AddressInfo{ScriptPubKey: pkScript},
 	)
 
 	// Act: Load scan addresses from the store.
@@ -4516,7 +4504,7 @@ func TestStoreScanAddressesNonDefaultScope(t *testing.T) {
 				},
 			)).Return(accounts, nil).Once()
 
-			store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+			store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 				func(query db.ListAddressesQuery) bool {
 					return query.WalletID == walletID &&
 						query.AccountName != nil &&
@@ -4524,21 +4512,17 @@ func TestStoreScanAddressesNonDefaultScope(t *testing.T) {
 						query.Scope != nil &&
 						*query.Scope == nonDefault
 				},
-			)).Return(page.Result[db.AddressInfo, uint32]{
-				Items: []db.AddressInfo{
-					{
-						ScriptPubKey: externalScript,
-						Branch:       waddrmgr.ExternalBranch,
-					},
-					{
-						ScriptPubKey: internalScript,
-						Branch:       waddrmgr.InternalBranch,
-					},
+			)).Return(addressIter(
+				db.AddressInfo{
+					ScriptPubKey: externalScript,
+					Branch:       waddrmgr.ExternalBranch,
 				},
-			}, nil).Once()
-			expectImportedScanAddressPage(
-				store, walletID, page.Result[db.AddressInfo, uint32]{},
-			)
+				db.AddressInfo{
+					ScriptPubKey: internalScript,
+					Branch:       waddrmgr.InternalBranch,
+				},
+			)).Once()
+			expectImportedScanAddresses(store, walletID)
 
 			// Act: Load persisted addresses through the same wallet-wide
 			// entry point using the selected backend.
@@ -4676,20 +4660,16 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 		scripts = append(scripts, script)
 	}
 
-	store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 		func(query db.ListAddressesQuery) bool {
 			return query.WalletID == walletID &&
 				query.AccountName != nil &&
 				*query.AccountName == "eligible" &&
 				query.Scope != nil && *query.Scope == db.KeyScopeBIP0084
 		},
-	)).Return(page.Result[db.AddressInfo, uint32]{
-		Items: []db.AddressInfo{{ScriptPubKey: scripts[0]}},
-	}, nil).Once()
-	expectImportedScanAddressPage(
-		store, walletID, page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{{ScriptPubKey: scripts[1]}},
-		},
+	)).Return(addressIter(db.AddressInfo{ScriptPubKey: scripts[0]})).Once()
+	expectImportedScanAddresses(
+		store, walletID, db.AddressInfo{ScriptPubKey: scripts[1]},
 	)
 
 	outpoint := wire.OutPoint{Hash: chainhash.Hash{0x18}, Index: 1}
@@ -4760,7 +4740,7 @@ func TestLoadWalletScanDataStore(t *testing.T) {
 		},
 	)).Return(accounts, nil).Twice()
 
-	store.On("ListAddresses", mock.Anything, mock.MatchedBy(
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
 		func(query db.ListAddressesQuery) bool {
 			return query.WalletID == walletID &&
 				query.AccountName != nil &&
@@ -4768,12 +4748,8 @@ func TestLoadWalletScanDataStore(t *testing.T) {
 				query.Scope != nil &&
 				*query.Scope == db.KeyScopeBIP0084
 		},
-	)).Return(page.Result[db.AddressInfo, uint32]{
-		Items: []db.AddressInfo{{ScriptPubKey: pkScript}},
-	}, nil).Once()
-	expectImportedScanAddressPage(
-		store, walletID, page.Result[db.AddressInfo, uint32]{},
-	)
+	)).Return(addressIter(db.AddressInfo{ScriptPubKey: pkScript})).Once()
+	expectImportedScanAddresses(store, walletID)
 
 	store.On(
 		"ListOutputsToWatch", mock.Anything, walletID,
@@ -5443,8 +5419,8 @@ func TestScanBatch_Empty(t *testing.T) {
 
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
 		([]db.AccountInfo)(nil), nil).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Maybe()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Maybe()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		([]db.UtxoInfo)(nil), nil).Once()
 
@@ -7101,8 +7077,8 @@ func TestRunSyncStep_Unfinished(t *testing.T) {
 	// advances the synced tip through the store batch.
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
 		([]db.AccountInfo)(nil), nil).Maybe()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Maybe()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Maybe()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		([]db.UtxoInfo)(nil), nil).Maybe()
 	mockChain.On("GetBlockHashes", int64(91), int64(100)).Return(
@@ -7586,8 +7562,8 @@ func TestAdvanceChainSync_SmallGap(t *testing.T) {
 	})
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
 		([]db.AccountInfo)(nil), nil).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Once()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Once()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		([]db.UtxoInfo)(nil), nil).Once()
 	mockChain.On("GetBlockHashes", int64(101), int64(101)).Return(
@@ -7896,8 +7872,8 @@ func TestAdvanceChainSync_LargeGap(t *testing.T) {
 	})
 	store.On("ListAccounts", mock.Anything, mock.Anything).Return(
 		([]db.AccountInfo)(nil), nil).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{}, nil).Once()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Once()
 	store.On("ListOutputsToWatch", mock.Anything, mock.Anything).Return(
 		([]db.UtxoInfo)(nil), nil).Once()
 	mockChain.On("GetBlockHashes", int64(101), int64(110)).Return(
@@ -10652,8 +10628,8 @@ func TestSyncerPreCommitOverflowReturnsFatalError(t *testing.T) {
 	).Once()
 	store.On("ListAccounts", mock.Anything, mock.Anything).
 		Return([]db.AccountInfo(nil), nil).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).
-		Return(page.Result[db.AddressInfo, uint32]{}, nil).Once()
+	store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter()).Once()
 	store.On("ListOutputsToWatch", mock.Anything, walletID).
 		Return([]db.UtxoInfo(nil), nil).Once()
 	mockChain.On("GetBlockHashes", int64(1), int64(1)).
@@ -10761,12 +10737,8 @@ func TestSyncerRunLiveWatchRefreshClosureReturnsFatalError(t *testing.T) {
 		Return(db.WatchSet{}, nil).Once()
 	store.On("ListAccounts", mock.Anything, mock.Anything).
 		Return([]db.AccountInfo(nil), nil).Twice()
-	store.On("ListAddresses", mock.Anything, mock.Anything).Return(
-		page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{{
-				ScriptPubKey: recvScript,
-			}},
-		}, nil,
+	store.On("IterAddresses", mock.Anything, mock.Anything).Return(
+		addressIter(db.AddressInfo{ScriptPubKey: recvScript}),
 	).Once()
 	store.On("ListOutputsToWatch", mock.Anything, walletID).
 		Return([]db.UtxoInfo(nil), nil).Once()
@@ -12135,17 +12107,15 @@ func TestSyncerScanBatchInFlightWatchMergesSharedTx(t *testing.T) {
 		ChainSyncOnly: true,
 	}).Return([]db.AccountInfo(nil), nil).Times(3)
 
-	firstAddrs := store.On("ListAddresses", mock.Anything, mock.Anything).
-		Return(page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{{ScriptPubKey: initialScript}},
-		}, nil).Once()
-	store.On("ListAddresses", mock.Anything, mock.Anything).
-		Return(page.Result[db.AddressInfo, uint32]{
-			Items: []db.AddressInfo{
-				{ScriptPubKey: initialScript},
-				{ScriptPubKey: newScript},
-			},
-		}, nil).Once().NotBefore(firstAddrs)
+	firstAddrs := store.On("IterAddresses", mock.Anything, mock.Anything).
+		Return(addressIter(db.AddressInfo{ScriptPubKey: initialScript})).
+		Once()
+	store.On("IterAddresses", mock.Anything, mock.Anything).Return(
+		addressIter(
+			db.AddressInfo{ScriptPubKey: initialScript},
+			db.AddressInfo{ScriptPubKey: newScript},
+		),
+	).Once().NotBefore(firstAddrs)
 	store.On("ListOutputsToWatch", mock.Anything, uint32(71)).
 		Return([]db.UtxoInfo(nil), nil).Once()
 

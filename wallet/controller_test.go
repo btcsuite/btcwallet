@@ -20,7 +20,6 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
-	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
 	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
@@ -2335,9 +2334,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 			"WatchAddrsFromTip", mock.Anything, []address.Address(nil),
 		).Return(nil).Once()
 
-		expectImportedScanAddressPage(
-			deps.store, w.id, page.Result[db.AddressInfo, uint32]{},
-		)
+		expectImportedScanAddresses(deps.store, w.id)
 
 		// Fail after scanning one historical block but before a commit,
 		// where missing live watches must not trigger worker backoff.
