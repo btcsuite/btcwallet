@@ -142,6 +142,11 @@ func (s syncState) String() string {
 	}
 }
 
+// isLiveReady reports whether live chain delivery is active at the tip.
+func (s syncState) isLiveReady() bool {
+	return s == syncStateSynced || s == syncStateRescanning
+}
+
 // scanType represents the type of rescan being requested.
 type scanType uint8
 
@@ -266,6 +271,10 @@ type chainProcessor interface {
 	// reconcile persisted addresses before advancing SyncedTo, and
 	// forwards them to the active subscription when one is attached.
 	watchAddrs(ctx context.Context, addrs []address.Address) error
+
+	// syncReadyChan returns a 1-buffered channel that receives a coalesced
+	// notification whenever the syncer enters a live-ready state.
+	syncReadyChan() <-chan struct{}
 }
 
 // txManager combines the Wallet capabilities used by the syncer for
@@ -330,6 +339,10 @@ type syncer struct {
 	// watchGen counts non-empty watchAddrs calls so an in-flight scanBatch
 	// reconciles newly persisted addresses before advancing SyncedTo.
 	watchGen atomic.Uint64
+
+	// syncReady receives non-blocking coalesced readiness notifications
+	// whenever the syncer transitions into a live-ready state.
+	syncReady chan struct{}
 }
 
 // A compile-time assertion to ensure that syncer implements chainProcessor.
@@ -499,12 +512,40 @@ func newSyncer(cfg Config, addrStore waddrmgr.AddrStore,
 		txManager:   txManager,
 		store:       store,
 		walletID:    walletID,
+		syncReady:   make(chan struct{}, 1),
 	}
 }
 
 // syncState returns the current synchronization state of the wallet.
 func (s *syncer) syncState() syncState {
 	return syncState(s.state.Load())
+}
+
+// syncReadyChan returns the syncer's readiness notification channel.
+func (s *syncer) syncReadyChan() <-chan struct{} {
+	return s.syncReady
+}
+
+// notifyReady emits a non-blocking coalesced readiness signal so repeated
+// live-ready transitions fold into a single pending notification.
+func (s *syncer) notifyReady() {
+	// A non-blocking send on a nil syncReady safely hits the default branch.
+	select {
+	case s.syncReady <- struct{}{}:
+	default:
+	}
+}
+
+// setState stores next as the syncer's current state and emits a coalesced
+// readiness notification whenever next is live-ready.
+func (s *syncer) setState(next syncState) {
+	// Store the atomic state before signaling so woken waiters observe the
+	// updated live-ready state without racing setState.
+	s.state.Store(uint32(next))
+
+	if next.isLiveReady() {
+		s.notifyReady()
+	}
 }
 
 // initChainSync performs the initial setup for the chain synchronization loop.
@@ -515,7 +556,7 @@ func (s *syncer) initChainSync(ctx context.Context) error {
 	// Wait for the backend to be synced to the network. We require the
 	// backend to be synced before we start scanning to ensure we have a
 	// consistent view of the chain and can perform recovery correctly.
-	s.state.Store(uint32(syncStateBackendSyncing))
+	s.setState(syncStateBackendSyncing)
 
 	err := s.waitUntilBackendSynced(ctx)
 	if err != nil {
@@ -872,7 +913,7 @@ func (s *syncer) run(ctx context.Context) error {
 				}
 			}
 
-			s.state.Store(uint32(syncStateSyncing))
+			s.setState(syncStateSyncing)
 
 			return err
 		}
@@ -1332,7 +1373,7 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	if refreshWatches {
 		// Clear readiness before publishing the tip. Normal catch-up
 		// restores it only after watch registration succeeds.
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 	}
 
 	// ApplyScanBatch persists the batch's synced blocks and advances the
@@ -2063,7 +2104,7 @@ func (s *syncer) advanceChainSync(ctx context.Context) (bool, error) {
 	// live delivery pressure.
 	if gap > syncStateSwitchThreshold {
 		s.closeSubscription()
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 	}
 
 	// Wallet is behind, log the sync range and attempt to scan a batch.
@@ -2118,9 +2159,9 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 	// so transaction and concurrent scan admission stay gated by
 	// validateSynced even after live catch-up reaches the chain tip.
 	if s.activeAccountRescan != nil {
-		s.state.Store(uint32(syncStateRescanning))
+		s.setState(syncStateRescanning)
 	} else {
-		s.state.Store(uint32(syncStateSynced))
+		s.setState(syncStateSynced)
 
 		// The tip and subscription checks above establish watch
 		// readiness, and storing Synced first lets callbacks pass
@@ -2489,7 +2530,7 @@ func (s *syncer) handleSubClosed(ctx context.Context,
 	sub chain.EventSubscription) error {
 
 	s.closeSubscription()
-	s.state.Store(uint32(syncStateSyncing))
+	s.setState(syncStateSyncing)
 
 	select {
 	case <-sub.Done():
@@ -2676,7 +2717,7 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 	// rewinding so full historical catch-up runs without bounded live
 	// delivery pressure.
 	s.closeSubscription()
-	s.state.Store(uint32(syncStateSyncing))
+	s.setState(syncStateSyncing)
 
 	err = s.rewindWallet(ctx, req.startBlock)
 	if err != nil {
@@ -3535,19 +3576,18 @@ func (s *syncer) disconnectBlock(ctx context.Context,
 
 	source, err := s.reconcileDisconnect(ctx, event)
 	if err != nil {
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 
 		return err
 	}
 
-	state := s.syncState()
-	if state != syncStateSynced && state != syncStateRescanning {
+	if !s.syncState().isLiveReady() {
 		return nil
 	}
 
 	tip, err := s.syncedTo(ctx)
 	if err != nil || tip.Height != source.Height || tip.Hash != source.Hash {
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 	}
 
 	return err
@@ -3580,7 +3620,7 @@ func (s *syncer) reconcileDisconnect(ctx context.Context,
 	}
 
 	if synced.Height != sourceHeight || synced.Hash != *sourceHash {
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 	}
 
 	fork, err := s.findDisconnectFork(

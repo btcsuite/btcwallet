@@ -12127,3 +12127,81 @@ func TestFilterUnscannedWatchAddrs(t *testing.T) {
 		})
 	}
 }
+
+// assertSyncReadySignal verifies whether readyCh currently has a buffered
+// notification, draining it when present.
+func assertSyncReadySignal(t *testing.T, readyCh <-chan struct{},
+	wantSignal bool, msg string) {
+
+	t.Helper()
+
+	select {
+	case <-readyCh:
+		require.True(t, wantSignal, msg)
+	default:
+		require.False(t, wantSignal, msg)
+	}
+}
+
+// TestSyncerReadyNotify verifies that setState emits non-blocking coalesced
+// readiness signals only for live-ready state transitions and re-arms once the
+// buffered notification is drained.
+func TestSyncerReadyNotify(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct a real syncer and obtain its 1-buffered readiness
+	// notification channel.
+	store := &walletmock.Store{}
+	t.Cleanup(func() {
+		store.AssertExpectations(t)
+	})
+
+	s := newTestSyncer(Config{}, nil, nil, nil, store, 1)
+	readyCh := s.syncReadyChan()
+	require.NotNil(t, readyCh)
+	assertSyncReadySignal(
+		t, readyCh, false, "unexpected initial readiness signal",
+	)
+
+	// Act: Store a non-live-ready syncing state.
+	s.setState(syncStateSyncing)
+
+	// Assert: Syncing transitions must not emit readiness signals.
+	assertSyncReadySignal(
+		t, readyCh, false, "unexpected signal on syncStateSyncing",
+	)
+
+	// Act: Transition to syncStateSynced twice without draining between
+	// stores to confirm non-blocking coalescing.
+	s.setState(syncStateSynced)
+	s.setState(syncStateSynced)
+
+	// Assert: Exactly one coalesced readiness notification is buffered.
+	assertSyncReadySignal(
+		t, readyCh, true, "expected readiness signal on syncStateSynced",
+	)
+	assertSyncReadySignal(
+		t, readyCh, false, "expected coalesced single notification",
+	)
+
+	// Act: Store syncStateSynced again after draining the channel.
+	s.setState(syncStateSynced)
+
+	// Assert: Re-storing syncStateSynced emits a fresh readiness signal.
+	assertSyncReadySignal(
+		t, readyCh, true, "expected readiness signal after drain",
+	)
+
+	// Act: Transition to syncStateRescanning, which is also live-ready.
+	s.setState(syncStateRescanning)
+
+	// Assert: Rescanning notifies readiness and leaves the channel empty
+	// once drained.
+	assertSyncReadySignal(
+		t, readyCh, true,
+		"expected readiness signal on syncStateRescanning",
+	)
+	assertSyncReadySignal(
+		t, readyCh, false, "expected empty channel after draining",
+	)
+}

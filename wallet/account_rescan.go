@@ -288,7 +288,7 @@ func (s *syncer) handleAccountRescan(ctx context.Context, req *scanReq) error {
 	// SyncedTo past req.startBlock.
 	if req.startBlock.Height > synced.Height {
 		s.inLiveMode = false
-		s.state.Store(uint32(syncStateSyncing))
+		s.setState(syncStateSyncing)
 		log.Warnf("Account rescan start height %d is above synced "+
 			"tip %d; deferring to chain catch-up",
 			req.startBlock.Height, synced.Height)
@@ -298,7 +298,7 @@ func (s *syncer) handleAccountRescan(ctx context.Context, req *scanReq) error {
 
 	// Mark rescanning before launching so concurrent admission closes
 	// before the background worker begins.
-	s.state.Store(uint32(syncStateRescanning))
+	s.setState(syncStateRescanning)
 	s.startAccountRescan(
 		ctx, req, req.startBlock.Height, synced.Height, nil,
 	)
@@ -519,7 +519,7 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 
 	// Cover the commit boundary as well as registration: Info treats an
 	// ordinary rescan as live-ready even when both tips match.
-	s.state.Store(uint32(syncStateSyncing))
+	s.setState(syncStateSyncing)
 
 	err := s.store.ApplyScanBatch(ctx, params)
 	if err != nil {
@@ -527,7 +527,7 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 		// Keep readiness revoked so initialization rereads them; only
 		// definite write failures can restore entry readiness.
 		if !errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
-			s.state.Store(uint32(prevState))
+			s.setState(prevState)
 		}
 
 		return fmt.Errorf("apply account rescan batch: %w", err)
@@ -548,7 +548,7 @@ func (s *syncer) commitAccountRescanBatch(ctx context.Context,
 		}
 	}
 
-	s.state.Store(uint32(prevState))
+	s.setState(prevState)
 
 	return nil
 }
