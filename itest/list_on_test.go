@@ -382,6 +382,10 @@ var allTestCases = []*testCase{
 		TestFunc: testWalletSyncRollback,
 	},
 	{
+		Name:     "wallet sync coinbase payments",
+		TestFunc: testWalletSyncCoinbasePayments,
+	},
+	{
 		Name:     "signer derive pubkey paths",
 		TestFunc: testSignerDerivePubKeyPaths,
 	},
