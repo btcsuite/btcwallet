@@ -7,6 +7,8 @@ import (
 	"math"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/bwtest/wait"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -124,6 +126,72 @@ func testControllerResyncHistory(h *bwtest.HarnessTest) {
 	reloadedUtxo, err := w.GetUtxo(h.Context(), payment)
 	require.NoError(h, err)
 	require.Equal(h, utxo, reloadedUtxo)
+}
+
+// testControllerResyncCoinbaseSpend verifies that Resync below a block mined
+// to the Wallet keeps a valid unconfirmed spend of that block's matured
+// coinbase. A manual rewind does not disconnect the block, so rescanning it
+// must leave the spend as active, rebroadcastable history.
+func testControllerResyncCoinbaseSpend(h *bwtest.HarnessTest) {
+	// Arrange: mature a Wallet coinbase and broadcast an unconfirmed spend.
+	w, _ := h.NewWallet(bwtest.WalletFixture{
+		AddrType: waddrmgr.WitnessPubKey,
+		Unlocked: true,
+	})
+	addr := h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
+
+	block := h.MineBlockToAddress(addr)
+	coinbase := block.Transactions[0]
+	coinbaseHash := coinbase.TxHash()
+	coinbaseTx, err := w.GetTx(h.Context(), coinbaseHash)
+	require.NoError(h, err)
+	require.NotNil(h, coinbaseTx.Block)
+
+	h.MineEmptyBlocks(int(h.NetParams().CoinbaseMaturity))
+
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(h, err)
+
+	spend := h.SignSpend(w, bwtest.SpendFixture{
+		Inputs: []wire.OutPoint{{Hash: coinbaseHash, Index: 0}},
+		Outputs: []wire.TxOut{{
+			Value:    coinbase.TxOut[0].Value - spendFee,
+			PkScript: pkScript,
+		}},
+	})
+	require.NoError(h, w.Broadcast(h.Context(), spend, ""))
+
+	spendOutput := wire.OutPoint{Hash: spend.TxHash(), Index: 0}
+	before, err := w.GetTx(h.Context(), spend.TxHash())
+	require.NoError(h, err)
+	require.Equal(h, wallet.TxStatusPublished, before.Status)
+
+	// Resync returns once the request is queued. The rescan re-announces the
+	// coinbase once it replays that block, proving the rewind took effect;
+	// AssertWalletSynced then waits for the rescan to reach the tip.
+	events, unsubscribe, err := w.SubscribeTxns(h.Context())
+	require.NoError(h, err)
+
+	defer unsubscribe()
+
+	// Act: rewind below the coinbase block and rescan forward.
+	err = w.Resync(h.Context(), uint32(coinbaseTx.Block.Height-1))
+	require.NoError(h, err)
+
+	// Assert: the coinbase stays confirmed and the spend remains active
+	// unconfirmed history that still owns its output.
+	h.ReceiveTxEvent(events, coinbaseHash, true)
+	h.AssertWalletSynced(w)
+
+	after, err := w.GetTx(h.Context(), spend.TxHash())
+	require.NoError(h, err)
+	require.Equal(h, before, after)
+
+	_, err = w.GetUtxo(h.Context(), spendOutput)
+	require.NoError(h, err)
+
+	// Empty the miner mempool, which still holds the valid spend.
+	h.MineBlockWithTx(spend)
 }
 
 // testControllerRescanHistory verifies a targeted Rescan recovers a payment the
