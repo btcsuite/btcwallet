@@ -140,6 +140,12 @@ func (m *mockChainProcessor) watchAddrs(ctx context.Context,
 	return args.Error(0)
 }
 
+// syncReadyChan implements the chainProcessor interface.
+func (m *mockChainProcessor) syncReadyChan() <-chan struct{} {
+	args := m.Called()
+	return args.Get(0).(<-chan struct{})
+}
+
 // mockTxPublisher mocks only the syncer's non-creating retry capability.
 type mockTxPublisher struct {
 	mock.Mock
