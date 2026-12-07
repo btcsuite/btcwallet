@@ -134,14 +134,18 @@ func PrepareSyncBenchmarkTargetHistory(ctx context.Context, tb testing.TB,
 		firstHeight = lastFundingHeight + 1
 	}
 
-	funding := make([]*wire.MsgTx, 0, deposits)
+	funding := make([]syncBenchmarkFundingOutput, 0, deposits)
 	for index := range deposits {
 		hash, err := rpc.GetBlockHash(firstHeight + int64(index))
 		require.NoError(tb, err)
 		block, err := rpc.GetBlock(hash)
 		require.NoError(tb, err)
 
-		funding = append(funding, block.Transactions[0])
+		tx := block.Transactions[0]
+		funding = append(funding, syncBenchmarkFundingOutput{
+			outPoint: wire.OutPoint{Hash: tx.TxHash()},
+			txOut:    tx.TxOut[0],
+		})
 	}
 
 	history, err := buildSyncBenchmarkHistory(
