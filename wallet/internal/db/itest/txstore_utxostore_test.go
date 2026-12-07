@@ -5038,6 +5038,76 @@ func TestApplyScanBatchConfirmsTxInNewBlock(t *testing.T) {
 	require.Equal(t, lateBlock.Hash, walletInfo.SyncedTo.Hash)
 }
 
+// TestApplyScanBatchChecksSyncedBlocks verifies that a scan batch inserts its
+// new synced blocks alongside already stored ones, and rejects a synced block
+// that conflicts with a stored row without moving the sync tip.
+func TestApplyScanBatchChecksSyncedBlocks(t *testing.T) {
+	t.Parallel()
+
+	store := NewTestStore(t)
+
+	// Every case's wallet starts synced to the same stored block. Block
+	// rows belong to their wallet, so the cases share no rows.
+	stored := NewBlockFixture(300)
+	newTip := NewBlockFixture(302)
+	moved := stored
+	moved.Height = 305
+
+	tests := []struct {
+		name    string
+		synced  []db.Block
+		wantErr error
+		wantTip db.Block
+	}{{
+		name:    "stored and new blocks",
+		synced:  []db.Block{stored, NewBlockFixture(301), newTip},
+		wantTip: newTip,
+	}, {
+		name:    "other hash at stored height",
+		synced:  []db.Block{NewBlockFixture(299), NewBlockFixture(300)},
+		wantErr: db.ErrBlockMismatch,
+		wantTip: stored,
+	}, {
+		// The stored hash makes the insert skip this block, so no row
+		// exists at its own height.
+		name:    "stored hash at other height",
+		synced:  []db.Block{NewBlockFixture(301), moved},
+		wantErr: db.ErrBlockNotFound,
+		wantTip: stored,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: A wallet synced to the stored block.
+			walletName := "wallet-synced-" + tc.name
+			walletID := newWallet(t, store, walletName)
+			err := store.UpdateWallet(t.Context(), db.UpdateWalletParams{
+				WalletID: walletID,
+				SyncedTo: &stored,
+			})
+			require.NoError(t, err)
+
+			// Act: Apply a batch carrying only the synced blocks.
+			err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+				WalletID:     walletID,
+				SyncedBlocks: tc.synced,
+			})
+
+			// Assert: The batch reports the case's outcome and the
+			// sync tip is the case's expected block.
+			require.ErrorIs(t, err, tc.wantErr)
+
+			info, err := store.GetWallet(t.Context(), walletName)
+			require.NoError(t, err)
+			require.NotNil(t, info.SyncedTo)
+			require.Equal(t, tc.wantTip.Height, info.SyncedTo.Height)
+			require.Equal(t, tc.wantTip.Hash, info.SyncedTo.Hash)
+		})
+	}
+}
+
 // TestApplyScanBatchRecordsLargeBatch verifies that a catch-up-sized scan
 // batch commits every transaction and credit. Its 600 transactions pass the
 // point where PostgreSQL refreshes planner statistics inside the batch, and
