@@ -10372,6 +10372,43 @@ func TestSyncerProcessMempoolTxPropagatesStoreError(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
+// TestSyncerProcessMempoolTxDropsCoinbase verifies that an unconfirmed
+// coinbase, which bitcoind delivers on the mempool stream for a block's
+// transactions, is dropped without a Store write. The Store rejects an unmined
+// coinbase, and that rejection used to abort the sync loop.
+func TestSyncerProcessMempoolTxDropsCoinbase(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: a coinbase paying a wallet-shaped script, and a strict Store
+	// mock that rejects any write.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), &chainParams,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	coinbase := wire.NewMsgTx(2)
+	coinbase.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Index: wire.MaxPrevOutIndex},
+	})
+	coinbase.AddTxOut(&wire.TxOut{Value: 5_000, PkScript: script})
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(coinbase, time.Now())
+	require.NoError(t, err)
+
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{ChainParams: &chainParams}, nil, nil, nil, store, 45,
+	)
+
+	// Act: process the coinbase from the mempool stream.
+	err = s.processMempoolTx(t.Context(), rec)
+
+	// Assert: the coinbase is dropped cleanly and never written.
+	require.NoError(t, err)
+	store.AssertExpectations(t)
+}
+
 // TestAdvanceChainSyncTipHashDivergenceReturnsStateChanged verifies that
 // reaching bestHeight with a different tip hash returns ErrStateChanged so the
 // syncer reconciles the fork instead of reporting Synced.
