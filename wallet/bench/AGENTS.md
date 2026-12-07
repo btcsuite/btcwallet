@@ -4,6 +4,7 @@ This package measures SQL Wallet reads independently of the existing kvdb
 comparison suite in `wallet`, so kvdb retirement can remove that suite.
 
 Follow the [methodology](../../docs/developer/benchmark/methodology.md),
+[datasets guide](../../docs/developer/benchmark/datasets.md),
 [execution guide](../../docs/developer/benchmark/reproducibility.md) and
 [report template](../../docs/developer/benchmark/template.md).
 
@@ -15,6 +16,9 @@ Follow the [methodology](../../docs/developer/benchmark/methodology.md),
   the shared Store checks before saving, outside measurement. Existing
   Wallet/Store tests own native correctness; avoid redundant helper unit tests
   and keep result assertions out of timed reads.
+- Check the [datasets guide](../../docs/developer/benchmark/datasets.md) for
+  Docker volume compatibility paths, isolated `BENCH_FIXTURE_VOLUME` setup,
+  and published `v1` archives on `lightninglabs/btcwallet-bench-fixtures`.
 - Use `smoke` and relevant package checks during development. Full preparation
   and timing/profile collection require completed review and explicit run
   approval. Reuse saved fixtures through private copies/restores.

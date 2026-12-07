@@ -23,6 +23,15 @@ Commands, environment, saved datasets and diagnostic artifacts.
 
 ---
 
+## 📦 Datasets
+
+Prebuilt [`v1` releases][datasets-dist], Docker volume paths, and isolated
+local preparation commands.
+
+**[➡️ Browse Benchmark Datasets](./datasets.md)**
+
+---
+
 ## 📊 Record Template
 
 A short API report with measured sources, results and comparison notes.
@@ -47,12 +56,14 @@ A short API report with measured sources, results and comparison notes.
 Startup-to-synced benchmarks define a 1,000-block catch-up matrix across
 `0%-hit`, `0.1%-hit`, `1%-hit`, and `10%-hit` on small, medium, and large
 Wallets plus coinbase-only controls for each size. Only `Large 0.1%-hit` is
-excluded because its 20,400 modeled Wallet transactions exceed Bitcoin's
-4,000,000 WU block-weight limit on their own; `Medium 0.1%-hit` and
-`Large 1%-hit` fit by trimming background payments in their hit blocks. The
-current collection measures all 14 feasible datasets (98 configurations: one
-unprofiled `1x` run per dataset, backend, and sync mode).
+excluded because its 20,400 modeled Wallet txns exceed Bitcoin's 4,000,000 WU
+block-weight limit on their own; `Medium 0.1%-hit` and `Large 1%-hit` fit by
+trimming background payments in their hit blocks. The current collection
+measures all 14 feasible datasets (98 configurations: one unprofiled `1x` run
+per dataset, backend, and sync mode).
 
 | Dataset | Commands | Results |
 | --- | --- | --- |
 | [Startup matrix and cases](reproducibility.md#startup-chain-dataset) | [Run startup benchmarks](reproducibility.md#run-startup-benchmarks) | [Startup to synced](start_to_synced.md) |
+
+[datasets-dist]: ./datasets.md#prebuilt-distribution
