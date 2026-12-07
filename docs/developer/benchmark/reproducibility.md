@@ -1,8 +1,9 @@
 # Benchmark reproducibility
 
-Use the [methodology](methodology.md) for comparison scope and the
-[record template](template.md) for results. Run evidence owns actual commands,
-source revisions, dates, orders and exceptions.
+Use the [methodology](methodology.md) for comparison scope, the
+[datasets guide](datasets.md) for shared fixture layouts and prebuilt `v1`
+archives, and the [record template](template.md) for results. Run evidence
+owns actual commands, source revisions, dates, orders and exceptions.
 
 ## Shared node datasets
 
@@ -277,15 +278,14 @@ across methods and executable revisions. Missing data is prepared once; every
 invocation restores private storage, including the first. Keep this volume
 between performance changes.
 
-Kvdb uses `lnd-wallet/v2/kvdb/<case>.db`. Version 2 keeps default account 0
-and creates key-family accounts 1–255 explicitly. Version 1 could overwrite
-account 0 and omit family 255; its saved files and historical measurements keep
-their original identity and do not carry the new count guarantee. SQL uses
-`lnd-wallet/v1/<schema-hash>/<backend>/<case>.db`, with backend `sqlite` or
-`postgres`. The compatibility hash covers SQL bootstrap/migration files, not
-queries or executable identity. Rebuild only for fixture inputs, seed behavior
-or storage compatibility changes. Direct Go runs without
-`BTCWALLET_BENCH_FIXTURE_DIR` use temporary data.
+See the [datasets guide](datasets.md#dataset-families-and-reuse-policy) for
+compatibility paths and rebuild rules across both SQL and kvdb backends. For
+historical kvdb read snapshots, version 2 keeps default account 0 and creates
+key-family accounts 1–255 explicitly, whereas version 1 could overwrite
+account 0 and omit family 255; version 1 saved files and historical
+measurements keep their original identity and do not carry the new count
+guarantee. Direct Go runs without `BTCWALLET_BENCH_FIXTURE_DIR` use temporary
+data.
 
 Setup logs distinguish preparation and restoration. Reused runs should restore
 without preparing; retain saved-file hashes, sizes and modification times in
@@ -441,13 +441,13 @@ Nonzero workload graph:
 - Foreign-only force parents (two per deposit) need not appear as discovered
   Wallet records.
 
-| Dataset | Background tx/block | Hit blocks (catch-up index) | Small wallet | Medium wallet | Large wallet |
-| --- | ---: | --- | --- | --- | --- |
-| Coinbase only | 0 | 0 (none) | `empty` (0 txns) | `medium-empty` (0 txns) | `large-empty` (0 txns) |
-| 0%-hit | 6,000 | 0 (none) | `hits-0` (0 txns) | `medium-hits-0` (0 txns) | `large-hits-0` (0 txns) |
-| 0.1%-hit | 6,000 (4,000 trimmed) | 1 (500) | `hits-1` (204 txns) | `medium-hits-1` (2,040 txns, trimmed) | — (>4M WU alone) |
-| 1%-hit | 6,000 (4,000 trimmed) | 10 (100,200,...,1,000) | `small-node` (204 txns) | `medium-hits-10` (2,040 txns) | `large-hits-10` (20,400 txns, trimmed) |
-| 10%-hit | 6,000 | 100 (10,20,...,1,000) | `hits-100` (204 txns) | `medium-node` (2,040 txns) | `large-node` (20,400 txns) |
+| Dataset | Background tx/block | Hit blocks | Small wallet | Medium wallet | Large wallet |
+| --- | ---: | ---: | --- | --- | --- |
+| Coinbase only | 0 (empty target) | 0 | `empty` (0 txns) | `medium-empty` (0 txns) | `large-empty` (0 txns) |
+| 0%-hit | 6,000 (11 trimmed to 4,000) | 0 | `hits-0` (0 txns) | `medium-hits-0` (0 txns) | `large-hits-0` (0 txns) |
+| 0.1%-hit | 6,000 (11 trimmed to 4,000) | 1 | `hits-1` (204 txns) | `medium-hits-1` (2,040 txns, trimmed) | — (>4M WU alone) |
+| 1%-hit | 6,000 (11 trimmed to 4,000) | 10 | `small-node` (204 txns) | `medium-hits-10` (2,040 txns) | `large-hits-10` (20,400 txns, trimmed) |
+| 10%-hit | 6,000 (11 trimmed to 4,000) | 100 | `hits-100` (204 txns) | `medium-node` (2,040 txns) | `large-node` (20,400 txns) |
 
 - **Matrix and current coverage**: Every cell catches up over 1,000 blocks
   (heights 105..1,104). Backticked names are the 14 runner case IDs in the
@@ -460,9 +460,11 @@ Nonzero workload graph:
   hit rates distribute the same Wallet transaction history in dependency order
   across 1, 10, or 100 hit blocks (204 txns for small, 2,040 for medium, 20,400
   for large, scaling payment/change addresses and transaction volume 10x and
-  100x per [Shared node datasets](#shared-node-datasets)). Hit rates count
-  blocks with actual Wallet matches, not transaction fractions, compact-filter
-  positives, or foreign-only parents.
+  100x per [Shared node datasets](#shared-node-datasets); see
+  [Startup v1 shared targets and baselines](datasets.md#startup-v1-shared-targets-and-baselines)
+  for the mod-10 hit-block index schedules). Hit rates count blocks with actual
+  Wallet matches, not transaction fractions, compact-filter positives, or
+  foreign-only parents.
 - **Coinbase-only controls (`empty`, `medium-empty`, `large-empty`)**: Mine
   1,000 blocks containing only coinbase transactions (no unrelated traffic or
   Wallet transactions) for each Wallet size, kept separate from the populated
@@ -477,49 +479,49 @@ Nonzero workload graph:
   ~1.4 MB) followed by any scheduled Wallet transactions, approximating the
   [mainnet reference window](https://mempool.space/api/v1/blocks/973183)
   (heights 973169..973183, ~3.99M WU, 1.58 MB median). In `medium-hits-1` and
-  `large-hits-10`, each hit block carries 2,040 modeled Wallet transactions
-  (~1.38M WU), so those hit blocks cap background at 4,000 payments (at most
-  3,816,000 WU per hit block). The 2,000 held payments move into the next
-  catch-up block when one follows (replacing their lanes' next payments), so
-  every non-hit block keeps 6,000 payments (`medium-hits-1` mines 5,998,000 and
-  `large-hits-10` mines 5,980,000 of 6,000,000 background payments; the final
-  hit block at catch-up block 1,000 in `large-hits-10` has no subsequent block).
+  `large-hits-10`, each hit block carries 2,040 modeled Wallet txns (~1.38M WU),
+  so those 11 hit blocks cap background at 4,000 payments (at most 3,816,000 WU
+  per hit block). Held payments move into the next catch-up block (replacing
+  their lanes' next payments), so every untrimmed block keeps 6,000 payments;
+  because all 11 populated cases share the populated target chain, every
+  populated wallet scans the same 989 untrimmed blocks and 11 trimmed blocks
+  (5,978,000 background payments alongside all 47,532 modeled case txns).
 - **Simplifications**: Controlled placement compresses the observed 731-block
   lnd lifecycle and substitutes tagged P2WSH witnesses for Lightning CSV/CLTV
   contracts, omitting mainnet script variety and contract timing.
 
 ### Prepare and reuse the startup fixture
 
-- **Common base (`chain/base`)**: Stopped regtest chain at height 104 holding
-  the miner deposit coinbases (each maturing by the block that spends it) and
-  the background-lane fan-out. Only a first SQL preparation emits the base-104
-  hash in benchmark stdout; kvdb leaf selectors suppress parent logs without
-  `-test.v`, and reused fixtures emit only `startup target:`.
-- **Case targets (`chain/<case>/target`)**: Mined through real Bitcoin Core
-  `generateblock` after Wallet shutdown, ending at height 114 (`smoke`) or 1104
-  (full cases). Every case, including zero-history controls, saves its own
-  closed target.
-- **Fixture layout**: Stored under `start-to-synced/v3/bitcoin-30.2` on
-  `btcwallet-bench-fixtures`, with kvdb baselines at `kvdb/<case>.db` and SQL
-  baselines at `<schema-hash>/<backend>/<case>.db`. Each sample restores a
-  private copy.
+- **Common base and shared targets**: Build-only base preparation runs when
+  generating either a missing regtest target or a missing height-104 wallet
+  baseline (for example, after a SQL schema refresh), and local wallet baseline
+  preparation emits the base-104 hash. When both the shared target and wallet
+  baseline are already cached or restored from prebuilt `v1` archives,
+  `chain/base` is skipped and the run emits only `startup target:`. See
+  [Startup v1 shared targets and baselines](datasets.md#startup-v1-shared-targets-and-baselines)
+  for target construction details.
+- **Fixture isolation and layout**: Each sample restores a private copy from the
+  active Docker volume (default `btcwallet-bench-fixtures`, overridable via
+  `BENCH_FIXTURE_VOLUME`). See
+  [Compatibility paths and volume isolation](datasets.md#compatibility-paths-and-volume-isolation)
+  for storage paths and [Prebuilt distribution](datasets.md#prebuilt-distribution)
+  for published `v1` archives and reuse rules.
 - **Timeouts**: Allow 20 minutes for untimed preparation and 30 minutes for the
   measured sample (1-hour command timeout). Inspect block weights, bytes, and
   placement separately from timing runs.
 
 To record the base-104 hash when running kvdb leaf selectors or reusing saved
 fixtures, inspect a writable private copy of the saved target outside timing
-with the fixture volume mounted read-only (substitute `chain/base` for
-`chain/$CASE/target` to query the shared base alone):
+with the fixture volume mounted read-only:
 
 ```sh
 # Query height 104 and the target tip from a private copy without mutating
-# the saved fixture volume. Replace smoke with the measured case ID.
-case=smoke
-docker run --rm --entrypoint sh -e CASE="$case" \
-  -v btcwallet-bench-fixtures:/fixtures:ro \
+# the saved fixture volume. Set target to smoke, empty, or populated.
+target=smoke
+docker run --rm --entrypoint sh -e TARGET="$target" \
+  -v "${BENCH_FIXTURE_VOLUME:-btcwallet-bench-fixtures}:/fixtures:ro" \
   lightninglabs/bitcoin-core:30@sha256:844f2a308e243ce3aa3df7918bd2fe230259419280f7826a62b896510ad3dcbd \
-  -ec 'cp -a "/fixtures/start-to-synced/v3/bitcoin-30.2/chain/$CASE/target" \
+  -ec 'cp -a "/fixtures/start-to-synced/v1/bitcoin-30.2/chain/$TARGET/target" \
       /tmp/chain
     bitcoind -regtest -server -datadir=/tmp/chain -disablewallet \
       -listen=0 -mocktime=2100000000 -daemonwait
