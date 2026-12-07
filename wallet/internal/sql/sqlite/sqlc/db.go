@@ -162,6 +162,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getTransactionMetaByHashStmt, err = db.PrepareContext(ctx, GetTransactionMetaByHash); err != nil {
 		return nil, fmt.Errorf("error preparing query GetTransactionMetaByHash: %w", err)
 	}
+	if q.getTxDetailByHashStmt, err = db.PrepareContext(ctx, GetTxDetailByHash); err != nil {
+		return nil, fmt.Errorf("error preparing query GetTxDetailByHash: %w", err)
+	}
 	if q.getTxInputValidityStmt, err = db.PrepareContext(ctx, GetTxInputValidity); err != nil {
 		return nil, fmt.Errorf("error preparing query GetTxInputValidity: %w", err)
 	}
@@ -574,6 +577,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getTransactionMetaByHashStmt: %w", cerr)
 		}
 	}
+	if q.getTxDetailByHashStmt != nil {
+		if cerr := q.getTxDetailByHashStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getTxDetailByHashStmt: %w", cerr)
+		}
+	}
 	if q.getTxInputValidityStmt != nil {
 		if cerr := q.getTxInputValidityStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing getTxInputValidityStmt: %w", cerr)
@@ -954,6 +962,7 @@ type Queries struct {
 	getOldestUnusedAddressStmt                    *sql.Stmt
 	getTransactionByHashStmt                      *sql.Stmt
 	getTransactionMetaByHashStmt                  *sql.Stmt
+	getTxDetailByHashStmt                         *sql.Stmt
 	getTxInputValidityStmt                        *sql.Stmt
 	getUtxoIDByOutpointStmt                       *sql.Stmt
 	getWalletBlockByHeightStmt                    *sql.Stmt
@@ -1065,6 +1074,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getOldestUnusedAddressStmt:                    q.getOldestUnusedAddressStmt,
 		getTransactionByHashStmt:                      q.getTransactionByHashStmt,
 		getTransactionMetaByHashStmt:                  q.getTransactionMetaByHashStmt,
+		getTxDetailByHashStmt:                         q.getTxDetailByHashStmt,
 		getTxInputValidityStmt:                        q.getTxInputValidityStmt,
 		getUtxoIDByOutpointStmt:                       q.getUtxoIDByOutpointStmt,
 		getWalletBlockByHeightStmt:                    q.getWalletBlockByHeightStmt,

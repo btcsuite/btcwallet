@@ -58,8 +58,8 @@ func (s *Store) GetTxDetail(ctx context.Context, query db.GetTxDetailQuery) (
 func (o *getTxDetailOps) LoadBase(ctx context.Context,
 	query db.GetTxDetailQuery) (db.TxDetailBase, error) {
 
-	row, err := o.q.GetTransactionByHash(
-		ctx, sqlc.GetTransactionByHashParams{
+	row, err := o.q.GetTxDetailByHash(
+		ctx, sqlc.GetTxDetailByHashParams{
 			WalletID: int64(query.WalletID),
 			TxHash:   query.Txid[:],
 		},
@@ -76,9 +76,9 @@ func (o *getTxDetailOps) LoadBase(ctx context.Context,
 	return txDetailBaseFromHashRow(row)
 }
 
-// txDetailBaseFromHashRow converts one postgres GetTransactionByHash row into
+// txDetailBaseFromHashRow converts one postgres GetTxDetailByHash row into
 // the normalized tx-detail base shape.
-func txDetailBaseFromHashRow(row sqlc.GetTransactionByHashRow) (
+func txDetailBaseFromHashRow(row sqlc.GetTxDetailByHashRow) (
 	db.TxDetailBase, error) {
 
 	var (
@@ -103,6 +103,9 @@ func txDetailBaseFromHashRow(row sqlc.GetTransactionByHashRow) (
 		Block:    block,
 		Status:   int64(row.TxStatus),
 		Label:    row.TxLabel,
+		SyncedHeight: db.DecodeSyncedHeight(
+			row.SyncedHeight.Valid, int64(row.SyncedHeight.Int32),
+		),
 	}, nil
 }
 
