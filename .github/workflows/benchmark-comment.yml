@@ -1,0 +1,80 @@
+name: Comment on SQL benchmark results
+
+on:
+  workflow_run:
+    # The release entry has a different workflow name and sends no PR comment.
+    workflows: [SQL benchmarks]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+concurrency:
+  group: benchmark-comment-${{ github.event.workflow_run.id }}
+
+jobs:
+  comment:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/benchmarks.yml'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish the associated PR result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Read GitHub metadata only. The measured PR can supply arbitrary artifacts.
+          run=$(jq -c '.workflow_run' "$GITHUB_EVENT_PATH")
+          id=$(jq -er '.id' <<< "$run")
+          attempt=$(jq -er '.run_attempt' <<< "$run")
+          jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/attempts/$attempt/jobs")
+          if ! jq -e 'any(.[] | .jobs[];
+            (.name == "SQL benchmark (sqlite)" or .name == "SQL benchmark (postgres)") and
+            .conclusion != "skipped")' <<< "$jobs" >/dev/null; then
+            exit 0
+          fi
+
+          # For forks GitHub may omit the linked pulls. Require one corroborated
+          # head repository, ref, and commit association before posting anything.
+          sha=$(jq -er '.head_sha' <<< "$run")
+          branch=$(jq -er '.head_branch' <<< "$run")
+          owner=$(jq -er '.head_repository.owner.login' <<< "$run")
+          repo_id=$(jq -er '.head_repository.id' <<< "$run")
+          matches=$(jq -c --arg sha "$sha" --arg branch "$branch" --argjson repo "$repo_id" '
+            [.pull_requests[]? | select(.head.sha == $sha and .head.ref == $branch and
+              .head.repo.id == $repo) | .number] | unique' <<< "$run")
+          if [[ $(jq 'length' <<< "$matches") -eq 0 ]]; then
+            pulls=$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=all -f head="$owner:$branch")
+            matches=$(jq -c --arg sha "$sha" --arg branch "$branch" --argjson repo "$repo_id" '
+              [.[][] | select(.head.sha == $sha and .head.ref == $branch and
+                .head.repo.id == $repo) | .number] | unique' <<< "$pulls")
+          fi
+          if [[ $(jq 'length' <<< "$matches") -ne 1 ]]; then exit 0; fi
+          number=$(jq -er '.[0]' <<< "$matches")
+
+          # The triggering label is absent from workflow_run. Consult the PR
+          # before writing so changes to fork job names cannot imply opt-in.
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+          if ! jq -e 'any(.labels[]; .name == "run-benchmark")' <<< "$pull" >/dev/null; then
+            exit 0
+          fi
+
+          # Reruns keep the same run ID. Edit only this bot's existing comment.
+          marker="<!-- sql-benchmark-run:$id -->"
+          result=$(jq -er '.conclusion' <<< "$run")
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          body=$(printf '%s\nSQL benchmarks for %s completed with **%s**. [View results](%s)' \
+            "$marker" "${sha:0:12}" "$result" "$url")
+          issue="repos/$GITHUB_REPOSITORY/issues/$number/comments"
+          comments=$(gh api --paginate --slurp "$issue")
+          comment=$(jq -r --arg marker "$marker" '
+            [.[][] | select(.user.login == "github-actions[bot]" and
+              (.body | startswith($marker))) | .id] | first // empty' <<< "$comments")
+          if [[ -n "$comment" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" -f body="$body"
+          else
+            gh api --method POST "$issue" -f body="$body"
+          fi
