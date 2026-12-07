@@ -362,6 +362,57 @@ func TestGetTxSuccess(t *testing.T) {
 	}
 }
 
+// TestGetTxUsesStoreSyncedHeight verifies that SQL-mode GetTx computes
+// confirmations from the store detail's inline SyncedHeight without calling
+// GetWallet.
+func TestGetTxUsesStoreSyncedHeight(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		syncedHeight  int32
+		expectedConfs int32
+	}{
+		{
+			name:          "inline synced tip",
+			syncedHeight:  10,
+			expectedConfs: 10,
+		},
+		{
+			name:          "unknown synced tip",
+			syncedHeight:  -1,
+			expectedConfs: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Start a SQL-mode mock wallet (addrStore == nil)
+			// with only a GetTxDetail expectation so any GetWallet call
+			// fails. The transaction is mined at height 1.
+			minedDetails, _ := createMinedTxDetail(t)
+			storeDetails := txDetailInfoFromLegacy(minedDetails)
+			storeDetails.SyncedHeight = tc.syncedHeight
+			w, mocks := createStartedSQLWalletWithMocks(t)
+			mocks.store.On(
+				"GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+					WalletID: w.id,
+					Txid:     *TstTxHash,
+				},
+			).Return(storeDetails, nil).Once()
+
+			// Act: Get the transaction through the SQL-mode wallet.
+			details, err := w.GetTx(t.Context(), *TstTxHash)
+
+			// Assert: Confirmations reflect the inline SyncedHeight.
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedConfs, details.Confirmations)
+		})
+	}
+}
+
 // TestGetTxStatus tests that GetTx preserves every persisted transaction
 // status through the wallet-owned public contract.
 func TestGetTxStatus(t *testing.T) {
@@ -423,14 +474,14 @@ func TestGetTxStatus(t *testing.T) {
 	}
 }
 
-// TestGetTxNotFound tests that GetTx returns the correct error when a
-// transaction is not found.
+// TestGetTxNotFound tests that GetTx maps a store miss to ErrTxNotFound and
+// skips any follow-up wallet lookup on SQL wallets.
 func TestGetTxNotFound(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Create a test wallet with mocks and mock the TxDetails call
-	// to return nil, simulating a non-existing tx.
-	w, mocks := createStartedWalletWithMocks(t)
+	// Arrange: Use a SQL-mode mock wallet with only a GetTxDetail miss
+	// expectation so any unexpected GetWallet lookup fails the test.
+	w, mocks := createStartedSQLWalletWithMocks(t)
 	mocks.store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
 		WalletID: w.id,
 		Txid:     *TstTxHash,
