@@ -109,6 +109,8 @@ func TestApplySyncedBlocksErrorKeepsTip(t *testing.T) {
 
 	otherHash := blocks[1]
 	otherHash.Hash = chainhash.Hash{0xff}
+	otherTime := blocks[1]
+	otherTime.Timestamp = blocks[1].Timestamp.Add(time.Second)
 
 	tests := []struct {
 		name    string
@@ -121,6 +123,22 @@ func TestApplySyncedBlocksErrorKeepsTip(t *testing.T) {
 		stored:  []Block{blocks[0], otherHash, blocks[2]},
 		wantErr: ErrBlockMismatch,
 		wantMsg: "ensure synced block 1: block 2 header hash",
+	}, {
+		name:    "timestamp mismatch",
+		stored:  []Block{blocks[0], otherTime, blocks[2]},
+		wantErr: ErrBlockMismatch,
+		wantMsg: "ensure synced block 1: block 2 timestamp",
+	}, {
+		// The insert skipped a block whose hash is stored at another
+		// height, so no row exists at its own height.
+		name:    "missing row",
+		stored:  []Block{blocks[0], blocks[2]},
+		wantErr: ErrBlockNotFound,
+		wantMsg: "ensure synced block 1: block 2",
+	}, {
+		name:    "list error",
+		listErr: errBatchBlock,
+		wantErr: errBatchBlock,
 	}}
 
 	for _, tc := range tests {
