@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Collect and compare the fixed SQL benchmark workloads in CI."""
 
+import argparse
 import csv
 import hashlib
 import json
 import math
+import os
+import platform
 import re
 import subprocess
+import sys
+import time
 from decimal import Decimal
+from pathlib import Path
 
 PACKAGE = "github.com/btcsuite/btcwallet/wallet/bench"
 # Keep report areas and collection names in the same read API catalog.
@@ -326,3 +332,123 @@ def compare_results(output, enforce=False):
     failure |= report_startup(output, sources, workload, roles, identity, summary)
     (output / "summary.md").write_text("\n".join(summary) + "\n")
     return int(enforce and failure)
+
+
+def collect(head, base, backend, workload, output):
+    """collect uses the native runner with separate read and startup schedules."""
+    runner = Path(__file__).resolve().with_name("benchmark.sh")
+    output.mkdir(parents=True, exist_ok=False)
+    locations = {"base": base.resolve(), "head": head.resolve()}
+
+    # Bind results to the actual checkouts and their selected fixture inputs.
+    sources = {}
+    for role, location in locations.items():
+        sources[role] = harness_fingerprint(location, backend, workload)
+        sources[role]["revision"] = subprocess.check_output(
+            ["git", "-C", str(location), "rev-parse", "HEAD"], text=True,
+        ).strip()
+
+    candidate = sources["head"]
+    expected = {f"{name}/{workload}" for name in READ_BENCHMARKS}
+    if not candidate["common"] or not candidate["startup"] or set(candidate["requests"]) != expected:
+        raise ValueError("candidate SQL benchmark harness is unavailable")
+
+    mode = _comparison_mode(sources)
+    roles = ["base", "head"] if mode == "paired" else ["head"]
+    cpu_command = ["lscpu"] if sys.platform == "linux" else [
+        "sysctl", "-n", "machdep.cpu.brand_string",
+    ]
+    metadata = {
+        "backend": backend, "sources": sources, "complete": False, "runs": [],
+        "profile": {
+            "workload": workload, "samples": SAMPLES, "duration": DURATION,
+            "runner_sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
+        },
+        "environment": {
+            "host": platform.platform(),
+            "cpu": subprocess.check_output(cpu_command, text=True).strip(),
+            "docker": subprocess.check_output(["docker", "version"], text=True),
+            "runner_image": {key: os.getenv(key) for key in (
+                "ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH",
+                "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+            )},
+        },
+        "pull_request": {
+            "head": os.getenv("PR_HEAD_SHA"), "payload_base": os.getenv("PR_PAYLOAD_BASE"),
+            "payload_base_matches": os.getenv("PR_PAYLOAD_BASE") == sources["base"]["revision"],
+        },
+    }
+    metadata_path = output / "metadata.json"
+    metadata_path.write_text(json.dumps(metadata, indent=2))
+
+    # Alternate the read pair order to balance drift. Startup has one
+    # invocation per source; its selector runs each of the two modes once.
+    invocations = []
+    for index in range(SAMPLES):
+        order = roles if index % 2 == 0 else list(reversed(roles))
+        invocations.extend(
+            (role, str(index), "sql-ci", DURATION, READ_BENCHMARKS) for role in order
+        )
+    invocations.extend(
+        (role, "startup", "start-to-synced", "1x", STARTUP_BENCHMARKS) for role in roles
+    )
+
+    for role, sample, method, duration, names in invocations:
+        selector = f"^Benchmark({'|'.join(names)})$/^{workload}$"
+        environment = {**os.environ, "BENCH_PACKAGE": "./wallet/bench", "BENCH_CASE": selector}
+        print(f"{backend}: {role} {sample}", flush=True)
+        started = time.monotonic()
+        with (output / f"{role}-{sample}.log").open("w") as log:
+            result = subprocess.run(
+                ["bash", str(runner), method, backend, workload, "", duration,
+                 str(output / role)], cwd=locations[role], env=environment,
+                stdout=log, stderr=subprocess.STDOUT, check=False,
+            )
+
+        metadata["runs"].append({
+            "role": role, "sample": sample, "returncode": result.returncode,
+            "elapsed_seconds": time.monotonic() - started,
+        })
+        metadata_path.write_text(json.dumps(metadata, indent=2))
+        if result.returncode:
+            raise ValueError(f"{role}-{sample} failed; inspect its raw log")
+
+    metadata["complete"] = True
+    metadata_path.write_text(json.dumps(metadata, indent=2))
+    return 0
+
+
+def main():
+    """main exposes the fixed collection profiles and distinct exit statuses."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    report = commands.add_parser("report")
+    report.add_argument("--out", type=Path, required=True)
+    report.add_argument("--enforce", action="store_true")
+
+    collection = commands.add_parser("collect")
+    collection.add_argument("--head", type=Path, required=True)
+    collection.add_argument("--base", type=Path, required=True)
+    collection.add_argument("--backend", choices=("sqlite", "postgres"), required=True)
+    collection.add_argument("--workload", choices=("small-node", "medium-node"), required=True)
+    collection.add_argument("--out", type=Path, required=True)
+    arguments = parser.parse_args()
+
+    try:
+        if arguments.command == "collect":
+            return collect(arguments.head, arguments.base, arguments.backend,
+                           arguments.workload, arguments.out.resolve())
+        return compare_results(arguments.out, arguments.enforce)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        if arguments.command == "report":
+            arguments.out.mkdir(parents=True, exist_ok=True)
+            (arguments.out / "summary.md").write_text(
+                f"# Measurement error\n\n{error}\n"
+            )
+        print(f"benchmark CI: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    # Distinguish a regression from invalid evidence for workflow summaries.
+    sys.exit(main())
