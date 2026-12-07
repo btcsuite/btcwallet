@@ -132,23 +132,52 @@ func benchmarkStartToSynced(b *testing.B, method wallet.SyncMethod) {
 
 					// A public output census after time/profile capture lets
 					// receipts verify equivalent discovery across native modes.
-					utxos, err := wallets[0].ListUnspent(ctx, wallet.UtxoQuery{
-						MinConfs: 0,
-						MaxConfs: 999999,
-					})
-					require.NoError(b, err)
-
-					outputs := make([]string, 0, len(utxos))
-					for _, utxo := range utxos {
-						outputs = append(outputs, fmt.Sprintf(
-							"%s=%d", utxo.OutPoint.String(), utxo.Amount,
-						))
-					}
-					// Keep both census fields inside Go’s benchmark log limit.
-					b.Logf("startup outputs: %d, startup output set: %s",
-						len(utxos), strings.Join(outputs, ","))
+					assertSQLStartToSyncedDiscovery(
+						ctx, b, wallets[0], scenario, height,
+					)
+					// Keep census check outside timer and profile capture.
 				}()
 			}
 		})
 	}
+}
+
+// assertSQLStartToSyncedDiscovery verifies untimed post-sync UTXO counts and
+// confirmed hit-block heights and logs the compact output census line.
+func assertSQLStartToSyncedDiscovery(ctx context.Context, b *testing.B,
+	w *wallet.Wallet, scenario bwtest.SyncBenchmarkCase, height int32) {
+
+	b.Helper()
+
+	utxos, err := w.ListUnspent(ctx, wallet.UtxoQuery{
+		MinConfs: 0,
+		MaxConfs: 999999,
+	})
+	require.NoError(b, err)
+	require.Len(b, utxos, bwtest.SyncBenchmarkExpectedUTXOs(scenario))
+
+	txns, err := w.ListTxns(ctx, wallet.TxQuery{
+		StartHeight: 1,
+		EndHeight:   height,
+	})
+	require.NoError(b, err)
+
+	hitBlocks := bwtest.SyncBenchmarkUniqueHitBlocks(
+		len(txns), func(i int) int32 {
+			return txns[i].Block.Height
+		},
+	)
+
+	require.Equal(b, bwtest.SyncBenchmarkExpectedHitBlocks(scenario), hitBlocks)
+
+	outputs := make([]string, 0, len(utxos))
+	for _, utxo := range utxos {
+		outputs = append(outputs, fmt.Sprintf(
+			"%s=%d", utxo.OutPoint.String(), utxo.Amount,
+		))
+	}
+
+	// Keep census fields inside Go’s ten-line benchmark log limit.
+	b.Logf("startup outputs: %d, hit blocks: %d, startup output set: %s",
+		len(utxos), len(hitBlocks), strings.Join(outputs, ","))
 }

@@ -238,6 +238,22 @@ func SyncBenchmarkExpectedUTXOs(scenario SyncBenchmarkCase) int {
 	return int(scenario.Workload.NumUTXOs)
 }
 
+// SyncBenchmarkUniqueHitBlocks deduplicates adjacent heights from an
+// ordered sequence of count records, returning nil when count is zero.
+func SyncBenchmarkUniqueHitBlocks(count int,
+	heightAt func(int) int32) []int32 {
+
+	var hitBlocks []int32
+	for i := range count {
+		height := heightAt(i)
+		if len(hitBlocks) == 0 || hitBlocks[len(hitBlocks)-1] != height {
+			hitBlocks = append(hitBlocks, height)
+		}
+	}
+
+	return hitBlocks
+}
+
 // deriveSyncBenchmarkKeys derives all ordinary receiving, change, and closing
 // payment scripts and their private keys from workload.Seed, matching the
 // native key derivation order without opening a Wallet database.
