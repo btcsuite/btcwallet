@@ -995,11 +995,11 @@ func (s *syncer) requestScan(ctx context.Context, req *scanReq) error {
 // broadcastUnminedTxns retrieves all unmined transactions from the wallet and
 // retries their publication without recreating history deleted after the read.
 func (s *syncer) broadcastUnminedTxns(ctx context.Context) error {
+	// The sync loop owns this error: it ignores cancellation at shutdown and
+	// logs every other failure, so logging it here too would report a
+	// normal shutdown as an error.
 	txs, err := s.unminedTxns(ctx)
 	if err != nil {
-		log.Errorf("Unable to retrieve unconfirmed transactions to "+
-			"resend: %v", err)
-
 		return fmt.Errorf("failed to retrieve unconfirmed txs: %w", err)
 	}
 
@@ -2838,10 +2838,10 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 	s.closeSubscription()
 	s.setState(syncStateSyncing)
 
+	// Like the other sync-loop failures, the rewind error is logged once by
+	// the loop's owner, which ignores cancellation at shutdown.
 	err = s.rewindWallet(ctx, req.startBlock)
 	if err != nil {
-		log.Errorf("Failed to rewind sync status: %v", err)
-
 		return err
 	}
 
