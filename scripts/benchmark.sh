@@ -157,7 +157,7 @@ bench_out=$(cd "$bench_out" && pwd)
 bench_fixture_revision=v1
 # One runner-owned mount identity is shared by the client and real chain node.
 # Consumers require these exported values instead of inventing another volume.
-bench_fixture_volume=btcwallet-bench-fixtures
+bench_fixture_volume=${BENCH_FIXTURE_VOLUME:-btcwallet-bench-fixtures}
 bench_fixture_root=/fixtures
 bench_schema=
 case "$bench_db" in
@@ -170,7 +170,7 @@ esac
 # Startup keeps its own fixture namespace and memory budget.
 bench_memory=4g
 if [[ "$bench_method" == start-to-synced ]]; then
-    bench_fixture_revision=v3
+    bench_fixture_revision=v1
     bench_memory=16g
 fi
 bench_gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
