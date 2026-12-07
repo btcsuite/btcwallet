@@ -233,15 +233,41 @@ func resolveMasterFingerprintForAccount(ns walletdb.ReadBucket,
 	return nil, nil //nolint:nilnil // Absence triggers the wallet fallback.
 }
 
+// committedAccountProperties reads an account's waddrmgr properties with the
+// name its snapshot holds. waddrmgr updates its cached account name inside
+// the rename transaction, before that transaction commits, so the cache can
+// hold a name this read's snapshot does not. Reading the name from the
+// snapshot keeps a later lookup by that name on the same account.
+func committedAccountProperties(ns walletdb.ReadBucket,
+	scopedMgr waddrmgr.AccountStore,
+	accountNumber uint32) (*waddrmgr.AccountProperties, error) {
+
+	props, err := scopedMgr.AccountProperties(ns, accountNumber)
+	if err != nil {
+		return nil, translateAccountErr(err, db.ErrAccountNotFound)
+	}
+
+	if accountNumber == waddrmgr.ImportedAddrAccount {
+		return props, nil
+	}
+
+	props.AccountName, err = scopedMgr.AccountName(ns, accountNumber)
+	if err != nil {
+		return nil, translateAccountErr(err, db.ErrAccountNotFound)
+	}
+
+	return props, nil
+}
+
 // loadAccountInfo materializes a db.AccountInfo from waddrmgr's
 // AccountProperties + IsImportedAccount classifier.
 func loadAccountInfo(ns walletdb.ReadBucket,
 	scopedMgr waddrmgr.AccountStore, accountNumber uint32,
 	walletWatchOnly bool) (*db.AccountInfo, error) {
 
-	props, err := scopedMgr.AccountProperties(ns, accountNumber)
+	props, err := committedAccountProperties(ns, scopedMgr, accountNumber)
 	if err != nil {
-		return nil, translateAccountErr(err, db.ErrAccountNotFound)
+		return nil, err
 	}
 
 	accountIsImported, err := scopedMgr.IsImportedAccount(
