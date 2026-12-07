@@ -112,10 +112,24 @@ func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
 	walletID uint32, txIDs []int64) (
 	map[int64][]db.TxOwnedOutput, error) {
 
+	// Reads outside one snapshot can return a row twice, and the query
+	// repeats rows for a repeated ID.
+	seen := make(map[int64]struct{}, len(txIDs))
+
+	uniqueIDs := make([]int64, 0, len(txIDs))
+	for _, txID := range txIDs {
+		if _, ok := seen[txID]; ok {
+			continue
+		}
+
+		seen[txID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, txID)
+	}
+
 	rows, err := o.q.ListOwnedOutputsByTxIDs(
 		ctx, sqlc.ListOwnedOutputsByTxIDsParams{
-			WalletID: int64(walletID),
-			TxIds:    txIDs,
+			WalletID:  int64(walletID),
+			TxIdsJson: rowIDsJSON(uniqueIDs),
 		},
 	)
 	if err != nil {
