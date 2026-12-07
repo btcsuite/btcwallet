@@ -185,6 +185,37 @@ func TestGetTxDetailWithOpsLoadOutputsError(t *testing.T) {
 	require.ErrorContains(t, err, "load tx detail outputs")
 }
 
+// TestGetTxDetailWithOpsCoinbaseSkipsInputs verifies that the shared
+// GetTxDetail helper does not query owned inputs for a coinbase, which records
+// no prevouts.
+func TestGetTxDetailWithOpsCoinbaseSkipsInputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Return one coinbase base row and one owned output. The mock
+	// fails the test if LoadTxOwnedInputs is called.
+	tx := testCoinbaseMsgTx()
+	query := GetTxDetailQuery{WalletID: 10, Txid: tx.TxHash()}
+	base := testTxDetailBase(t, 57, tx, testBlock(145), TxStatusPublished, "")
+	wantOutputs := []TxOwnedOutput{{Index: 0, Amount: 1}}
+	ops := &mockGetTxDetailOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
+	ops.On(
+		"LoadTxOwnedOutputs", mock.Anything, uint32(10), int64(57),
+	).Return(wantOutputs, nil).Once()
+
+	// Act: Run the shared detail workflow.
+	detail, err := GetTxDetailWithOps(context.Background(), query, ops)
+
+	// Assert: The detail keeps its outputs and has no owned inputs.
+	require.NoError(t, err)
+	require.Equal(t, wantOutputs, detail.OwnedOutputs)
+	require.Empty(t, detail.OwnedInputs)
+}
+
 // TestGetTxDetailWithOpsLoadInputsError verifies that the shared GetTxDetail
 // helper wraps an owned-input load failure with the workflow stage context.
 func TestGetTxDetailWithOpsLoadInputsError(t *testing.T) {

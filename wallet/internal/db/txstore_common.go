@@ -222,9 +222,15 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 		return nil, fmt.Errorf("load tx detail outputs: %w", err)
 	}
 
-	ownedInputs, err := ops.LoadTxOwnedInputs(ctx, query.WalletID, base.ID)
-	if err != nil {
-		return nil, fmt.Errorf("load tx detail inputs: %w", err)
+	// A coinbase has no recorded prevouts, so skip its input query.
+	var ownedInputs []TxOwnedInput
+	if !blockchain.IsCoinBaseTx(msgTxs[0]) {
+		ownedInputs, err = ops.LoadTxOwnedInputs(
+			ctx, query.WalletID, base.ID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("load tx detail inputs: %w", err)
+		}
 	}
 
 	return buildTxDetailInfo(base, msgTxs[0], ownedInputs, ownedOutputs)
