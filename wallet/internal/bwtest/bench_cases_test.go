@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -476,6 +477,189 @@ func TestSyncBenchmarkUniqueSeedsAndScripts(t *testing.T) {
 	require.Len(t, seenScripts, expectedScripts)
 }
 
+// newTestSyncCoinbases builds count synthetic miner coinbase transactions and
+// registers their outputs in a prevout fetcher for script verification.
+func newTestSyncCoinbases(t *testing.T, count int) ([]*wire.MsgTx,
+	*txscript.MultiPrevOutFetcher) {
+
+	t.Helper()
+
+	addr, minerKey, err := syncBenchmarkMinerAddress()
+	require.NoError(t, err)
+
+	defer minerKey.Zero()
+
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	coinbases := make([]*wire.MsgTx, 0, count)
+	prevouts := txscript.NewMultiPrevOutFetcher(nil)
+
+	for i := range count {
+		cb := wire.NewMsgTx(syncBenchmarkTxVersion)
+		cb.AddTxIn(wire.NewTxIn(&wire.OutPoint{
+			Index: ^uint32(0),
+		}, []byte{1, byte(i + 1)}, nil))
+		cb.AddTxOut(wire.NewTxOut(5_000_000_000, script))
+		coinbases = append(coinbases, cb)
+		prevouts.AddPrevOut(
+			wire.OutPoint{Hash: cb.TxHash()}, cb.TxOut[0],
+		)
+	}
+
+	return coinbases, prevouts
+}
+
+// TestBuildSyncBenchmarkTargetPlanControls verifies that control target plans
+// build both the 10-block seed-signed smoke plan (exercising P2WPKH and P2TR
+// witness execution under StandardVerifyFlags) and the 1,000-block empty plan.
+func TestBuildSyncBenchmarkTargetPlanControls(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: synthesize one miner coinbase tx for smoke deposit funding.
+	coinbases, prevouts := newTestSyncCoinbases(t, 1)
+
+	// Act: build both the smoke and empty control target plans.
+	smoke, err := buildSyncBenchmarkTargetPlan(
+		t.Context(), syncBenchmarkTargetSmoke, coinbases,
+	)
+	require.NoError(t, err)
+	empty, err := buildSyncBenchmarkTargetPlan(
+		t.Context(), syncBenchmarkTargetEmpty, nil,
+	)
+	require.NoError(t, err)
+
+	// Assert: smoke executes all 204 seed-signed transactions at block 5 under
+	// StandardVerifyFlags, while empty stays coinbase-only across 1,000 blocks.
+	require.Equal(t, int32(10), smoke.blocks)
+	require.True(t, smoke.withBackground)
+	require.Equal(t, 204, smoke.totalGraphTxs)
+	require.Len(t, smoke.blockTxs, 1)
+	require.Len(t, smoke.blockTxs[5], 204)
+	require.Empty(t, smoke.blockLimit)
+
+	for _, tx := range smoke.blockTxs[5] {
+		fee := verifySyncBenchmarkSpend(t, tx, prevouts)
+		require.GreaterOrEqual(t, fee, int64(0))
+	}
+
+	require.Equal(t, int32(1000), empty.blocks)
+	require.False(t, empty.withBackground)
+	require.Zero(t, empty.totalGraphTxs)
+	require.Empty(t, empty.blockTxs)
+	require.Empty(t, empty.blockLimit)
+}
+
+// TestBuildSyncBenchmarkTargetPlanPopulated verifies the shared 1,000-block
+// populated plan's block-4 fan-out, disjoint outpoint graph, hit-block caps,
+// and strict block weight margin below 4,000,000 WU.
+func TestBuildSyncBenchmarkTargetPlanPopulated(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: create five synthetic miner coinbases representing base heights
+	// 1, 5, 6, 7, and 8 plus a measured single-payment background bound with
+	// two WU of DER-signature headroom.
+	coinbases, prevouts := newTestSyncCoinbases(t, 5)
+	probe, err := buildSyncBenchmarkFunding(coinbases[:1], 1)
+	require.NoError(t, err)
+	probeBg, err := buildSyncBenchmarkBackground(
+		t.Context(), []*wire.MsgTx{probe},
+	)
+	require.NoError(t, err)
+
+	bgTx := probeBg[0]
+	bgTxWeight := int64(3*bgTx.SerializeSizeStripped()+bgTx.SerializeSize()) + 2
+
+	// Act: build the complete populated target plan across all cases.
+	plan, err := buildSyncBenchmarkTargetPlan(
+		t.Context(), syncBenchmarkTargetPopulated, coinbases,
+	)
+	require.NoError(t, err)
+
+	// Assert: block 4 executes the 5-in/233-out deposit fan-out cleanly with
+	// positive change margin, all 47,532 case txns maintain creation-before-
+	// spend without double spends, caps match hit blocks, and weights stay
+	// strictly under 4,000,000 WU per block.
+	const (
+		expectedFanoutOuts = 233
+		expectedGraphTxns  = 47532
+		minDepositOutSat   = 100_000_000 + syncBenchmarkDepositFee + 1
+		coinbaseReserveWU  = 2_000
+		largeHits10Start   = 97
+		largeHits10Step    = 100
+		mediumHits1Height  = 502
+	)
+
+	require.Equal(t, int32(1000), plan.blocks)
+	require.True(t, plan.withBackground)
+	require.Equal(t, expectedGraphTxns, plan.totalGraphTxs)
+	require.Len(t, plan.blockTxs[syncBenchmarkDepositFanoutBlock], 1)
+
+	fanout := plan.blockTxs[syncBenchmarkDepositFanoutBlock][0]
+	require.Len(t, fanout.TxIn, 5)
+	require.Len(t, fanout.TxOut, expectedFanoutOuts)
+	fanoutFee := verifySyncBenchmarkSpend(t, fanout, prevouts)
+	require.GreaterOrEqual(t, fanoutFee, int64(syncBenchmarkDepositFee))
+	maxFanoutFee := int64(syncBenchmarkDepositFee + expectedFanoutOuts)
+	require.Less(t, fanoutFee, maxFanoutFee)
+
+	fanoutHash := fanout.TxHash()
+	unspent := make(map[wire.OutPoint]bool, expectedFanoutOuts)
+
+	for i, output := range fanout.TxOut {
+		require.GreaterOrEqual(t, output.Value, int64(minDepositOutSat))
+
+		unspent[wire.OutPoint{Hash: fanoutHash, Index: uint32(i)}] = true
+	}
+
+	spentFanoutIndexes := make(map[uint32]bool, expectedFanoutOuts)
+	for height := int32(1); height <= plan.blocks; height++ {
+		blockWeight := int64(coinbaseReserveWU)
+		lanes := syncBenchmarkBackgroundLanes
+
+		if limit, capped := plan.blockLimit[height]; capped {
+			lanes = limit
+		}
+
+		blockWeight += int64(lanes) * bgTxWeight
+
+		for _, tx := range plan.blockTxs[height] {
+			w := 3*tx.SerializeSizeStripped() + tx.SerializeSize()
+			blockWeight += int64(w)
+
+			if height == syncBenchmarkDepositFanoutBlock {
+				continue
+			}
+
+			for _, txIn := range tx.TxIn {
+				point := txIn.PreviousOutPoint
+				require.True(t, unspent[point], "h=%d p=%s", height, point)
+				delete(unspent, point)
+
+				if point.Hash == fanoutHash {
+					spentFanoutIndexes[point.Index] = true
+				}
+			}
+
+			txid := tx.TxHash()
+			for index := range tx.TxOut {
+				unspent[wire.OutPoint{Hash: txid, Index: uint32(index)}] = true
+			}
+		}
+
+		require.Less(t, blockWeight, int64(blockchain.MaxBlockWeight))
+	}
+
+	require.Len(t, spentFanoutIndexes, expectedFanoutOuts)
+
+	lim := map[int32]int{mediumHits1Height: syncBenchmarkTrimmedPayments}
+	for h := int32(largeHits10Start); h < plan.blocks; h += largeHits10Step {
+		lim[h] = syncBenchmarkTrimmedPayments
+	}
+
+	require.Equal(t, lim, plan.blockLimit)
+}
+
 // TestSyncBackgroundBuildsValidSpends checks two successive real payment blocks
 // so rolling change, independent lanes and valid signatures are exercised.
 func TestSyncBackgroundBuildsValidSpends(t *testing.T) {
@@ -483,23 +667,7 @@ func TestSyncBackgroundBuildsValidSpends(t *testing.T) {
 
 	// Arrange: give three distinct coinbases to the same fixed preparation
 	// miner. The small fan-out is a dependency, not the operation under test.
-	addr, key, err := syncBenchmarkMinerAddress()
-	require.NoError(t, err)
-
-	defer key.Zero()
-
-	script, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
-
-	var funding []*wire.MsgTx
-	for height := byte(2); height <= 4; height++ {
-		parent := wire.NewMsgTx(2)
-		parent.AddTxIn(wire.NewTxIn(&wire.OutPoint{
-			Index: ^uint32(0),
-		}, []byte{1, height}, nil))
-		parent.AddTxOut(wire.NewTxOut(5_000_000_000, script))
-		funding = append(funding, parent)
-	}
+	funding, prevouts := newTestSyncCoinbases(t, 3)
 
 	fanout, err := buildSyncBenchmarkFunding(funding, 3)
 	require.NoError(t, err)
@@ -517,13 +685,6 @@ func TestSyncBackgroundBuildsValidSpends(t *testing.T) {
 	// input must reference a known output, execute and conserve total value.
 	require.Len(t, first, 3)
 	require.Len(t, second, 3)
-
-	prevouts := txscript.NewMultiPrevOutFetcher(nil)
-	for _, parent := range funding {
-		prevouts.AddPrevOut(
-			wire.OutPoint{Hash: parent.TxHash()}, parent.TxOut[0],
-		)
-	}
 
 	transactions := append([]*wire.MsgTx{fanout}, first...)
 

@@ -453,6 +453,123 @@ type syncBenchmarkFundingOutput struct {
 	txOut    *wire.TxOut
 }
 
+// syncBenchmarkTargetPlan holds pre-signed non-background txns and caps.
+type syncBenchmarkTargetPlan struct {
+	blocks         int32
+	withBackground bool
+	blockTxs       map[int32][]*wire.MsgTx
+	blockLimit     map[int32]int
+	totalGraphTxs  int
+}
+
+// buildSyncBenchmarkTargetPlan signs and places case histories for targetID.
+func buildSyncBenchmarkTargetPlan(ctx context.Context, targetID string,
+	coinbases []*wire.MsgTx) (*syncBenchmarkTargetPlan, error) {
+
+	// Filter to history-bearing cases for targetID: zero-hit cases can share a
+	// target without consuming modeled deposit outputs, and summing
+	// NumFundingUTXOs sizes the shared deposit funding.
+	allCases := SyncBenchmarkCases()
+
+	var (
+		cases         = make([]SyncBenchmarkCase, 0, len(allCases))
+		totalDeposits int
+	)
+	for _, s := range allCases {
+		if s.TargetID != targetID || len(s.HistoryBlocks) == 0 {
+			continue
+		}
+
+		cases = append(cases, s)
+		totalDeposits += int(s.Workload.NumFundingUTXOs)
+	}
+
+	// Keep the smoke window short so verification stays fast while exercising
+	// background lanes; hold catch-up length constant across the full windows
+	// so coinbase-only cases serve as controls for populated cases.
+	plan := &syncBenchmarkTargetPlan{
+		blocks:     syncBenchmarkHistoryBlockCount,
+		blockTxs:   make(map[int32][]*wire.MsgTx),
+		blockLimit: make(map[int32]int),
+	}
+
+	switch targetID {
+	case syncBenchmarkTargetSmoke:
+		plan.blocks = syncBenchmarkSmokeBlockCount
+		plan.withBackground = true
+	case syncBenchmarkTargetPopulated:
+		plan.withBackground = true
+	}
+
+	if totalDeposits == 0 {
+		return plan, nil
+	}
+
+	outs, err := targetCaseFunding(targetID, coinbases, totalDeposits, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	// Assign contiguous slices so nonzero seeds claim disjoint deposits.
+	offset := 0
+	for _, s := range cases {
+		end := offset + int(s.Workload.NumFundingUTXOs)
+
+		txs, err := signSyncBenchmarkHistory(ctx, s.Workload, outs[offset:end])
+		if err != nil {
+			return nil, fmt.Errorf("sign %s: %w", s.ID, err)
+		}
+
+		offset = end
+
+		placeSyncTargetCase(plan, s, txs)
+	}
+
+	return plan, nil
+}
+
+// placeSyncTargetCase assigns signed transactions to scheduled catch-up blocks.
+func placeSyncTargetCase(plan *syncBenchmarkTargetPlan, s SyncBenchmarkCase,
+	txs []*wire.MsgTx) {
+
+	plan.totalGraphTxs += len(txs)
+	for index, tx := range txs {
+		h := s.HistoryBlocks[index]
+		plan.blockTxs[h] = append(plan.blockTxs[h], tx)
+
+		if s.HitBlockBackgroundPayments > 0 {
+			plan.blockLimit[h] = s.HitBlockBackgroundPayments
+		}
+	}
+}
+
+// targetCaseFunding returns flat deposit outputs and adds populated fan-out.
+func targetCaseFunding(targetID string, coinbases []*wire.MsgTx, total int,
+	plan *syncBenchmarkTargetPlan) ([]syncBenchmarkFundingOutput, error) {
+
+	// Pool populated deposits into block 4; smoke spends coinbase 0.
+	fanout := coinbases[0]
+	if targetID == syncBenchmarkTargetPopulated {
+		built, err := buildSyncBenchmarkFunding(coinbases, total)
+		if err != nil {
+			return nil, fmt.Errorf("build deposit fan-out: %w", err)
+		}
+
+		fanout = built
+		plan.blockTxs[syncBenchmarkDepositFanoutBlock] = []*wire.MsgTx{fanout}
+	}
+
+	hash := fanout.TxHash()
+	outputs := make([]syncBenchmarkFundingOutput, len(fanout.TxOut))
+
+	for i, txOut := range fanout.TxOut {
+		op := wire.OutPoint{Hash: hash, Index: uint32(i)}
+		outputs[i] = syncBenchmarkFundingOutput{outPoint: op, txOut: txOut}
+	}
+
+	return outputs, nil
+}
+
 // signSyncBenchmarkHistory signs modeled inputs with seed-derived keys.
 func signSyncBenchmarkHistory(ctx context.Context, w NodeBenchmarkWorkload,
 	funding []syncBenchmarkFundingOutput) ([]*wire.MsgTx, error) {
