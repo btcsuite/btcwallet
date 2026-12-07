@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/rpcclient"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -27,27 +26,24 @@ const (
 	syncBenchmarkMaturityBlocks = 103
 
 	// Reserve the deposit coinbase independently of background fan-out.
-	walletDepositHeight int64 = 1
-	firstFundingHeight  int64 = 2
-	lastFundingHeight   int64 = 4
+	walletDepositHeight       int64 = 1
+	firstFundingHeight        int64 = 2
+	lastFundingHeight         int64 = 4
+	populatedDepositCoinbases       = 4
 )
 
 // PrepareSyncBenchmarkBase saves one maturity/fan-out base for all cases.
-// Returned target paths use the chain case ID independently of Wallet inputs.
-func PrepareSyncBenchmarkBase(ctx context.Context, tb testing.TB,
-	caseID string) (string, string) {
-
+func PrepareSyncBenchmarkBase(ctx context.Context, tb testing.TB) string {
 	tb.Helper()
 
 	root := os.Getenv("BTCWALLET_BENCH_SYNC_FIXTURE_DIR")
 	require.NotEmpty(tb, root, "use the shared Docker benchmark runner")
 	base := filepath.Join(root, "chain", "base")
-	target := filepath.Join(root, "chain", caseID, "target")
 
 	_, err := os.Stat(base)
 	if !errors.Is(err, os.ErrNotExist) {
 		require.NoError(tb, err)
-		return base, target
+		return base
 	}
 
 	// The fixed miner key owns all coinbases; model deposits can later spend
@@ -98,69 +94,74 @@ func PrepareSyncBenchmarkBase(ctx context.Context, tb testing.TB,
 	tb.Logf("chain base preparation: %s; lanes=%d result=%s",
 		time.Since(started), syncBenchmarkBackgroundLanes, result)
 
-	return base, target
+	return base
 }
 
-// PrepareSyncBenchmarkTargetHistory builds the wallet history for a missing
-// target while the wallet can sign. The bool tells the caller to publish the
-// target after disconnection, including cases without any wallet history.
-func PrepareSyncBenchmarkTargetHistory(ctx context.Context, tb testing.TB,
-	target string, rpc *rpcclient.Client, scenario SyncBenchmarkCase,
-	scripts [][]byte,
-	sign func(context.Context, *wire.MsgTx, int, *wire.TxOut,
-		*txscript.TxSigHashes, txscript.SigHashType) (wire.TxWitness,
-		error)) ([]*wire.MsgTx, bool) {
+// syncBenchmarkTargetCoinbaseHeights returns the mature base coinbase heights
+// consumed by the shared chain target identified by targetID.
+func syncBenchmarkTargetCoinbaseHeights(targetID string) []int64 {
+	switch targetID {
+	case syncBenchmarkTargetSmoke:
+		return []int64{walletDepositHeight}
+	case syncBenchmarkTargetPopulated:
+		heights := make([]int64, 0, 1+populatedDepositCoinbases)
+		heights = append(heights, walletDepositHeight)
+
+		for offset := range int64(populatedDepositCoinbases) {
+			heights = append(heights, lastFundingHeight+1+offset)
+		}
+
+		return heights
+	default:
+		return nil
+	}
+}
+
+// PrepareSyncBenchmarkTarget resolves the closed regtest chain target for
+// scenario, mining and saving it on demand from PrepareSyncBenchmarkBase.
+func PrepareSyncBenchmarkTarget(ctx context.Context, tb testing.TB,
+	scenario SyncBenchmarkCase) string {
 
 	tb.Helper()
+
+	root := os.Getenv("BTCWALLET_BENCH_SYNC_FIXTURE_DIR")
+	require.NotEmpty(tb, root, "use the shared Docker benchmark runner")
+	target := filepath.Join(root, "chain", scenario.TargetID, "target")
 
 	_, err := os.Stat(target)
 	if !errors.Is(err, os.ErrNotExist) {
 		require.NoError(tb, err)
-		return nil, false
+		return target
 	}
 
-	// Controls still need a target, but have no inputs for the wallet signer.
-	if len(scenario.HistoryBlocks) == 0 {
-		return nil, true
-	}
+	base := PrepareSyncBenchmarkBase(ctx, tb)
+	dir, _, rpc, stop := RestoreSyncBenchmarkNode(ctx, tb, base)
+	heights := syncBenchmarkTargetCoinbaseHeights(scenario.TargetID)
+	coinbases := make([]*wire.MsgTx, 0, len(heights))
 
-	// Single-deposit cases retain their original ancestor. Larger cases
-	// spend later base coinbases, after the three used for background lanes.
-	// Their placement leaves each coinbase mature when its deposit is mined.
-	deposits := scenario.Workload.NumFundingUTXOs
-
-	firstHeight := walletDepositHeight
-	if deposits > 1 {
-		firstHeight = lastFundingHeight + 1
-	}
-
-	funding := make([]syncBenchmarkFundingOutput, 0, deposits)
-	for index := range deposits {
-		hash, err := rpc.GetBlockHash(firstHeight + int64(index))
+	for _, height := range heights {
+		hash, err := rpc.GetBlockHash(height)
 		require.NoError(tb, err)
 		block, err := rpc.GetBlock(hash)
 		require.NoError(tb, err)
 
-		tx := block.Transactions[0]
-		funding = append(funding, syncBenchmarkFundingOutput{
-			outPoint: wire.OutPoint{Hash: tx.TxHash()},
-			txOut:    tx.TxOut[0],
-		})
+		coinbases = append(coinbases, block.Transactions[0])
 	}
 
-	history, err := buildSyncBenchmarkHistory(
-		ctx, scenario.Workload, scripts, funding, sign,
+	plan, err := buildSyncBenchmarkTargetPlan(
+		ctx, scenario.TargetID, coinbases,
 	)
 	require.NoError(tb, err)
+	mineSyncBenchmarkTarget(ctx, tb, dir, target, rpc, stop, plan)
 
-	return history, true
+	return target
 }
 
-// SaveSyncBenchmarkTarget mines the already signed model only after its Wallet
-// has stopped. Publish this target before saving the still-closed native DB.
-func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
+// mineSyncBenchmarkTarget mines the planned target blocks over the restored
+// base node and publishes the stopped directory.
+func mineSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 	target string, rpc *rpcclient.Client, stop func(),
-	scenario SyncBenchmarkCase, history []*wire.MsgTx) {
+	plan *syncBenchmarkTargetPlan) {
 
 	tb.Helper()
 
@@ -173,9 +174,9 @@ func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 	require.NoError(tb, err)
 
 	var previous, held []*wire.MsgTx
-	if scenario.WithBackgroundPayments {
-		// The common base ends with exactly the miner fan-out. Later blocks
-		// consume only its rolling change, never a retained full-chain graph.
+	if plan.withBackground {
+		// The common base ends with exactly the miner fan-out. Later
+		// blocks consume only its rolling change, never a full graph.
 		hash, err := rpc.GetBestBlockHash()
 		require.NoError(tb, err)
 		block, err := rpc.GetBlock(hash)
@@ -184,40 +185,32 @@ func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 		previous = block.Transactions[1:]
 	}
 
-	next := 0
-
 	background := 0
-	for height := int32(1); height <= scenario.Blocks; height++ {
+	for height := int32(1); height <= plan.blocks; height++ {
 		require.NoError(tb, ctx.Err())
 
 		var payments []*wire.MsgTx
-		if scenario.WithBackgroundPayments {
+		if plan.withBackground {
 			payments, err = buildSyncBenchmarkBackground(ctx, previous)
 			require.NoError(tb, err)
 
-			// Payments held from a capped block spend outputs mined two
-			// blocks ago and stand in for their lanes' new payments.
+			// Held payments replace their lanes' new payments.
 			payments = slices.Concat(held, payments)
 			held = nil
 		}
 
-		// Take same-block ancestors before descendants in the shared
-		// graph's original order. Empty controls have no Wallet history.
-		first := next
-		for next < len(history) && scenario.HistoryBlocks[next] == height {
-			next++
-		}
+		// Place block transactions after rolling background lanes while
+		// honoring capped hit-block payment limits.
+		history := plan.blockTxs[height]
 
-		// A capped hit block holds the remaining lanes for the next block,
-		// so every lane continues and later blocks keep their full load.
-		limit := scenario.HitBlockBackgroundPayments
-		if next > first && limit > 0 && len(payments) > limit {
+		limit := plan.blockLimit[height]
+		if limit > 0 && len(payments) > limit {
 			held = payments[limit:]
 			payments = payments[:limit]
 		}
 
 		previous = payments
-		transactions := slices.Concat(payments, history[first:next])
+		transactions := slices.Concat(payments, history)
 
 		// An allocated empty slice encodes as [], which generateblock
 		// requires for coinbase-only blocks. Mining stays outside timing.
@@ -243,10 +236,10 @@ func SaveSyncBenchmarkTarget(ctx context.Context, tb testing.TB, dir,
 	stop()
 	saveSyncBenchmarkDirectory(tb, dir, target)
 	// One summary survives Go's ten-line successful benchmark log limit.
-	// Per-block identities remain in the closed target for separate inspection.
 	tb.Logf("chain target preparation: %s; tip=%d:%s "+
 		"blocks=%d background=%d graph=%d", time.Since(started),
-		tip.Blocks, tip.BestBlockHash, scenario.Blocks, background, next)
+		tip.Blocks, tip.BestBlockHash, plan.blocks, background,
+		plan.totalGraphTxs)
 }
 
 // RestoreSyncBenchmarkNode opens a private copy. Scratch cleanup is registered

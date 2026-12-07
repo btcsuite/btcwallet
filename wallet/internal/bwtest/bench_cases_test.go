@@ -145,7 +145,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		targetID string
 		workload string
 		blocks   int32
-		noise    bool
 		matches  int
 		txns     int
 		first    int32
@@ -158,7 +157,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetSmoke,
 			workload: "small-node",
 			blocks:   10,
-			noise:    true,
 			matches:  1,
 			first:    5,
 			last:     5,
@@ -175,14 +173,12 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
-			noise:    true,
 		},
 		{
 			id:       "hits-1",
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  1,
 			first:    501,
 			last:     501,
@@ -193,7 +189,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  10,
 			first:    95,
 			last:     995,
@@ -204,7 +199,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  100,
 			first:    8,
 			last:     998,
@@ -215,7 +209,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  100,
 			txns:     2040,
 			first:    9,
@@ -227,7 +220,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  100,
 			txns:     20400,
 			first:    10,
@@ -251,14 +243,12 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
-			noise:    true,
 		},
 		{
 			id:       "medium-hits-10",
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  10,
 			txns:     2040,
 			first:    96,
@@ -270,14 +260,12 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
-			noise:    true,
 		},
 		{
 			id:       "large-hits-10",
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  10,
 			txns:     20400,
 			first:    97,
@@ -290,7 +278,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
-			noise:    true,
 			matches:  1,
 			txns:     2040,
 			first:    502,
@@ -315,8 +302,6 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		require.Equal(t, test.id, scenario.ID)
 		require.Equal(t, test.targetID, scenario.TargetID)
 		require.Equal(t, test.workload, scenario.Workload.ID)
-		require.Equal(t, test.blocks, scenario.Blocks)
-		require.Equal(t, test.noise, scenario.WithBackgroundPayments)
 		require.Equal(t, test.hitCap, scenario.HitBlockBackgroundPayments)
 
 		if test.matches == 0 {
@@ -345,7 +330,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		for index, height := range scenario.HistoryBlocks {
 			require.GreaterOrEqual(t, height, previous)
 			require.Positive(t, height)
-			require.LessOrEqual(t, height, scenario.Blocks)
+			require.LessOrEqual(t, height, test.blocks)
 
 			if len(records[index].Credits) != 0 {
 				matched[height] = true
@@ -519,7 +504,13 @@ func TestBuildSyncBenchmarkTargetPlanControls(t *testing.T) {
 	// Arrange: synthesize one miner coinbase tx for smoke deposit funding.
 	coinbases, prevouts := newTestSyncCoinbases(t, 1)
 
-	// Act: build both the smoke and empty control target plans.
+	// Act: resolve control coinbase heights and build both control plans.
+	smokeHeights := syncBenchmarkTargetCoinbaseHeights(
+		syncBenchmarkTargetSmoke,
+	)
+	emptyHeights := syncBenchmarkTargetCoinbaseHeights(
+		syncBenchmarkTargetEmpty,
+	)
 	smoke, err := buildSyncBenchmarkTargetPlan(
 		t.Context(), syncBenchmarkTargetSmoke, coinbases,
 	)
@@ -529,8 +520,11 @@ func TestBuildSyncBenchmarkTargetPlanControls(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Assert: smoke executes all 204 seed-signed transactions at block 5 under
-	// StandardVerifyFlags, while empty stays coinbase-only across 1,000 blocks.
+	// Assert: smoke uses coinbase height 1 and executes all 204 seed-signed
+	// transactions at block 5 under StandardVerifyFlags, while empty stays
+	// coinbase-only with no consumed coinbase heights across 1,000 blocks.
+	require.Equal(t, []int64{1}, smokeHeights)
+	require.Nil(t, emptyHeights)
 	require.Equal(t, int32(10), smoke.blocks)
 	require.True(t, smoke.withBackground)
 	require.Equal(t, 204, smoke.totalGraphTxs)
@@ -556,10 +550,13 @@ func TestBuildSyncBenchmarkTargetPlanControls(t *testing.T) {
 func TestBuildSyncBenchmarkTargetPlanPopulated(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: create five synthetic miner coinbases representing base heights
-	// 1, 5, 6, 7, and 8 plus a measured single-payment background bound with
-	// two WU of DER-signature headroom.
-	coinbases, prevouts := newTestSyncCoinbases(t, 5)
+	// Arrange: resolve populated coinbase heights, synthesize matching miner
+	// coinbases, and measure a single-payment background bound with two WU of
+	// DER-signature headroom.
+	heights := syncBenchmarkTargetCoinbaseHeights(
+		syncBenchmarkTargetPopulated,
+	)
+	coinbases, prevouts := newTestSyncCoinbases(t, len(heights))
 	probe, err := buildSyncBenchmarkFunding(coinbases[:1], 1)
 	require.NoError(t, err)
 	probeBg, err := buildSyncBenchmarkBackground(
@@ -590,6 +587,7 @@ func TestBuildSyncBenchmarkTargetPlanPopulated(t *testing.T) {
 		mediumHits1Height  = 502
 	)
 
+	assertPopulatedCoinbaseHeights(t, heights)
 	require.Equal(t, int32(1000), plan.blocks)
 	require.True(t, plan.withBackground)
 	require.Equal(t, expectedGraphTxns, plan.totalGraphTxs)
@@ -658,6 +656,24 @@ func TestBuildSyncBenchmarkTargetPlanPopulated(t *testing.T) {
 	}
 
 	require.Equal(t, lim, plan.blockLimit)
+}
+
+// assertPopulatedCoinbaseHeights verifies that populated target coinbase
+// heights match base blocks outside the funding fan-out range and are mature by
+// block syncBenchmarkDepositFanoutBlock.
+func assertPopulatedCoinbaseHeights(t *testing.T, heights []int64) {
+	t.Helper()
+
+	require.Equal(t, []int64{1, 5, 6, 7, 8}, heights)
+
+	maturity := int32(chaincfg.RegressionNetParams.CoinbaseMaturity)
+
+	fanoutHeight := syncBenchmarkBaseHeight + syncBenchmarkDepositFanoutBlock
+	for _, h := range heights {
+		inFunding := h >= firstFundingHeight && h <= lastFundingHeight
+		require.False(t, inFunding)
+		require.GreaterOrEqual(t, fanoutHeight-int32(h), maturity)
+	}
 }
 
 // TestSyncBackgroundBuildsValidSpends checks two successive real payment blocks

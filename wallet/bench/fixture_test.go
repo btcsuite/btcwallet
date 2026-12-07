@@ -23,11 +23,11 @@ type benchmarkFixtureTable struct {
 	Rows    [][]any
 }
 
-// generateBenchmarkFixtureTables assembles rows in foreign-key order and
-// returns the payment scripts. Startup fixtures omit modeled read history.
+// generateBenchmarkFixtureTables assembles rows in foreign-key order. Startup
+// fixtures omit modeled read history.
 func generateBenchmarkFixtureTables(tb testing.TB,
 	workload bwtest.NodeBenchmarkWorkload, walletName string,
-	includeHistory bool) ([]benchmarkFixtureTable, [][]byte) {
+	includeHistory bool) []benchmarkFixtureTable {
 
 	tb.Helper()
 
@@ -139,7 +139,7 @@ func generateBenchmarkFixtureTables(tb testing.TB,
 		tb, byName, workload, scripts, addresses, includeHistory,
 	)
 
-	return tables, scripts
+	return tables
 }
 
 // benchmarkWalletID anchors the one wallet's primary and foreign keys.

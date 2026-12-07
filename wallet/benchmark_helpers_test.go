@@ -1368,7 +1368,7 @@ func prepareSyncBenchmarkKVDB(tb testing.TB,
 	defer cancel()
 
 	workload := scenario.Workload
-	base, target := bwtest.PrepareSyncBenchmarkBase(ctx, tb, scenario.ID)
+	target := bwtest.PrepareSyncBenchmarkTarget(ctx, tb, scenario)
 	fixture := filepath.Join(
 		os.Getenv("BTCWALLET_BENCH_FIXTURE_DIR"),
 		"kvdb", scenario.ID+".db",
@@ -1382,7 +1382,8 @@ func prepareSyncBenchmarkKVDB(tb testing.TB,
 
 	// Prepare through a real source, never the read fixture's chain mock.
 	started := time.Now()
-	dir, node, rpc, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
+	base := bwtest.PrepareSyncBenchmarkBase(ctx, tb)
+	_, node, _, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
 	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, tb, node)
 	path := testKVDBPath(tb)
 	manager, err := NewManager(ctx, ManagerConfig{
@@ -1413,31 +1414,10 @@ func prepareSyncBenchmarkKVDB(tb testing.TB,
 	w := createNodeBenchmarkWallet(tb, manager, params)
 	backend, ok := manager.backend.(*kvdbManagerBackend)
 	require.True(tb, ok)
-	scripts := allocateNodeBenchmarkKVDB(tb, w, backend.db, workload)
 
-	history, prepareTarget := bwtest.PrepareSyncBenchmarkTargetHistory(
-		ctx, tb, target, rpc, scenario, scripts,
-		func(ctx context.Context, tx *wire.MsgTx, index int,
-			output *wire.TxOut, hashes *txscript.TxSigHashes,
-			hashType txscript.SigHashType) (wire.TxWitness, error) {
+	_ = allocateNodeBenchmarkKVDB(tb, w, backend.db, workload)
 
-			// Use native wallet keys to sign the shared history.
-			unlock, err := w.ComputeUnlockingScript(ctx,
-				&UnlockingScriptParams{
-					Tx: tx, InputIndex: index, Output: output,
-					SigHashes: hashes, HashType: hashType,
-				},
-			)
-			if err != nil {
-				return nil, fmt.Errorf("sign startup wallet input: %w", err)
-			}
-
-			return unlock.Witness, nil
-		},
-	)
-
-	// Exact-base observation fixes the durable scan origin before shutdown;
-	// no mining can race this save or consume the history being measured.
+	// Exact-base observation fixes the durable scan origin before shutdown.
 	hash, height, err := source.GetBestBlock()
 	require.NoError(tb, err)
 
@@ -1464,16 +1444,7 @@ func prepareSyncBenchmarkKVDB(tb testing.TB,
 
 	require.NoError(tb, manager.Stop())
 	stopSource()
-
-	// A missing target needs publication even when its Wallet graph is empty;
-	// reuse the stat result instead of treating nil history as a cache hit.
-	if prepareTarget {
-		bwtest.SaveSyncBenchmarkTarget(
-			ctx, tb, dir, target, rpc, stopNode, scenario, history,
-		)
-	} else {
-		stopNode()
-	}
+	stopNode()
 
 	saveKVDBBenchmarkFixture(tb, path, fixture)
 	tb.Logf("fixture preparation: %s; base=%d:%s",

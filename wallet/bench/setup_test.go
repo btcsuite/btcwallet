@@ -3,7 +3,6 @@ package bench
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"os"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet"
@@ -33,7 +31,7 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 	defer cancel()
 
 	workload := scenario.Workload
-	base, target := bwtest.PrepareSyncBenchmarkBase(ctx, tb, scenario.ID)
+	target := bwtest.PrepareSyncBenchmarkTarget(ctx, tb, scenario)
 	native := newSQLBenchmarkFixture(tb)
 	config := native.config
 	config.SyncMethod = wallet.SyncMethodFullBlocks
@@ -52,7 +50,8 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 
 	// Load metadata at genesis. The real source supplies every later block.
 	started := time.Now()
-	tables, scripts := generateBenchmarkFixtureTables(
+	base := bwtest.PrepareSyncBenchmarkBase(ctx, tb)
+	tables := generateBenchmarkFixtureTables(
 		tb, workload, "start-to-synced-benchmark", false,
 	)
 	func() {
@@ -62,39 +61,14 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 		native.loadBenchmarkFixtureRows(tb, tables)
 	}()
 
-	dir, node, rpc, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
+	_, node, _, stopNode := bwtest.RestoreSyncBenchmarkNode(ctx, tb, base)
 	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, tb, node)
 	config.ChainSource = source
 	manager, wallets := startSQLBenchmarkManager(ctx, tb, config)
 	w := wallets[0]
-	require.NoError(tb, w.Unlock(ctx, wallet.UnlockRequest{
-		Passphrase: []byte("private"),
-		Timeout:    -1,
-	}))
-
-	history, prepareTarget := bwtest.PrepareSyncBenchmarkTargetHistory(
-		ctx, tb, target, rpc, scenario, scripts,
-		func(ctx context.Context, tx *wire.MsgTx, index int,
-			output *wire.TxOut, hashes *txscript.TxSigHashes,
-			hashType txscript.SigHashType) (wire.TxWitness, error) {
-
-			// Use native wallet keys to sign the shared history.
-			unlock, err := w.ComputeUnlockingScript(ctx,
-				&wallet.UnlockingScriptParams{
-					Tx: tx, InputIndex: index, Output: output,
-					SigHashes: hashes, HashType: hashType,
-				},
-			)
-			if err != nil {
-				return nil, fmt.Errorf("sign startup wallet input: %w", err)
-			}
-
-			return unlock.Witness, nil
-		},
-	)
 
 	// Observe the base through the public contract before draining every SQL
-	// connection. The subsequent target mining cannot update this baseline.
+	// connection.
 	hash, height, err := source.GetBestBlock()
 	require.NoError(tb, err)
 
@@ -127,16 +101,7 @@ func prepareSQLSyncBenchmarkWallet(tb testing.TB,
 		bwtest.AssertNodeBenchmarkWallet(tb, store, w.ID(), baseline)
 	}()
 
-	// Zero-history cases still require a newly mined target; the existing
-	// stat result is the publication decision, independently of Wallet signing.
-	if prepareTarget {
-		bwtest.SaveSyncBenchmarkTarget(
-			ctx, tb, dir, target, rpc, stopNode, scenario, history,
-		)
-	} else {
-		stopNode()
-	}
-
+	stopNode()
 	saveSQLBenchmarkFixture(tb, native, fixture)
 	tb.Logf("fixture preparation: %s; base=%d:%s",
 		time.Since(started), height, hash)
@@ -170,7 +135,7 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 	_, err := os.Stat(filepath.Clean(fixture))
 	if errors.Is(err, os.ErrNotExist) {
 		preparationStarted := time.Now()
-		tables, _ := generateBenchmarkFixtureTables(
+		tables := generateBenchmarkFixtureTables(
 			tb, workload, "list-unspent-benchmark", true,
 		)
 
