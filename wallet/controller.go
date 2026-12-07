@@ -175,6 +175,13 @@ type Controller interface {
 	// source's current tip and returns an error if that tip is unavailable.
 	SyncInfo(ctx context.Context) (*SyncInfo, error)
 
+	// WaitForSync blocks until the syncer is live-ready (synced or active
+	// rescan), returning nil at once if already ready. It uses wallet sync
+	// state as the single source of truth with no tip query, timer, or poll
+	// (use SyncInfo for backend tip checks). Returns ErrStateForbidden
+	// before start, ErrWalletStopped on stop, or ctx.Err() on cancel.
+	WaitForSync(ctx context.Context) error
+
 	// Resync rewinds the wallet's synchronization state to a specific
 	// block height and waits until the rewind commits to storage before
 	// returning. Forward catch-up scanning then continues asynchronously.
@@ -569,6 +576,98 @@ func (w *Wallet) SyncInfo(ctx context.Context) (*SyncInfo, error) {
 	return result.syncInfo, result.err
 }
 
+// WaitForSync blocks until the syncer reaches a live-ready state (synced or
+// active rescan), returning nil immediately if already ready. It uses wallet
+// sync state as the single source of truth without backend tip queries,
+// timers, or polling; the syncer verifies tip equality and opens live
+// subscriptions before marking readiness (use SyncInfo for external tip
+// checks). Returns ErrStateForbidden before start, ErrWalletStopped on stop,
+// or ctx.Err() on cancellation.
+//
+// This is part of the Controller interface.
+func (w *Wallet) WaitForSync(ctx context.Context) error {
+	err := w.state.validateStarted()
+	if err != nil {
+		return err
+	}
+
+	// sendReq may pick a ready mainLoop over a canceled ctx, which would
+	// return nil on a live-ready Wallet, so reject canceled callers first.
+	err = ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+
+	// Hand off completion-channel ownership to mainLoop so this caller parks
+	// off the event loop until readiness, shutdown, or cancellation.
+	err = w.sendReq(ctx, waitSyncReq{
+		done:   done,
+		cancel: ctx.Done(),
+	})
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-done:
+		return nil
+
+	case <-w.lifetimeCtx.Done():
+		return ErrWalletStopped
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// waitSyncReq registers a caller-scoped readiness channel with mainLoop.
+type waitSyncReq struct {
+	done   chan struct{}
+	cancel <-chan struct{}
+}
+
+// handleWaitSyncReq closes r.done at once if live-ready, or prunes canceled
+// waiters before appending r to mainLoop's pending slice.
+func (w *Wallet) handleWaitSyncReq(r waitSyncReq) {
+	if w.sync.syncState().isLiveReady() {
+		close(r.done)
+
+		return
+	}
+
+	// Prune canceled waiters before appending so retries stay bounded.
+	w.waitSyncReqs = slices.DeleteFunc(
+		w.waitSyncReqs, func(req waitSyncReq) bool {
+			select {
+			case <-req.cancel:
+				return true
+			default:
+				return false
+			}
+		},
+	)
+	w.waitSyncReqs = append(w.waitSyncReqs, r)
+}
+
+// notifySyncWaiters wakes all parked WaitForSync callers when live-ready,
+// ignoring stale signals after returning to syncing.
+func (w *Wallet) notifySyncWaiters() {
+	if !w.sync.syncState().isLiveReady() {
+		return
+	}
+
+	// mainLoop exclusively owns waitSyncReqs, so closing, clearing element
+	// references, and reslicing reuses capacity without a mutex.
+	for _, req := range w.waitSyncReqs {
+		close(req.done)
+	}
+
+	clear(w.waitSyncReqs)
+	w.waitSyncReqs = w.waitSyncReqs[:0]
+}
+
 // requestInfo admits either snapshot through the same Wallet lifetime boundary.
 func (w *Wallet) requestInfo(ctx context.Context, checkSync bool) infoResp {
 	err := w.state.validateStarted()
@@ -624,9 +723,7 @@ func (w *Wallet) handleInfo(r infoReq) {
 			return
 		}
 
-		state := w.sync.syncState()
-		liveReady := state == syncStateSynced ||
-			state == syncStateRescanning
+		liveReady := w.sync.syncState().isLiveReady()
 
 		synced := liveReady && syncedTo.Height == bestHeight &&
 			syncedTo.Hash.IsEqual(bestHash)
@@ -862,10 +959,19 @@ func (w *Wallet) handleRescanReq(r rescanReq) {
 func (w *Wallet) mainLoop() {
 	defer w.wg.Done()
 
+	// Capture the readiness channel once on loop entry so mainLoop selects
+	// on coalesced live-ready notifications without locking.
+	syncReady := w.sync.syncReadyChan()
+
 	for {
 		select {
 		case req := <-w.requestChan:
 			w.handleControlReq(req)
+
+		// A coalesced readiness signal from the syncer wakes all
+		// parked WaitForSync callers when live-ready.
+		case <-syncReady:
+			w.notifySyncWaiters()
 
 		// The auto-lock timer has expired. We trigger a lock with a
 		// dummy response channel to avoid nil checks in the handler.
@@ -877,15 +983,18 @@ func (w *Wallet) mainLoop() {
 		case <-w.lifetimeCtx.Done():
 			w.lockTimer.Stop()
 
+			// Parked callers select on lifetimeCtx.Done directly, so
+			// dropping the slice lets GC reclaim waiter channels.
+			w.waitSyncReqs = nil
+
 			return
 		}
 	}
 }
 
-// handleControlReq processes serialized lifecycle and control requests inline
-// on the main loop and dispatches all other requests concurrently.
+// handleControlReq dispatches one incoming request either inline on mainLoop
+// or in a tracked worker goroutine.
 func (w *Wallet) handleControlReq(req any) {
-	// Process incoming serialized requests.
 	switch r := req.(type) {
 	// Perform the unlock.
 	case unlockReq:
@@ -899,14 +1008,19 @@ func (w *Wallet) handleControlReq(req any) {
 	case changePassphraseReq:
 		w.handleChangePassphraseReq(r)
 
-	// Cleanup is a control request; acknowledge it inline without launching
-	// another handler to close the same channels.
+	// Cleanup is a control request; acknowledge it inline without
+	// launching another handler to close the same channels.
 	case cancelTxSubscriptionReq:
 		w.cancelTxSubscription(r.sub)
 
+	// Register WaitForSync inline so waitSyncReqs stays owned exclusively
+	// by mainLoop without locking.
+	case waitSyncReq:
+		w.handleWaitSyncReq(r)
+
 	default:
-		// Non-control requests run concurrently. Register the handler before
-		// launch so Stop drains every accepted request.
+		// Non-control requests run concurrently. Register the handler
+		// before launch so Stop drains every accepted request.
 		w.wg.Add(1)
 
 		go w.handleReq(req)

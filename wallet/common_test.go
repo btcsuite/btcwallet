@@ -213,6 +213,19 @@ func startLoadedWalletForTest(t *testing.T, w *Wallet) {
 	require.NoError(t, w.state.toStarting())
 	require.NoError(t, w.state.toStarted())
 
+	// Partial test fixtures may start mainLoop without wiring chain sync;
+	// supply an inert syncer whose nil readiness channel disables
+	// selection without adding a nil guard to production code.
+	if w.sync == nil {
+		w.sync = &syncer{}
+	}
+
+	// mainLoop reads syncReadyChan once on startup to select on readiness
+	// notifications; tests using the mock syncer stub a nil channel.
+	if mockSyncer, ok := w.sync.(*mockChainProcessor); ok {
+		mockSyncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
+	}
+
 	// The request loop is part of the started Wallet contract, so keep it
 	// alive until the test finishes even though chain sync remains disabled.
 	w.wg.Add(1)
@@ -456,6 +469,7 @@ func createStartedWalletWithID(t *testing.T, walletID uint32) (*Wallet,
 
 	// Mock the syncer run.
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	expectStopTeardown(deps)
 
