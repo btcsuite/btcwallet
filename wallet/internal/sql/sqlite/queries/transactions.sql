@@ -92,6 +92,35 @@ LEFT JOIN wallet_blocks AS b
         AND t.wallet_id = b.wallet_id
 WHERE t.wallet_id = ? AND t.tx_hash = ?;
 
+-- name: GetTxDetailByHash :one
+-- Retrieves one transaction row for the detail read, with its optional block
+-- metadata and the wallet's synced height.
+--
+-- How:
+-- - Looks up the transaction by `(wallet_id, tx_hash)`.
+-- - LEFT JOINs blocks on `block_height` so the same query handles mined and
+--   unmined rows.
+-- - LEFT JOINs the wallet's sync state so callers compute confirmations from
+--   the same read. synced_height is NULL until the wallet syncs a block.
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.tx_status,
+    t.tx_label,
+    s.synced_height
+FROM transactions AS t
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
+WHERE t.wallet_id = ? AND t.tx_hash = ?;
+
 -- name: ListTransactionsWithoutBlock :many
 -- Lists every wallet transaction row that currently has no confirming block.
 --

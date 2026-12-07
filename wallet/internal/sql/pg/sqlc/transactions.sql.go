@@ -189,6 +189,72 @@ func (q *Queries) GetTransactionMetaByHash(ctx context.Context, arg GetTransacti
 	return i, err
 }
 
+const GetTxDetailByHash = `-- name: GetTxDetailByHash :one
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.tx_status,
+    t.tx_label,
+    s.synced_height
+FROM transactions AS t
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+LEFT JOIN wallet_sync_states AS s ON t.wallet_id = s.wallet_id
+WHERE t.wallet_id = $1 AND t.tx_hash = $2
+`
+
+type GetTxDetailByHashParams struct {
+	WalletID int64
+	TxHash   []byte
+}
+
+type GetTxDetailByHashRow struct {
+	ID             int64
+	TxHash         []byte
+	RawTx          []byte
+	ReceivedTime   time.Time
+	BlockHeight    sql.NullInt32
+	BlockHash      []byte
+	BlockTimestamp sql.NullInt64
+	TxStatus       int16
+	TxLabel        string
+	SyncedHeight   sql.NullInt32
+}
+
+// Retrieves one transaction row for the detail read, with its optional block
+// metadata and the wallet's synced height.
+//
+// How:
+//   - Looks up the transaction by `(wallet_id, tx_hash)`.
+//   - LEFT JOINs blocks on `block_height` so the same query handles mined and
+//     unmined rows.
+//   - LEFT JOINs the wallet's sync state so callers compute confirmations from
+//     the same read. synced_height is NULL until the wallet syncs a block.
+func (q *Queries) GetTxDetailByHash(ctx context.Context, arg GetTxDetailByHashParams) (GetTxDetailByHashRow, error) {
+	row := q.db.QueryRow(ctx, GetTxDetailByHash, arg.WalletID, arg.TxHash)
+	var i GetTxDetailByHashRow
+	err := row.Scan(
+		&i.ID,
+		&i.TxHash,
+		&i.RawTx,
+		&i.ReceivedTime,
+		&i.BlockHeight,
+		&i.BlockHash,
+		&i.BlockTimestamp,
+		&i.TxStatus,
+		&i.TxLabel,
+		&i.SyncedHeight,
+	)
+	return i, err
+}
+
 const GetWalletTxGraphPresence = `-- name: GetWalletTxGraphPresence :one
 SELECT
     (EXISTS (

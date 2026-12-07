@@ -211,3 +211,60 @@ func TestGetTxDetailSharedTxAcrossWallets(t *testing.T) {
 		{Index: 1, Amount: 70000, AccountName: "shared"},
 	}, childDetail.OwnedInputs)
 }
+
+// TestGetTxDetailReportsSyncedHeight verifies that GetTxDetail returns the
+// wallet's synced tip with the transaction row.
+//
+// Scenario:
+//   - A transaction confirmed in block 300 is read before and after the
+//     wallet syncs to block 301.
+//
+// Setup:
+//   - Record the confirmed transaction while the wallet has no synced tip.
+//
+// Action:
+//   - Read the transaction, advance the synced tip, then read it again.
+//
+// Assertions:
+//   - The first read reports the unsynced sentinel, the second the new tip.
+func TestGetTxDetailReportsSyncedHeight(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record one confirmed transaction in an unsynced wallet.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-get-tx-detail-synced-height")
+	block300 := CreateBlockFixture(t, store.Queries(), walletID, 300)
+	block301 := CreateBlockFixture(t, store.Queries(), walletID, 301)
+	tx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       tx,
+		Received: time.Unix(1710009000, 0),
+		Block:    &block300,
+		Status:   db.TxStatusPublished,
+	}))
+	query := db.GetTxDetailQuery{WalletID: walletID, Txid: tx.TxHash()}
+
+	// Act: Read the transaction before the wallet syncs any block.
+	detail, err := store.GetTxDetail(t.Context(), query)
+
+	// Assert: The read reports the unsynced sentinel.
+	require.NoError(t, err)
+	require.Equal(t, int32(-1), detail.SyncedHeight)
+
+	// Arrange: Advance the wallet synced tip to block 301.
+	require.NoError(t, store.UpdateWallet(t.Context(), db.UpdateWalletParams{
+		WalletID: walletID,
+		SyncedTo: &block301,
+	}))
+
+	// Act: Read the transaction again.
+	detail, err = store.GetTxDetail(t.Context(), query)
+
+	// Assert: The read reports the new synced tip.
+	require.NoError(t, err)
+	require.Equal(t, int32(301), detail.SyncedHeight)
+}

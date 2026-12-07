@@ -147,6 +147,10 @@ type TxDetailBase struct {
 
 	// Label is the optional user-supplied transaction label.
 	Label string
+
+	// SyncedHeight is the wallet's synced tip read with a point-read row,
+	// using the TxDetailInfo convention. List reads leave it zero.
+	SyncedHeight int32
 }
 
 // TxInputOutpoint identifies one transaction input and the previous outpoint it
@@ -396,6 +400,7 @@ func buildTxDetailInfo(base TxDetailBase, msgTx *wire.MsgTx,
 		Label:        txInfo.Label,
 		OwnedInputs:  ownedInputs,
 		OwnedOutputs: ownedOutputs,
+		SyncedHeight: base.SyncedHeight,
 	}, nil
 }
 

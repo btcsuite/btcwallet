@@ -1178,6 +1178,11 @@ type TxDetailInfo struct {
 
 	// OwnedOutputs are the wallet-owned outputs created by the transaction.
 	OwnedOutputs []TxOwnedOutput
+
+	// SyncedHeight is the wallet's synced tip, read together with the row by
+	// GetTxDetail on SQL backends. It is -1 when the wallet is unsynced or its
+	// checkpoint exceeds math.MaxInt32. ListTxDetails and kvdb leave it zero.
+	SyncedHeight int32
 }
 
 // CreateTxParams contains the parameters for creating a new transaction record.
