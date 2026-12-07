@@ -6457,6 +6457,160 @@ func TestScanBatchWithFullBlocks_ProcessError(t *testing.T) {
 	require.ErrorContains(t, err, "derive fail")
 }
 
+// TestScanBatchWithFullBlocksChunkedExpansion verifies that chunked block
+// fetching keeps block-by-block discovery: a horizon expansion in one chunk
+// must find payments in the next chunk without refetching or reordering.
+func TestScanBatchWithFullBlocksChunkedExpansion(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Watch one external child. Block i pays child i, so each
+	// block only becomes relevant after the previous block expanded the
+	// horizon, including across the chunk boundaries.
+	mockChain := &bwmock.Chain{}
+	t.Cleanup(func() { mockChain.AssertExpectations(t) })
+
+	s := newTestSyncer(
+		Config{Chain: mockChain}, nil, nil, nil,
+		&walletmock.Store{}, 0,
+	)
+
+	scope := waddrmgr.KeyScopeBIP0084
+	schema := waddrmgr.ScopeAddrMap[scope]
+	props := &waddrmgr.AccountProperties{
+		AccountPubKey: storeDerivationAccountPubKey(t),
+		KeyScope:      scope,
+		AddrSchema:    &schema,
+	}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.setStoreAccount(props, nil, nil))
+	require.NoError(t, scanState.Initialize(
+		[]*waddrmgr.AccountProperties{props}, nil, nil,
+	))
+
+	count := 2*fullBlockChunkSize + 1
+	hashes, headers := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, count, 1,
+	)
+
+	blocks := make([]*wire.MsgBlock, count)
+	for i := range hashes {
+		_, script, _ := expectedStoreAddress(
+			t, props.AccountPubKey, db.WitnessPubKey,
+			waddrmgr.ExternalBranch, uint32(i),
+		)
+		blocks[i] = wire.NewMsgBlock(headers[i])
+		err := blocks[i].AddTransaction(subscriptionTx(script, uint32(i)))
+		require.NoError(t, err)
+	}
+
+	// Each chunk is fetched exactly once, in height order.
+	first := fullBlockChunkSize
+	second := 2 * fullBlockChunkSize
+	mock.InOrder(
+		mockChain.On("GetBlocks", hashes[:first]).
+			Return(slices.Clone(blocks[:first]), nil).Once(),
+		mockChain.On("GetBlocks", hashes[first:second]).
+			Return(slices.Clone(blocks[first:second]), nil).Once(),
+		mockChain.On("GetBlocks", hashes[second:]).
+			Return(slices.Clone(blocks[second:]), nil).Once(),
+	)
+
+	// Act: Scan every block in one batch.
+	results, err := s.scanBatchWithFullBlocks(
+		t.Context(), scanState, 1, hashes,
+	)
+
+	// Assert: Every block, in order, carries its own payment.
+	require.NoError(t, err)
+	require.Len(t, results, count)
+
+	for i, result := range results {
+		require.Equal(t, int32(1+i), result.meta.Height)
+		require.Equal(t, hashes[i], result.meta.Hash)
+		require.Len(t, result.RelevantTxs, 1, "block %d", i)
+		require.Equal(
+			t, blocks[i].Transactions[0].TxHash(),
+			*result.RelevantTxs[0].Hash(),
+		)
+	}
+}
+
+// TestScanBatchWithFullBlocksChunkError verifies that a failed chunk fetch
+// fails the batch and stops fetching the remaining chunks.
+func TestScanBatchWithFullBlocksChunkError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The second of three chunks fails. The mock has no
+	// expectation for the third, so fetching it would fail the test.
+	count := 3 * fullBlockChunkSize
+	hashes, headers := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, count, 1,
+	)
+
+	blocks := make([]*wire.MsgBlock, count)
+	for i := range headers {
+		blocks[i] = wire.NewMsgBlock(headers[i])
+	}
+
+	first := fullBlockChunkSize
+	second := 2 * fullBlockChunkSize
+
+	mockChain := &bwmock.Chain{}
+	t.Cleanup(func() { mockChain.AssertExpectations(t) })
+
+	s := newTestSyncer(
+		Config{Chain: mockChain}, nil, nil, nil,
+		&walletmock.Store{}, 0,
+	)
+	scanState := NewRecoveryState(1, &chainParams, nil)
+
+	mock.InOrder(
+		mockChain.On("GetBlocks", hashes[:first]).
+			Return(slices.Clone(blocks[:first]), nil).Once(),
+		mockChain.On("GetBlocks", hashes[first:second]).
+			Return([]*wire.MsgBlock(nil), errGetBlocks).Once(),
+	)
+
+	// Act: Scan the batch.
+	results, err := s.scanBatchWithFullBlocks(
+		t.Context(), scanState, 1, hashes,
+	)
+
+	// Assert: The batch fails with the chunk's error.
+	require.Nil(t, results)
+	require.ErrorIs(t, err, errGetBlocks)
+}
+
+// TestScanBatchWithFullBlocksContextCancelled verifies that a cancelled
+// context stops a full-block scan before it requests any block.
+func TestScanBatchWithFullBlocksContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Cancel the context before scanning. The mock has no
+	// GetBlocks expectation, so any block request fails the test.
+	mockChain := &bwmock.Chain{}
+	s := newTestSyncer(
+		Config{Chain: mockChain}, nil, nil, nil,
+		&walletmock.Store{}, 0,
+	)
+	scanState := NewRecoveryState(1, &chainParams, nil)
+
+	hashes, _ := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, fullBlockChunkSize, 1,
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// Act: Scan with the cancelled context.
+	results, err := s.scanBatchWithFullBlocks(ctx, scanState, 1, hashes)
+
+	// Assert: The scan reports the cancellation without fetching.
+	require.Nil(t, results)
+	require.ErrorIs(t, err, context.Canceled)
+	mockChain.AssertNotCalled(t, "GetBlocks", mock.Anything)
+}
+
 // TestDispatchScanStrategy_Auto verifies heuristics.
 func TestDispatchScanStrategy_Auto(t *testing.T) {
 	t.Parallel()
