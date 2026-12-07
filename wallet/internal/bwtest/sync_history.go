@@ -50,20 +50,17 @@ const (
 	syncBenchmarkTargetPopulated          = "populated"
 )
 
-// SyncBenchmarkCase separates block placement from Wallet inventory.
-// TargetID selects the closed regtest chain target shared across compatible
-// cases. HistoryBlocks gives each modeled transaction's one-based catch-up
-// block; an empty schedule requests metadata only, including populated
-// zero-hit cases. WithBackgroundPayments enables the fixed lanes in each
-// catch-up block. A nonzero HitBlockBackgroundPayments caps those lanes in
-// blocks that carry Wallet history; held payments replace their lanes' next
-// payments.
+// SyncBenchmarkCase separates block placement from Wallet inventory. TargetID
+// selects the closed regtest chain target shared across compatible cases, along
+// with its catch-up block count and background-payment setting. HistoryBlocks
+// gives each modeled transaction's one-based catch-up block; an empty schedule
+// requests metadata only, including populated zero-hit cases. A nonzero
+// HitBlockBackgroundPayments caps background lanes in blocks that carry Wallet
+// history; held payments replace their lanes' next payments.
 type SyncBenchmarkCase struct {
 	ID                         string
 	TargetID                   string
 	Workload                   NodeBenchmarkWorkload
-	Blocks                     int32
-	WithBackgroundPayments     bool
 	HistoryBlocks              []int32
 	HitBlockBackgroundPayments int
 }
@@ -75,8 +72,6 @@ type SyncBenchmarkCase struct {
 // deterministic seeds and staggered pairwise-disjoint hit-block schedules.
 func SyncBenchmarkCases() []SyncBenchmarkCase {
 	const (
-		smokeBlocks                            = syncBenchmarkSmokeBlockCount
-		historyBlocks                          = syncBenchmarkHistoryBlockCount
 		denseStep                        int32 = 10
 		periodicStep                     int32 = 100
 		hits1Block                       int32 = 501
@@ -94,6 +89,7 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 	// Stagger nonzero populated hit blocks into pairwise-disjoint mod-10
 	// residue classes after block 4 so every case shares one chain target
 	// without overlapping hit blocks or colliding with deposit fan-out.
+	hist := syncBenchmarkHistoryBlocks
 	occ := syncBenchmarkOccupiedBlocks
 	smallPeriodic := occ(small1PctStart, small1PctEnd, periodicStep)
 	mediumPeriodic := occ(medium1PctStart, medium1PctEnd, periodicStep)
@@ -101,56 +97,34 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 	smallDense := occ(small10PctStart, small10PctEnd, denseStep)
 	mediumDense := occ(medium10PctStart, medium10PctEnd, denseStep)
 	largeDense := occ(large10PctStart, large10PctEnd, denseStep)
+
 	emp := syncBenchmarkTargetEmpty
 	pop := syncBenchmarkTargetPopulated
-
 	cases := []SyncBenchmarkCase{
 		{
-			ID:                     "smoke",
-			TargetID:               syncBenchmarkTargetSmoke,
-			Blocks:                 smokeBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				transactions, []int32{smokeBlocks / 2},
+			ID:       "smoke",
+			TargetID: syncBenchmarkTargetSmoke,
+			HistoryBlocks: hist(
+				transactions,
+				[]int32{syncBenchmarkSmokeBlockCount / 2},
 			),
 		},
+		{ID: "empty", TargetID: emp},
+		{ID: "hits-0", TargetID: pop},
 		{
-			ID:       "empty",
-			TargetID: emp,
-			Blocks:   historyBlocks,
+			ID:            "hits-1",
+			TargetID:      pop,
+			HistoryBlocks: hist(transactions, []int32{hits1Block}),
 		},
 		{
-			ID:                     "hits-0",
-			TargetID:               pop,
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
+			ID:            "small-node",
+			TargetID:      pop,
+			HistoryBlocks: hist(transactions, smallPeriodic),
 		},
 		{
-			ID:                     "hits-1",
-			TargetID:               pop,
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				transactions, []int32{hits1Block},
-			),
-		},
-		{
-			ID:                     "small-node",
-			TargetID:               pop,
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				transactions, smallPeriodic,
-			),
-		},
-		{
-			ID:                     "hits-100",
-			TargetID:               pop,
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				transactions, smallDense,
-			),
+			ID:            "hits-100",
+			TargetID:      pop,
+			HistoryBlocks: hist(transactions, smallDense),
 		},
 	}
 
@@ -160,97 +134,56 @@ func SyncBenchmarkCases() []SyncBenchmarkCase {
 		cases[i].Workload = NodeBenchmarkCases()[0]
 	}
 
-	// Medium and large use distinct mod-10 dense hit blocks so both
-	// share the populated target without hit-block overlap.
-	for i, workload := range NodeBenchmarkCases()[1:3] {
-		dense := mediumDense
-		if i == 1 {
-			dense = largeDense
-		}
-
-		cases = append(cases, SyncBenchmarkCase{
-			ID:                     workload.ID,
-			TargetID:               pop,
-			Workload:               workload,
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				workload.NumTransactions, dense,
-			),
-		})
+	med := NodeBenchmarkCases()[1]
+	lg := NodeBenchmarkCases()[2]
+	mN := med.NumTransactions
+	lN := lg.NumTransactions
+	extra := []SyncBenchmarkCase{
+		{
+			ID:            med.ID,
+			TargetID:      pop,
+			Workload:      med,
+			HistoryBlocks: hist(mN, mediumDense),
+		},
+		{
+			ID:            lg.ID,
+			TargetID:      pop,
+			Workload:      lg,
+			HistoryBlocks: hist(lN, largeDense),
+		},
+		// Coinbase-only and zero-hit medium and large inventories differ from
+		// empty and hits-0 only in watch-set size.
+		{ID: "medium-empty", TargetID: emp, Workload: med},
+		{ID: "large-empty", TargetID: emp, Workload: lg},
+		{ID: "medium-hits-0", TargetID: pop, Workload: med},
+		{
+			ID:            "medium-hits-10",
+			TargetID:      pop,
+			Workload:      med,
+			HistoryBlocks: hist(mN, mediumPeriodic),
+		},
+		{ID: "large-hits-0", TargetID: pop, Workload: lg},
+		// Large 1%-hit needs 2,040 Wallet txns per hit block and trims
+		// background lanes on hit blocks, removing 20,000 of 6,000,000
+		// background payments.
+		{
+			ID:                         "large-hits-10",
+			TargetID:                   pop,
+			Workload:                   lg,
+			HistoryBlocks:              hist(lN, largePeriodic),
+			HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
+		},
+		// Medium 0.1%-hit places 2,040 txns in its single hit block,
+		// removing 2,000 background payments.
+		{
+			ID:                         "medium-hits-1",
+			TargetID:                   pop,
+			Workload:                   med,
+			HistoryBlocks:              hist(mN, []int32{mediumHits1Block}),
+			HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
+		},
 	}
-
-	// Coinbase-only and zero-hit medium and large inventories differ from
-	// empty and hits-0 only in watch-set size. Medium 1%-hit places one
-	// 204-tx unit in each staggered hit block.
-	cases = append(cases,
-		SyncBenchmarkCase{
-			ID:       "medium-empty",
-			TargetID: emp,
-			Workload: NodeBenchmarkCases()[1],
-			Blocks:   historyBlocks,
-		},
-		SyncBenchmarkCase{
-			ID:       "large-empty",
-			TargetID: emp,
-			Workload: NodeBenchmarkCases()[2],
-			Blocks:   historyBlocks,
-		},
-		SyncBenchmarkCase{
-			ID:                     "medium-hits-0",
-			TargetID:               pop,
-			Workload:               NodeBenchmarkCases()[1],
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-		},
-		SyncBenchmarkCase{
-			ID:                     "medium-hits-10",
-			TargetID:               pop,
-			Workload:               NodeBenchmarkCases()[1],
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-			HistoryBlocks: syncBenchmarkHistoryBlocks(
-				NodeBenchmarkCases()[1].NumTransactions, mediumPeriodic,
-			),
-		},
-		SyncBenchmarkCase{
-			ID:                     "large-hits-0",
-			TargetID:               pop,
-			Workload:               NodeBenchmarkCases()[2],
-			Blocks:                 historyBlocks,
-			WithBackgroundPayments: true,
-		},
-	)
-
-	// Large 1%-hit needs 2,040 Wallet txns per hit block, which do not fit
-	// beside all lanes. Trimming only its ten hit blocks removes 20,000 of
-	// 6,000,000 background payments.
-	cases = append(cases, SyncBenchmarkCase{
-		ID:                     "large-hits-10",
-		TargetID:               pop,
-		Workload:               NodeBenchmarkCases()[2],
-		Blocks:                 historyBlocks,
-		WithBackgroundPayments: true,
-		HistoryBlocks: syncBenchmarkHistoryBlocks(
-			NodeBenchmarkCases()[2].NumTransactions, largePeriodic,
-		),
-		HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
-	})
-
-	// Medium 0.1%-hit places the same 2,040 txns in its single staggered
-	// hit block, so the same cap removes 2,000 background payments.
-	cases = append(cases, SyncBenchmarkCase{
-		ID:                     "medium-hits-1",
-		TargetID:               pop,
-		Workload:               NodeBenchmarkCases()[1],
-		Blocks:                 historyBlocks,
-		WithBackgroundPayments: true,
-		HistoryBlocks: syncBenchmarkHistoryBlocks(
-			NodeBenchmarkCases()[1].NumTransactions,
-			[]int32{mediumHits1Block},
-		),
-		HitBlockBackgroundPayments: syncBenchmarkTrimmedPayments,
-	})
+	cases = append(cases, extra...)
 
 	// Derive each startup case's deterministic 32-byte seed without altering
 	// read fixtures so they retain v1 seeds.
