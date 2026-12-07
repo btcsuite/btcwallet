@@ -99,7 +99,9 @@ func benchmarkStartToSynced(b *testing.B, method SyncMethod) {
 					b.StopTimer()
 
 					for range b.N {
-						runLegacyStartToSynced(b, fixture, node, tip)
+						runLegacyStartToSynced(
+							b, scenario, fixture, node, tip,
+						)
 					}
 				})
 			}
@@ -116,7 +118,9 @@ func benchmarkStartToSynced(b *testing.B, method SyncMethod) {
 				b.StopTimer()
 
 				for range b.N {
-					runMaintainedStartToSynced(b, fixture, node, tip, method)
+					runMaintainedStartToSynced(
+						b, scenario, fixture, node, tip, method,
+					)
 				}
 			})
 		})
@@ -125,8 +129,9 @@ func benchmarkStartToSynced(b *testing.B, method SyncMethod) {
 
 // runLegacyStartToSynced includes durable Wallet loading, matching the work
 // performed inside Manager.Start. Defers drain this sample before the next.
-func runLegacyStartToSynced(b *testing.B, fixture string,
-	node *testcontainers.DockerContainer, tip waddrmgr.BlockStamp) {
+func runLegacyStartToSynced(b *testing.B, scenario bwtest.SyncBenchmarkCase,
+	fixture string, node *testcontainers.DockerContainer,
+	tip waddrmgr.BlockStamp) {
 
 	b.Helper()
 	// Go reports leaf logs; retain the actual endpoint with each sample.
@@ -194,6 +199,20 @@ func runLegacyStartToSynced(b *testing.B, fixture string,
 	// can reject a completed scan that omitted or changed wallet funds.
 	utxos, err := w.ListUnspentDeprecated(0, 999999, "")
 	require.NoError(b, err)
+	require.Len(b, utxos, bwtest.SyncBenchmarkExpectedUTXOs(scenario))
+
+	txs, err := w.GetTransactions(
+		NewBlockIdentifierFromHeight(1),
+		NewBlockIdentifierFromHeight(tip.Height), "", nil,
+	)
+	require.NoError(b, err)
+
+	hitBlocks := bwtest.SyncBenchmarkUniqueHitBlocks(
+		len(txs.MinedTransactions), func(i int) int32 {
+			return txs.MinedTransactions[i].Height
+		},
+	)
+	require.Equal(b, bwtest.SyncBenchmarkExpectedHitBlocks(scenario), hitBlocks)
 
 	outputs := make([]string, 0, len(utxos))
 	for _, utxo := range utxos {
@@ -204,16 +223,16 @@ func runLegacyStartToSynced(b *testing.B, fixture string,
 			"%s:%d=%d", utxo.TxID, utxo.Vout, amount,
 		))
 	}
-	// Keep both census fields inside Go’s benchmark log limit.
-	b.Logf("startup outputs: %d, startup output set: %s",
-		len(utxos), strings.Join(outputs, ","))
+	// Keep all census fields inside Go’s benchmark log limit.
+	b.Logf("startup outputs: %d, hit blocks: %d, startup output set: %s",
+		len(utxos), len(hitBlocks), strings.Join(outputs, ","))
 }
 
 // runMaintainedStartToSynced times Start through WaitForSync and a final
 // SyncInfo tip check; storage opening and teardown remain outside the sample.
-func runMaintainedStartToSynced(b *testing.B, fixture string,
-	node *testcontainers.DockerContainer, tip waddrmgr.BlockStamp,
-	method SyncMethod) {
+func runMaintainedStartToSynced(b *testing.B, scenario bwtest.SyncBenchmarkCase,
+	fixture string, node *testcontainers.DockerContainer,
+	tip waddrmgr.BlockStamp, method SyncMethod) {
 
 	b.Helper()
 	// Go reports leaf logs; retain the actual endpoint with each sample.
@@ -259,12 +278,26 @@ func runMaintainedStartToSynced(b *testing.B, fixture string,
 	finishProfile()
 
 	// Read only after timer/profile capture; the same canonical outpoints and
-	// satoshi values must be discovered by both forced strategies.
+	// confirmed hit blocks must be discovered by both forced strategies.
 	utxos, err := wallets[0].ListUnspent(ctx, UtxoQuery{
 		MinConfs: 0,
 		MaxConfs: 999999,
 	})
 	require.NoError(b, err)
+	require.Len(b, utxos, bwtest.SyncBenchmarkExpectedUTXOs(scenario))
+
+	txns, err := wallets[0].ListTxns(ctx, TxQuery{
+		StartHeight: 1,
+		EndHeight:   tip.Height,
+	})
+	require.NoError(b, err)
+
+	hitBlocks := bwtest.SyncBenchmarkUniqueHitBlocks(
+		len(txns), func(i int) int32 {
+			return txns[i].Block.Height
+		},
+	)
+	require.Equal(b, bwtest.SyncBenchmarkExpectedHitBlocks(scenario), hitBlocks)
 
 	outputs := make([]string, 0, len(utxos))
 	for _, utxo := range utxos {
@@ -272,9 +305,9 @@ func runMaintainedStartToSynced(b *testing.B, fixture string,
 			"%s=%d", utxo.OutPoint.String(), utxo.Amount,
 		))
 	}
-	// Keep both census fields inside Go’s benchmark log limit.
-	b.Logf("startup outputs: %d, startup output set: %s",
-		len(utxos), strings.Join(outputs, ","))
+	// Keep all census fields inside Go’s benchmark log limit.
+	b.Logf("startup outputs: %d, hit blocks: %d, startup output set: %s",
+		len(utxos), len(hitBlocks), strings.Join(outputs, ","))
 }
 
 const (

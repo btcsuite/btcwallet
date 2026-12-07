@@ -749,3 +749,43 @@ func verifySyncBenchmarkSpend(t *testing.T, tx *wire.MsgTx,
 
 	return fee
 }
+
+// TestSyncBenchmarkUniqueHitBlocks verifies ordered adjacent hit-block
+// deduplication and nil return when no confirmed transactions exist.
+func TestSyncBenchmarkUniqueHitBlocks(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: cover empty inputs and ordered confirmed heights with repeated
+	// entries.
+	cases := []struct {
+		name    string
+		heights []int32
+		want    []int32
+	}{
+		{
+			name: "empty input",
+		},
+		{
+			name:    "repeated confirmed heights",
+			heights: []int32{5, 5, 10, 42, 42, 42},
+			want:    []int32{5, 10, 42},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: deduplicate ordered hit-block heights via the callback.
+			got := SyncBenchmarkUniqueHitBlocks(
+				len(tc.heights),
+				func(i int) int32 {
+					return tc.heights[i]
+				},
+			)
+
+			// Assert: slice matches nil or deduplicated ordered heights.
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
