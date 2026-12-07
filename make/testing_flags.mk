@@ -99,5 +99,11 @@ endif
 
 UNIT_COVER := $(GOTEST) $(COVER_FLAGS) -tags="$(DEV_TAGS) $(LOG_TAGS)" $(TEST_FLAGS) $(COVER_PKG)
 
+# Compile imported repository packages for export data and type-check leaf and
+# unit-test packages with go/types without linking binaries. Disabling local
+# compiler optimizations/inlining (-N -l) and naming -buildtag (which restricts
+# go vet to that single lightweight analyzer) speeds up per-commit checks.
+UNIT_COMPILE := GO111MODULE=on $(GOCC) vet -tags="$(DEV_TAGS) $(LOG_TAGS)" -gcflags="$(PKG)/...=-N -l" -buildtag $(PKG)/...
+
 ITEST_DB := $(GOTEST) $(ITEST_DB_COVERAGE) -tags="itest $(DEV_TAGS) $(LOG_TAGS) $(IT_TAGS)" $(TEST_FLAGS) $(PKG)/wallet/internal/db/itest
 ITEST_DB_RACE := $(GOTEST) -race -tags="itest $(DEV_TAGS) $(LOG_TAGS) $(IT_TAGS)" $(TEST_FLAGS) $(PKG)/wallet/internal/db/itest
