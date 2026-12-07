@@ -5108,6 +5108,164 @@ func TestApplyScanBatchChecksSyncedBlocks(t *testing.T) {
 	}
 }
 
+// TestApplyScanBatchGraphPresence verifies the lookups a scan batch skips
+// for parts of the wallet's graph that were empty when it began: a repeated
+// transaction must still find its own earlier row, an unmined transaction the
+// batch inserts must still be replaced by a confirmed competitor, and a lease
+// held when the batch began must still end when its output is spent.
+func TestApplyScanBatchGraphPresence(t *testing.T) {
+	t.Parallel()
+
+	store := NewTestStore(t)
+
+	t.Run("repeated tx", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: An empty wallet and a batch observing one credited
+		// transaction twice in the same block.
+		walletID := newWallet(t, store, "wallet-empty-repeated")
+		createDerivedAccount(
+			t, store, walletID, db.KeyScopeBIP0084, "default",
+		)
+		addr := newDerivedAddress(
+			t, store, walletID, db.KeyScopeBIP0084, "default", false,
+		)
+		block := NewBlockFixture(400)
+		tx := newRegularTx(
+			[]wire.OutPoint{randomOutPoint()},
+			[]*wire.TxOut{{Value: 5000, PkScript: addr.ScriptPubKey}},
+		)
+		params := db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       tx,
+			Received: time.Unix(1710000600, 0),
+			Block:    &block,
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		}
+
+		// Act: Apply both observations in one batch.
+		err := store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+			WalletID:     walletID,
+			Transactions: []db.CreateTxParams{params, params},
+			SyncedBlocks: []db.Block{block},
+		})
+
+		// Assert: The repeat replayed the stored row instead of
+		// inserting it again.
+		require.NoError(t, err)
+		require.True(t, walletUtxoExists(t, store, walletID, wire.OutPoint{
+			Hash: tx.TxHash(), Index: 0,
+		}))
+	})
+
+	t.Run("unmined tx replaced in batch", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: An empty wallet and a batch that first records an
+		// unmined spend of an outpoint, then a confirmed competitor.
+		walletID := newWallet(t, store, "wallet-empty-replaced")
+		block := NewBlockFixture(400)
+		spent := randomOutPoint()
+		unmined := newRegularTx(
+			[]wire.OutPoint{spent},
+			[]*wire.TxOut{{Value: 4000, PkScript: []byte{0x51}}},
+		)
+		confirmed := newRegularTx(
+			[]wire.OutPoint{spent},
+			[]*wire.TxOut{{Value: 3000, PkScript: []byte{0x51}}},
+		)
+
+		// Act: Apply both in one batch.
+		err := store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+			WalletID: walletID,
+			Transactions: []db.CreateTxParams{{
+				WalletID: walletID,
+				Tx:       unmined,
+				Received: time.Unix(1710000600, 0),
+				Status:   db.TxStatusPublished,
+			}, {
+				WalletID: walletID,
+				Tx:       confirmed,
+				Received: time.Unix(1710000700, 0),
+				Block:    &block,
+				Status:   db.TxStatusPublished,
+			}},
+			SyncedBlocks: []db.Block{block},
+		})
+
+		// Assert: The confirmed spend replaced the unmined one.
+		require.NoError(t, err)
+
+		info, err := store.GetTx(t.Context(), db.GetTxQuery{
+			WalletID: walletID,
+			Txid:     unmined.TxHash(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, db.TxStatusReplaced, info.Status)
+	})
+
+	t.Run("lease on spent output", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: A wallet holding one leased credit, and a batch that
+		// confirms its spend.
+		walletID := newWallet(t, store, "wallet-empty-leased")
+		createDerivedAccount(
+			t, store, walletID, db.KeyScopeBIP0084, "default",
+		)
+		addr := newDerivedAddress(
+			t, store, walletID, db.KeyScopeBIP0084, "default", false,
+		)
+		funding := newRegularTx(
+			[]wire.OutPoint{randomOutPoint()},
+			[]*wire.TxOut{{Value: 8000, PkScript: addr.ScriptPubKey}},
+		)
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       funding,
+			Received: time.Unix(1710000500, 0),
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		})
+		require.NoError(t, err)
+
+		credit := wire.OutPoint{Hash: funding.TxHash(), Index: 0}
+		_, err = store.LeaseOutput(t.Context(), db.LeaseOutputParams{
+			WalletID: walletID,
+			OutPoint: credit,
+			ID:       db.LockID{1},
+			Duration: time.Hour,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, leaseRows(t, store, walletID))
+
+		block := NewBlockFixture(400)
+		spend := newRegularTx(
+			[]wire.OutPoint{credit},
+			[]*wire.TxOut{{Value: 7000, PkScript: []byte{0x51}}},
+		)
+
+		// Act: Confirm the spend through a scan batch.
+		err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+			WalletID: walletID,
+			Transactions: []db.CreateTxParams{{
+				WalletID: walletID,
+				Tx:       spend,
+				Received: time.Unix(1710000700, 0),
+				Block:    &block,
+				Status:   db.TxStatusPublished,
+			}},
+			SyncedBlocks: []db.Block{block},
+		})
+
+		// Assert: The confirmed spend deleted the lease row, which
+		// ListLeasedOutputs would hide for a spent output anyway.
+		require.NoError(t, err)
+		require.Zero(t, leaseRows(t, store, walletID))
+	})
+}
+
 // TestApplyScanBatchRecordsLargeBatch verifies that a catch-up-sized scan
 // batch commits every transaction and credit. Its 600 transactions pass the
 // point where PostgreSQL refreshes planner statistics inside the batch, and

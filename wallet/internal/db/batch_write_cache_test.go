@@ -296,3 +296,54 @@ func TestBatchWriteCacheAddressIDs(t *testing.T) {
 	require.False(t, otherFound)
 	require.False(t, nilFound)
 }
+
+// TestBatchWriteCacheGraphPresence verifies that empty graph parts reported at
+// batch start are trusted only until the batch inserts into them, and that a
+// nil cache or a non-empty part never skips a lookup.
+func TestBatchWriteCacheGraphPresence(t *testing.T) {
+	t.Parallel()
+
+	hash := chainhash.Hash{1}
+	other := chainhash.Hash{2}
+	block := testBatchBlock(5)
+
+	// Arrange: One cache for a wallet that began empty, one for a wallet
+	// with every part present, and a nil cache.
+	empty := NewBatchWriteCache()
+	empty.SetGraphPresence(false, false, false)
+
+	full := NewBatchWriteCache()
+	full.SetGraphPresence(true, true, true)
+
+	var nilCache *BatchWriteCache
+	nilCache.SetGraphPresence(false, false, false)
+	nilCache.RecordInsertedTx(hash, TxStatusPending, nil)
+
+	// Assert: Only the empty cache skips lookups at first.
+	require.True(t, empty.TxAbsent(hash))
+	require.True(t, empty.NoUnminedTxns())
+	require.True(t, empty.NoLeases())
+
+	for _, c := range []*BatchWriteCache{full, nilCache} {
+		require.False(t, c.TxAbsent(hash))
+		require.False(t, c.NoUnminedTxns())
+		require.False(t, c.NoLeases())
+	}
+
+	// Act: Insert a confirmed transaction into the empty wallet.
+	empty.RecordInsertedTx(hash, TxStatusPublished, &block)
+
+	// Assert: Its own hash now needs a lookup; others and the unmined
+	// set stay empty.
+	require.False(t, empty.TxAbsent(hash))
+	require.True(t, empty.TxAbsent(other))
+	require.True(t, empty.NoUnminedTxns())
+
+	// Act: Insert an unmined transaction.
+	empty.RecordInsertedTx(other, TxStatusPending, nil)
+
+	// Assert: Unmined conflicts must be looked up from now on, while the
+	// lease set is unaffected.
+	require.False(t, empty.NoUnminedTxns())
+	require.True(t, empty.NoLeases())
+}
