@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"fmt"
 	"time"
 
@@ -21,6 +22,25 @@ func BuildBlock(hash []byte, height uint32, timestamp int64) (*Block, error) {
 		Height:    height,
 		Timestamp: time.Unix(timestamp, 0),
 	}, nil
+}
+
+// CheckStoredBlock reports whether a stored block row, given by its header
+// hash and Unix-second timestamp, matches block. A mismatch wraps
+// ErrBlockMismatch and names the differing field.
+func CheckStoredBlock(block *Block, storedHash []byte,
+	storedTimestamp int64) error {
+
+	if !bytes.Equal(storedHash, block.Hash[:]) {
+		return fmt.Errorf("block %d header hash: %w", block.Height,
+			ErrBlockMismatch)
+	}
+
+	if storedTimestamp != block.Timestamp.Unix() {
+		return fmt.Errorf("block %d timestamp: %w", block.Height,
+			ErrBlockMismatch)
+	}
+
+	return nil
 }
 
 // BlockStampFromBlock converts database block metadata into the legacy

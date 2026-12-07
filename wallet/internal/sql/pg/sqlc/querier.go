@@ -353,6 +353,10 @@ type Querier interface {
 	InsertUtxo(ctx context.Context, arg InsertUtxoParams) (int64, error)
 	// Verify conflicts through requireBlockMatches in the same write transaction.
 	InsertWalletBlock(ctx context.Context, arg InsertWalletBlockParams) error
+	// Bulk insert for scan batches; callers verify the rows with
+	// GetWalletBlocksInRange in the same write transaction. The equal-length
+	// arrays unnest in parallel, one row per block.
+	InsertWalletBlocks(ctx context.Context, arg InsertWalletBlocksParams) error
 	InsertWalletSecrets(ctx context.Context, arg InsertWalletSecretsParams) error
 	InsertWalletSyncState(ctx context.Context, arg InsertWalletSyncStateParams) error
 	// InspectDatabaseIdentityNamespace permits first adoption only when the fixed

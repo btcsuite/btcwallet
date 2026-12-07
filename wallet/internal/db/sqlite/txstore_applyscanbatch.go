@@ -62,8 +62,8 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		// PrepareBlock, so creating transactions first would fail with
 		// ErrBlockNotFound.
 		err := db.ApplySyncedBlocks(
-			ctx, updateWalletOps{q: qtx}, cache, params.WalletID,
-			params.SyncedBlocks,
+			ctx, syncedBlocksOps{updateWalletOps{q: qtx}}, cache,
+			params.WalletID, params.SyncedBlocks,
 		)
 		if err != nil {
 			return db.UtxoUpdate{}, err
@@ -100,6 +100,30 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 	}
 
 	return s.execUtxoWrite(ctx, &params.WalletID, write)
+}
+
+// syncedBlocksOps adapts the SQLite sqlc queries to the shared bulk
+// synced-block ensure.
+type syncedBlocksOps struct {
+	updateWalletOps
+}
+
+// A compile-time assertion that syncedBlocksOps satisfies the shared
+// interface.
+var _ db.SyncedBlocksOps = (*syncedBlocksOps)(nil)
+
+// InsertBlocks inserts every block, skipping conflicts.
+func (o syncedBlocksOps) InsertBlocks(ctx context.Context, walletID uint32,
+	blocks []db.Block) error {
+
+	return insertBlocks(ctx, o.q, walletID, blocks)
+}
+
+// ListBlocksInRange returns the stored blocks in the inclusive height range.
+func (o syncedBlocksOps) ListBlocksInRange(ctx context.Context,
+	walletID uint32, startHeight, endHeight uint32) ([]db.Block, error) {
+
+	return listBlocksInRange(ctx, o.q, walletID, startHeight, endHeight)
 }
 
 // scanHorizonOps adapts the SQLite sqlc queries to the shared horizon
