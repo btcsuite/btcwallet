@@ -420,6 +420,10 @@ type Wallet struct {
 	// txSubscribersMu so sending cannot race with channel closure.
 	txSubscribers map[*txSubscription]struct{}
 
+	// waitSyncReqs holds pending WaitForSync caller registrations waiting
+	// for live readiness. Owned exclusively by mainLoop.
+	waitSyncReqs []waitSyncReq
+
 	// lockTimer is the timer used to automatically lock the wallet after a
 	// timeout.
 	lockTimer *time.Timer

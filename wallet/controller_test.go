@@ -571,7 +571,9 @@ func TestMainLoop(t *testing.T) {
 
 	// Arrange: Create a test wallet and setup a cancellable context to
 	// control the main loop's lifecycle.
-	w, _ := createTestWalletWithMocks(t)
+	w, deps := createTestWalletWithMocks(t)
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
+
 	ctx, cancel := context.WithCancel(t.Context())
 	w.lifetimeCtx = ctx
 	w.cancel = cancel
@@ -709,6 +711,7 @@ func TestControllerStart(t *testing.T) {
 	).Return(nil).Run(func(mock.Arguments) {
 		birthdayReady <- reflect.DeepEqual(expected, native)
 	}).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	// Allow Stop to clear secret material.
 	expectStopTeardown(deps)
@@ -1047,6 +1050,7 @@ func TestControllerStop(t *testing.T) {
 		close(draining)
 		<-release
 	}).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	require.NoError(t, w.start(t.Context()))
 	require.True(t, w.state.isStarted())
@@ -1138,6 +1142,7 @@ func TestControllerLock(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	require.NoError(t, w.start(t.Context()))
 
@@ -1183,6 +1188,7 @@ func TestControllerUnlock(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	require.NoError(t, w.start(t.Context()))
 	require.False(t, w.state.isUnlocked())
@@ -1359,6 +1365,7 @@ func TestControllerChangePassphrase(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	require.NoError(t, w.start(t.Context()))
 
@@ -1500,6 +1507,7 @@ func TestControllerStart_WithAccounts(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	// Allow Stop to clear secret material.
 	expectStopTeardown(deps)
@@ -1537,6 +1545,7 @@ func TestMainLoop_AutoLock(t *testing.T) {
 	deps.vault.On("Lock").Run(func(args mock.Arguments) {
 		close(lockCalled)
 	}).Return().Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	// Act: Start main loop.
 	w.wg.Add(1)
@@ -1561,7 +1570,8 @@ func TestMainLoop_UnknownRequest(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Setup a wallet and start the main loop.
-	w, _ := createTestWalletWithMocks(t)
+	w, deps := createTestWalletWithMocks(t)
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	w.lifetimeCtx = ctx
@@ -1937,6 +1947,7 @@ func TestControllerInfo(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	// Supply the backend name only. This metadata read must succeed
 	// without an expectation for a live chain-tip query.
@@ -2941,6 +2952,7 @@ func TestControllerStart_BirthdayNotSet(t *testing.T) {
 	deps.store.On("DeleteExpiredLeases", mock.Anything,
 		mock.Anything).Return(nil).Once()
 	deps.syncer.On("run", mock.Anything).Return(nil).Once()
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	// Allow Stop to clear secret material.
 	expectStopTeardown(deps)
@@ -3047,6 +3059,7 @@ func TestControllerUnlock_NegativeTimeout(t *testing.T) {
 
 	require.NoError(t, w.state.toStarting())
 	require.NoError(t, w.state.toStarted())
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	w.wg.Add(1)
 
@@ -3078,6 +3091,7 @@ func TestControllerUnlockVaultFailure(t *testing.T) {
 
 	require.NoError(t, w.state.toStarting())
 	require.NoError(t, w.state.toStarted())
+	deps.syncer.On("syncReadyChan").Return((<-chan struct{})(nil)).Once()
 
 	w.wg.Add(1)
 
@@ -3329,4 +3343,276 @@ func TestPassphraseSentinelIsReachable(t *testing.T) {
 		t, fmt.Errorf("vault: %w", keyvault.ErrEmptyPassphrase),
 		ErrEmptyPassphrase,
 	)
+}
+
+// requireWaiterPending asserts that a WaitForSync error channel has not
+// received a result yet.
+func requireWaiterPending(t *testing.T, errCh <-chan error, name string) {
+	t.Helper()
+
+	select {
+	case err := <-errCh:
+		require.FailNowf(t, name+" returned early", "%v", err)
+	default:
+	}
+}
+
+// newSyncingTestWallet creates a started test Wallet wired to a real syncer
+// initialized in syncStateSyncing.
+func newSyncingTestWallet(t *testing.T) (*Wallet, *mockWalletDeps, *syncer) {
+	t.Helper()
+
+	w, deps := createTestWalletWithMocks(t)
+	s := newSyncer(w.cfg, w.addrStore, w.txStore, w, w.store, w.id)
+	s.setState(syncStateSyncing)
+
+	w.sync = s
+	w.state = newWalletState(s)
+	startLoadedWalletForTest(t, w)
+
+	return w, deps, s
+}
+
+// TestControllerWaitForSyncImmediate verifies WaitForSync returns nil at once
+// for live-ready states without backend or store calls.
+func TestControllerWaitForSyncImmediate(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name  string
+		state syncState
+	}{
+		{
+			name:  "synced state",
+			state: syncStateSynced,
+		},
+		{
+			name:  "rescanning state",
+			state: syncStateRescanning,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Start mainLoop reporting the live-ready state.
+			w, deps := createTestWalletWithMocks(t)
+			startLoadedWalletForTest(t, w)
+			deps.syncer.On("syncState").Return(testCase.state).Once()
+
+			// Act: Wait for sync on the already-ready wallet.
+			err := w.WaitForSync(t.Context())
+
+			// Assert: Succeeds at once with no chain/store calls.
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestControllerWaitForSyncBlocksUntilSynced verifies callers park off
+// mainLoop, ignore stale buffered tokens, keep mainLoop responsive, and wake
+// together when live readiness resumes.
+func TestControllerWaitForSyncBlocksUntilSynced(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start a syncing Wallet and stub Info dependencies.
+		w, deps, s := newSyncingTestWallet(t)
+		deps.store.On("GetWallet", mock.Anything, mock.Anything).
+			Return(&db.WalletInfo{}, nil).
+			Once()
+		deps.chain.On("BackEnd").Return("mock").Once()
+
+		errCh1 := make(chan error, 1)
+		errCh2 := make(chan error, 1)
+
+		// Act: Park two WaitForSync callers, then inject a stale token.
+		go func() { errCh1 <- w.WaitForSync(t.Context()) }()
+		go func() { errCh2 <- w.WaitForSync(t.Context()) }()
+
+		synctest.Wait()
+
+		s.syncReady <- struct{}{}
+
+		synctest.Wait()
+
+		// Assert: Neither waiter wakes from the stale signal.
+		requireWaiterPending(t, errCh1, "first WaitForSync")
+		requireWaiterPending(t, errCh2, "second WaitForSync")
+
+		// Act: Call Info while both waiters are parked on mainLoop.
+		info, err := w.Info(t.Context())
+
+		// Assert: Info succeeds immediately with mainLoop unblocked.
+		require.NoError(t, err)
+		require.Equal(t, "mock", info.Backend)
+
+		// Act: Transition to syncStateSynced and drain scheduled work.
+		s.setState(syncStateSynced)
+		synctest.Wait()
+
+		// Assert: Both parked waiters complete with nil error.
+		require.NoError(t, <-errCh1)
+		require.NoError(t, <-errCh2)
+	})
+}
+
+// TestControllerWaitForSyncLifecycleErrors verifies WaitForSync returns
+// ErrStateForbidden before start and ErrWalletStopped after stop.
+func TestControllerWaitForSyncLifecycleErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unstarted wallet", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Construct an unstarted Wallet.
+		w, _ := createTestWalletWithMocks(t)
+
+		// Act: Attempt WaitForSync before start.
+		err := w.WaitForSync(t.Context())
+
+		// Assert: Fails with ErrStateForbidden.
+		require.ErrorIs(t, err, ErrStateForbidden)
+	})
+
+	t.Run("stopped wallet", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Transition an unstarted Wallet to stopped.
+		w, _ := createTestWalletWithMocks(t)
+		require.NoError(t, w.stop())
+
+		// Act: Attempt WaitForSync on the stopped Wallet.
+		err := w.WaitForSync(t.Context())
+
+		// Assert: Fails with ErrWalletStopped.
+		require.ErrorIs(t, err, ErrWalletStopped)
+	})
+}
+
+// TestControllerWaitForSyncContextCanceled verifies pre-canceled and parked
+// context cancellation, plus pruning of canceled entries before sync.
+func TestControllerWaitForSyncContextCanceled(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already canceled", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			t.Helper()
+
+			// Arrange: Park mainLoop with a ready mock syncer
+			// before calling WaitForSync with a canceled context.
+			w, deps := createTestWalletWithMocks(t)
+			deps.syncer.On("syncState").
+				Return(syncStateSynced).
+				Maybe()
+			startLoadedWalletForTest(t, w)
+			synctest.Wait()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			// Act: Repeatedly invoke WaitForSync and let any
+			// admitted request settle on mainLoop.
+			const attempts = 32
+
+			errs := make([]error, 0, attempts)
+
+			for range attempts {
+				errs = append(errs, w.WaitForSync(ctx))
+
+				synctest.Wait()
+			}
+
+			// Assert: Every call returns context.Canceled without
+			// admitting a control request to syncState.
+			for _, err := range errs {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+
+			deps.syncer.AssertNotCalled(t, "syncState")
+		})
+	})
+
+	t.Run("canceled while parked", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			t.Helper()
+
+			// Arrange: Start syncing Wallet, register canceled
+			// entry, and park a cancellable WaitForSync caller.
+			w, _, s := newSyncingTestWallet(t)
+
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			done1 := make(chan struct{})
+			require.NoError(t, w.sendReq(ctx1, waitSyncReq{
+				done:   done1,
+				cancel: ctx1.Done(),
+			}))
+			cancel1()
+
+			ctxMid, cancelMid := context.WithCancel(t.Context())
+			midErr := make(chan error, 1)
+
+			go func() { midErr <- w.WaitForSync(ctxMid) }()
+
+			synctest.Wait()
+
+			// Act: Cancel the parked waiter while still syncing.
+			cancelMid()
+
+			// Assert: Canceled waiter fails with context.Canceled.
+			require.ErrorIs(t, <-midErr, context.Canceled)
+
+			// Act: Register a live waiter so handleWaitSyncReq
+			// prunes canceled entries, then transition to synced.
+			liveErr := make(chan error, 1)
+
+			go func() { liveErr <- w.WaitForSync(t.Context()) }()
+
+			synctest.Wait()
+			s.setState(syncStateSynced)
+
+			// Assert: Live waiter succeeds and done1 stays open.
+			require.NoError(t, <-liveErr)
+
+			select {
+			case <-done1:
+				require.FailNow(t, "pruned waiter was closed")
+			default:
+			}
+		})
+	})
+}
+
+// TestControllerWaitForSyncWalletStoppedWhileWaiting verifies Wallet.stop
+// wakes parked WaitForSync callers with ErrWalletStopped and stops cleanly.
+func TestControllerWaitForSyncWalletStoppedWhileWaiting(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Start mainLoop on a syncing Wallet expecting Lock.
+		w, deps, _ := newSyncingTestWallet(t)
+		deps.vault.On("Lock").Return().Once()
+
+		waitErr := make(chan error, 1)
+
+		// Act: Park WaitForSync and stop the Wallet concurrently.
+		go func() { waitErr <- w.WaitForSync(t.Context()) }()
+
+		synctest.Wait()
+
+		stopErr := w.stop()
+
+		// Assert: Shutdown finishes cleanly with ErrWalletStopped.
+		require.NoError(t, stopErr)
+		require.ErrorIs(t, <-waitErr, ErrWalletStopped)
+	})
 }
