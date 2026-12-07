@@ -2,6 +2,7 @@ package kvdb
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -997,6 +998,62 @@ func TestUTXOEnrichmentFields(t *testing.T) {
 	require.False(t, got.HasScript)
 	require.True(t, got.IsLocked)
 	require.Equal(t, wantScope, got.KeyScope)
+}
+
+// TestListUTXOsReadsCommittedAccountName verifies that UTXO metadata names
+// the account its own snapshot holds. waddrmgr updates its cached account name
+// inside the rename transaction and keeps the change when that transaction
+// aborts, so reading the cache reported, and filtered by, a name the database
+// never held.
+func TestListUTXOsReadsCommittedAccountName(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: credit the default account, then abort a rename of it so the
+	// cached name differs from the committed one.
+	store, mgr, txStore, cleanup := newCreditedFixture(t)
+	t.Cleanup(cleanup)
+
+	outPoint := creditAccountAddressAtHeight(
+		t, store.db, mgr, txStore, waddrmgr.KeyScopeBIP0084, 0,
+		btcutil.Amount(1500), 1, false,
+	)
+
+	errAbortRename := errors.New("abort rename")
+	err := walletdb.Update(store.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+		scopedMgr, err := mgr.FetchScopedKeyManager(
+			waddrmgr.KeyScopeBIP0084,
+		)
+		if err != nil {
+			return err
+		}
+
+		err = scopedMgr.RenameAccount(ns, 0, "renamed")
+		if err != nil {
+			return err
+		}
+
+		return errAbortRename
+	})
+	require.ErrorIs(t, err, errAbortRename)
+
+	// Act: list the UTXOs filtered by the committed account name.
+	name := waddrmgr.DefaultAccountName
+	scope := db.KeyScopeBIP0084
+	utxos, err := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID:    0,
+			Scope:       &scope,
+			AccountName: &name,
+		},
+	)
+
+	// Assert: the UTXO matches and carries the committed name.
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, outPoint, utxos[0].OutPoint)
+	require.Equal(t, waddrmgr.DefaultAccountName, utxos[0].AccountName)
 }
 
 // TestListLeasedOutputsDropsSpentLeases verifies kvdb omits active leases once

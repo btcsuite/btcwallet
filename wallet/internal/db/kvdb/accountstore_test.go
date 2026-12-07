@@ -256,6 +256,74 @@ func TestRenameAccountByName(t *testing.T) {
 	require.Equal(t, accountNumber, *info.AccountNumber)
 }
 
+// TestListAccountsReadsCommittedNames verifies ListAccounts reports the
+// account names its own snapshot holds. waddrmgr updates its cached name
+// inside the rename transaction, so a concurrent reader used to see a name the
+// database did not hold, and a lookup by that name then failed with
+// ErrAccountNotFound. An aborted rename leaves the cache stale too.
+func TestListAccountsReadsCommittedNames(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: create the account that a rename will race with.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	createDerivedAccount(
+		t, store.db, mgr, waddrmgr.KeyScopeBIP0084, savingsAccountName,
+	)
+
+	scope := db.KeyScopeBIP0084
+	query := db.ListAccountsQuery{Scope: &scope}
+	errAbortRename := errors.New("abort rename")
+
+	// Act: list the accounts while a rename is uncommitted, then abort it.
+	var during []db.AccountInfo
+
+	err := walletdb.Update(store.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+		scopedMgr, err := mgr.FetchScopedKeyManager(
+			waddrmgr.KeyScopeBIP0084,
+		)
+		if err != nil {
+			return err
+		}
+
+		number, err := scopedMgr.LookupAccount(ns, savingsAccountName)
+		if err != nil {
+			return err
+		}
+
+		err = scopedMgr.RenameAccount(ns, number, "renamed")
+		if err != nil {
+			return err
+		}
+
+		during, err = store.ListAccounts(t.Context(), query)
+		if err != nil {
+			return err
+		}
+
+		return errAbortRename
+	})
+	require.ErrorIs(t, err, errAbortRename)
+
+	after, err := store.ListAccounts(t.Context(), query)
+	require.NoError(t, err)
+
+	// Assert: both reads report the committed name, never the uncommitted
+	// or aborted one.
+	for _, accounts := range [][]db.AccountInfo{during, after} {
+		names := make([]string, 0, len(accounts))
+		for _, account := range accounts {
+			names = append(names, account.AccountName)
+		}
+
+		require.Contains(t, names, savingsAccountName)
+		require.NotContains(t, names, "renamed")
+	}
+}
+
 // TestRenameAccountByNumber verifies the AccountNumber-keyed rename branch.
 func TestRenameAccountByNumber(t *testing.T) {
 	t.Parallel()
