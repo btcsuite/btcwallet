@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -1663,54 +1664,161 @@ func (s *syncer) newStoreScanState(accounts []storeScanAccount,
 	return scanState, nil
 }
 
+// fullBlockChunkSize is the number of blocks scanBatchWithFullBlocks requests
+// from the chain backend at a time. Small chunks bound the deserialized blocks
+// held in memory, while one prefetched chunk keeps the backend busy as the
+// previous chunk is scanned.
+const fullBlockChunkSize = 50
+
+// blockChunk is one fetched run of consecutive batch blocks.
+type blockChunk struct {
+	// hashes holds the requested block hashes in height order.
+	hashes []chainhash.Hash
+
+	// blocks holds one fetched block per hash, in the same order, as the
+	// chain backend's GetBlocks contract guarantees.
+	blocks []*wire.MsgBlock
+
+	// err is the fetch error. A chunk with an error ends the stream.
+	err error
+}
+
+// fetchBlockChunks fetches hashes in fullBlockChunkSize runs on a separate
+// goroutine, delivering them in order on the returned channel. The goroutine
+// fetches at most one chunk ahead of the consumer and requests no chunk once
+// ctx is done. The stop function ends the fetch early and waits for the
+// goroutine to exit; the caller must call it once it stops receiving.
+func (s *syncer) fetchBlockChunks(ctx context.Context,
+	hashes []chainhash.Hash) (<-chan blockChunk, func()) {
+
+	ctx, cancel := context.WithCancel(ctx)
+	chunks := make(chan blockChunk)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		defer close(chunks)
+
+		for chunk := range slices.Chunk(hashes, fullBlockChunkSize) {
+			// GetBlocks takes no context, so check before each
+			// request rather than fetch blocks nobody will scan.
+			if ctx.Err() != nil {
+				return
+			}
+
+			blocks, err := s.cfg.Chain.GetBlocks(chunk)
+
+			// The unbuffered send holds this chunk until the
+			// consumer finishes the previous one, which bounds the
+			// prefetch to a single chunk.
+			select {
+			case chunks <- blockChunk{
+				hashes: chunk, blocks: blocks, err: err,
+			}:
+			case <-ctx.Done():
+				return
+			}
+
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	stop := func() {
+		cancel()
+		<-done
+	}
+
+	return chunks, stop
+}
+
 // scanBatchWithFullBlocks implements the fallback scanning by downloading and
 // checking every block in the batch.
-func (s *syncer) scanBatchWithFullBlocks(_ context.Context,
+//
+// Blocks arrive in fullBlockChunkSize chunks with one chunk prefetched, so the
+// backend serializes and transfers the next chunk while this one is scanned,
+// and each block is released once scanned. Blocks are still processed one at
+// a time in height order, so a horizon expansion in one block applies to every
+// later block of the batch.
+func (s *syncer) scanBatchWithFullBlocks(ctx context.Context,
 	scanState *RecoveryState, startHeight int32,
 	hashes []chainhash.Hash) ([]scanResult, error) {
 
-	results := make([]scanResult, 0, len(hashes))
-
-	// 1. Fetch ALL Blocks.
-	blocks, err := s.cfg.Chain.GetBlocks(hashes)
-	if err != nil {
-		return nil, fmt.Errorf("batch get blocks (fallback): %w", err)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("context done: %w", ctx.Err())
 	}
 
-	// Iterate and Process Blocks. Now that all blocks in the batch have
-	// been fetched, process each block individually. This involves
-	// creating the necessary block metadata and then feeding the full
-	// block into the recovery state for filtering and horizon expansion.
-	for i := range hashes {
-		hash := hashes[i]
-		block := blocks[i]
+	results := make([]scanResult, 0, len(hashes))
 
-		// i is bounded by batch size (2000), so addition to startHeight
-		// won't overflow int32.
-		height := startHeight + int32(i)
+	chunks, stop := s.fetchBlockChunks(ctx, hashes)
+	defer stop()
 
-		meta := &wtxmgr.BlockMeta{
-			Block: wtxmgr.Block{Hash: hash, Height: height},
-			Time:  block.Header.Timestamp,
+	for len(results) < len(hashes) {
+		// Check cancellation first, since select picks randomly when
+		// a chunk is also ready.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("context done: %w", ctx.Err())
 		}
 
-		// Process the block using the recovery state. This involves:
-		// 1. Filtering the block for relevant transactions.
-		// 2. Expanding the address lookahead horizons if new addresses
-		//    are found.
-		// 3. Re-filtering if horizons were expanded to ensure we catch
-		//    all transactions relevant to the newly derived addresses.
-		res, err := scanState.ProcessBlock(block)
-		if err != nil {
-			return nil, fmt.Errorf("process block %d (%s): %w",
-				height, hash, err)
+		var (
+			chunk blockChunk
+			ok    bool
+		)
+
+		select {
+		case chunk, ok = <-chunks:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("context done: %w", ctx.Err())
 		}
 
-		results = append(results, scanResult{
-			meta:               meta,
-			parentHash:         block.Header.PrevBlock,
-			BlockProcessResult: res,
-		})
+		if !ok {
+			return nil, fmt.Errorf("block fetch ended after %d of %d "+
+				"blocks: %w", len(results), len(hashes),
+				context.Cause(ctx))
+		}
+
+		if chunk.err != nil {
+			return nil, fmt.Errorf("batch get blocks (fallback): %w",
+				chunk.err)
+		}
+
+		for j, hash := range chunk.hashes {
+			block := chunk.blocks[j]
+
+			// The result count is bounded by batch size (2000), so
+			// addition to startHeight won't overflow int32.
+			height := startHeight + int32(len(results))
+
+			meta := &wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Hash: hash, Height: height},
+				Time:  block.Header.Timestamp,
+			}
+
+			// Process the block using the recovery state. This
+			// involves:
+			// 1. Filtering the block for relevant transactions.
+			// 2. Expanding the address lookahead horizons if new
+			//    addresses are found.
+			// 3. Re-filtering if horizons were expanded to ensure we
+			//    catch all transactions relevant to the newly
+			//    derived addresses.
+			res, err := scanState.ProcessBlock(block)
+			if err != nil {
+				return nil, fmt.Errorf("process block %d (%s): %w",
+					height, hash, err)
+			}
+
+			results = append(results, scanResult{
+				meta:               meta,
+				parentHash:         block.Header.PrevBlock,
+				BlockProcessResult: res,
+			})
+
+			// The result keeps only the relevant transactions, so
+			// release the rest of the block before the next one.
+			chunk.blocks[j] = nil
+		}
 	}
 
 	return results, nil
