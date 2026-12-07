@@ -204,22 +204,36 @@ ORDER BY t.block_height, t.confirmed_order, t.id;
 --   the tx detail read model.
 -- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 --   NULL for account_name instead of being dropped.
+-- - Takes the IDs as one JSON array, decoded with `json_each`. The caller
+--   passes each ID once: unlike `IN`, a repeated ID repeats its rows.
+-- - Filters on the address wallet only: a trigger keeps each UTXO's address
+--   and creating transaction in the same wallet.
 -- Performance:
--- - Uses the provided tx-id slice to bound the scan to the selected rows.
+-- - The CROSS JOINs make the ID list the outer loop, so each ID probes the
+--   UTXO tx-id index once. Without them the planner starts from the wallet's
+--   addresses and checks the whole list per address.
+-- - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+--   32,766, and the driver binds a list in time quadratic in its length.
+-- - The CTE binds the parameter because sqlc does not rewrite arguments inside
+--   table-valued function calls.
+WITH id_list AS (
+    SELECT cast(sqlc.arg('tx_ids_json') AS TEXT) AS ids_json
+)
+
 SELECT
     u.tx_id,
     u.output_index,
     u.amount,
     acc.account_name
-FROM utxos AS u
-INNER JOIN transactions AS t ON u.tx_id = t.id
+FROM id_list AS l
+CROSS JOIN json_each(l.ids_json) AS i
+CROSS JOIN utxos AS u
 INNER JOIN addresses AS a ON u.address_id = a.id
 LEFT JOIN derived_addresses AS da ON a.id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
-    t.wallet_id = sqlc.arg('wallet_id')
+    u.tx_id = i.value
     AND a.wallet_id = sqlc.arg('wallet_id')
-    AND u.tx_id IN (sqlc.slice('tx_ids'))
 ORDER BY u.tx_id, u.output_index;
 
 -- name: ListOwnedInputPrevOutputsByTxHashes :many

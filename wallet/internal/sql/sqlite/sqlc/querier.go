@@ -467,8 +467,18 @@ type Querier interface {
 	//   the tx detail read model.
 	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 	//   NULL for account_name instead of being dropped.
+	// - Takes the IDs as one JSON array, decoded with `json_each`. The caller
+	//   passes each ID once: unlike `IN`, a repeated ID repeats its rows.
+	// - Filters on the address wallet only: a trigger keeps each UTXO's address
+	//   and creating transaction in the same wallet.
 	// Performance:
-	// - Uses the provided tx-id slice to bound the scan to the selected rows.
+	// - The CROSS JOINs make the ID list the outer loop, so each ID probes the
+	//   UTXO tx-id index once. Without them the planner starts from the wallet's
+	//   addresses and checks the whole list per address.
+	// - One JSON parameter keeps the bound-variable count fixed: SQLite caps it at
+	//   32,766, and the driver binds a list in time quadratic in its length.
+	// - The CTE binds the parameter because sqlc does not rewrite arguments inside
+	//   table-valued function calls.
 	ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error)
 	ListRawImportedAddressScripts(ctx context.Context, arg ListRawImportedAddressScriptsParams) ([]ListRawImportedAddressScriptsRow, error)
 	// Lists victim txids for a given replacement txid.
