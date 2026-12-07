@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -112,19 +111,21 @@ func benchmarkStartToSynced(b *testing.B, method wallet.SyncMethod) {
 					wallets, err := manager.Start(ctx)
 					require.NoError(b, err)
 
-					for {
-						info, err := wallets[0].SyncInfo(ctx)
-						require.NoError(b, err)
+					// Wait for internal syncer readiness without
+					// polling, then run one final SyncInfo check
+					// inside the measured boundary to prove exact
+					// target-tip agreement externally.
+					require.NoError(
+						b, wallets[0].WaitForSync(ctx),
+					)
 
-						if info.Synced && info.SyncedTo.Height == height &&
-							info.SyncedTo.Hash.IsEqual(hash) {
-
-							break
-						}
-
-						require.NoError(b, ctx.Err())
-						runtime.Gosched()
-					}
+					info, err := wallets[0].SyncInfo(ctx)
+					require.NoError(b, err)
+					require.True(b, info.Synced)
+					require.Equal(b, height, info.SyncedTo.Height)
+					require.True(
+						b, info.SyncedTo.Hash.IsEqual(hash),
+					)
 
 					b.StopTimer()
 					finishProfile()

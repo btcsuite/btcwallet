@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"runtime/pprof"
 	"strings"
 	"testing"
@@ -168,23 +167,25 @@ func runLegacyStartToSynced(b *testing.B, fixture string,
 	w.StartDeprecated()
 	w.SynchronizeRPC(source)
 
-	// Match Info's live-tip RPC so netpoll can run on one processor. A
-	// memory-only runnable observer delays the scanner's network replies.
+	// Park between in-memory checks so netpoll can run on one processor
+	// without polling GetBestBlock on every iteration, then verify the
+	// tip once to match the maintained runner's final SyncInfo check.
 	for {
-		hash, height, err := source.GetBestBlock()
-		require.NoError(b, err)
-
 		stamp := w.addrStore.SyncedTo()
-		if height == tip.Height && hash.IsEqual(&tip.Hash) &&
-			w.ChainSynced() && stamp.Height == tip.Height &&
+		if w.ChainSynced() && stamp.Height == tip.Height &&
 			stamp.Hash == tip.Hash {
 
 			break
 		}
 
 		require.NoError(b, ctx.Err())
-		runtime.Gosched()
+		time.Sleep(time.Millisecond)
 	}
+
+	hash, height, err := source.GetBestBlock()
+	require.NoError(b, err)
+	require.Equal(b, tip.Height, height)
+	require.True(b, hash.IsEqual(&tip.Hash))
 
 	b.StopTimer()
 	finishProfile()
@@ -208,8 +209,8 @@ func runLegacyStartToSynced(b *testing.B, fixture string,
 		len(utxos), strings.Join(outputs, ","))
 }
 
-// runMaintainedStartToSynced times Start through exact public Info readiness;
-// physical storage opening and all teardown remain outside the sample.
+// runMaintainedStartToSynced times Start through WaitForSync and a final
+// SyncInfo tip check; storage opening and teardown remain outside the sample.
 func runMaintainedStartToSynced(b *testing.B, fixture string,
 	node *testcontainers.DockerContainer, tip waddrmgr.BlockStamp,
 	method SyncMethod) {
@@ -243,19 +244,16 @@ func runMaintainedStartToSynced(b *testing.B, fixture string,
 	wallets, err := manager.Start(ctx)
 	require.NoError(b, err)
 
-	for {
-		info, err := wallets[0].SyncInfo(ctx)
-		require.NoError(b, err)
+	// Wait for internal syncer readiness without polling, then run one
+	// final SyncInfo check inside the measured boundary to prove exact
+	// target-tip agreement externally.
+	require.NoError(b, wallets[0].WaitForSync(ctx))
 
-		if info.Synced && info.SyncedTo.Height == tip.Height &&
-			info.SyncedTo.Hash == tip.Hash {
-
-			break
-		}
-
-		require.NoError(b, ctx.Err())
-		runtime.Gosched()
-	}
+	info, err := wallets[0].SyncInfo(ctx)
+	require.NoError(b, err)
+	require.True(b, info.Synced)
+	require.Equal(b, tip.Height, info.SyncedTo.Height)
+	require.Equal(b, tip.Hash, info.SyncedTo.Hash)
 
 	b.StopTimer()
 	finishProfile()
