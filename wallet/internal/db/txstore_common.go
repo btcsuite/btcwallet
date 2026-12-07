@@ -172,8 +172,8 @@ type TxInputOutpoint struct {
 // The shared GetTxDetail algorithm is intentionally ordered:
 //   - load the wallet-scoped base transaction row first
 //   - load wallet-owned outputs for that exact row ID next
-//   - derive previous outpoints from the raw transaction and load the
-//     wallet-owned inputs referenced by those outpoints after that
+//   - load the wallet-owned inputs from that row's recorded prevouts after
+//     that
 //   - build the final TxDetailInfo from the normalized row plus those edge sets
 //
 // Each backend implements those steps with its own sqlc-generated query types,
@@ -184,15 +184,15 @@ type GetTxDetailOps interface {
 	// hash lookup.
 	LoadBase(ctx context.Context, query GetTxDetailQuery) (TxDetailBase, error)
 
-	// LoadOwnedOutputs loads every wallet-owned output created by
-	// the provided tx row IDs and groups them by creating tx ID.
-	LoadOwnedOutputs(ctx context.Context, walletID uint32,
-		txIDs []int64) (map[int64][]TxOwnedOutput, error)
+	// LoadTxOwnedOutputs loads the wallet-owned outputs created by one tx
+	// row, in output-index order.
+	LoadTxOwnedOutputs(ctx context.Context, walletID uint32,
+		txID int64) ([]TxOwnedOutput, error)
 
-	// LoadOwnedInputs loads every wallet-owned input referenced by the provided
-	// transaction input outpoints and groups them by spender tx ID.
-	LoadOwnedInputs(ctx context.Context, walletID uint32,
-		inputOutpoints []TxInputOutpoint) (map[int64][]TxOwnedInput, error)
+	// LoadTxOwnedInputs loads the wallet-owned previous outputs spent by one
+	// tx row, in input-index order.
+	LoadTxOwnedInputs(ctx context.Context, walletID uint32,
+		txID int64) ([]TxOwnedInput, error)
 }
 
 // GetTxDetailWithOps runs the shared GetTxDetail read workflow.
@@ -208,35 +208,22 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 		return nil, fmt.Errorf("load tx detail base: %w", err)
 	}
 
-	bases := []TxDetailBase{base}
-
-	msgTxs, err := decodeTxDetailBases(bases)
+	msgTxs, err := decodeTxDetailBases([]TxDetailBase{base})
 	if err != nil {
 		return nil, err
 	}
 
-	txIDs := []int64{base.ID}
-
-	ownedOutputs, err := ops.LoadOwnedOutputs(ctx, query.WalletID, txIDs)
+	ownedOutputs, err := ops.LoadTxOwnedOutputs(ctx, query.WalletID, base.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load tx detail outputs: %w", err)
 	}
 
-	inputOutpoints, err := txInputOutpointsFromBases(bases, msgTxs)
-	if err != nil {
-		return nil, fmt.Errorf("build tx detail input outpoints: %w", err)
-	}
-
-	ownedInputs, err := ops.LoadOwnedInputs(
-		ctx, query.WalletID, inputOutpoints,
-	)
+	ownedInputs, err := ops.LoadTxOwnedInputs(ctx, query.WalletID, base.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load tx detail inputs: %w", err)
 	}
 
-	return buildTxDetailInfo(
-		base, msgTxs[0], ownedInputs[base.ID], ownedOutputs[base.ID],
-	)
+	return buildTxDetailInfo(base, msgTxs[0], ownedInputs, ownedOutputs)
 }
 
 // normalizedListTxDetailsQuery captures wallet tx-reader range semantics in one
