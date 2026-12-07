@@ -1610,18 +1610,20 @@ func TestListTxnsReturnsConfirmedTxsByHeightRange(t *testing.T) {
 //   - Insert the later block transaction as unmined first.
 //   - Insert the earlier block transaction directly as confirmed.
 //   - Confirm the older unmined row in the same block.
+//   - Insert the last block transaction directly as confirmed.
 //
 // Action:
 //   - Query summary and detail transactions for that exact block height.
 //
 // Assertions:
-//   - Both SQL reader paths return the direct confirmed transaction before the
-//     older row that was confirmed later.
+//   - Both SQL reader paths return each row in the order it was confirmed,
+//     whether it was inserted confirmed or confirmed from unmined.
 func TestListTxnsUsesConfirmationOrder(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Give laterBlockTx the smaller row ID, which used to make it sort
 	// before earlierBlockTx after both rows were attached to the same block.
+	// lastBlockTx is inserted confirmed after that, so it must sort last.
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-list-txns-confirm-order")
 	queries := store.Queries()
@@ -1637,6 +1639,10 @@ func TestListTxnsUsesConfirmationOrder(t *testing.T) {
 	earlierBlockTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
 		[]*wire.TxOut{{Value: 18000, PkScript: []byte{0x52}}},
+	)
+	lastBlockTx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 19000, PkScript: []byte{0x53}}},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1665,6 +1671,15 @@ func TestListTxnsUsesConfirmationOrder(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       lastBlockTx,
+		Received: time.Unix(1710001010, 0),
+		Block:    &block,
+		Status:   db.TxStatusPublished,
+	})
+	require.NoError(t, err)
+
 	// Act: Read the same confirmed block through summary and detail APIs.
 	infos, err := store.ListTxns(t.Context(), db.ListTxnsQuery{
 		WalletID:    walletID,
@@ -1680,13 +1695,123 @@ func TestListTxnsUsesConfirmationOrder(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Assert: The later-confirmed old row stays after the direct confirmed row.
+	// Assert: Rows sort in the order they were confirmed, so the old row sits
+	// between the two direct confirmed rows.
 	wantOrder := []chainhash.Hash{
 		earlierBlockTx.TxHash(),
 		laterBlockTx.TxHash(),
+		lastBlockTx.TxHash(),
 	}
 	require.Equal(t, wantOrder, txHashes(infos))
 	require.Equal(t, wantOrder, txDetailHashes(details))
+}
+
+// TestListTxnsOrdersReconfirmedTxns verifies that a disconnect clears the
+// confirmation order, so reconfirming rows orders them afresh.
+func TestListTxnsOrdersReconfirmedTxns(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Confirm two rows, disconnect their block, then reconfirm them
+	// in the opposite order at the same height.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-list-txns-reconfirm-order")
+
+	const blockHeight = 224
+
+	oldBlock := CreateBlockFixture(t, store.Queries(), walletID, blockHeight)
+	a := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 17000, PkScript: []byte{0x51}}},
+	)
+	b := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 18000, PkScript: []byte{0x52}}},
+	)
+
+	for _, tx := range []*wire.MsgTx{a, b} {
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
+			Block: &oldBlock, Status: db.TxStatusPublished,
+		})
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, store.DisconnectBlock(
+		t.Context(), walletID, oldBlock, nil,
+		map[uint32]*chainhash.Hash{oldBlock.Height: nil},
+	))
+	block := CreateBlockFixture(t, store.Queries(), walletID, blockHeight)
+
+	for _, tx := range []*wire.MsgTx{b, a} {
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: tx, Received: time.Unix(2, 0),
+			Block: &block, Status: db.TxStatusPublished,
+		})
+		require.NoError(t, err)
+	}
+
+	// Act: Read the new block back in confirmed order.
+	infos, err := store.ListTxns(t.Context(), db.ListTxnsQuery{
+		WalletID:    walletID,
+		StartHeight: blockHeight,
+		EndHeight:   blockHeight,
+	})
+	require.NoError(t, err)
+
+	// Assert: The reconfirmation order replaces the original one.
+	require.Equal(
+		t, []chainhash.Hash{b.TxHash(), a.TxHash()}, txHashes(infos),
+	)
+}
+
+// TestUpdateTxSameBlockKeepsConfirmationOrder verifies that restating a
+// row's current block does not move it within that block.
+func TestUpdateTxSameBlockKeepsConfirmationOrder(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Confirm two rows in one block.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-update-same-block-order")
+
+	const blockHeight = 225
+
+	block := CreateBlockFixture(t, store.Queries(), walletID, blockHeight)
+	a := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 17000, PkScript: []byte{0x51}}},
+	)
+	b := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 18000, PkScript: []byte{0x52}}},
+	)
+
+	for _, tx := range []*wire.MsgTx{a, b} {
+		err := store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
+			Block: &block, Status: db.TxStatusPublished,
+		})
+		require.NoError(t, err)
+	}
+
+	// Act: Restate the first row's block and status.
+	err := store.UpdateTx(t.Context(), db.UpdateTxParams{
+		WalletID: walletID, Txid: a.TxHash(),
+		State: &db.UpdateTxState{
+			Block: &block, Status: db.TxStatusPublished,
+		},
+	})
+	require.NoError(t, err)
+
+	// Assert: The first row keeps its place ahead of the second.
+	infos, err := store.ListTxns(t.Context(), db.ListTxnsQuery{
+		WalletID:    walletID,
+		StartHeight: blockHeight,
+		EndHeight:   blockHeight,
+	})
+	require.NoError(t, err)
+	require.Equal(
+		t, []chainhash.Hash{a.TxHash(), b.TxHash()}, txHashes(infos),
+	)
 }
 
 // TestGetTxDetailFindsOwnedInputAfterInvalidation verifies that detail
@@ -6166,6 +6291,63 @@ func TestUpdateTxRejectsCompetingConfirmation(t *testing.T) {
 	require.Equal(t, "original", info.Label)
 	require.Equal(t, db.TxStatusPending, info.Status)
 	require.Nil(t, info.Block)
+}
+
+// TestUpdateTxConfirmsSiblingOutputSpend checks that spends of different
+// outputs of one parent are not competing claims.
+func TestUpdateTxConfirmsSiblingOutputSpend(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Two pending transactions spend outputs 0 and 1 of one
+	// external parent.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "state-sibling-output")
+	parent := RandomHash()
+	a := newRegularTx(
+		[]wire.OutPoint{{Hash: parent, Index: 0}}, []*wire.TxOut{
+			{Value: 6000, PkScript: []byte{0x51}},
+		},
+	)
+	b := newRegularTx(
+		[]wire.OutPoint{{Hash: parent, Index: 1}}, []*wire.TxOut{
+			{Value: 5000, PkScript: []byte{0x52}},
+		},
+	)
+
+	for _, tx := range []*wire.MsgTx{a, b} {
+		require.NoError(
+			t, store.CreateTx(
+				t.Context(), db.CreateTxParams{
+					WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
+					Status: db.TxStatusPending,
+				},
+			),
+		)
+	}
+
+	block := CreateBlockFixture(t, store.Queries(), walletID, 221)
+
+	// Act: Confirm B through UpdateTx, which refuses competing claims.
+	err := store.UpdateTx(
+		t.Context(), db.UpdateTxParams{
+			WalletID: walletID, Txid: b.TxHash(),
+			State: &db.UpdateTxState{
+				Block:  &block,
+				Status: db.TxStatusPublished,
+			},
+		},
+	)
+
+	// Assert: B is confirmed in the requested block.
+	require.NoError(t, err)
+	info, err := store.GetTx(
+		t.Context(), db.GetTxQuery{
+			WalletID: walletID, Txid: b.TxHash(),
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, info.Block)
+	require.Equal(t, block.Hash, info.Block.Hash)
 }
 
 // TestUtxosExposeContingentChange verifies alternative change and descendants
