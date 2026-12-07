@@ -171,7 +171,9 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 		return nil, err
 	}
 
-	return s.enrichCredit(addrmgrNs, credit, owner, leaseSet)
+	return s.enrichCredit(
+		addrmgrNs, credit, owner, leaseSet, committedAccountNames{},
+	)
 }
 
 // ListUTXOs lists current wallet-owned UTXOs through the legacy wtxmgr query
@@ -1012,20 +1014,19 @@ func (s *Store) resolveAccountForScript(addrmgrNs walletdb.ReadBucket,
 }
 
 // enrichCredit produces an enriched db.UtxoInfo from one legacy credit plus
-// its already-resolved owner. The lease-set lookup is the only step that
-// touches per-UTXO state outside the resolved owner so the caller can compute
-// the set once for the whole listing.
+// its already-resolved owner. The caller computes the lease set once for the
+// whole listing and shares names across its rows, so neither costs a read per
+// UTXO.
 func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit, owner resolvedOwner,
-	leaseSet map[wire.OutPoint]struct{}) (*db.UtxoInfo, error) {
+	leaseSet map[wire.OutPoint]struct{},
+	names committedAccountNames) (*db.UtxoInfo, error) {
 
 	info := utxoInfoBase(credit)
 
-	props, err := owner.acctStore.AccountProperties(
-		addrmgrNs, owner.acctNum,
-	)
+	accountName, err := names.name(addrmgrNs, owner)
 	if err != nil {
-		return nil, fmt.Errorf("account properties: %w", err)
+		return nil, fmt.Errorf("account name: %w", err)
 	}
 
 	// Reuse the exact-script managed address and read-locked spendability
@@ -1036,7 +1037,7 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 		return nil, fmt.Errorf("address type: %w", err)
 	}
 
-	info.AccountName = props.AccountName
+	info.AccountName = accountName
 	info.AddrType = storeType.Type
 	info.HasScript = storeType.HasScript
 	info.KeyScope = db.KeyScope(owner.acctStore.Scope())
@@ -1049,6 +1050,42 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	}
 
 	return info, nil
+}
+
+// ownerAccountKey identifies the account that owns a UTXO.
+type ownerAccountKey struct {
+	scope   waddrmgr.KeyScope
+	account uint32
+}
+
+// committedAccountNames memoizes the account names one UTXO read resolves
+// from its snapshot. Each name costs a bucket read, so a listing reads every
+// owning account's name once instead of once per UTXO.
+type committedAccountNames map[ownerAccountKey]string
+
+// name returns the committed name of the account that owns a UTXO, reading it
+// from the snapshot on first use.
+func (n committedAccountNames) name(ns walletdb.ReadBucket,
+	owner resolvedOwner) (string, error) {
+
+	key := ownerAccountKey{
+		scope:   owner.acctStore.Scope(),
+		account: owner.acctNum,
+	}
+	if name, ok := n[key]; ok {
+		return name, nil
+	}
+
+	props, err := committedAccountProperties(
+		ns, owner.acctStore, owner.acctNum,
+	)
+	if err != nil {
+		return "", err
+	}
+
+	n[key] = props.AccountName
+
+	return props.AccountName, nil
 }
 
 // listUTXOsInView performs the legacy UTXO scan using one walletdb view
@@ -1094,11 +1131,12 @@ func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 
 	currentHeight := s.addrStore.SyncedTo().Height
 	chainParams := s.addrStore.ChainParams()
+	names := committedAccountNames{}
 
 	for i := range credits {
 		enriched, ok, err := s.buildListedUTXO(
 			addrmgrNs, &credits[i], query, leaseSet, currentHeight,
-			chainParams,
+			chainParams, names,
 		)
 		if err != nil {
 			return err
@@ -1122,7 +1160,8 @@ func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit, query db.ListUtxosQuery,
 	leaseSet map[wire.OutPoint]struct{}, currentHeight int32,
-	chainParams *chaincfg.Params) (*db.UtxoInfo, bool, error) {
+	chainParams *chaincfg.Params,
+	names committedAccountNames) (*db.UtxoInfo, bool, error) {
 
 	if !utxoMatchesConfirmations(credit.Height, currentHeight, query) {
 		return nil, false, nil
@@ -1153,14 +1192,14 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 	}
 
 	enriched, err := s.enrichCredit(
-		addrmgrNs, credit, owner, leaseSet,
+		addrmgrNs, credit, owner, leaseSet, names,
 	)
 	if err != nil {
 		return nil, false, err
 	}
 
 	// The AccountName filter is applied after enrichment because resolving
-	// the name requires the account-properties read that enrichCredit does.
+	// the name requires the account-name read that enrichCredit does.
 	if query.AccountName != nil &&
 		enriched.AccountName != *query.AccountName {
 
