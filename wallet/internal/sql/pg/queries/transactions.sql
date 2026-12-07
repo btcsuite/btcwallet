@@ -333,3 +333,23 @@ WHERE
     wallet_id = $1
     AND tx_hash = $2
     AND block_height IS NULL;
+
+-- name: GetWalletTxGraphPresence :one
+-- Reports which parts of the wallet's transaction graph hold any rows, so a
+-- scan batch can skip lookups that cannot match. Each check stops at the
+-- first row of an existing index.
+SELECT
+    (EXISTS (
+        SELECT 1 FROM transactions AS t
+        WHERE t.wallet_id = sqlc.arg('wallet_id')
+    ))::BOOLEAN AS has_transactions,
+    (EXISTS (
+        SELECT 1 FROM transactions AS t
+        WHERE
+            t.wallet_id = sqlc.arg('wallet_id')
+            AND t.block_height IS NULL AND t.tx_status IN (0, 1)
+    ))::BOOLEAN AS has_unmined,
+    (EXISTS (
+        SELECT 1 FROM utxo_leases AS l
+        WHERE l.wallet_id = sqlc.arg('wallet_id')
+    ))::BOOLEAN AS has_leases;

@@ -60,16 +60,26 @@ type createTxOps struct {
 var _ db.CreateTxOps = (*createTxOps)(nil)
 
 // DeleteSpentLeases deletes the leases on outputs spent by txHash if that
-// transaction is confirmed.
+// transaction is confirmed. A batch that began without leases skips it.
 func (o *createTxOps) DeleteSpentLeases(ctx context.Context, walletID uint32,
 	txHash chainhash.Hash) error {
+
+	if o.cache.NoLeases() {
+		return nil
+	}
 
 	return deleteSpentLeases(ctx, o.qtx, walletID, txHash)
 }
 
 // LoadExisting loads any existing wallet-scoped row for the requested tx hash.
+// A batch that began without transactions skips the read for hashes it has
+// not inserted itself.
 func (o *createTxOps) LoadExisting(ctx context.Context,
 	req db.CreateTxRequest) (*db.CreateTxExistingTarget, error) {
+
+	if o.cache.TxAbsent(req.TxHash) {
+		return nil, db.ErrCreateTxExistingNotFound
+	}
 
 	row, err := o.qtx.GetTransactionByHash(
 		ctx,
@@ -195,8 +205,13 @@ func (o *createTxOps) confirmingBlockHeight(ctx context.Context,
 
 // ListConflictTxns returns unconfirmed transactions sharing inputs with req.
 // Parent credits need not be known; the hashes allow descendants to be found.
+// A batch whose wallet has no unmined transactions has no candidates.
 func (o *createTxOps) ListConflictTxns(ctx context.Context,
 	req db.CreateTxRequest) ([]int64, []chainhash.Hash, error) {
+
+	if o.cache.NoUnminedTxns() {
+		return nil, nil, nil
+	}
 
 	rows, err := o.qtx.ListConflictingTransactions(
 		ctx, sqlc.ListConflictingTransactionsParams{
@@ -240,6 +255,8 @@ func (o *createTxOps) Insert(ctx context.Context,
 	if err != nil {
 		return 0, fmt.Errorf("insert tx row: %w", err)
 	}
+
+	o.cache.RecordInsertedTx(req.TxHash, req.Params.Status, req.Params.Block)
 
 	return txID, nil
 }

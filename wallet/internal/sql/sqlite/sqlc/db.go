@@ -186,6 +186,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.getWalletSecretsStmt, err = db.PrepareContext(ctx, GetWalletSecrets); err != nil {
 		return nil, fmt.Errorf("error preparing query GetWalletSecrets: %w", err)
 	}
+	if q.getWalletTxGraphPresenceStmt, err = db.PrepareContext(ctx, GetWalletTxGraphPresence); err != nil {
+		return nil, fmt.Errorf("error preparing query GetWalletTxGraphPresence: %w", err)
+	}
 	if q.hasTxGraphStateChangeStmt, err = db.PrepareContext(ctx, HasTxGraphStateChange); err != nil {
 		return nil, fmt.Errorf("error preparing query HasTxGraphStateChange: %w", err)
 	}
@@ -605,6 +608,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing getWalletSecretsStmt: %w", cerr)
 		}
 	}
+	if q.getWalletTxGraphPresenceStmt != nil {
+		if cerr := q.getWalletTxGraphPresenceStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing getWalletTxGraphPresenceStmt: %w", cerr)
+		}
+	}
 	if q.hasTxGraphStateChangeStmt != nil {
 		if cerr := q.hasTxGraphStateChangeStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing hasTxGraphStateChangeStmt: %w", cerr)
@@ -938,6 +946,7 @@ type Queries struct {
 	getWalletByNameStmt                           *sql.Stmt
 	getWalletCreditByOutpointStmt                 *sql.Stmt
 	getWalletSecretsStmt                          *sql.Stmt
+	getWalletTxGraphPresenceStmt                  *sql.Stmt
 	hasTxGraphStateChangeStmt                     *sql.Stmt
 	insertAddressSecretStmt                       *sql.Stmt
 	insertDatabaseIdentityStmt                    *sql.Stmt
@@ -1046,6 +1055,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		getWalletByNameStmt:                           q.getWalletByNameStmt,
 		getWalletCreditByOutpointStmt:                 q.getWalletCreditByOutpointStmt,
 		getWalletSecretsStmt:                          q.getWalletSecretsStmt,
+		getWalletTxGraphPresenceStmt:                  q.getWalletTxGraphPresenceStmt,
 		hasTxGraphStateChangeStmt:                     q.hasTxGraphStateChangeStmt,
 		insertAddressSecretStmt:                       q.insertAddressSecretStmt,
 		insertDatabaseIdentityStmt:                    q.insertDatabaseIdentityStmt,

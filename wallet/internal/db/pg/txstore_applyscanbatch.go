@@ -64,14 +64,14 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		// must not run inside it.
 		cache := db.NewBatchWriteCache()
 
-		ops := scanHorizonOps{qtx: qtx, walletID: params.WalletID}
-		for i := range params.Horizons {
-			err := db.ExtendScanHorizon(
-				ctx, ops, s.deriveAddress, params.Horizons[i],
-			)
-			if err != nil {
-				return db.UtxoUpdate{}, fmt.Errorf("horizon %d: %w", i, err)
-			}
+		err = readGraphPresence(ctx, qtx, cache, params.WalletID)
+		if err != nil {
+			return db.UtxoUpdate{}, err
+		}
+
+		err = s.extendScanHorizons(ctx, qtx, params)
+		if err != nil {
+			return db.UtxoUpdate{}, err
 		}
 
 		// Connect the discovered synced blocks first so their rows exist
@@ -143,6 +143,40 @@ func applyScanBatchTransactions(ctx context.Context, qtx *sqlc.Queries,
 			return fmt.Errorf("create tx %d: %w", i, err)
 		}
 	}
+
+	return nil
+}
+
+// extendScanHorizons derives and persists the addresses every reported
+// horizon of the batch requires.
+func (s *Store) extendScanHorizons(ctx context.Context, qtx *sqlc.Queries,
+	params db.ScanBatchParams) error {
+
+	ops := scanHorizonOps{qtx: qtx, walletID: params.WalletID}
+	for i := range params.Horizons {
+		err := db.ExtendScanHorizon(
+			ctx, ops, s.deriveAddress, params.Horizons[i],
+		)
+		if err != nil {
+			return fmt.Errorf("horizon %d: %w", i, err)
+		}
+	}
+
+	return nil
+}
+
+// readGraphPresence records in cache which parts of the wallet's transaction
+// graph held rows when the batch began, letting later transactions skip
+// lookups that cannot match.
+func readGraphPresence(ctx context.Context, qtx *sqlc.Queries,
+	cache *db.BatchWriteCache, walletID uint32) error {
+
+	row, err := qtx.GetWalletTxGraphPresence(ctx, int64(walletID))
+	if err != nil {
+		return fmt.Errorf("read tx graph presence: %w", err)
+	}
+
+	cache.SetGraphPresence(row.HasTransactions, row.HasUnmined, row.HasLeases)
 
 	return nil
 }
