@@ -110,7 +110,8 @@ func TestGetTxDetailWithOpsSuccess(t *testing.T) {
 	base := testTxDetailBase(t, 41, tx, testBlock(144), TxStatusPublished,
 		"detail-label")
 	query := GetTxDetailQuery{WalletID: 7, Txid: tx.TxHash()}
-	wantInputOutpoints := []TxInputOutpoint{testInputOutpoint(41, tx)}
+	wantOutputs := []TxOwnedOutput{{Index: 1, Amount: 12}}
+	wantInputs := []TxOwnedInput{{Index: 0, Amount: 21}}
 
 	var callOrder []string
 
@@ -126,17 +127,15 @@ func TestGetTxDetailWithOpsSuccess(t *testing.T) {
 		},
 	).Once()
 
-	ops.On("LoadOwnedOutputs", mock.Anything, uint32(7), []int64{41}).Return(
-		map[int64][]TxOwnedOutput{41: {{Index: 1, Amount: 12}}}, nil,
-	).Run(func(mock.Arguments) {
+	ops.On(
+		"LoadTxOwnedOutputs", mock.Anything, uint32(7), int64(41),
+	).Return(wantOutputs, nil).Run(func(mock.Arguments) {
 		callOrder = append(callOrder, "outputs")
 	}).Once()
 
 	ops.On(
-		"LoadOwnedInputs", mock.Anything, uint32(7), wantInputOutpoints,
-	).Return(
-		map[int64][]TxOwnedInput{41: {{Index: 0, Amount: 21}}}, nil,
-	).Run(func(mock.Arguments) {
+		"LoadTxOwnedInputs", mock.Anything, uint32(7), int64(41),
+	).Return(wantInputs, nil).Run(func(mock.Arguments) {
 		callOrder = append(callOrder, "inputs")
 	}).Once()
 
@@ -151,8 +150,8 @@ func TestGetTxDetailWithOpsSuccess(t *testing.T) {
 	require.Equal(t, "detail-label", detail.Label)
 	require.Equal(t, time.UTC, detail.Received.Location())
 	require.NotNil(t, detail.MsgTx)
-	require.Len(t, detail.OwnedInputs, 1)
-	require.Len(t, detail.OwnedOutputs, 1)
+	require.Equal(t, wantInputs, detail.OwnedInputs)
+	require.Equal(t, wantOutputs, detail.OwnedOutputs)
 	require.NotNil(t, detail.Block)
 	require.Equal(t, uint32(144), detail.Block.Height)
 }
@@ -173,9 +172,9 @@ func TestGetTxDetailWithOpsLoadOutputsError(t *testing.T) {
 	})
 
 	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
-	ops.On("LoadOwnedOutputs", mock.Anything, uint32(8), []int64{55}).Return(
-		nil, errCreateTxTest,
-	).Once()
+	ops.On(
+		"LoadTxOwnedOutputs", mock.Anything, uint32(8), int64(55),
+	).Return(nil, errCreateTxTest).Once()
 
 	// Act: Run the shared detail workflow.
 	_, err := GetTxDetailWithOps(context.Background(), query, ops)
@@ -184,6 +183,37 @@ func TestGetTxDetailWithOpsLoadOutputsError(t *testing.T) {
 	// continue on to the later input load.
 	require.ErrorIs(t, err, errCreateTxTest)
 	require.ErrorContains(t, err, "load tx detail outputs")
+}
+
+// TestGetTxDetailWithOpsLoadInputsError verifies that the shared GetTxDetail
+// helper wraps an owned-input load failure with the workflow stage context.
+func TestGetTxDetailWithOpsLoadInputsError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Return one valid base row, no owned outputs and one
+	// owned-input load failure.
+	tx := testRegularMsgTxWithSeed(13)
+	query := GetTxDetailQuery{WalletID: 9, Txid: tx.TxHash()}
+	base := testTxDetailBase(t, 56, tx, nil, TxStatusPending, "")
+	ops := &mockGetTxDetailOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
+	ops.On(
+		"LoadTxOwnedOutputs", mock.Anything, uint32(9), int64(56),
+	).Return(nil, nil).Once()
+	ops.On(
+		"LoadTxOwnedInputs", mock.Anything, uint32(9), int64(56),
+	).Return(nil, errCreateTxTest).Once()
+
+	// Act: Run the shared detail workflow.
+	_, err := GetTxDetailWithOps(context.Background(), query, ops)
+
+	// Assert: The helper reports the stage-local error.
+	require.ErrorIs(t, err, errCreateTxTest)
+	require.ErrorContains(t, err, "load tx detail inputs")
 }
 
 // TestListTxDetailsWithOpsUnminedFirst verifies that the shared ListTxDetails
@@ -1506,36 +1536,35 @@ func (m *mockGetTxDetailOps) LoadBase(ctx context.Context,
 	return base, args.Error(1)
 }
 
-// LoadOwnedOutputs implements GetTxDetailOps.
-func (m *mockGetTxDetailOps) LoadOwnedOutputs(ctx context.Context,
-	walletID uint32, txIDs []int64) (map[int64][]TxOwnedOutput, error) {
+// LoadTxOwnedOutputs implements GetTxDetailOps.
+func (m *mockGetTxDetailOps) LoadTxOwnedOutputs(ctx context.Context,
+	walletID uint32, txID int64) ([]TxOwnedOutput, error) {
 
-	args := m.Called(ctx, walletID, txIDs)
+	args := m.Called(ctx, walletID, txID)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 
-	outputs, ok := args.Get(0).(map[int64][]TxOwnedOutput)
+	outputs, ok := args.Get(0).([]TxOwnedOutput)
 	if !ok {
-		return nil, mockTypeError("LoadOwnedOutputs result")
+		return nil, mockTypeError("LoadTxOwnedOutputs result")
 	}
 
 	return outputs, args.Error(1)
 }
 
-// LoadOwnedInputs implements GetTxDetailOps.
-func (m *mockGetTxDetailOps) LoadOwnedInputs(ctx context.Context,
-	walletID uint32, inputOutpoints []TxInputOutpoint) (
-	map[int64][]TxOwnedInput, error) {
+// LoadTxOwnedInputs implements GetTxDetailOps.
+func (m *mockGetTxDetailOps) LoadTxOwnedInputs(ctx context.Context,
+	walletID uint32, txID int64) ([]TxOwnedInput, error) {
 
-	args := m.Called(ctx, walletID, inputOutpoints)
+	args := m.Called(ctx, walletID, txID)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 
-	inputs, ok := args.Get(0).(map[int64][]TxOwnedInput)
+	inputs, ok := args.Get(0).([]TxOwnedInput)
 	if !ok {
-		return nil, mockTypeError("LoadOwnedInputs result")
+		return nil, mockTypeError("LoadTxOwnedInputs result")
 	}
 
 	return inputs, args.Error(1)
