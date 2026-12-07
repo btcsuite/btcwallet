@@ -865,32 +865,7 @@ func (w *Wallet) mainLoop() {
 	for {
 		select {
 		case req := <-w.requestChan:
-			// Process incoming serialized requests.
-			switch r := req.(type) {
-			// Perform the unlock.
-			case unlockReq:
-				w.handleUnlockReq(r)
-
-			// Perform an explicit lock and stop the timer.
-			case lockReq:
-				w.handleLockReq(r)
-
-			// Rotate wallet passphrases.
-			case changePassphraseReq:
-				w.handleChangePassphraseReq(r)
-
-			// Cleanup is a control request; acknowledge it inline without
-			// launching another handler to close the same channels.
-			case cancelTxSubscriptionReq:
-				w.cancelTxSubscription(r.sub)
-
-			default:
-				// Non-control requests run concurrently. Register the handler
-				// before launch so Stop drains every accepted request.
-				w.wg.Add(1)
-
-				go w.handleReq(req)
-			}
+			w.handleControlReq(req)
 
 		// The auto-lock timer has expired. We trigger a lock with a
 		// dummy response channel to avoid nil checks in the handler.
@@ -904,6 +879,37 @@ func (w *Wallet) mainLoop() {
 
 			return
 		}
+	}
+}
+
+// handleControlReq processes serialized lifecycle and control requests inline
+// on the main loop and dispatches all other requests concurrently.
+func (w *Wallet) handleControlReq(req any) {
+	// Process incoming serialized requests.
+	switch r := req.(type) {
+	// Perform the unlock.
+	case unlockReq:
+		w.handleUnlockReq(r)
+
+	// Perform an explicit lock and stop the timer.
+	case lockReq:
+		w.handleLockReq(r)
+
+	// Rotate wallet passphrases.
+	case changePassphraseReq:
+		w.handleChangePassphraseReq(r)
+
+	// Cleanup is a control request; acknowledge it inline without launching
+	// another handler to close the same channels.
+	case cancelTxSubscriptionReq:
+		w.cancelTxSubscription(r.sub)
+
+	default:
+		// Non-control requests run concurrently. Register the handler before
+		// launch so Stop drains every accepted request.
+		w.wg.Add(1)
+
+		go w.handleReq(req)
 	}
 }
 
