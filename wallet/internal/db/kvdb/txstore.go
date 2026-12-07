@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -1455,7 +1457,9 @@ func (s *Store) removeUnminedTxBranch(txid chainhash.Hash,
 }
 
 // RewindWallet atomically rewinds the single kvdb wallet to the requested
-// manual-rescan sync tip and detaches transactions confirmed above it.
+// manual-rescan sync tip and detaches its confirmed transactions above it,
+// like the SQL backends: ordinary transactions become unmined, while coinbases
+// stay confirmed in their original blocks and their spends stay recorded.
 func (s *Store) RewindWallet(_ context.Context,
 	params db.RewindWalletParams) error {
 
@@ -1518,12 +1522,65 @@ func (s *Store) RewindWallet(_ context.Context,
 			return err
 		}
 
-		return s.txStore.Rollback(txmgrNs, rollbackHeight)
+		return s.detachRewoundTxns(txmgrNs, rollbackHeight)
 	})
 	if err != nil {
 		s.addrStore.RestoreSyncedToIfCurrent(preRewindTip, block)
 
 		return fmt.Errorf("kvdb.Store.RewindWallet: %w", err)
+	}
+
+	return nil
+}
+
+// detachRewoundTxns moves the confirmed transactions at and above height to
+// the unmined set, keeping coinbases confirmed. A manual rewind disconnects no
+// block, so it replays history like a disconnect whose blocks all stay
+// canonical except for their ordinary transactions: the legacy rollback
+// detaches those, and the replay restores the coinbases and their spends.
+func (s *Store) detachRewoundTxns(ns walletdb.ReadWriteBucket,
+	height int32) error {
+
+	var coinbases, detached []wtxmgr.TxDetails
+
+	err := s.txStore.RangeTransactions(
+		ns, height, math.MaxInt32,
+		func(details []wtxmgr.TxDetails) (bool, error) {
+			// RangeTransactions reuses its slice, so copy each entry.
+			for _, detail := range details {
+				if blockchain.IsCoinBaseTx(&detail.MsgTx) {
+					coinbases = append(coinbases, detail)
+				} else {
+					detached = append(detached, detail)
+				}
+			}
+
+			return false, nil
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("list rewound txns: %w", err)
+	}
+
+	if len(detached) == 0 {
+		return nil
+	}
+
+	// The rollback removes every block from the first detached one up, so
+	// each record there must be replayed as kept or detached; coinbases
+	// below it are untouched and need no replay. Unlike
+	// PartitionBlockHistory, this splits a block: its coinbase is kept and
+	// its other transactions are detached.
+	start := detached[0].Block.Height
+	kept := slices.DeleteFunc(coinbases, func(detail wtxmgr.TxDetails) bool {
+		return detail.Block.Height < start
+	})
+
+	// Modern notifications come from committed batches, so the returned
+	// spentness snapshots are not needed.
+	_, err = s.txStore.RollbackBlockHistory(ns, kept, detached)
+	if err != nil {
+		return fmt.Errorf("detach rewound txns: %w", err)
 	}
 
 	return nil
