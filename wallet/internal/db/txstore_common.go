@@ -1800,17 +1800,6 @@ func invalidateRollbackDescendants(ctx context.Context,
 	return nil
 }
 
-// InvalidateRollbackDescendants fails unmined descendants rooted in
-// disconnected coinbase transactions, retaining their input facts.
-// Wallet-scoped
-// rewind paths use this without deleting shared block rows.
-func InvalidateRollbackDescendants(ctx context.Context,
-	rootHashesByWallet map[uint32][]chainhash.Hash,
-	ops disconnectDescendantOps) error {
-
-	return invalidateRollbackDescendants(ctx, rootHashesByWallet, ops)
-}
-
 // DisconnectTx carries only the persisted facts used by disconnect policy.
 // IsCoinbase matches the classification used by confirmation-delete triggers.
 type DisconnectTx struct {

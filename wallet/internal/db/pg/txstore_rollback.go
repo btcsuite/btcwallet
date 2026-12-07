@@ -19,8 +19,9 @@ func (s *Store) RewindWallet(ctx context.Context,
 	params db.RewindWalletParams) error {
 
 	write := func(qtx *sqlc.Queries) error {
-		// Rewind can orphan coinbases and remove their descendants. Lock
-		// before graph reads so concurrent children cannot escape removal.
+		// Lock before listing the rows to detach, so a concurrent graph
+		// write such as a confirming CreateTx cannot change a listed row,
+		// or add one to the range, between that read and its detach.
 		err := lockTxGraph(ctx, qtx, int64(params.WalletID))
 		if err != nil {
 			return err
@@ -47,8 +48,9 @@ func (s *Store) RewindWallet(ctx context.Context,
 	return s.execUtxoRefresh(ctx, params.WalletID, write)
 }
 
-// rewindWalletTransactions detaches one wallet's confirmed transactions above
-// the manual-rescan rewind point while preserving shared block rows.
+// rewindWalletTransactions detaches one wallet's confirmed non-coinbase
+// transactions above the manual-rescan rewind point while preserving shared
+// block rows and coinbase confirmations.
 func rewindWalletTransactions(ctx context.Context, qtx *sqlc.Queries,
 	params db.RewindWalletParams) error {
 
@@ -68,24 +70,25 @@ func rewindWalletTransactions(ctx context.Context, qtx *sqlc.Queries,
 		return fmt.Errorf("list wallet rewind txs: %w", err)
 	}
 
-	coinbaseRoots := make([]chainhash.Hash, 0)
 	for _, row := range rows {
+		// A coinbase has no unconfirmed state, and a manual rewind does not
+		// disconnect its block: its block history row stays and the rescan
+		// meets the same coinbase again. Keep it confirmed so its spends
+		// remain valid history; a real disconnect orphans it through
+		// DisconnectBlock instead.
+		if row.IsCoinbase {
+			continue
+		}
+
 		txHash, err := chainhash.NewHash(row.TxHash)
 		if err != nil {
 			return fmt.Errorf("rewind tx hash: %w", err)
 		}
 
-		status := db.TxStatusPublished
-		if row.IsCoinbase {
-			status = db.TxStatusOrphaned
-
-			coinbaseRoots = append(coinbaseRoots, *txHash)
-		}
-
 		updated, err := qtx.UpdateTransactionStateByHash(
 			ctx, sqlc.UpdateTransactionStateByHashParams{
 				BlockHeight: sql.NullInt32{},
-				Status:      int16(status),
+				Status:      int16(db.TxStatusPublished),
 				WalletID:    int64(params.WalletID),
 				TxHash:      row.TxHash,
 			},
@@ -100,15 +103,7 @@ func rewindWalletTransactions(ctx context.Context, qtx *sqlc.Queries,
 		}
 	}
 
-	if len(coinbaseRoots) == 0 {
-		return nil
-	}
-
-	return db.InvalidateRollbackDescendants(
-		ctx, map[uint32][]chainhash.Hash{
-			params.WalletID: coinbaseRoots,
-		}, rollbackToBlockOps{qtx: qtx},
-	)
+	return nil
 }
 
 // DisconnectBlock atomically reconciles one wallet's persisted block history

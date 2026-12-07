@@ -545,6 +545,13 @@ type TxStore interface {
 	// and above the block after params.Block, and updates only that wallet's
 	// synced tip to params.Block. Unlike DisconnectBlock, this method is for
 	// manual rescans and preserves existing block history rows.
+	//
+	// On the SQL backends coinbases are the exception: the rewind disconnects
+	// no block, so they stay confirmed, since a coinbase has no unconfirmed
+	// state, and their spends stay valid: an unmined spend is untouched and a
+	// confirmed one is detached like other transactions. DisconnectBlock
+	// orphans a coinbase whose block is disconnected. The legacy kvdb backend
+	// still deletes rewound coinbases together with their unmined spends.
 	RewindWallet(ctx context.Context, params RewindWalletParams) error
 
 	// GetTx retrieves a transaction record by its hash. It takes a context
