@@ -130,6 +130,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 	)
 	tests := []struct {
 		id       string
+		targetID string
 		workload string
 		blocks   int32
 		noise    bool
@@ -142,6 +143,7 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 	}{
 		{
 			id:       "smoke",
+			targetID: syncBenchmarkTargetSmoke,
 			workload: "small-node",
 			blocks:   10,
 			noise:    true,
@@ -152,58 +154,65 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		},
 		{
 			id:       "empty",
+			targetID: syncBenchmarkTargetEmpty,
 			workload: "small-node",
 			blocks:   1000,
 		},
 		{
 			id:       "hits-0",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
 			noise:    true,
 		},
 		{
 			id:       "hits-1",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  1,
-			first:    500,
-			last:     500,
+			first:    501,
+			last:     501,
 			step:     1,
 		},
 		{
 			id:       "small-node",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  10,
-			first:    100,
-			last:     1000,
+			first:    95,
+			last:     995,
 			step:     100,
 		},
 		{
 			id:       "hits-100",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "small-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  100,
-			first:    10,
-			last:     1000,
+			first:    8,
+			last:     998,
 			step:     10,
 		},
 		{
 			id:       "medium-node",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  100,
 			txns:     2040,
-			first:    10,
-			last:     1000,
+			first:    9,
+			last:     999,
 			step:     10,
 		},
 		{
 			id:       "large-node",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
 			noise:    true,
@@ -215,58 +224,65 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 		},
 		{
 			id:       "medium-empty",
+			targetID: syncBenchmarkTargetEmpty,
 			workload: "medium-node",
 			blocks:   1000,
 		},
 		{
 			id:       "large-empty",
+			targetID: syncBenchmarkTargetEmpty,
 			workload: "large-node",
 			blocks:   1000,
 		},
 		{
 			id:       "medium-hits-0",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
 			noise:    true,
 		},
 		{
 			id:       "medium-hits-10",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  10,
 			txns:     2040,
-			first:    100,
-			last:     1000,
+			first:    96,
+			last:     996,
 			step:     100,
 		},
 		{
 			id:       "large-hits-0",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
 			noise:    true,
 		},
 		{
 			id:       "large-hits-10",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "large-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  10,
 			txns:     20400,
-			first:    100,
-			last:     1000,
+			first:    97,
+			last:     997,
 			step:     100,
 			hitCap:   4000,
 		},
 		{
 			id:       "medium-hits-1",
+			targetID: syncBenchmarkTargetPopulated,
 			workload: "medium-node",
 			blocks:   1000,
 			noise:    true,
 			matches:  1,
 			txns:     2040,
-			first:    500,
-			last:     500,
+			first:    502,
+			last:     502,
 			step:     1,
 			hitCap:   4000,
 		},
@@ -276,13 +292,16 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 	// state the requested experiment independently of its grouping algorithm.
 	cases := SyncBenchmarkCases()
 
-	// Assert: count blocks with owned credits, rather than treating foreign
-	// force-close parents as Wallet hits. Ordered heights preserve ancestry.
+	// Assert: count blocks with owned credits, verify pairwise-disjoint
+	// populated hit blocks strictly after block 4, and verify expected chain
+	// hit heights.
 	require.Len(t, cases, len(tests))
 
+	populatedMatched := make(map[int32]string)
 	for i, test := range tests {
 		scenario := cases[i]
 		require.Equal(t, test.id, scenario.ID)
+		require.Equal(t, test.targetID, scenario.TargetID)
 		require.Equal(t, test.workload, scenario.Workload.ID)
 		require.Equal(t, test.blocks, scenario.Blocks)
 		require.Equal(t, test.noise, scenario.WithBackgroundPayments)
@@ -290,6 +309,9 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 
 		if test.matches == 0 {
 			require.Empty(t, scenario.HistoryBlocks)
+			require.Nil(t, SyncBenchmarkExpectedHitBlocks(scenario))
+			require.Zero(t, SyncBenchmarkExpectedUTXOs(scenario))
+
 			continue
 		}
 
@@ -322,9 +344,34 @@ func TestSyncBenchmarkCasesPlaceWalletMatches(t *testing.T) {
 
 		require.Len(t, matched, test.matches)
 
+		expectedHits := make([]int32, 0, test.matches)
 		for height := test.first; height <= test.last; height += test.step {
 			require.True(t, matched[height])
+			expectedHits = append(
+				expectedHits, syncBenchmarkBaseHeight+height,
+			)
+
+			if scenario.TargetID == syncBenchmarkTargetPopulated {
+				require.Greater(
+					t, height, syncBenchmarkDepositFanoutBlock,
+				)
+				owner, conflict := populatedMatched[height]
+				require.False(
+					t, conflict,
+					"hit block %d overlaps %s and %s",
+					height, owner, scenario.ID,
+				)
+				populatedMatched[height] = scenario.ID
+			}
 		}
+
+		require.Equal(
+			t, expectedHits, SyncBenchmarkExpectedHitBlocks(scenario),
+		)
+		require.Equal(
+			t, int(scenario.Workload.NumUTXOs),
+			SyncBenchmarkExpectedUTXOs(scenario),
+		)
 	}
 }
 
