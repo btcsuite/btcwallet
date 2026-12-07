@@ -896,8 +896,10 @@ type CreateTxOps interface {
 		req CreateTxRequest) (bool, bool, error)
 
 	// InsertCredits records every wallet-owned output that the caller
-	// marked as a credit for this transaction.
-	InsertCredits(ctx context.Context, req CreateTxRequest, txID int64) error
+	// marked as a credit for this transaction. newTx reports that this
+	// write just inserted txID, so none of its credits can exist yet.
+	InsertCredits(ctx context.Context, req CreateTxRequest, txID int64,
+		newTx bool) error
 }
 
 // SpentLeaseOps deletes the leases that a confirmed spend ends.
@@ -1145,7 +1147,7 @@ func insertCreateTx(ctx context.Context, req CreateTxRequest,
 		return fmt.Errorf("insert tx: %w", err)
 	}
 
-	return recordCreateTxEdges(ctx, req, txID, ops)
+	return recordCreateTxEdges(ctx, req, txID, true, ops)
 }
 
 // validateCreateTxInputs rejects unconfirmed children of invalid parents and
@@ -1174,9 +1176,10 @@ func validateCreateTxInputs(ctx context.Context, req CreateTxRequest,
 
 // recordCreateTxEdges records inputs, confirmed conflicts and owned outputs.
 // Index inputs before validation, then handle confirmed competitors before
-// inserting credits; creation and replay use the same transaction ID.
+// inserting credits; creation and replay use the same transaction ID. newTx
+// reports that this write just inserted txID.
 func recordCreateTxEdges(ctx context.Context, req CreateTxRequest, txID int64,
-	ops CreateTxOps) error {
+	newTx bool, ops CreateTxOps) error {
 
 	// Facts belong to the spending transaction even when its parent outputs
 	// are external or not yet known. A coinbase's null prevout is not a spend
@@ -1204,7 +1207,7 @@ func recordCreateTxEdges(ctx context.Context, req CreateTxRequest, txID int64,
 
 	// Keep credit identity independent of whether its outputs are already
 	// claimed; indexed child inputs make late discovery immediately accurate.
-	err = ops.InsertCredits(ctx, req, txID)
+	err = ops.InsertCredits(ctx, req, txID, newTx)
 	if err != nil {
 		return fmt.Errorf("create tx credits: %w", err)
 	}
@@ -1244,7 +1247,7 @@ func handleExistingCreateTx(ctx context.Context, req CreateTxRequest,
 		return fmt.Errorf("confirm existing tx: %w", err)
 	}
 
-	err = recordCreateTxEdges(ctx, req, existing.ID, ops)
+	err = recordCreateTxEdges(ctx, req, existing.ID, false, ops)
 	if err != nil {
 		return fmt.Errorf("replay confirmed tx edges: %w", err)
 	}
@@ -1269,7 +1272,7 @@ func replayIdempotentCreateTx(ctx context.Context, req CreateTxRequest,
 		}
 	}
 
-	err = recordCreateTxEdges(ctx, req, existing.ID, ops)
+	err = recordCreateTxEdges(ctx, req, existing.ID, false, ops)
 	if err != nil {
 		return fmt.Errorf("replay duplicate tx edges: %w", err)
 	}

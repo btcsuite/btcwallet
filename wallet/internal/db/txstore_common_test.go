@@ -850,7 +850,8 @@ func TestCreateTxWithOpsInsert(t *testing.T) {
 	).Once()
 	ops.On("GetInputValidity", mock.Anything, req).
 		Return(false, false, nil).Once()
-	ops.On("InsertCredits", mock.Anything, req, int64(11)).Return(nil).Run(
+	ops.On("InsertCredits", mock.Anything, req, int64(11), true).
+		Return(nil).Run(
 		func(args mock.Arguments) {
 			txID, ok := args.Get(2).(int64)
 			require.True(t, ok)
@@ -911,7 +912,7 @@ func TestCreateTxWithOpsCoinbaseSkipsInputFacts(t *testing.T) {
 	ops.On("GetInputValidity", mock.Anything, req).
 		Return(false, false, nil).Once()
 
-	ops.On("InsertCredits", mock.Anything, req, int64(11)).
+	ops.On("InsertCredits", mock.Anything, req, int64(11), true).
 		Return(nil).Once()
 	ops.On(
 		"DeleteSpentLeases", mock.Anything, req.Params.WalletID,
@@ -974,7 +975,8 @@ func TestCreateTxWithOpsIdempotentDuplicate(t *testing.T) {
 		Return(nil).Once()
 	ops.On("GetInputValidity", mock.Anything, req).
 		Return(false, false, nil).Once()
-	ops.On("InsertCredits", mock.Anything, req, int64(4)).Return(nil).Once()
+	ops.On("InsertCredits", mock.Anything, req, int64(4), false).
+		Return(nil).Once()
 
 	ops.On("DeleteSpentLeases", mock.Anything, req.Params.WalletID,
 		req.TxHash).Return(nil).Once()
@@ -1145,7 +1147,8 @@ func TestCreateTxWithOpsConfirmExisting(t *testing.T) {
 		Return(nil).Once()
 	ops.On("GetInputValidity", mock.Anything, req).
 		Return(false, false, nil).Once()
-	ops.On("InsertCredits", mock.Anything, req, int64(7)).Return(nil).Once()
+	ops.On("InsertCredits", mock.Anything, req, int64(7), false).
+		Return(nil).Once()
 
 	ops.On("DeleteSpentLeases", mock.Anything, req.Params.WalletID,
 		req.TxHash).Return(nil).Once()
@@ -1208,7 +1211,8 @@ func TestCreateTxWithOpsReplaceConflicts(t *testing.T) {
 		Return(nil).Once()
 	ops.On("GetInputValidity", mock.Anything, req).
 		Return(false, false, nil).Once()
-	ops.On("InsertCredits", mock.Anything, req, int64(11)).Return(nil).Once()
+	ops.On("InsertCredits", mock.Anything, req, int64(11), true).
+		Return(nil).Once()
 
 	ops.On("DeleteSpentLeases", mock.Anything, req.Params.WalletID,
 		req.TxHash).Return(nil).Once()
@@ -1465,9 +1469,9 @@ func (m *mockCreateTxOps) GetInputValidity(ctx context.Context,
 
 // InsertCredits implements CreateTxOps.
 func (m *mockCreateTxOps) InsertCredits(ctx context.Context,
-	req CreateTxRequest, txID int64) error {
+	req CreateTxRequest, txID int64, newTx bool) error {
 
-	args := m.Called(ctx, req, txID)
+	args := m.Called(ctx, req, txID, newTx)
 
 	return args.Error(0)
 }

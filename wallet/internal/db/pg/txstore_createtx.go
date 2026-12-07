@@ -304,9 +304,9 @@ func (o *createTxOps) GetInputValidity(ctx context.Context,
 
 // InsertCredits stores any wallet-owned outputs created by the transaction.
 func (o *createTxOps) InsertCredits(ctx context.Context,
-	req db.CreateTxRequest, txID int64) error {
+	req db.CreateTxRequest, txID int64, newTx bool) error {
 
-	return insertCredits(ctx, o, req.Params, txID)
+	return insertCredits(ctx, o, req.Params, txID, newTx)
 }
 
 // MarkTxnsReplaced marks the provided direct conflict roots replaced in one
@@ -400,12 +400,15 @@ func creditLookupScript(params db.CreateTxParams, index uint32) ([]byte,
 }
 
 // insertCredits inserts one wallet-owned UTXO row for each credited output of
-// the transaction being stored.
+// the transaction being stored. Credits of a row this write just inserted
+// (newTx) cannot exist yet, so their existing-credit check is skipped.
 func insertCredits(ctx context.Context, ops *createTxOps,
-	params db.CreateTxParams, txID int64) error {
+	params db.CreateTxParams, txID int64, newTx bool) error {
 
 	for index := range params.Credits {
-		err := insertCredit(ctx, ops.qtx, ops.cache, params, txID, index)
+		err := insertCredit(
+			ctx, ops.qtx, ops.cache, params, txID, index, newTx,
+		)
 		if err != nil {
 			return err
 		}
@@ -415,30 +418,33 @@ func insertCredits(ctx context.Context, ops *createTxOps,
 }
 
 // insertCredit inserts or validates one wallet-owned UTXO row for a credited
-// output.
+// output. newTx reports that txID was inserted by this write, so no credit
+// can exist for it yet.
 func insertCredit(ctx context.Context, qtx *sqlc.Queries,
 	cache *db.BatchWriteCache, params db.CreateTxParams, txID int64,
-	index uint32) error {
+	index uint32, newTx bool) error {
 
 	lookupScript, err := creditLookupScript(params, index)
 	if err != nil {
 		return err
 	}
 
-	creditExists, existingScript, err := creditExists(
-		ctx, qtx, params.WalletID, params.Tx.TxHash(), index,
-	)
-	if err != nil {
-		return err
-	}
-
-	if creditExists {
-		if !bytes.Equal(existingScript, lookupScript) {
-			return fmt.Errorf("credit output %d owner mismatch: %w",
-				index, db.ErrTxAlreadyExists)
+	if !newTx {
+		creditExists, existingScript, err := creditExists(
+			ctx, qtx, params.WalletID, params.Tx.TxHash(), index,
+		)
+		if err != nil {
+			return err
 		}
 
-		return nil
+		if creditExists {
+			if !bytes.Equal(existingScript, lookupScript) {
+				return fmt.Errorf("credit output %d owner "+
+					"mismatch: %w", index, db.ErrTxAlreadyExists)
+			}
+
+			return nil
+		}
 	}
 
 	addressID, err := creditAddressID(
