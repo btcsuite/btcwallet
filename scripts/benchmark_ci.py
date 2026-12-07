@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Collect and compare the fixed SQL benchmark workloads in CI."""
 
+import csv
 import hashlib
+import json
 import math
 import re
+import subprocess
 from decimal import Decimal
 
 PACKAGE = "github.com/btcsuite/btcwallet/wallet/bench"
@@ -188,3 +191,138 @@ def report_startup(output, sources, workload, roles, runtime, summary):
         summary.append(f"| {name} | {unit} | {before} | {after} | {change} | {status} |")
 
     return failure
+
+
+def compare_results(output, enforce=False):
+    """compare_results reports upstream statistics and applies practical budgets."""
+    metadata = json.loads((output / "metadata.json").read_text())
+    if not metadata["complete"] or metadata["profile"]["samples"] != SAMPLES:
+        raise ValueError("incomplete or incompatible collection profile")
+
+    workload = metadata["profile"]["workload"]
+    sources = metadata["sources"]
+    mode = _comparison_mode(sources)
+    roles = ["base", "head"] if mode == "paired" else ["head"]
+    identity, inputs = None, []
+    for role in roles:
+        logs = [output / f"{role}-{index}.log" for index in range(SAMPLES)]
+        headers, normalized, _ = read_samples(
+            logs, sources[role]["requests"], int(DURATION[:-1]),
+        )
+        if identity is not None and identity != headers:
+            raise ValueError("base/candidate runtime identities differ")
+        identity = headers
+        path = output / f"{role}.txt"
+        path.write_text(normalized)
+        inputs.append(f"{role}={path}")
+
+    # Keep the statistical implementation and its warnings in the pinned tool.
+    statistics = {}
+    for form in ("text", "csv"):
+        result = subprocess.run(
+            ["benchstat", "-alpha", "0.01", "-confidence", "0.95",
+             "-format", form, *inputs],
+            check=True, capture_output=True, text=True,
+        )
+        (output / f"benchstat.{form}").write_text(result.stdout)
+        statistics[form] = result
+
+    (output / "benchstat.warnings").write_text(statistics["csv"].stderr)
+
+    summary = [
+        f"# SQL benchmarks ({metadata['backend']})\n",
+        "Enforced\n" if enforce else "Report-only\n",
+        (
+            f"Profile: {workload}, {SAMPLES} read samples, "
+            f"{metadata['profile']['duration']}; comparison: {mode}.\n"
+        ),
+        *[f"- {role}: `{source['revision']}`" for role, source in sources.items()],
+    ]
+
+    base = sources["base"]["requests"]
+    head = sources["head"]["requests"]
+    missing = set(base) - set(head)
+    failure = bool(missing) or mode in ("unavailable", "incompatible")
+    # Benchstat lists metrics first. Accumulate the rows by benchmark for display.
+    tables = {name: [] for name in head}
+    for name in missing:
+        api = name.removesuffix(f"/{workload}")
+        tables[name] = [f"| {api} | — | — | — | — | missing |"]
+
+    observed, unit = set(), None
+    for row in csv.reader(statistics["csv"].stdout.splitlines()):
+        if len(row) > 1 and row[1] in LIMITS:
+            unit = row[1]
+        if not row or row[0] not in head or unit is None:
+            continue
+
+        name = row[0]
+        paired = mode == "paired" and name in base
+        position = 3 if mode == "paired" else 1
+        new = float(row[position])
+        old = float(row[1]) if paired else None
+        change = "—"
+        status = mode if mode != "paired" else "new"
+
+        if paired:
+            # Compare unrounded centers; '~' is benchstat's significance verdict.
+            limit, floor = LIMITS[unit]
+            boundary = old * (1 + limit)
+            # CSV conversion and boundary arithmetic can shift exact limits by
+            # a few ULPs. Preserve unrounded centers and ignore only that error.
+            tolerance = 8 * max(math.ulp(new), math.ulp(boundary))
+            regression = (row[5] != "~" and new - boundary > tolerance
+                          and new - old >= floor)
+            status = "regression" if regression else "no regression"
+
+            if base[name] != head[name]:
+                status = "incompatible"
+            else:
+                # The measured delta is useful even without statistical significance.
+                change = format_change(old, new)
+            failure |= status in ("regression", "incompatible")
+
+        # Only the table uses scaled units. Benchstat and the gate use raw values.
+        if unit == "sec/op":
+            display_unit, before, after = format_latency(old, new)
+        else:
+            display_unit = unit
+            before = f"{old:g}" if old is not None else "—"
+            after = f"{new:g}"
+        api = name.removesuffix(f"/{workload}")
+        tables[name].append(
+            f"| {api} | {display_unit} | {before} | {after} | {change} | {status} |"
+        )
+        observed.add((name, unit))
+
+    if observed != {(name, metric) for name in head for metric in LIMITS}:
+        raise ValueError("benchstat omitted expected benchmark metrics")
+
+    # Keep each API's metrics adjacent inside the table for its wallet area.
+    areas = {}
+    for name, rows in sorted(tables.items()):
+        api = name.removesuffix(f"/{workload}")
+        areas.setdefault(READ_AREAS.get(api, api), []).extend(rows)
+
+    for area, rows in sorted(areas.items()):
+        summary.extend([
+            f"\n### {area}",
+            "\n| API | Metric | Base | Candidate | Change | Result |",
+            "| --- | --- | ---: | ---: | ---: | --- |",
+            *rows,
+        ])
+
+    # Identical measurements are expected for stable metrics such as
+    # allocation counts. Keep those diagnostics in the raw artifact.
+    warnings = [
+        line for line in statistics["csv"].stderr.splitlines()
+        if line.strip() and not re.fullmatch(r"F[0-9]+: all samples are equal", line.strip())
+    ]
+    if warnings:
+        summary.extend(["\nStatistical warnings:", *[f"> {line}" for line in warnings]])
+    else:
+        summary.append("\nStatistical warnings: None")
+
+    failure |= report_startup(output, sources, workload, roles, identity, summary)
+    (output / "summary.md").write_text("\n".join(summary) + "\n")
+    return int(enforce and failure)
