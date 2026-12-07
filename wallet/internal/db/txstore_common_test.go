@@ -377,6 +377,40 @@ func TestListTxDetailsWithOpsEmptyResult(t *testing.T) {
 	require.Empty(t, details)
 }
 
+// TestListTxDetailsWithOpsOwnedOutputError verifies that the list workflow
+// reports an owned-output load failure and stops before the input load.
+func TestListTxDetailsWithOpsOwnedOutputError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Return one confirmed row and fail its owned-output load. The
+	// mock has no input expectation, so continuing fails the test.
+	ops := &mockListTxDetailsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("ListConfirmed", mock.Anything, uint32(13), int32(7), int32(7),
+		false).Return(
+		[]TxDetailBase{testTxDetailBase(
+			t, 101, testRegularMsgTxWithSeed(52), testBlock(7),
+			TxStatusPublished, "c",
+		)}, nil,
+	).Once()
+	ops.On("LoadOwnedOutputs", mock.Anything, uint32(13),
+		[]int64{101}).Return(nil, errCreateTxTest).Once()
+
+	// Act: Run the shared list-detail workflow.
+	_, err := ListTxDetailsWithOps(
+		context.Background(), ListTxDetailsQuery{
+			WalletID: 13, StartHeight: 7, EndHeight: 7,
+		}, ops,
+	)
+
+	// Assert: The wrapped error names the owned-output stage.
+	require.ErrorIs(t, err, errCreateTxTest)
+	require.ErrorContains(t, err, "load tx detail outputs")
+}
+
 // TestSerializeMsgTxNil verifies that serializeMsgTx rejects a missing
 // transaction pointer with the public invalid-param error.
 func TestSerializeMsgTxNil(t *testing.T) {
