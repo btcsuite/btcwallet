@@ -317,11 +317,22 @@ func (w *Wallet) ListTxns(ctx context.Context, query TxQuery) (
 
 // handleGetTx delivers the result of an accepted component request.
 func (w *Wallet) handleGetTx(r getTxReq) {
-	// Keep the accepted tip read with the existing transaction-detail mapper.
-	// The legacy tip accessor is joined by this accepted outer read.
-	currentHeight := w.SyncedTo().Height
+	// Query the store before resolving the tip so misses skip the tip
+	// lookup and SQL hits reuse the synced height read with the row.
+	txDetails, err := w.loadTxDetail(r.ctx, r.txHash)
+	if err != nil {
+		r.respChan <- txDetailResp{err: err}
 
-	detail, err := w.getTxDetail(r.ctx, r.txHash, currentHeight)
+		return
+	}
+
+	// KVDB wallets keep reading their in-memory address store.
+	currentHeight := txDetails.SyncedHeight
+	if w.addrStore != nil {
+		currentHeight = w.addrStore.SyncedTo().Height
+	}
+
+	detail, err := w.buildTxDetailFromStore(txDetails, currentHeight)
 	r.respChan <- txDetailResp{detail: detail, err: err}
 }
 
@@ -329,6 +340,19 @@ func (w *Wallet) handleGetTx(r getTxReq) {
 // the full wallet response.
 func (w *Wallet) getTxDetail(ctx context.Context, txHash chainhash.Hash,
 	currentHeight int32) (*TxDetail, error) {
+
+	txDetails, err := w.loadTxDetail(ctx, txHash)
+	if err != nil {
+		return nil, err
+	}
+
+	return w.buildTxDetailFromStore(txDetails, currentHeight)
+}
+
+// loadTxDetail reads one transaction's store detail and maps a miss to
+// ErrTxNotFound.
+func (w *Wallet) loadTxDetail(ctx context.Context,
+	txHash chainhash.Hash) (*db.TxDetailInfo, error) {
 
 	txDetails, err := w.store.GetTxDetail(ctx, db.GetTxDetailQuery{
 		WalletID: w.id,
@@ -342,7 +366,7 @@ func (w *Wallet) getTxDetail(ctx context.Context, txHash chainhash.Hash,
 		return nil, fmt.Errorf("get tx detail: %w", err)
 	}
 
-	return w.buildTxDetailFromStore(txDetails, currentHeight)
+	return txDetails, nil
 }
 
 // handleListTxns delivers the result of an accepted component request.
