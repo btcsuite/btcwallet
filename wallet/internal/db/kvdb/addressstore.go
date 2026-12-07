@@ -42,12 +42,60 @@ var (
 	errNoAddressInPkScript = errors.New("pkScript has no address")
 )
 
-// NewDerivedAddresses rejects batches because legacy allocation cannot provide
-// the SQL transaction contract. Reject before accessing the legacy manager.
-func (s *Store) NewDerivedAddresses(context.Context,
-	db.NewDerivedAddressParams, uint32) ([]db.AddressInfo, error) {
+// NewDerivedAddresses creates count derived addresses atomically through the
+// legacy address-manager path, selecting an account by number when supplied or
+// by name. Consistent with NewDerivedAddress, kvdb preserves legacy waddrmgr
+// derivation semantics and trusts the caller invariant that count is >= 1.
+func (s *Store) NewDerivedAddresses(ctx context.Context,
+	params db.NewDerivedAddressParams, count uint32) ([]db.AddressInfo,
+	error) {
 
-	return nil, db.ErrAccountOperationUnsupported
+	// Check cancellation before opening a walletdb write transaction,
+	// because walletdb.Update does not accept a context.
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	// Reject selectors that provide neither an account name nor a number
+	// before accessing storage or key managers.
+	if params.AccountName == "" && params.AccountNumber == nil {
+		return nil, db.ErrMissingAccountName
+	}
+
+	addrMgr := s.addrStore
+
+	// Fetch the legacy scoped manager for the requested BIP key scope
+	// before starting the write transaction.
+	manager, err := addrMgr.FetchScopedKeyManager(
+		waddrmgr.KeyScope(params.Scope),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("NewDerivedAddresses: fetch scoped manager: "+
+			"%w", err)
+	}
+
+	var infos []db.AddressInfo
+
+	// Run account resolution, batch key derivation, and store metadata
+	// conversion inside one atomic walletdb write transaction.
+	err = walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+		if ns == nil {
+			return errMissingAddrmgrNamespace
+		}
+
+		infos, err = derivedAddressInfos(
+			ns, manager, addrMgr.WatchOnly(), params, count,
+		)
+
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("NewDerivedAddresses: %w", err)
+	}
+
+	return infos, nil
 }
 
 // NewDerivedAddress creates one derived address through the legacy address-
@@ -55,52 +103,23 @@ func (s *Store) NewDerivedAddresses(context.Context,
 func (s *Store) NewDerivedAddress(ctx context.Context,
 	params db.NewDerivedAddressParams) (*db.AddressInfo, error) {
 
-	err := ctx.Err()
+	// Delegate to the batch allocator with count 1 so single and bulk
+	// allocation share one transaction and account-validation path.
+	addresses, err := s.NewDerivedAddresses(ctx, params, 1)
 	if err != nil {
 		return nil, err
 	}
 
-	if params.AccountName == "" && params.AccountNumber == nil {
-		return nil, db.ErrMissingAccountName
-	}
-
-	addrMgr := s.addrStore
-
-	manager, err := addrMgr.FetchScopedKeyManager(
-		waddrmgr.KeyScope(params.Scope),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("NewDerivedAddress: fetch scoped manager: "+
-			"%w", err)
-	}
-
-	var info *db.AddressInfo
-
-	err = walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
-		if ns == nil {
-			return errMissingAddrmgrNamespace
-		}
-
-		info, err = derivedAddressInfo(
-			ns, manager, addrMgr.WatchOnly(), params,
-		)
-
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("NewDerivedAddress: %w", err)
-	}
-
-	return info, nil
+	return &addresses[0], nil
 }
 
-// derivedAddressInfo creates one derived address info using the legacy scoped
-// manager. Only list results need synthetic IDs for pagination.
-func derivedAddressInfo(ns walletdb.ReadWriteBucket,
+// derivedAddressInfos creates count derived address infos using the legacy
+// scoped manager. Only list results need synthetic IDs for pagination.
+func derivedAddressInfos(ns walletdb.ReadWriteBucket,
 	manager waddrmgr.AccountStore,
 	walletIsWatchOnly bool,
-	params db.NewDerivedAddressParams) (*db.AddressInfo, error) {
+	params db.NewDerivedAddressParams, count uint32) ([]db.AddressInfo,
+	error) {
 
 	// Numeric selectors keep account identity independent of names; ordinary
 	// receiving callers continue to use the legacy name lookup.
@@ -119,7 +138,7 @@ func derivedAddressInfo(ns walletdb.ReadWriteBucket,
 	}
 
 	// Use the existing account reader's known-number contract before consuming
-	// a child, so an imported internal ID cannot imply an unknown path.
+	// children, so an imported internal ID cannot imply an unknown path.
 	accountInfo, err := loadAccountInfo(ns, manager, account, walletIsWatchOnly)
 	if err != nil {
 		return nil, err
@@ -129,19 +148,29 @@ func derivedAddressInfo(ns walletdb.ReadWriteBucket,
 		return nil, db.ErrAccountNotFound
 	}
 
-	managedAddr, err := nextAddress(ns, manager, account, params.Change)
-	if err != nil {
-		return nil, err
-	}
-
-	info, err := managedAddressInfo(
-		ns, manager, walletIsWatchOnly, accountInfo.IsImported, managedAddr,
+	managedAddrs, err := nextAddresses(
+		ns, manager, account, params.Change, count,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	return info, nil
+	// Convert every derived managed address to Store AddressInfo metadata
+	// inside the same write transaction before returning the batch.
+	infos := make([]db.AddressInfo, 0, len(managedAddrs))
+	for _, managedAddr := range managedAddrs {
+		info, err := managedAddressInfo(
+			ns, manager, walletIsWatchOnly, accountInfo.IsImported,
+			managedAddr,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		infos = append(infos, *info)
+	}
+
+	return infos, nil
 }
 
 // NewImportedAddress imports one address through the legacy address-manager
@@ -796,32 +825,41 @@ var addressTypes = []db.AddressTypeInfo{
 	{Type: db.Anchor, Description: "P2A"},
 }
 
-// nextAddress allocates the next external or internal address for an account.
-func nextAddress(ns walletdb.ReadWriteBucket,
+// nextAddresses allocates count external or internal addresses for an account.
+func nextAddresses(ns walletdb.ReadWriteBucket,
 	manager waddrmgr.AccountStore, account uint32,
-	change bool) (waddrmgr.ManagedAddress, error) {
+	change bool, count uint32) ([]waddrmgr.ManagedAddress, error) {
 
 	var (
 		addrs []waddrmgr.ManagedAddress
 		err   error
 	)
 
+	// Route to the matching waddrmgr branch allocator while keeping both
+	// branches inside the caller's open write transaction.
 	if change {
-		addrs, err = manager.NextInternalAddresses(ns, account, 1)
+		addrs, err = manager.NextInternalAddresses(ns, account, count)
 	} else {
-		addrs, err = manager.NextExternalAddresses(ns, account, 1)
+		addrs, err = manager.NextExternalAddresses(ns, account, count)
 	}
 
 	if err != nil {
+		if waddrmgr.IsError(err, waddrmgr.ErrTooManyAddresses) {
+			return nil, fmt.Errorf("derive address: %w: %w",
+				db.ErrMaxAddressIndexReached, err)
+		}
+
 		return nil, fmt.Errorf("derive address: %w", err)
 	}
 
-	if len(addrs) != 1 {
-		return nil, fmt.Errorf("derive address: expected 1, got %d: %w",
-			len(addrs), errUnexpectedAddressCount)
+	// Guard against partial legacy derivation results before converting
+	// metadata for the caller.
+	if uint32(len(addrs)) != count {
+		return nil, fmt.Errorf("derive address: expected %d, got %d: %w",
+			count, len(addrs), errUnexpectedAddressCount)
 	}
 
-	return addrs[0], nil
+	return addrs, nil
 }
 
 // importAddress imports a public key or encrypted script through the legacy

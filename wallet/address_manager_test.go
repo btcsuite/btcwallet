@@ -3432,16 +3432,9 @@ func TestAllocateNextKeyMapsStoreFailure(t *testing.T) {
 		wantErr  error
 	}{
 		{
-			name:     "sql exhausted branch",
+			name:     "exhausted branch",
 			storeErr: db.ErrMaxAddressIndexReached,
 			wantErr:  ErrAddressDerivationExhausted,
-		},
-		{
-			name: "kvdb exhausted branch",
-			storeErr: fmt.Errorf("derive address: %w", waddrmgr.ManagerError{
-				ErrorCode: waddrmgr.ErrTooManyAddresses,
-			}),
-			wantErr: ErrAddressDerivationExhausted,
 		},
 		{
 			name: "ambiguous canceled commit",

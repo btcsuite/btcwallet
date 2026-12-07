@@ -62,10 +62,6 @@ var allTestCases = []*testCase{
 		TestFunc: testAddressManagerRejectSQLBatch,
 	},
 	{
-		Name:     "address manager reject kvdb batch",
-		TestFunc: testAddressManagerRejectKVDBBatch,
-	},
-	{
 		Name:     "address manager new address",
 		TestFunc: testAddressManagerNewAddress,
 	},

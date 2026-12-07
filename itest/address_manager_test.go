@@ -720,15 +720,9 @@ func createTestAddressInfos(h *bwtest.HarnessTest,
 	return want
 }
 
-// testAddressManagerAllocateBatch proves ordered SQL batches and their complete
+// testAddressManagerAllocateBatch proves ordered batches and their complete
 // public metadata survive reopening without reusing previously delivered keys.
 func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
-	// Kvdb cannot allocate atomic batches; its refusal is a separate contract.
-	//nolint:staticcheck // This guard intentionally selects legacy kvdb.
-	if *dbBackend == string(wallet.DBBackendKVDB) {
-		h.Skip("address batches require SQL")
-	}
-
 	// The count endpoints also exercise each branch without multiplying the
 	// same batch contract across unrelated address-type or selector variants.
 	tests := []struct {
@@ -841,7 +835,7 @@ func testAddressManagerAllocateBatch(h *bwtest.HarnessTest) {
 // testAddressManagerRejectSQLBatch proves invalid counts precede receiving
 // policy checks and every rejected request leaves public state unchanged.
 func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
-	// Excluded accounts are SQL-only; kvdb refusal has its own fixture.
+	// Excluded accounts are SQL-only.
 	//nolint:staticcheck // This guard intentionally selects legacy kvdb.
 	if *dbBackend == string(wallet.DBBackendKVDB) {
 		h.Skip("excluded account batch checks require SQL")
@@ -960,121 +954,6 @@ func testAddressManagerRejectSQLBatch(h *bwtest.HarnessTest) {
 				require.NoError(h, err)
 				require.Equal(h, before, after)
 			}
-		})
-	}
-}
-
-// testAddressManagerRejectKVDBBatch proves unsupported batches preserve the
-// legacy branch cursor while invalid counts take precedence over capability.
-func testAddressManagerRejectKVDBBatch(h *bwtest.HarnessTest) {
-	// Modern kvdb has no batch mutation; SQL success is covered separately.
-	//nolint:staticcheck // This guard intentionally selects legacy kvdb.
-	if *dbBackend != string(wallet.DBBackendKVDB) {
-		h.Skip("batch capability refusal requires kvdb")
-	}
-
-	// The valid boundary distinguishes capability refusal from validation.
-	tests := []struct {
-		name    string
-		count   uint32
-		wantErr error
-	}{
-		{
-			name:    "zero",
-			count:   0,
-			wantErr: wallet.ErrInvalidParam,
-		},
-		{
-			name:    "over maximum",
-			count:   wallet.MaxBulkAddressCount + 1,
-			wantErr: wallet.ErrInvalidParam,
-		},
-		{
-			name:    "valid count",
-			count:   1,
-			wantErr: wallet.ErrAccountOperationUnsupported,
-		},
-	}
-
-	// A separate database per row makes each cursor postcondition independent.
-	for _, tc := range tests {
-		h.Run(tc.name, func(t *testing.T) {
-			h := h.Subtest(t)
-
-			// Arrange: snapshot a newly created account through the read API
-			// and derive child zero before submitting any receiving request.
-			const accountName = "rejected batch account"
-
-			ctx := h.Context()
-			scope := waddrmgr.KeyScopeBIP0084
-			w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
-			_, err := w.NewAccount(ctx, wallet.NewAccountParams{
-				Scope: scope,
-				Name:  accountName,
-			})
-			require.NoError(h, err)
-
-			before, err := w.GetAccount(ctx, scope, accountName)
-			require.NoError(h, err)
-			require.Zero(h, before.ExternalKeyCount)
-			require.Zero(h, before.InternalKeyCount)
-
-			want := createTestAddressInfos(h, before, false, 1)[0]
-			_, err = w.GetAddressInfo(
-				ctx, wallet.GetAddressInfoQuery{
-					Addr:        want.Addr,
-					SkipBalance: true,
-				},
-			)
-			require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-
-			listQuery := accountAddrQuery(accountName, waddrmgr.WitnessPubKey)
-			listed, err := w.ListAddresses(ctx, listQuery)
-			require.NoError(h, err)
-			require.Empty(h, listed)
-
-			// Act: use the public batch API even though this backend cannot
-			// satisfy its atomic mutation and delivery contract.
-			batch, err := w.NewBulkAddresses(
-				ctx, wallet.NewAccountSelectorByName(scope, accountName),
-				false, tc.count,
-			)
-
-			// Assert: require the error identity and no partial result, then
-			// verify both live and reopened views expose no address change.
-			require.ErrorIs(h, err, tc.wantErr)
-			require.Nil(h, batch)
-
-			for _, reopen := range []bool{false, true} {
-				if reopen {
-					w = h.ReloadWallet(w)
-				}
-
-				_, err := w.GetAddressInfo(
-					ctx, wallet.GetAddressInfoQuery{
-						Addr:        want.Addr,
-						SkipBalance: true,
-					},
-				)
-				require.ErrorIs(h, err, wallet.ErrAddressNotFound)
-
-				listed, err := w.ListAddresses(ctx, listQuery)
-				require.NoError(h, err)
-				require.Empty(h, listed)
-
-				after, err := w.GetAccount(ctx, scope, accountName)
-				require.NoError(h, err)
-				require.Equal(h, before, after)
-			}
-
-			// Kvdb still supports count-one allocation. Child zero after
-			// reopen proves rejection did not silently consume its cursor.
-			next, err := w.NewAddress(
-				ctx, wallet.NewAccountSelectorByName(scope, accountName),
-				false,
-			)
-			require.NoError(h, err)
-			require.Equal(h, want.Addr, next.Addr)
 		})
 	}
 }

@@ -264,11 +264,15 @@ type AddressManager interface {
 	AllocateNextKey(ctx context.Context, selector AccountSelector,
 		internal bool) (*AllocatedKey, error)
 
-	// NewBulkAddresses force-allocates 1..MaxBulkAddressCount fresh addresses
-	// for the selected account and branch (internal when true). SQL wallets
-	// register the complete committed batch before returning it. Errors return
-	// no batch but may leave durable allocation progress; callers must not
-	// assume retrying will reuse it. Kvdb and NoChainSync are unsupported.
+	// NewBulkAddresses allocates 1..MaxBulkAddressCount addresses for the
+	// selected account and branch (internal when true). SQL backends skip
+	// already-owned scripts to allocate fresh addresses; kvdb advances
+	// legacy waddrmgr derivation without skipping colliding raw imports,
+	// so a colliding child returns that script and reassigns its recorded
+	// owner to the derived account. The wallet registers the committed
+	// addresses before delivery. Errors return no batch but may leave
+	// durable allocation progress, so retrying can advance to subsequent
+	// children. NoChainSync is unsupported.
 	NewBulkAddresses(ctx context.Context, selector AccountSelector,
 		internal bool, count uint32) ([]AddressInfo, error)
 
@@ -816,24 +820,10 @@ func (w *Wallet) AllocateNextKey(ctx context.Context, selector AccountSelector,
 	result := <-r.respChan
 
 	if result.err != nil {
-		return nil, allocateNextKeyErr(result.err)
+		return nil, bulkAddressErr(result.err)
 	}
 
 	return result.key, nil
-}
-
-// allocateNextKeyErr translates native allocator failures into wallet errors.
-func allocateNextKeyErr(err error) error {
-	// Ambiguity wins over cancellation, without exposing the private runtime
-	// identity. Legacy exhaustion uses the same public sentinel as SQL.
-	switch {
-	case errors.Is(err, dbruntime.ErrAmbiguousTxCommit):
-		return fmt.Errorf("%w: %s", ErrIndeterminateCommit, err.Error())
-	case isAddrMgrErr(err, waddrmgr.ErrTooManyAddresses):
-		return publicAccountErr(err, ErrAddressDerivationExhausted)
-	default:
-		return bulkAddressErr(err)
-	}
 }
 
 // handleAllocateNextKey returns a committed child's existing metadata without
@@ -914,16 +904,20 @@ func (w *Wallet) newDerivedAddressParams(selector AccountSelector,
 	return params
 }
 
-// NewBulkAddresses force-allocates fresh addresses instead of reusing unused
-// children. Large unused gaps can hinder seed recovery. Count must be 1..100;
-// internal selects the change branch. SQL commits atomically, then registers
-// the entire batch on the active live subscription when synced (Neutrino keeps
-// its existing history behavior) or defers watch installation until the live
-// subscription opens at tip when catching up or rewinding. Kvdb and
-// NoChainSync accounts are unsupported. Every error returns a nil batch, even
-// when allocation committed. Cancellation cannot abandon admitted
-// registration; ErrIndeterminateCommit never implies that children are
-// reusable. Terminal exhaustion inserts no batch addresses but consumes all
+// NewBulkAddresses allocates 1..MaxBulkAddressCount addresses instead of
+// reusing unused children. Large unused gaps can hinder seed recovery; internal
+// selects the change branch. Both SQL and KVDB commit the batch atomically:
+// SQL backends skip already-owned scripts to allocate fresh addresses, whereas
+// KVDB advances legacy waddrmgr derivation without skipping colliding raw
+// imports (so a colliding child can return an already-imported script and
+// reassign its recorded owner to the derived account). The wallet registers
+// committed addresses on the active live subscription when synced (Neutrino
+// keeps its existing history behavior) or defers watch installation until the
+// live subscription opens at tip when catching up or rewinding. NoChainSync
+// accounts are unsupported. Errors return a nil batch even when allocation
+// committed. Cancellation cannot abandon admitted registration.
+// ErrIndeterminateCommit never implies that children are reusable. On SQL
+// backends, terminal exhaustion inserts no batch addresses but consumes all
 // attempted indexes, including valid candidates.
 func (w *Wallet) NewBulkAddresses(ctx context.Context, selector AccountSelector,
 	internal bool, count uint32) ([]AddressInfo, error) {
@@ -981,7 +975,7 @@ func (w *Wallet) handleNewBulkAddresses(r newBulkAddressesReq) {
 	r.respChan <- bulkAddressesResp{addresses: batch, err: err}
 }
 
-// allocateDerivedAddresses allocates count fresh SQL children and exposes
+// allocateDerivedAddresses allocates count fresh children and exposes
 // wallet-owned error identities.
 func (w *Wallet) allocateDerivedAddresses(ctx context.Context,
 	params db.NewDerivedAddressParams, count uint32) ([]db.AddressInfo,
@@ -1147,8 +1141,8 @@ func (w *Wallet) oldestUnusedOrNewAddress(ctx context.Context,
 	return *stored, nil
 }
 
-// newKVDBAddress allocates and notifies the next kvdb child. Kvdb has no batch
-// allocator or address-use tracking to reuse, so it always moves forward.
+// newKVDBAddress allocates and notifies the next kvdb child. Kvdb has no
+// address-use tracking to reuse, so it always moves forward.
 func (w *Wallet) newKVDBAddress(ctx context.Context, selector AccountSelector,
 	accountName string, internal bool) (AddressInfo, error) {
 

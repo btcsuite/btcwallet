@@ -267,6 +267,172 @@ func TestAddressStoreNewDerivedAddress(t *testing.T) {
 	require.Equal(t, *info, result.Items[0])
 }
 
+// TestAddressStoreNewDerivedAddressesSuccess verifies that kvdb.Store allocates
+// multi-address batches atomically on both external and internal branches,
+// persists ordered child metadata, and advances the cursor for follow-up calls.
+func TestAddressStoreNewDerivedAddressesSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Define identical multi-address checks for external and internal
+	// branches without conditional test logic.
+	tests := []struct {
+		name       string
+		change     bool
+		wantBranch uint32
+	}{
+		{
+			name:       "external batch",
+			change:     false,
+			wantBranch: 0,
+		},
+		{
+			name:       "internal batch",
+			change:     true,
+			wantBranch: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Create an isolated BoltDB store with a
+			// spendable BIP84 account and target the selected branch.
+			dbConn, cleanup := newTestDB(t)
+			t.Cleanup(cleanup)
+
+			addrStore := newSpendableAddrMgr(t, dbConn)
+			store := NewStore(dbConn, nil, addrStore)
+			props := createLegacyAccount(
+				t, dbConn, addrStore, waddrmgr.KeyScopeBIP0084,
+				"batch",
+			)
+
+			scope := db.KeyScope(waddrmgr.KeyScopeBIP0084)
+			params := db.NewDerivedAddressParams{
+				WalletID:    0,
+				AccountName: "batch",
+				Scope:       scope,
+				Change:      tc.change,
+			}
+
+			// Act: Allocate a batch of three fresh children in a
+			// single store transaction.
+			batch, err := store.NewDerivedAddresses(
+				t.Context(), params, 3,
+			)
+
+			// Assert: Every returned item matches the expected
+			// ordered branch/index metadata and resolves via GetAddress.
+			require.NoError(t, err)
+			require.Len(t, batch, 3)
+
+			for i := range batch {
+				got := &batch[i]
+				require.Zero(t, got.ID)
+				require.False(t, got.IsImported)
+				require.False(t, got.IsWatchOnly)
+				require.True(t, got.HasDerivationPath)
+				require.Equal(t, db.WitnessPubKey, got.AddrType)
+				require.Equal(t, "batch", got.AccountName)
+				require.Nil(t, got.AccountID)
+				require.NotNil(t, got.AccountNumber)
+				require.Equal(
+					t, props.AccountNumber,
+					*got.AccountNumber,
+				)
+				require.Equal(t, tc.wantBranch, got.Branch)
+				require.Equal(t, uint32(i), got.Index)
+				require.NotEmpty(t, got.ScriptPubKey)
+				require.NotEmpty(t, got.PubKey)
+
+				read, err := store.GetAddress(
+					t.Context(), db.GetAddressQuery{
+						WalletID:     0,
+						ScriptPubKey: got.ScriptPubKey,
+					},
+				)
+				require.NoError(t, err)
+				require.Equal(t, got, read)
+			}
+
+			// Act: Allocate a second batch of two children to confirm
+			// the branch cursor persisted past the initial batch.
+			followUp, err := store.NewDerivedAddresses(
+				t.Context(), params, 2,
+			)
+
+			// Assert: Follow-up addresses continue sequentially from
+			// index 3 and ListAddresses exposes all five in order.
+			require.NoError(t, err)
+			require.Len(t, followUp, 2)
+			require.Equal(t, tc.wantBranch, followUp[0].Branch)
+			require.Equal(t, uint32(3), followUp[0].Index)
+			require.Equal(t, tc.wantBranch, followUp[1].Branch)
+			require.Equal(t, uint32(4), followUp[1].Index)
+
+			pageReq, err := page.NewRequest[uint32](10)
+			require.NoError(t, err)
+
+			accountName := "batch"
+			listed, err := store.ListAddresses(
+				t.Context(), db.ListAddressesQuery{
+					WalletID:    0,
+					AccountName: &accountName,
+					Scope:       &scope,
+					Page:        pageReq,
+				},
+			)
+			require.NoError(t, err)
+			require.Len(t, listed.Items, 5)
+
+			wantAll := make(
+				[]db.AddressInfo, 0, len(batch)+len(followUp),
+			)
+			wantAll = append(wantAll, batch...)
+			wantAll = append(wantAll, followUp...)
+
+			for i := range listed.Items {
+				listed.Items[i].ID = 0
+				require.Equal(t, wantAll[i], listed.Items[i])
+			}
+		})
+	}
+}
+
+// TestNextAddressesExhaustionError verifies that nextAddresses translates
+// legacy waddrmgr index exhaustion into db.ErrMaxAddressIndexReached while
+// keeping the original waddrmgr error wrapped.
+func TestNextAddressesExhaustionError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Configure the scoped account store mock to fail derivation
+	// with legacy child-index exhaustion.
+	acctStore := &bwmock.AccountStore{}
+	acctStore.On("NextExternalAddresses",
+		mock.Anything, uint32(0), uint32(2),
+	).Return(
+		([]waddrmgr.ManagedAddress)(nil),
+		waddrmgr.ManagerError{
+			ErrorCode: waddrmgr.ErrTooManyAddresses,
+		},
+	).Once()
+
+	// Act: Request a two-address batch to exercise nextAddresses error
+	// translation.
+	addrs, err := nextAddresses(nil, acctStore, 0, false, 2)
+
+	// Assert: Both the shared store exhaustion sentinel and the underlying
+	// waddrmgr error remain inspectable.
+	require.ErrorIs(t, err, db.ErrMaxAddressIndexReached)
+
+	var managerErr waddrmgr.ManagerError
+	require.ErrorAs(t, err, &managerErr)
+	require.Equal(t, waddrmgr.ErrTooManyAddresses, managerErr.ErrorCode)
+	require.Nil(t, addrs)
+	acctStore.AssertExpectations(t)
+}
+
 // TestAddressStoreNewDerivedAddressByNumber verifies that resolved numeric
 // selectors allocate on both branches without needing a mutable account name.
 func TestAddressStoreNewDerivedAddressByNumber(t *testing.T) {

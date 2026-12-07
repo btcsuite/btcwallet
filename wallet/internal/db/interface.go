@@ -367,11 +367,15 @@ type DerivedAccountData struct {
 //
 //nolint:interfacebloat // Address reads and writes share one Store boundary.
 type AddressStore interface {
-	// NewDerivedAddresses atomically allocates count fresh children in order.
-	// Errors return no addresses. Terminal exhaustion commits all attempted
-	// indexes, including valid candidates, without inserting any batch rows.
-	// An ambiguous commit must never be retried automatically.
-	// RequireChainSync applies before mutation. Kvdb is unsupported.
+	// NewDerivedAddresses atomically allocates count children (count must
+	// be at least 1) in order. Errors return no addresses. SQL backends skip
+	// already-owned scripts to allocate fresh addresses, and on terminal
+	// exhaustion commit all attempted indexes (including valid candidates)
+	// without inserting any batch rows. Kvdb preserves legacy waddrmgr
+	// derivation semantics without skipping colliding raw imports, so a
+	// colliding child returns that script and reassigns its owner to the
+	// derived account. An ambiguous commit must never be retried
+	// automatically. RequireChainSync applies before mutation.
 	NewDerivedAddresses(ctx context.Context, params NewDerivedAddressParams,
 		count uint32) ([]AddressInfo, error)
 
