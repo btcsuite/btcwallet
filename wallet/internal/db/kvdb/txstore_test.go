@@ -503,6 +503,288 @@ func TestInvalidateUnminedTxRejectsConfirmed(t *testing.T) {
 	require.ErrorIs(t, err, db.ErrInvalidateTx)
 }
 
+// TestRewindWalletKeepsCoinbaseSpends verifies that a manual rewind detaches
+// confirmed transactions above the rewind point like the SQL backends: ordinary
+// transactions become unmined, while coinbases stay confirmed in their blocks
+// and their spends, unmined or confirmed, stay published and keep the coinbase
+// outputs spent. The legacy wtxmgr rollback alone would delete the coinbases
+// and every spend of them.
+func TestRewindWalletKeepsCoinbaseSpends(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: above rewind point 100, confirm a coinbase below the first
+	// ordinary transaction, an ordinary payment, a coinbase with an unmined
+	// spend, and a coinbase with a confirmed spend, all paying the wallet.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, dbConn)
+	mgr := newAddrStore(t, dbConn)
+	t.Cleanup(mgr.Close)
+	store := NewStore(dbConn, txStore, mgr)
+
+	scopedMgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	// Each transaction pays its own wallet address, so every coinbase has
+	// its own txid.
+	nextScript := func() []byte {
+		t.Helper()
+
+		var pkScript []byte
+
+		update := func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			addrs, err := scopedMgr.NextExternalAddresses(
+				ns, waddrmgr.DefaultAccountNum, 1,
+			)
+			if err != nil {
+				return err
+			}
+
+			addr := addrs[0].Address()
+			pkScript, err = txscript.PayToAddrScript(addr)
+
+			return err
+		}
+		require.NoError(t, walletdb.Update(dbConn, update))
+
+		return pkScript
+	}
+	newTx := func(input wire.OutPoint, value int64) *wire.MsgTx {
+		msg := wire.NewMsgTx(2)
+		msg.AddTxIn(&wire.TxIn{PreviousOutPoint: input})
+		msg.AddTxOut(&wire.TxOut{Value: value, PkScript: nextScript()})
+
+		return msg
+	}
+	coinbaseInput := wire.OutPoint{Index: wire.MaxPrevOutIndex}
+	spendOf := func(parent *wire.MsgTx) wire.OutPoint {
+		return wire.OutPoint{Hash: parent.TxHash()}
+	}
+	// A confirmed transaction is recorded the way the syncer records it,
+	// by scanning its block; an unmined one by CreateTx.
+	record := func(msg *wire.MsgTx, height uint32) {
+		t.Helper()
+
+		params := db.CreateTxParams{
+			Tx:       msg,
+			Received: time.Unix(1, 0),
+			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
+		}
+		if height == 0 {
+			require.NoError(t, store.CreateTx(t.Context(), params))
+
+			return
+		}
+
+		block := db.Block{
+			Hash:      chainhash.Hash{byte(height)},
+			Height:    height,
+			Timestamp: time.Unix(int64(height), 0),
+		}
+		params.Block = &block
+
+		err := store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+			Transactions: []db.CreateTxParams{params},
+			SyncedBlocks: []db.Block{block},
+		})
+		require.NoError(t, err)
+	}
+
+	lowCoinbase := newTx(coinbaseInput, 5_000)
+	payment := newTx(wire.OutPoint{Hash: chainhash.Hash{9}}, 3_000)
+	unminedParent := newTx(coinbaseInput, 5_000)
+	unminedSpend := newTx(spendOf(unminedParent), 4_000)
+	minedParent := newTx(coinbaseInput, 5_000)
+	minedSpend := newTx(spendOf(minedParent), 4_500)
+
+	record(lowCoinbase, 101)
+	record(payment, 102)
+	record(unminedParent, 103)
+	record(minedParent, 104)
+	record(minedSpend, 105)
+	record(unminedSpend, 0)
+
+	// Act: rewind the wallet to height 100 for a manual rescan.
+	err = store.RewindWallet(t.Context(), db.RewindWalletParams{
+		Block: db.Block{
+			Hash:      chainhash.Hash{100},
+			Height:    100,
+			Timestamp: time.Unix(100, 0),
+		},
+	})
+	require.NoError(t, err)
+
+	// Assert: every transaction stays published, coinbases keep their
+	// blocks, ordinary transactions are unmined, and only the outputs
+	// nothing spends remain unspent. The sync tip moved to 100.
+	for _, want := range []struct {
+		msg     *wire.MsgTx
+		height  uint32
+		unspent bool
+	}{
+		{lowCoinbase, 101, true},
+		{payment, 0, true},
+		{unminedParent, 103, false},
+		{unminedSpend, 0, true},
+		{minedParent, 104, false},
+		{minedSpend, 0, true},
+	} {
+		info, err := store.GetTx(t.Context(), db.GetTxQuery{
+			Txid: want.msg.TxHash(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, db.TxStatusPublished, info.Status)
+
+		if want.height == 0 {
+			require.Nil(t, info.Block)
+		} else {
+			require.NotNil(t, info.Block)
+			require.Equal(t, want.height, info.Block.Height)
+		}
+
+		_, err = store.GetUtxo(t.Context(), db.GetUtxoQuery{
+			OutPoint: spendOf(want.msg),
+		})
+		if want.unspent {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, db.ErrUtxoNotFound)
+		}
+	}
+
+	require.Equal(t, int32(100), mgr.SyncedTo().Height)
+}
+
+// TestRewindWalletStaleCoinbaseDisconnects verifies that a coinbase a rewind
+// keeps in a stale block does not survive the rescan. A Resync can rewind past
+// a reorg the Wallet has not processed yet. The rewind keeps the coinbase in
+// its stale block, which makes the rescan of the replacement fail with
+// ErrBlockMismatch (TestApplyScanBatchRejectsStaleBlock). The syncer then
+// looks the stale block up and disconnects it, so the stale hash must still
+// be listed and the disconnect must drop the coinbase before it can mature.
+func TestRewindWalletStaleCoinbaseDisconnects(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: sync the stale branch through block 103, whose coinbase
+	// pays the wallet, then rewind to 100 for a manual rescan.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, dbConn)
+	mgr := newAddrStore(t, dbConn)
+	t.Cleanup(mgr.Close)
+	store := NewStore(dbConn, txStore, mgr)
+
+	staleHash := func(height int32) chainhash.Hash {
+		return chainhash.Hash{0xA0, byte(height)}
+	}
+	newHash := func(height int32) chainhash.Hash {
+		return chainhash.Hash{0xB0, byte(height)}
+	}
+
+	msg := wire.NewMsgTx(2)
+	msg.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Index: wire.MaxPrevOutIndex},
+	})
+	msg.AddTxOut(&wire.TxOut{Value: 50 * 1e8, PkScript: []byte{0x51}})
+	coinbase, err := wtxmgr.NewTxRecordFromMsgTx(msg, time.Unix(103, 0))
+	require.NoError(t, err)
+
+	stale := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 103, Hash: staleHash(103)},
+		Time:  time.Unix(103, 0),
+	}
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		addrNs := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+		for height := int32(101); height <= 103; height++ {
+			err := mgr.SetSyncedTo(addrNs, &waddrmgr.BlockStamp{
+				Height:    height,
+				Hash:      staleHash(height),
+				Timestamp: time.Unix(int64(height), 0),
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+		err := txStore.InsertTx(ns, coinbase, &stale)
+		if err != nil {
+			return err
+		}
+
+		return txStore.AddCredit(ns, coinbase, &stale, 0, false)
+	})
+	require.NoError(t, err)
+
+	rewindTo := db.Block{
+		Hash:      chainhash.Hash{100},
+		Height:    100,
+		Timestamp: time.Unix(100, 0),
+	}
+	err = store.RewindWallet(t.Context(), db.RewindWalletParams{
+		Block: rewindTo,
+	})
+	require.NoError(t, err)
+
+	// The rewind keeps the coinbase in its stale block, the record the
+	// rescan of the replacement trips over.
+	requireMinedIn(t, dbConn, txStore, coinbase.Hash, stale.Block)
+
+	replacement := make([]db.Block, 0, 3)
+
+	canonical := make(map[uint32]*chainhash.Hash, 3)
+	for height := int32(101); height <= 103; height++ {
+		hash := newHash(height)
+		replacement = append(replacement, db.Block{
+			Hash:      hash,
+			Height:    uint32(height),
+			Timestamp: time.Unix(int64(height), 0),
+		})
+		canonical[uint32(height)] = &hash
+	}
+
+	// Act: look up and disconnect the stale block, as the syncer does when
+	// the rescan reports the mismatch.
+	listed, err := store.ListSyncedBlocks(t.Context(), db.ListSyncedBlocksQuery{
+		StartHeight: 103,
+		EndHeight:   103,
+	})
+	require.NoError(t, err)
+	require.Equal(t, staleHash(103), listed[0].Hash)
+
+	err = store.DisconnectBlock(t.Context(), 0, db.Block{
+		Hash:      staleHash(103),
+		Height:    103,
+		Timestamp: time.Unix(103, 0),
+	}, &rewindTo, canonical)
+	require.NoError(t, err)
+
+	// Assert: the coinbase is gone and the replacement branch applies.
+	err = walletdb.View(dbConn, func(tx walletdb.ReadTx) error {
+		details, err := txStore.TxDetails(
+			tx.ReadBucket(wtxmgrNamespaceKey), &coinbase.Hash,
+		)
+		require.NoError(t, err)
+		require.Nil(t, details)
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		SyncedBlocks: replacement,
+	})
+	require.NoError(t, err)
+	require.Equal(t, newHash(103), mgr.SyncedTo().Hash)
+}
+
 // TestRewindWalletPreservesSparseBirthday verifies that a manual rewind can
 // reach a birthday checkpoint without a predecessor or changing verification.
 func TestRewindWalletPreservesSparseBirthday(t *testing.T) {
