@@ -5110,21 +5110,17 @@ func TestSyncerFullRun(t *testing.T) {
 		"GetBestBlock",
 	).Return(&chainhash.Hash{}, int32(100), nil).Twice()
 
-	// Mock retrieval of unmined txns once synced.
+	// Reading the unmined transactions to rebroadcast is the last step
+	// before the loop waits for events. Cancel from that read, so the loop
+	// stops in its event wait however long the earlier steps take, instead
+	// of after a fixed delay that a slow machine can outlast.
+	ctx, cancel := context.WithCancel(t.Context())
 	store.On("ListTxns", mock.Anything, db.ListTxnsQuery{
 		WalletID:    0,
 		UnminedOnly: true,
-	}).Return([]db.TxInfo(nil), nil).Once()
-
-	// Set up for the event waiting phase of the run loop.
-	ctx, cancel := context.WithCancel(t.Context())
-
-	// Use a goroutine to cancel the context after a delay to allow the
-	// syncer to enter its event loop.
-	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		cancel()
-	}()
+	}).Run(
+		func(mock.Arguments) { cancel() },
+	).Return([]db.TxInfo(nil), nil).Once()
 
 	// Act: Execute the run loop through initialization and its next state
 	// transition, using the persisted Store tip for the rollback check.
