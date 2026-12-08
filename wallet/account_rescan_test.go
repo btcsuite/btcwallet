@@ -73,17 +73,19 @@ func newAccountRescanImportedReq() *scanReq {
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets: []waddrmgr.AccountScope{{
-			Scope:   waddrmgr.KeyScopeBIP0084,
-			Account: waddrmgr.ImportedAddrAccount,
-		}},
+		targets: []AccountSelector{
+			NewAccountSelectorByNumber(
+				waddrmgr.KeyScopeBIP0084,
+				AccountNumber(waddrmgr.ImportedAddrAccount),
+			),
+		},
 	}
 }
 
 // deriveFundingScript derives the external script at child index for the
 // funding account in a real SQLite wallet fixture.
 func deriveFundingScript(t *testing.T, s *syncer, walletID uint32,
-	index uint32) ([]byte, waddrmgr.AccountScope) {
+	index uint32) ([]byte, AccountSelector) {
 
 	t.Helper()
 
@@ -114,10 +116,10 @@ func deriveFundingScript(t *testing.T, s *syncer, walletID uint32,
 	require.NoError(t, err)
 
 	require.NotNil(t, info.AccountNumber)
-	target := waddrmgr.AccountScope{
-		Scope:   waddrmgr.KeyScopeBIP0084,
-		Account: *info.AccountNumber,
-	}
+	target := NewAccountSelectorByNumber(
+		waddrmgr.KeyScopeBIP0084,
+		AccountNumber(*info.AccountNumber),
+	)
 
 	return script, target
 }
@@ -232,8 +234,8 @@ type sqliteAccountRescanFixture struct {
 	// backend is the mock chain client backing syncer.
 	backend *bwmock.Chain
 
-	// target is the funding account scope targeted by rescans.
-	target waddrmgr.AccountScope
+	// target is the funding account selector targeted by rescans.
+	target AccountSelector
 
 	// script1 is the external funding script at child index 1.
 	script1 []byte
@@ -580,7 +582,7 @@ func TestAccountRescanExtendsToLiveBlocks(t *testing.T) {
 	require.NoError(t, s.requestScan(t.Context(), &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets:    []waddrmgr.AccountScope{fx.target},
+		targets:    []AccountSelector{fx.target},
 	}))
 
 	// Act: Launch the initial 1..1 worker, commit its block-1 batch, and
@@ -887,7 +889,7 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 	require.NoError(t, s.requestScan(t.Context(), &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets:    []waddrmgr.AccountScope{fx.target},
+		targets:    []AccountSelector{fx.target},
 	}))
 
 	// Act: Start the initial 1..2 pass, commit its batch (expanding the
@@ -1110,11 +1112,11 @@ func cleanupAccountRescan(t *testing.T, s *syncer,
 }
 
 // newTargetScanReq builds a targeted scanReq starting at start for target.
-func newTargetScanReq(start int32, target waddrmgr.AccountScope) *scanReq {
+func newTargetScanReq(start int32, target AccountSelector) *scanReq {
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: start},
-		targets:    []waddrmgr.AccountScope{target},
+		targets:    []AccountSelector{target},
 	}
 }
 

@@ -9,7 +9,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/bwtest/wait"
-	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/stretchr/testify/require"
 )
@@ -138,7 +137,8 @@ func testControllerRescanHistory(h *bwtest.HarnessTest) {
 
 	ctx, cancel := context.WithCancel(h.Context())
 	err = w.Rescan(
-		ctx, uint32(funding.BlockHeight-1), []waddrmgr.AccountScope{target},
+		ctx, uint32(funding.BlockHeight-1),
+		[]wallet.AccountSelector{target},
 	)
 	require.NoError(h, err)
 
@@ -189,7 +189,7 @@ func testControllerRescanTip(h *bwtest.HarnessTest) {
 
 	err := w.Rescan(
 		h.Context(), uint32(funding.BlockHeight),
-		[]waddrmgr.AccountScope{target},
+		[]wallet.AccountSelector{target},
 	)
 	require.NoError(h, err)
 
@@ -254,11 +254,11 @@ func testControllerRescanBounds(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 
 	tip := uint32(funding.BlockHeight)
-	targets := []waddrmgr.AccountScope{target}
+	targets := []wallet.AccountSelector{target}
 	tests := []struct {
 		name        string
 		startHeight uint32
-		targets     []waddrmgr.AccountScope
+		targets     []wallet.AccountSelector
 		wantErr     error
 	}{
 		{"above tip", tip + 1, targets, wallet.ErrStartHeightTooHigh},
@@ -266,7 +266,7 @@ func testControllerRescanBounds(h *bwtest.HarnessTest) {
 		{"int32+1", math.MaxInt32 + 1, targets, wallet.ErrStartHeightTooLarge},
 		{"max uint32", math.MaxUint32, targets, wallet.ErrStartHeightTooLarge},
 		{"nil", tip, nil, wallet.ErrNoScanTargets},
-		{"empty", tip, []waddrmgr.AccountScope{}, wallet.ErrNoScanTargets},
+		{"empty", tip, []wallet.AccountSelector{}, wallet.ErrNoScanTargets},
 	}
 
 	for _, tc := range tests {

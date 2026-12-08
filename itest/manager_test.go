@@ -1067,7 +1067,7 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	// Act: Start the scanner's Rescan and wait until its worker is held on
 	// its first historical fetch, so the scan is provably in flight.
 	scanHold.HoldAt(startHeight)
-	err = scanner.Rescan(ctx, startHeight, []waddrmgr.AccountScope{target})
+	err = scanner.Rescan(ctx, startHeight, []wallet.AccountSelector{target})
 	require.NoError(h, err)
 	scanHold.AssertEntered()
 

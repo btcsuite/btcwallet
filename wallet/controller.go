@@ -197,7 +197,7 @@ type Controller interface {
 	// relevant transactions without rewinding the wallet's global
 	// synchronization state.
 	Rescan(ctx context.Context, startHeight uint32,
-		targets []waddrmgr.AccountScope) error
+		targets []AccountSelector) error
 }
 
 // start prepares runtime data and starts the Wallet's existing workers using
@@ -552,7 +552,7 @@ type rescanReq struct {
 
 	typ         scanType
 	startHeight uint32
-	targets     []waddrmgr.AccountScope
+	targets     []AccountSelector
 	respChan    chan rescanResp
 }
 
@@ -784,10 +784,17 @@ func (w *Wallet) Resync(ctx context.Context, startHeight uint32) error {
 // relevant transactions without rewinding the wallet's global
 // synchronization state.
 func (w *Wallet) Rescan(ctx context.Context, startHeight uint32,
-	targets []waddrmgr.AccountScope) error {
+	targets []AccountSelector) error {
 
 	if len(targets) == 0 {
 		return ErrNoScanTargets
+	}
+
+	for _, target := range targets {
+		err := target.validate()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Clone targets before returning asynchronously so caller slice reuse
@@ -799,7 +806,7 @@ func (w *Wallet) Rescan(ctx context.Context, startHeight uint32,
 
 // submitRescanRequest admits a scan description before chain access.
 func (w *Wallet) submitRescanRequest(ctx context.Context, typ scanType,
-	startHeight uint32, targets []waddrmgr.AccountScope) error {
+	startHeight uint32, targets []AccountSelector) error {
 
 	// Ensure the wallet is running and synced.
 	err := w.state.validateSynced()

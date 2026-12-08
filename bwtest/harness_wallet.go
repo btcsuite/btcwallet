@@ -441,10 +441,10 @@ func (h *HarnessTest) FundWalletOfType(w *wallet.Wallet,
 // The account is imported as number 0 of a custom scope. A seeded wallet may
 // already hold that number there (kvdb does), so w must be watch-only on every
 // database to keep one contract. Call it at most once per wallet. The returned
-// AccountScope names the account for Rescan, and WalletOutpoints are the
+// AccountSelector names the account for Rescan, and WalletOutpoints are the
 // outputs paid to it, which w owns only once a scan credits them.
 func (h *HarnessTest) FundUnimportedAccount(w *wallet.Wallet,
-	amounts ...btcutil.Amount) (waddrmgr.AccountScope, WalletFunding) {
+	amounts ...btcutil.Amount) (wallet.AccountSelector, WalletFunding) {
 
 	h.Helper()
 	require.True(h, w.IsWatchOnly(), "funded account needs a watch-only wallet")
@@ -512,10 +512,7 @@ func (h *HarnessTest) FundUnimportedAccount(w *wallet.Wallet,
 		h, err, wallet.ErrTxNotFound, "wallet credited unimported funding",
 	)
 
-	target := waddrmgr.AccountScope{
-		Scope:   scope,
-		Account: uint32(*account.AccountNumber),
-	}
+	target := wallet.NewAccountSelectorByName(scope, account.AccountName)
 
 	return target, funding
 }

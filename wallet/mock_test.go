@@ -95,7 +95,7 @@ func (m *mockController) Resync(ctx context.Context, startHeight uint32) error {
 
 // Rescan implements the Controller interface.
 func (m *mockController) Rescan(ctx context.Context, startHeight uint32,
-	targets []waddrmgr.AccountScope) error {
+	targets []AccountSelector) error {
 
 	args := m.Called(ctx, startHeight, targets)
 	return args.Error(0)
