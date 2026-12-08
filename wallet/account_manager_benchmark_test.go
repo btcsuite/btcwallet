@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
@@ -420,6 +421,82 @@ func BenchmarkNewAccountAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Measure shared node-scale BIP84 account creation across legacy and
+	// maintained KVDB stores with untimed account-name preparation.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				nextID := 0
+
+				newName := bwtest.NodeBenchmarkNewAccountName
+
+				var name string
+
+				// Prepare unique account names outside timing;
+				// KVDB has no account delete API to roll back.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						nextID++
+						name = newName(nextID)
+
+						return nil
+					},
+					Write: func() error {
+						acctNum, err := w.NextAccount(
+							waddrmgr.KeyScopeBIP0084,
+							name,
+						)
+						runtime.KeepAlive(acctNum)
+
+						return err
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				nextID := 0
+
+				newName := bwtest.NodeBenchmarkNewAccountName
+
+				var params NewAccountParams
+
+				// Build unique BIP84 NewAccount inputs outside
+				// timing; KVDB allocates sequentially.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						nextID++
+						params = NewAccountParams{
+							Scope: waddrmgr.
+								KeyScopeBIP0084,
+							Name: newName(nextID),
+						}
+
+						return nil
+					},
+					Write: func() error {
+						info, err := w.NewAccount(
+							ctx, params,
+						)
+						runtime.KeepAlive(info)
+
+						return err
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkGetAccountAPI benchmarks GetAccount API and a deprecated wrapper API
@@ -803,6 +880,104 @@ func BenchmarkImportAccountAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Measure shared node-scale regtest BIP84 account import across legacy
+	// and maintained KVDB stores with untimed key preparation.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				nextID := 0
+
+				var (
+					name     string
+					xpub     *hdkeychain.ExtendedKey
+					fp       uint32
+					addrType waddrmgr.AddressType
+				)
+
+				importName := bwtest.
+					NodeBenchmarkImportAccountName
+
+				// Derive a unique XPub and account name before
+				// each ImportAccountDeprecated call.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						nextID++
+						name = importName(nextID)
+						xpub, fp, addrType = bwtest.
+							NodeBenchmarkImportAccountKey(
+								b, nextID,
+							)
+
+						return nil
+					},
+					Write: func() error {
+						acct, err := w.
+							ImportAccountDeprecated(
+								name, xpub, fp,
+								&addrType,
+							)
+						runtime.KeepAlive(acct)
+
+						return err
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				nextID := 0
+
+				var params ImportAccountParams
+
+				importName := bwtest.
+					NodeBenchmarkImportAccountName
+
+				// Derive a unique XPub and params before each
+				// maintained ImportAccount call.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						nextID++
+						xpub, fp, addrType := bwtest.
+							NodeBenchmarkImportAccountKey(
+								b, nextID,
+							)
+						masterFP := MasterFingerprint(
+							fp,
+						)
+						params = ImportAccountParams{
+							Name: importName(
+								nextID,
+							),
+							XPub:                 xpub,
+							AddrType:             addrType,
+							MasterKeyFingerprint: &masterFP,
+						}
+
+						return nil
+					},
+					Write: func() error {
+						info, err := w.ImportAccount(
+							ctx, params, false,
+						)
+						runtime.KeepAlive(info)
+
+						return err
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkGetAccountDifferentAPI reads a different existing item on

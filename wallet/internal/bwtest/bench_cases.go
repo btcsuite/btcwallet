@@ -884,6 +884,18 @@ func NodeBenchmarkImportAccountKey(tb testing.TB,
 	return pubKey, purposeKey.ParentFingerprint(), waddrmgr.WitnessPubKey
 }
 
+// NodeBenchmarkNewAccountName returns the deterministic account name used for
+// iteration index in NewAccount write benchmarks.
+func NodeBenchmarkNewAccountName(index int) string {
+	return fmt.Sprintf("bench-new-account-%d", index)
+}
+
+// NodeBenchmarkImportAccountName returns the deterministic account name used
+// for iteration index in ImportAccount write benchmarks.
+func NodeBenchmarkImportAccountName(index int) string {
+	return fmt.Sprintf("bench-import-account-%d", index)
+}
+
 // NodeBenchmarkLiveWaitTimeout bounds startup sync and rebroadcast readiness
 // waits across SQL and maintained KVDB write harnesses.
 const NodeBenchmarkLiveWaitTimeout = 30 * time.Second
