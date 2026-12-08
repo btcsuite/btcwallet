@@ -1,6 +1,7 @@
 package bwtest
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"sort"
@@ -481,20 +482,21 @@ func lndChannelHistory(walletID, channels, unit uint32, birthday time.Time,
 		firstOpeningFee int64 = 1647
 		openingFee      int64 = 1540
 		// Per-deposit offsets account for sweeps and unconfirmed closes.
-		confirmedExtra = 2
-		historyExtra   = 4
+		historyExtra = 4
 	)
 
 	var history []db.CreateTxParams
 
 	// Derived offsets keep replicated block and contract-key indexes distinct.
-	height, channelOffset := unit*(2*channels+confirmedExtra), unit*channels
+	height, channelOffset := unit*lndConfirmedBlocksForDeposit(channels),
+		unit*channels
 
 	add := func(inputs []wire.OutPoint, outputs []*wire.TxOut,
 		confirmed bool, owned ...uint32) chainhash.Hash {
 
 		record := lndTransaction(walletID, inputs, outputs, owned)
-		elapsed := (time.Duration(unit*(2*channels+historyExtra)) +
+		elapsed := (time.Duration(unit*(lndConfirmedBlocksPerChannel*
+			channels+historyExtra)) +
 			time.Duration(len(history)+1)) * time.Second
 		record.Received = birthday.Add(elapsed)
 
@@ -504,9 +506,7 @@ func lndChannelHistory(walletID, channels, unit uint32, birthday time.Time,
 		if confirmed {
 			height++
 			record.Block = &db.Block{
-				Hash: chainhash.DoubleHashH([]byte(fmt.Sprintf(
-					"lnd-reference-block/%d", height,
-				))),
+				Hash:      lndReferenceBlockHash(height),
 				Height:    height,
 				Timestamp: record.Received,
 			}
@@ -688,4 +688,167 @@ func lndScript(tag string, index uint32, version byte) []byte {
 	}
 
 	return append([]byte{version, txscript.OP_DATA_32}, hash[:]...)
+}
+
+const (
+	// NodeBenchmarkSpendAmount is the shared 100k-sat external recipient
+	// output value used across spend and tx-authoring write benchmarks.
+	NodeBenchmarkSpendAmount = 100_000
+
+	// NodeBenchmarkSpendFeeRateSatPerKVByte is the shared 10 sat/vB target
+	// fee rate used across tx-authoring write benchmarks.
+	NodeBenchmarkSpendFeeRateSatPerKVByte = 10_000
+
+	// NodeBenchmarkSpendMinConfs is the shared minimum confirmation floor
+	// used across tx-authoring write benchmarks.
+	NodeBenchmarkSpendMinConfs = 1
+
+	// NodeBenchmarkTxLabelInitial is the initial seeded tx label string.
+	NodeBenchmarkTxLabelInitial = "bench-label-a"
+
+	// NodeBenchmarkTxLabelAlternate is the equal-length alternate tx label
+	// alternated in timed LabelTx updates.
+	NodeBenchmarkTxLabelAlternate = "bench-label-b"
+
+	// lndConfirmedBlocksPerChannel counts the confirmed opening and
+	// close/sweep blocks emitted per channel inside one deposit unit.
+	lndConfirmedBlocksPerChannel uint32 = 2
+
+	// lndConfirmedExtraBlocksPerDeposit counts the deposit and extra
+	// sweep blocks emitted once per deposit unit.
+	lndConfirmedExtraBlocksPerDeposit uint32 = 2
+)
+
+// lndConfirmedBlocksForDeposit returns the total confirmed blocks emitted by
+// lndChannelHistory for one deposit unit containing channels channels.
+func lndConfirmedBlocksForDeposit(channels uint32) uint32 {
+	return lndConfirmedBlocksPerChannel*channels +
+		lndConfirmedExtraBlocksPerDeposit
+}
+
+// lndReferenceBlockHash computes the synthetic deterministic block hash shared
+// between seeded lnd history records and NodeBenchmarkChain lookups.
+func lndReferenceBlockHash(height uint32) chainhash.Hash {
+	return chainhash.DoubleHashH([]byte(fmt.Sprintf(
+		"lnd-reference-block/%d", height,
+	)))
+}
+
+// SyncedTip returns the deterministic final confirmed block hash and height
+// produced by Batch for this workload.
+func (w NodeBenchmarkWorkload) SyncedTip() (chainhash.Hash, int32) {
+	channels := w.NumChannels / w.NumFundingUTXOs
+	height := w.NumFundingUTXOs * lndConfirmedBlocksForDeposit(channels)
+
+	return lndReferenceBlockHash(height), int32(height)
+}
+
+// NodeBenchmarkExternalScript returns a deterministic external P2TR pkScript
+// not derived from the wallet under test.
+func NodeBenchmarkExternalScript(tb testing.TB) []byte {
+	tb.Helper()
+
+	seed := sha256.Sum256([]byte("btcwallet/bench/external-recipient"))
+
+	privKey, pubKey := btcec.PrivKeyFromBytes(seed[:])
+	defer privKey.Zero()
+
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	script, err := txscript.PayToTaprootScript(tapKey)
+	require.NoError(tb, err)
+
+	return script
+}
+
+// BuildNodeBenchmarkSpendTx constructs a deterministic 1-in/2-out version-2
+// spend tx with a fixed 64-byte placeholder key-path witness matching key-path
+// spend serialization size without requiring private-key signing.
+func BuildNodeBenchmarkSpendTx(tb testing.TB, prevOut wire.OutPoint,
+	prevValue int64, changeScript []byte) *wire.MsgTx {
+
+	tb.Helper()
+
+	const (
+		txVersion   = 2
+		spendFee    = int64(2_070)
+		witnessSize = 64
+	)
+
+	require.Greater(
+		tb, prevValue, int64(NodeBenchmarkSpendAmount)+spendFee,
+	)
+	require.NotEmpty(tb, changeScript)
+
+	tx := wire.NewMsgTx(txVersion)
+	txIn := wire.NewTxIn(
+		&prevOut, nil, wire.TxWitness{
+			make([]byte, witnessSize),
+		},
+	)
+	tx.AddTxIn(txIn)
+
+	extOut := wire.NewTxOut(
+		NodeBenchmarkSpendAmount, NodeBenchmarkExternalScript(tb),
+	)
+	changeOut := wire.NewTxOut(
+		prevValue-NodeBenchmarkSpendAmount-spendFee, changeScript,
+	)
+
+	tx.AddTxOut(extOut)
+	tx.AddTxOut(changeOut)
+
+	return tx
+}
+
+// NodeBenchmarkImportAccountKey derives a deterministic, unique neutered
+// regtest BIP84 extended public key, master fingerprint, and address type for
+// ImportAccount write benchmarks.
+func NodeBenchmarkImportAccountKey(tb testing.TB,
+	index int) (*hdkeychain.ExtendedKey, uint32, waddrmgr.AddressType) {
+
+	tb.Helper()
+
+	const (
+		purposeBIP84 uint32 = 84
+		coinRegtest  uint32 = 1
+	)
+
+	seed := sha256.Sum256([]byte(fmt.Sprintf(
+		"btcwallet/bench/import-account/%d", index,
+	)))
+	masterKey, err := hdkeychain.NewMaster(
+		seed[:], &chaincfg.RegressionNetParams,
+	)
+	require.NoError(tb, err)
+
+	defer masterKey.Zero()
+
+	purposeKey, err := masterKey.Derive(
+		hdkeychain.HardenedKeyStart + purposeBIP84,
+	)
+	require.NoError(tb, err)
+
+	defer purposeKey.Zero()
+
+	coinTypeKey, err := purposeKey.Derive(
+		hdkeychain.HardenedKeyStart + coinRegtest,
+	)
+	require.NoError(tb, err)
+
+	defer coinTypeKey.Zero()
+
+	accountKey, err := coinTypeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(tb, err)
+
+	defer accountKey.Zero()
+
+	neutered, err := accountKey.Neuter()
+	require.NoError(tb, err)
+
+	// Re-parse the neutered XPub so deferred Zero calls on accountKey cannot
+	// overwrite shared backing slices inside the returned ExtendedKey.
+	pubKey, err := hdkeychain.NewKeyFromString(neutered.String())
+	require.NoError(tb, err)
+
+	return pubKey, purposeKey.ParentFingerprint(), waddrmgr.WitnessPubKey
 }
