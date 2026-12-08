@@ -284,6 +284,18 @@ type AccountStore interface {
 		params CreateDerivedAccountParams,
 		deriveFn AccountDerivationFunc) (*AccountInfo, error)
 
+	// CreateDerivedAccounts atomically validates, classifies, derives, and
+	// inserts missing exact-numbered accounts for one scope in a single
+	// Store write tx. On SQL an existing account matches only when it is
+	// derived with the same name and NoChainSync policy, and otherwise
+	// fails the batch with ErrAccountNumberConflict (or
+	// ErrAccountNameConflict on name conflicts). KVDB ignores NoChainSync
+	// and reports false. Returned balances are not loaded and are always
+	// zero for both newly created and reused accounts.
+	CreateDerivedAccounts(ctx context.Context,
+		params CreateDerivedAccountsParams,
+		deriveFn AccountDerivationFunc) ([]AccountInfo, error)
+
 	// CreateImportedAccount stores an imported account identified by
 	// an extended public key. Returns the persisted account as an
 	// AccountInfo populated with the durable fields the wallet
@@ -329,9 +341,10 @@ type AccountStore interface {
 type AddressDerivationFunc func(ctx context.Context,
 	params AddressDerivationParams) (*DerivedAddressData, error)
 
-// AccountDerivationFunc is invoked by the database layer after allocating a
-// derived account number to obtain the wallet-derived account material. The
-// db layer does not perform crypto.
+// AccountDerivationFunc obtains wallet-derived account material without
+// touching database transactions. Single-account creation calls it after
+// allocating the account number. Batch creation calls it during preflight for
+// each missing requested account number before advancing the scope cursor.
 //
 // The callback receives the wallet mode loaded by
 // ops.PrepareWalletForAccountCreation. It MUST NOT call db.Store methods or

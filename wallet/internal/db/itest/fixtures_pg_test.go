@@ -1030,3 +1030,69 @@ func expireLease(t *testing.T, dbConn *sql.DB, walletID uint32,
 	require.NoError(t, err)
 	require.Equal(t, int64(1), rows)
 }
+
+// requireScopeBatchState verifies exact accounts, secrets, and cursor values
+// persisted for scopeID.
+func requireScopeBatchState(t *testing.T, dbConn *sql.DB, scopeID int64,
+	wantAccounts, wantSecrets, wantNext int) {
+
+	t.Helper()
+
+	var accounts, secrets, next int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		`SELECT (SELECT count(*) FROM accounts WHERE scope_id = $1),
+		        (SELECT count(*) FROM account_secrets s
+		         JOIN accounts a ON s.account_id = a.id
+		         WHERE a.scope_id = $1),
+		        (SELECT next_account_number FROM key_scopes
+		         WHERE id = $1)`,
+		scopeID,
+	).Scan(&accounts, &secrets, &next)
+	require.NoError(t, err)
+	require.Equal(t, wantAccounts, accounts)
+	require.Equal(t, wantSecrets, secrets)
+	require.Equal(t, wantNext, next)
+}
+
+// installFailAccountInsertTrigger installs a trigger rejecting targetAcctNum
+// in scopeID so tests can prove mid-batch rollback atomicity.
+func installFailAccountInsertTrigger(t *testing.T, dbConn *sql.DB,
+	scopeID int64, targetAcctNum int64) {
+
+	t.Helper()
+
+	fnName := fmt.Sprintf("fail_batch_insert_%d", scopeID)
+	trigName := fmt.Sprintf("trg_fail_batch_insert_%d", scopeID)
+	stmts := []string{
+		fmt.Sprintf(
+			"CREATE OR REPLACE FUNCTION %s() RETURNS trigger "+
+				"LANGUAGE plpgsql AS $$ BEGIN "+
+				"RAISE EXCEPTION 'forced batch insert fail' "+
+				"USING ERRCODE = '23514'; END; $$",
+			fnName,
+		),
+		fmt.Sprintf(
+			"CREATE TRIGGER %s BEFORE INSERT ON accounts "+
+				"FOR EACH ROW WHEN (NEW.scope_id = %d AND "+
+				"NEW.account_number = %d) EXECUTE FUNCTION %s()",
+			trigName, scopeID, targetAcctNum, fnName,
+		),
+	}
+
+	for _, stmt := range stmts {
+		_, err := dbConn.ExecContext(t.Context(), stmt)
+		require.NoError(t, err)
+	}
+
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = dbConn.ExecContext(
+			ctx, "DROP TRIGGER IF EXISTS "+trigName+" ON accounts",
+		)
+		_, _ = dbConn.ExecContext(
+			ctx, "DROP FUNCTION IF EXISTS "+fnName+"()",
+		)
+	})
+}

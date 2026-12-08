@@ -1041,3 +1041,54 @@ func expireLease(t *testing.T, dbConn *sql.DB, walletID uint32,
 	require.NoError(t, err)
 	require.Equal(t, int64(1), rows)
 }
+
+// requireScopeBatchState verifies exact accounts, secrets, and cursor values
+// persisted for scopeID.
+func requireScopeBatchState(t *testing.T, dbConn *sql.DB, scopeID int64,
+	wantAccounts, wantSecrets, wantNext int) {
+
+	t.Helper()
+
+	var accounts, secrets, next int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		`SELECT (SELECT count(*) FROM accounts WHERE scope_id = ?),
+		        (SELECT count(*) FROM account_secrets s
+		         JOIN accounts a ON s.account_id = a.id
+		         WHERE a.scope_id = ?),
+		        (SELECT next_account_number FROM key_scopes
+		         WHERE id = ?)`,
+		scopeID, scopeID, scopeID,
+	).Scan(&accounts, &secrets, &next)
+	require.NoError(t, err)
+	require.Equal(t, wantAccounts, accounts)
+	require.Equal(t, wantSecrets, secrets)
+	require.Equal(t, wantNext, next)
+}
+
+// installFailAccountInsertTrigger installs a trigger rejecting targetAcctNum
+// in scopeID so tests can prove mid-batch rollback atomicity.
+func installFailAccountInsertTrigger(t *testing.T, dbConn *sql.DB,
+	scopeID int64, targetAcctNum int64) {
+
+	t.Helper()
+
+	trigName := fmt.Sprintf("trg_fail_batch_insert_%d", scopeID)
+	stmt := fmt.Sprintf(
+		"CREATE TRIGGER %s BEFORE INSERT ON accounts "+
+			"WHEN NEW.scope_id = %d AND NEW.account_number = %d "+
+			"BEGIN SELECT RAISE(FAIL, 'forced batch insert fail'); END",
+		trigName, scopeID, targetAcctNum,
+	)
+
+	_, err := dbConn.ExecContext(t.Context(), stmt)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_, _ = dbConn.ExecContext(
+			context.Background(),
+			"DROP TRIGGER IF EXISTS "+trigName,
+		)
+	})
+}

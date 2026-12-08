@@ -867,3 +867,60 @@ func txInputOutPoints(t *testing.T, store *pgTestStore, walletID uint32,
 
 	return inputs
 }
+
+// TestPostgresCreateDerivedAccountsSingleCommit verifies PostgreSQL persists
+// all accounts created in a batch within one transaction (single distinct
+// xmin across all inserted rows).
+func TestPostgresCreateDerivedAccountsSingleCommit(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare 8 purpose-1017 accounts for a fresh PostgreSQL wallet.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "batch-single-commit-pg")
+	scope1017 := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	accts := make([]db.BatchDerivedAccount, 8)
+	accts[0] = db.BatchDerivedAccount{
+		Name:          "default",
+		AccountNumber: 0,
+	}
+
+	for i := uint32(1); i < 8; i++ {
+		accts[i] = db.BatchDerivedAccount{
+			Name:          fmt.Sprintf("act:%d", i),
+			AccountNumber: i,
+		}
+	}
+
+	// Act: insert the batch through CreateDerivedAccounts.
+	got, err := store.CreateDerivedAccounts(
+		t.Context(), db.CreateDerivedAccountsParams{
+			WalletID:    walletID,
+			Scope:       scope1017,
+			AddrSchema:  &schema,
+			Accounts:    accts,
+			NoChainSync: true,
+		}, SpendableDeriveFn(),
+	)
+
+	// Assert: all 8 rows share one PostgreSQL commit transaction (xmin).
+	require.NoError(t, err)
+	require.Len(t, got, 8)
+
+	scopeID := GetKeyScopeID(t, store.Queries(), walletID, scope1017)
+
+	var rowCount, xminCount int
+
+	err = store.DB().QueryRowContext(
+		t.Context(),
+		"SELECT count(*), count(DISTINCT xmin::text) "+
+			"FROM accounts WHERE scope_id = $1",
+		scopeID,
+	).Scan(&rowCount, &xminCount)
+	require.NoError(t, err)
+	require.Equal(t, 8, rowCount)
+	require.Equal(t, 1, xminCount)
+}

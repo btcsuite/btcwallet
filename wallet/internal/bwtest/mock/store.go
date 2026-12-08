@@ -165,6 +165,21 @@ func (m *Store) CreateDerivedAccount(ctx context.Context,
 	return args.Get(0).(*db.AccountInfo), args.Error(1)
 }
 
+// CreateDerivedAccounts implements the db.AccountStore interface.
+func (m *Store) CreateDerivedAccounts(ctx context.Context,
+	params db.CreateDerivedAccountsParams,
+	deriveFn db.AccountDerivationFunc) ([]db.AccountInfo, error) {
+
+	args := m.Called(ctx, params, deriveFn)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	res, _ := args.Get(0).([]db.AccountInfo)
+
+	return res, args.Error(1)
+}
+
 // CreateImportedAccount implements the db.AccountStore interface.
 func (m *Store) CreateImportedAccount(ctx context.Context,
 	params db.CreateImportedAccountParams) (*db.AccountInfo, error) {
