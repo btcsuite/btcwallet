@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -85,6 +86,10 @@ type createDerivedAccountOps struct {
 	// scopeIsNew records creation by EnsureScope in this write, permitting
 	// reuse only of that scope's newly seeded default account.
 	scopeIsNew bool
+
+	// newScopeInitial caches account zero metadata read when EnsureScope
+	// initializes a new scope, avoiding a second cached lookup.
+	newScopeInitial *db.AccountInfo
 }
 
 type derivedAccountKeyDeriver interface {
@@ -145,7 +150,7 @@ func (o *createDerivedAccountOps) EnsureScope(_ context.Context, _ uint32,
 	// A new spendable scope includes a real default account. Admit its key
 	// against committed owners before the scope can become globally visible.
 	if o.scopeIsNew {
-		initial, err := loadAccountInfo(
+		initial, err := loadAccountInfoUncached(
 			o.ns, scopedMgr, waddrmgr.DefaultAccountNum, false,
 		)
 		if err != nil {
@@ -156,6 +161,8 @@ func (o *createDerivedAccountOps) EnsureScope(_ context.Context, _ uint32,
 		if err != nil {
 			return 0, db.ScopeAddrSchema{}, err
 		}
+
+		o.newScopeInitial = initial
 	}
 
 	// Read the persisted scope schema from the waddrmgr scoped manager
@@ -256,16 +263,35 @@ func (o *createDerivedAccountOps) CreateDerivedAccount(_ context.Context,
 		)
 	}
 
+	now, err := o.persistDerivedAccountMetadata(
+		number, derived.MasterKeyFingerprint,
+	)
+	if err != nil {
+		return db.CreateDerivedAccountRow{}, err
+	}
+
+	return db.CreateDerivedAccountRow{
+		AccountNumber: sql.NullInt64{
+			Int64: accountNumber,
+			Valid: true,
+		},
+		CreatedAt: now,
+	}, nil
+}
+
+// persistDerivedAccountMetadata records account creation timestamps and
+// master-key fingerprints in their side buckets inside the same write tx.
+func (o *createDerivedAccountOps) persistDerivedAccountMetadata(number,
+	masterFingerprint uint32) (time.Time, error) {
+
 	// Store the creation time in the same write as the keys, so creation and
 	// later reads describe the same committed account.
 	now := time.Now().UTC()
 	scope := o.scopedMgr.Scope()
 
-	err = putAccountCreatedAt(o.ns, scope, number, now, nil)
+	err := putAccountCreatedAt(o.ns, scope, number, now, nil)
 	if err != nil {
-		return db.CreateDerivedAccountRow{}, fmt.Errorf(
-			"persist created-at: %w", err,
-		)
+		return time.Time{}, fmt.Errorf("persist created-at: %w", err)
 	}
 
 	// Persist the master fingerprint into a parallel kvdb-owned
@@ -277,23 +303,14 @@ func (o *createDerivedAccountOps) CreateDerivedAccount(_ context.Context,
 	// this path round-trip the value natively; legacy rows
 	// (created before this side bucket existed) still rely on the
 	// wallet-layer override as the canonical compatibility fallback.
-	err = putAccountMasterFingerprint(
-		o.ns, scope, number,
-		derived.MasterKeyFingerprint,
-	)
+	err = putAccountMasterFingerprint(o.ns, scope, number, masterFingerprint)
 	if err != nil {
-		return db.CreateDerivedAccountRow{}, fmt.Errorf(
+		return time.Time{}, fmt.Errorf(
 			"persist master fingerprint: %w", err,
 		)
 	}
 
-	return db.CreateDerivedAccountRow{
-		AccountNumber: sql.NullInt64{
-			Int64: accountNumber,
-			Valid: true,
-		},
-		CreatedAt: now,
-	}, nil
+	return now, nil
 }
 
 // putDerivedAccount writes admitted keys or reuses the native default created
@@ -311,15 +328,10 @@ func (o *createDerivedAccountOps) putDerivedAccount(candidate db.AccountInfo,
 
 	// The provisional default is absent from the root manager's committed
 	// list, so compare it explicitly before a new scope can publish either key.
-	initial, err := loadAccountInfo(
-		o.ns, o.scopedMgr, waddrmgr.DefaultAccountNum, false,
-	)
-	if err != nil {
-		return err
-	}
+	initial := o.newScopeInitial
 
 	if number != waddrmgr.DefaultAccountNum {
-		err = db.CheckAccountIdentity(candidate, []db.AccountInfo{*initial})
+		err := db.CheckAccountIdentity(candidate, []db.AccountInfo{*initial})
 		if err != nil {
 			return err
 		}
@@ -417,4 +429,280 @@ func (o *createDerivedAccountOps) deriveAccountFromScopedKey(
 		EncryptedPrivateKey:  encPrivKey,
 		MasterKeyFingerprint: fingerprint,
 	}, nil
+}
+
+// CreateDerivedAccounts atomically validates, derives, identity-checks, and
+// inserts missing derived accounts for one scope in one walletdb write tx.
+func (s *Store) CreateDerivedAccounts(ctx context.Context,
+	params db.CreateDerivedAccountsParams,
+	deriveFn db.AccountDerivationFunc) ([]db.AccountInfo, error) {
+
+	params.NoChainSync = false
+
+	if deriveFn == nil {
+		return nil, db.ErrNilAccountDerivationFunc
+	}
+
+	err := params.Validate()
+	if err != nil {
+		return nil, err
+	}
+
+	err = ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var results []db.AccountInfo
+
+	err = walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
+		var txErr error
+
+		results, txErr = s.createDerivedAccountsInTx(
+			ctx, tx, params, deriveFn,
+		)
+
+		return txErr
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
+// createDerivedAccountsInTx runs batch classification, derivation, identity
+// checks, and persistence inside a single walletdb write transaction.
+func (s *Store) createDerivedAccountsInTx(ctx context.Context,
+	tx walletdb.ReadWriteTx, params db.CreateDerivedAccountsParams,
+	deriveFn db.AccountDerivationFunc) ([]db.AccountInfo, error) {
+
+	ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+	if ns == nil {
+		return nil, db.ErrAccountNotFound
+	}
+
+	ops := &createDerivedAccountOps{mgr: s.addrStore, ns: ns}
+
+	schema, allAccts, plan, err := classifyKVDBBatch(ctx, ops, params)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(plan.Missing) == 0 {
+		return plan.Results, nil
+	}
+
+	derived, err := deriveKVDBBatch(
+		ctx, ops, params, schema, plan.Missing, allAccts, deriveFn,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	err = s.persistKVDBBatch(ctx, ops, schema, plan, derived)
+	if err != nil {
+		return nil, err
+	}
+
+	return plan.Results, nil
+}
+
+// scopeClassificationInputs prepares per-scope accounts and numberless
+// imported slot exclusions for existing vs newly created scopes.
+func scopeClassificationInputs(ops *createDerivedAccountOps,
+	params db.CreateDerivedAccountsParams, allAccts []db.AccountInfo,
+	allNums []uint32) ([]db.AccountInfo, map[uint32]struct{},
+	[]db.AccountInfo) {
+
+	if ops.scopeIsNew {
+		hasZero := slices.ContainsFunc(params.Accounts,
+			func(a db.BatchDerivedAccount) bool {
+				return a.AccountNumber == waddrmgr.DefaultAccountNum
+			})
+		if !hasZero {
+			init := *ops.newScopeInitial
+
+			return []db.AccountInfo{init}, nil,
+				append(allAccts, init)
+		}
+
+		return nil, nil, allAccts
+	}
+
+	inScope := make([]db.AccountInfo, 0, len(allAccts))
+
+	nilSlots := make(map[uint32]struct{})
+	for i, acct := range allAccts {
+		if acct.KeyScope != params.Scope {
+			continue
+		}
+
+		inScope = append(inScope, acct)
+		if acct.AccountNumber == nil {
+			nilSlots[allNums[i]] = struct{}{}
+		}
+	}
+
+	return inScope, nilSlots, allAccts
+}
+
+// classifyKVDBBatch ensures scope, checks schema, and classifies the batch.
+func classifyKVDBBatch(ctx context.Context, ops *createDerivedAccountOps,
+	params db.CreateDerivedAccountsParams) (db.ScopeAddrSchema,
+	[]db.AccountInfo, *db.BatchDerivedAccountPlan, error) {
+
+	_, schema, err := db.EnsureDerivedScope(
+		ctx, params.WalletID, params.Scope, params.AddrSchema, ops,
+	)
+	if err != nil {
+		return schema, nil, nil, err
+	}
+
+	allAccts, allNums, err := collectAllAccounts(ops.ns, ops.mgr)
+	if err != nil {
+		return schema, nil, nil, err
+	}
+
+	inScope, nilSlots, allAccts := scopeClassificationInputs(
+		ops, params, allAccts, allNums,
+	)
+
+	plan, err := db.ClassifyBatchDerivedAccounts(params, inScope)
+	if err != nil {
+		return schema, nil, nil, err
+	}
+
+	for _, m := range plan.Missing {
+		if _, occupied := nilSlots[m.Account.AccountNumber]; occupied {
+			return schema, nil, nil,
+				fmt.Errorf("account %d conflict: %w",
+					m.Account.AccountNumber,
+					db.ErrAccountNumberConflict)
+		}
+	}
+
+	return schema, allAccts, plan, nil
+}
+
+// deriveKVDBBatch derives all missing keys, verifies new-scope account zero,
+// and checks wallet-wide XPub identity collisions before mutating waddrmgr.
+func deriveKVDBBatch(ctx context.Context, ops *createDerivedAccountOps,
+	params db.CreateDerivedAccountsParams, schema db.ScopeAddrSchema,
+	missing []db.BatchMissingAccount, allAccts []db.AccountInfo,
+	deriveFn db.AccountDerivationFunc) ([]*db.DerivedAccountData, error) {
+
+	wrapped := ops.deriveWithScopedFallback(deriveFn)
+	watchOnly := ops.mgr.WatchOnly()
+	derived := make([]*db.DerivedAccountData, len(missing))
+	cands := make([]db.AccountInfo, len(missing))
+
+	for i, m := range missing {
+		d, err := db.DeriveAndValidateAccount(
+			ctx, params.Scope, m.Account.AccountNumber, watchOnly,
+			wrapped,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		derived[i] = d
+		cands[i] = db.AccountInfo{
+			KeyScope:   params.Scope,
+			AddrSchema: schema,
+			PublicKey:  d.PublicKey,
+		}
+	}
+
+	return derived, db.CheckAccountIdentities(cands, allAccts)
+}
+
+// writeBatchAccountRow persists keys, timestamps, and fingerprints in one tx.
+func writeBatchAccountRow(ctx context.Context, ops *createDerivedAccountOps,
+	schema db.ScopeAddrSchema, acct db.BatchDerivedAccount,
+	d *db.DerivedAccountData) error {
+
+	accNum := acct.AccountNumber
+	if ops.scopeIsNew && accNum == waddrmgr.DefaultAccountNum {
+		zero := uint32(waddrmgr.DefaultAccountNum)
+
+		_, err := ops.AllocateAccountNumber(ctx, 0, &zero)
+		if err != nil {
+			return err
+		}
+	}
+
+	candidate := db.AccountInfo{
+		KeyScope:      db.KeyScope(ops.scope),
+		AccountNumber: &accNum,
+		AccountName:   acct.Name,
+		PublicKey:     d.PublicKey,
+		AddrSchema:    schema,
+	}
+
+	err := ops.putDerivedAccount(candidate, d.EncryptedPrivateKey)
+	if err != nil {
+		return err
+	}
+
+	_, err = ops.persistDerivedAccountMetadata(
+		accNum, d.MasterKeyFingerprint,
+	)
+
+	return err
+}
+
+// persistKVDBBatch writes derived accounts inside the open walletdb update tx
+// and populates plan.Results without caching provisional rows before commit.
+func (s *Store) persistKVDBBatch(ctx context.Context,
+	ops *createDerivedAccountOps, schema db.ScopeAddrSchema,
+	plan *db.BatchDerivedAccountPlan, derived []*db.DerivedAccountData) error {
+
+	watchOnly := s.addrStore.WatchOnly()
+
+	// Process account 0 first on a new scope so renaming it releases "default"
+	// before another batch entry claims it, while filling Results in order.
+	firstIdx := -1
+	if ops.scopeIsNew {
+		firstIdx = slices.IndexFunc(plan.Missing,
+			func(m db.BatchMissingAccount) bool {
+				return m.Account.AccountNumber == waddrmgr.DefaultAccountNum
+			})
+	}
+
+	order := make([]int, 0, len(plan.Missing))
+	if firstIdx >= 0 {
+		order = append(order, firstIdx)
+	}
+
+	for i := range plan.Missing {
+		if i != firstIdx {
+			order = append(order, i)
+		}
+	}
+
+	for _, i := range order {
+		m := plan.Missing[i]
+		acct, d := m.Account, derived[i]
+		accNum := acct.AccountNumber
+
+		err := writeBatchAccountRow(ctx, ops, schema, acct, d)
+		if err != nil {
+			return err
+		}
+
+		stored, err := loadAccountInfoUncached(
+			ops.ns, ops.scopedMgr, accNum, watchOnly,
+		)
+		if err != nil {
+			return err
+		}
+
+		plan.Results[m.Index] = *stored
+	}
+
+	return nil
 }

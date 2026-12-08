@@ -175,24 +175,37 @@ func attachAccountBalances(accounts []db.AccountInfo,
 	}
 }
 
-// checkAccountIdentity reads effective account schemas inside the walletdb
-// write before cache publication, preserving name-conflict precedence.
-func checkAccountIdentity(ns walletdb.ReadBucket, mgr waddrmgr.AddrStore,
-	candidate db.AccountInfo) error {
+// collectAllAccounts walks every active scoped key manager inside ns and
+// returns committed accounts paired with their internal waddrmgr slot numbers.
+func collectAllAccounts(ns walletdb.ReadBucket,
+	mgr waddrmgr.AddrStore) ([]db.AccountInfo, []uint32, error) {
 
 	var (
 		accounts []db.AccountInfo
 		numbers  []uint32
 	)
-
 	for _, scopedMgr := range mgr.ActiveScopedKeyManagers() {
 		err := collectScopedAccounts(
 			ns, scopedMgr, db.ListAccountsQuery{}, mgr.WatchOnly(),
 			&accounts, &numbers,
 		)
 		if err != nil {
-			return fmt.Errorf("list account identities: %w", err)
+			return nil, nil, fmt.Errorf("list account identities: %w",
+				err)
 		}
+	}
+
+	return accounts, numbers, nil
+}
+
+// checkAccountIdentity reads effective account schemas inside the walletdb
+// write before cache publication, preserving name-conflict precedence.
+func checkAccountIdentity(ns walletdb.ReadBucket, mgr waddrmgr.AddrStore,
+	candidate db.AccountInfo) error {
+
+	accounts, numbers, err := collectAllAccounts(ns, mgr)
+	if err != nil {
+		return err
 	}
 
 	// Complete the name check across the collected snapshot before allowing
