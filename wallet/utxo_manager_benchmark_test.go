@@ -42,15 +42,7 @@ func attachLegacyBenchmarkChain(b *testing.B, w *Wallet) {
 		Chain: &bwmock.Chain{},
 		tip:   w.addrStore.SyncedTo(),
 	}
-	w.cfg.DB = w.db
-	w.chainClientLock.Lock()
-	w.chainClient = client
-	w.chainClientLock.Unlock()
-	b.Cleanup(func() {
-		w.chainClientLock.Lock()
-		w.chainClient = nil
-		w.chainClientLock.Unlock()
-	})
+	attachLegacyBenchmarkChainClient(b, w, client)
 }
 
 // BenchmarkGetUtxoAPI benchmarks GetUtxo API and its deprecated variant
