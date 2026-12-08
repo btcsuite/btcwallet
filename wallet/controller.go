@@ -79,6 +79,11 @@ type UnlockRequest struct {
 // Info describes the wallet's local metadata and state. Reading it does not
 // require the chain source's current tip.
 type Info struct {
+	// Name is the human-readable name configured for the wallet. A reopened
+	// legacy KVDB wallet can report an empty Name because KVDB does not
+	// persist wallet names across restarts.
+	Name string
+
 	// Birthday is the stored timestamp used to start rescanning. A zero
 	// value means the wallet has no recorded birthday.
 	Birthday time.Time
@@ -750,6 +755,7 @@ func (w *Wallet) handleInfo(r infoReq) {
 	}
 
 	info := &Info{
+		Name:          w.cfg.Name,
 		Birthday:      walletInfo.Birthday,
 		BirthdayBlock: w.birthdayBlock,
 		Backend:       w.cfg.Chain.BackEnd(),
