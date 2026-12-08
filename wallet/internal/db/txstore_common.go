@@ -234,7 +234,14 @@ func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
 		}
 	}
 
-	return buildTxDetailInfo(base, msgTxs[0], ownedInputs, ownedOutputs)
+	detail, err := buildTxDetailInfo(
+		base, msgTxs[0], ownedInputs, ownedOutputs,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &detail, nil
 }
 
 // normalizedListTxDetailsQuery captures wallet tx-reader range semantics in one
@@ -435,7 +442,12 @@ func decodeTxDetailBases(bases []TxDetailBase) ([]*wire.MsgTx, error) {
 func txInputOutpointsFromBases(bases []TxDetailBase,
 	msgTxs []*wire.MsgTx) ([]TxInputOutpoint, error) {
 
-	var inputOutpoints []TxInputOutpoint
+	var numInputs int
+	for _, msgTx := range msgTxs {
+		numInputs += len(msgTx.TxIn)
+	}
+
+	inputOutpoints := make([]TxInputOutpoint, 0, numInputs)
 
 	for i, base := range bases {
 		msgTx := msgTxs[i]
@@ -466,17 +478,17 @@ func txInputOutpointsFromBases(bases []TxDetailBase,
 // its decoded transaction, and its owned input and output edge sets.
 func buildTxDetailInfo(base TxDetailBase, msgTx *wire.MsgTx,
 	ownedInputs []TxOwnedInput,
-	ownedOutputs []TxOwnedOutput) (*TxDetailInfo, error) {
+	ownedOutputs []TxOwnedOutput) (TxDetailInfo, error) {
 
 	txInfo, err := BuildTxInfo(
 		base.Hash, base.RawTx, base.Received, base.Block, base.Status,
 		base.Label,
 	)
 	if err != nil {
-		return nil, err
+		return TxDetailInfo{}, err
 	}
 
-	return &TxDetailInfo{
+	return TxDetailInfo{
 		Hash:         txInfo.Hash,
 		MsgTx:        msgTx,
 		SerializedTx: txInfo.SerializedTx,
@@ -595,7 +607,7 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 			return nil, fmt.Errorf("list unmined tx details: %w", err)
 		}
 
-		bases = append(bases, unmined...)
+		bases = unmined
 	}
 
 	if normalized.hasConfirmed {
@@ -607,7 +619,12 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 			return nil, fmt.Errorf("list confirmed tx details: %w", err)
 		}
 
-		bases = append(bases, confirmed...)
+		// Reuse the backend slice when it is the first leg.
+		if bases == nil {
+			bases = confirmed
+		} else {
+			bases = append(bases, confirmed...)
+		}
 	}
 
 	if normalized.includeUnmined && !normalized.unminedFirst {
@@ -628,16 +645,16 @@ func buildTxDetailsFromBases(bases []TxDetailBase, msgTxs []*wire.MsgTx,
 	ownedInputs map[int64][]TxOwnedInput,
 	ownedOutputs map[int64][]TxOwnedOutput) ([]TxDetailInfo, error) {
 
-	details := make([]TxDetailInfo, 0, len(bases))
+	details := make([]TxDetailInfo, len(bases))
 	for i, base := range bases {
-		detail, err := buildTxDetailInfo(
+		var err error
+
+		details[i], err = buildTxDetailInfo(
 			base, msgTxs[i], ownedInputs[base.ID], ownedOutputs[base.ID],
 		)
 		if err != nil {
 			return nil, err
 		}
-
-		details = append(details, *detail)
 	}
 
 	return details, nil
