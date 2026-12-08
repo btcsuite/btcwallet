@@ -417,6 +417,20 @@ type batchSyncTipRestore struct {
 func (s *Store) applyLegacyBatchUpdate(tx walletdb.ReadWriteTx,
 	params db.TxBatchParams, syncTipRestore *batchSyncTipRestore) error {
 
+	if params.SyncedTo != nil && s.txStore != nil {
+		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
+		if txmgrNs == nil {
+			return errMissingTxmgrNamespace
+		}
+
+		err := s.checkSyncedBlockHistory(
+			txmgrNs, []db.Block{*params.SyncedTo},
+		)
+		if err != nil {
+			return err
+		}
+	}
+
 	var addrmgrNs walletdb.ReadWriteBucket
 	if batchNeedsAddrStore(params) {
 		addrmgrNs = tx.ReadWriteBucket(waddrmgr.NamespaceKey)
@@ -1952,12 +1966,20 @@ func (s *Store) ApplyScanBatch(_ context.Context,
 			return errMissingTxmgrNamespace
 		}
 
+		// Reject a stale block before writing anything: a transaction
+		// mined in its replacement would conflict with the stale block
+		// record.
+		err := s.checkSyncedBlockHistory(txmgrNs, params.SyncedBlocks)
+		if err != nil {
+			return err
+		}
+
 		// Horizons are extended first because the transaction batch
 		// below resolves every scan-discovered credit against the
 		// address manager, so a freshly derived address must already be
 		// written to the addrmgr bucket before its crediting transaction
 		// is recorded.
-		err := s.applyLegacyScanHorizons(
+		err = s.applyLegacyScanHorizons(
 			addrmgrNs, params.Horizons, &horizonRollbacks,
 		)
 		if err != nil {
@@ -2173,6 +2195,44 @@ func (s *Store) applyLegacyScanHorizon(ns walletdb.ReadWriteBucket,
 		fromIndex: fromIndex,
 		toIndex:   toIndex,
 	})
+
+	return nil
+}
+
+// checkSyncedBlockHistory reports db.ErrBlockMismatch when a synced block
+// replaces a block the tx store still records at that height. Such a block is
+// stale: a reorg replaced it, but its history was never disconnected, as when
+// a Resync rewinds past a reorg the Wallet has not processed yet. The SQL
+// Stores compare their block rows the same way, so the syncer disconnects the
+// stale block before it commits the replacement. Without recorded history
+// nothing can be stale, so a Store without a tx store skips the check. The
+// caller passes the tx store's namespace bucket.
+func (s *Store) checkSyncedBlockHistory(ns walletdb.ReadBucket,
+	blocks []db.Block) error {
+
+	if s.txStore == nil || len(blocks) == 0 {
+		return nil
+	}
+
+	for i := range blocks {
+		// The tx store records no block above the int32 height domain,
+		// so such a block cannot be stale. The synced-block write
+		// rejects its height later in the batch.
+		height, err := db.Uint32ToInt32(blocks[i].Height)
+		if err != nil {
+			continue
+		}
+
+		stored, err := s.txStore.BlockHash(ns, height)
+		if err != nil {
+			return fmt.Errorf("synced block %d stored hash: %w", i, err)
+		}
+
+		if stored != nil && *stored != blocks[i].Hash {
+			return fmt.Errorf("synced block %d: block %d header hash: %w",
+				i, blocks[i].Height, db.ErrBlockMismatch)
+		}
+	}
 
 	return nil
 }
