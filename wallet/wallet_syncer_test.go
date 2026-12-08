@@ -4433,14 +4433,12 @@ func TestStoreScanAddressesIncludesRawImportOnlyScope(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
-// TestStoreScanAddressesNonDefaultScope verifies that, for non-default key
-// scopes, KVDB watches only internal-branch (change) addresses, matching the
-// legacy ForEachRelevantActiveAddress filtering; SQL watches both branches.
+// TestStoreScanAddressesNonDefaultScope verifies that SQL recovery watches
+// both branches of an eligible custom scope.
 func TestStoreScanAddressesNonDefaultScope(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Reuse one external and one internal address in a custom scope
-	// to compare SQL recovery with KVDB's preserved legacy branch rule.
+	// Arrange: Store one external and one internal address in a custom scope.
 	const walletID uint32 = 23
 
 	// A purpose outside waddrmgr.DefaultKeyScopes is a non-default scope.
@@ -4460,82 +4458,112 @@ func TestStoreScanAddressesNonDefaultScope(t *testing.T) {
 	internalScript, err := txscript.PayToAddrScript(internalAddr)
 	require.NoError(t, err)
 
-	// Each backend gets fresh mocks while using the same persisted scripts.
-	for _, test := range []struct {
-		name string
-		kvdb bool
-		want []address.Address
-	}{
-		{
-			name: "KVDB",
-			kvdb: true,
-			want: []address.Address{internalAddr},
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{ChainParams: &chainParams}, nil, nil,
+		&mockTxPublisher{}, store, walletID,
+	)
+
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:      walletID,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	}).Return([]db.AccountInfo{{
+		AccountName: "custom",
+		KeyScope:    nonDefault,
+	}}, nil).Once()
+
+	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
+		func(query db.ListAddressesQuery) bool {
+			return query.WalletID == walletID &&
+				query.AccountName != nil &&
+				*query.AccountName == "custom" &&
+				query.Scope != nil && *query.Scope == nonDefault
 		},
-		{
-			name: "SQL",
-			want: []address.Address{externalAddr, internalAddr},
+	)).Return(addressIter(
+		db.AddressInfo{
+			ScriptPubKey: externalScript,
+			Branch:       waddrmgr.ExternalBranch,
 		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
+		db.AddressInfo{
+			ScriptPubKey: internalScript,
+			Branch:       waddrmgr.InternalBranch,
+		},
+	)).Once()
+	expectImportedScanAddresses(store, walletID)
 
-			store := &walletmock.Store{}
-			addrStore := &bwmock.AddrStore{}
-			s := newTestSyncer(
-				Config{ChainParams: &chainParams}, nil, nil,
-				&mockTxPublisher{}, store, walletID,
-			)
+	// Act: Load persisted recovery watches.
+	addrs, err := s.storeScanAddresses(t.Context())
 
-			// KVDB retains an address manager; SQL derives via Store.
-			if test.kvdb {
-				s.addrStore = addrStore
-			}
+	// Assert: Both branches are watched.
+	require.NoError(t, err)
+	require.ElementsMatch(
+		t, []address.Address{externalAddr, internalAddr}, addrs,
+	)
+	store.AssertExpectations(t)
+}
 
-			accounts := []db.AccountInfo{{
-				AccountName: "custom",
-				KeyScope:    nonDefault,
-			}}
-			// Require scan-only selection at the Store boundary
-			// before loading rows.
-			store.On("ListAccounts", mock.Anything, mock.MatchedBy(
-				func(query db.ListAccountsQuery) bool {
-					return query.WalletID == walletID &&
-						query.SkipBalance && query.ChainSyncOnly
-				},
-			)).Return(accounts, nil).Once()
+// TestStoreScanAddressesKVDBCustomScope verifies that recovery uses KVDB's
+// watch selection: custom scopes include change and raw imports but exclude
+// external derived addresses.
+func TestStoreScanAddressesKVDBCustomScope(t *testing.T) {
+	t.Parallel()
 
-			store.On("IterAddresses", mock.Anything, mock.MatchedBy(
-				func(query db.ListAddressesQuery) bool {
-					return query.WalletID == walletID &&
-						query.AccountName != nil &&
-						*query.AccountName == "custom" &&
-						query.Scope != nil &&
-						*query.Scope == nonDefault
-				},
-			)).Return(addressIter(
-				db.AddressInfo{
-					ScriptPubKey: externalScript,
-					Branch:       waddrmgr.ExternalBranch,
-				},
-				db.AddressInfo{
-					ScriptPubKey: internalScript,
-					Branch:       waddrmgr.InternalBranch,
-				},
-			)).Once()
-			expectImportedScanAddresses(store, walletID)
+	// Arrange: Commit an external child, a change child and an imported key
+	// in one custom scope of a real wallet.
+	s, mgr, dbConn := newStoreScanSyncer(t)
 
-			// Act: Load persisted addresses through the same wallet-wide
-			// entry point using the selected backend.
-			addrs, err := s.storeScanAddresses(t.Context())
+	key, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	wif, err := btcutil.NewWIF(key, mgr.ChainParams(), true)
+	require.NoError(t, err)
 
-			// Assert: SQL retains both children while KVDB preserves its
-			// internal-only recovery set; each expected Store read occurs.
-			require.NoError(t, err)
-			require.ElementsMatch(t, test.want, addrs)
-			store.AssertExpectations(t)
-			addrStore.AssertExpectations(t)
-		})
-	}
+	var want []address.Address
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		scope, err := mgr.NewScopedKeyManager(
+			ns, waddrmgr.KeyScope{Purpose: 1017},
+			waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084],
+		)
+		if err != nil {
+			return err
+		}
+
+		_, err = scope.NextExternalAddresses(
+			ns, waddrmgr.DefaultAccountNum, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		change, err := scope.NextInternalAddresses(
+			ns, waddrmgr.DefaultAccountNum, 1,
+		)
+		if err != nil {
+			return err
+		}
+
+		stamp := mgr.SyncedTo()
+
+		imported, err := scope.ImportPrivateKey(ns, wif, &stamp)
+		if err != nil {
+			return err
+		}
+
+		want = []address.Address{change[0].Address(), imported.Address()}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	// Act: Load the addresses used to initialize recovery.
+	addrs, err := s.storeScanAddresses(t.Context())
+
+	// Assert: The external child is not part of the recovery set.
+	require.NoError(t, err)
+	require.ElementsMatch(t, want, addrs)
 }
 
 // TestStoreScanStateZeroLookahead verifies that persisted child counts do not

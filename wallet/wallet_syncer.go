@@ -3059,18 +3059,18 @@ func keylessImportedAccount(info db.AccountInfo) bool {
 	return info.IsImported && len(info.PublicKey) == 0
 }
 
-// storeScanAddresses loads active scan addresses through the Store, one
-// traversal per (key scope, account) pair.
-//
-// For KVDB, this reproduces the legacy ForEachRelevantActiveAddress filtering
-// used by the old scan-data reader: for default scopes every active address is
-// watched, while for non-default key scopes only internal-branch (change)
-// addresses are watched. The non-default external branches are intentionally
-// skipped because they only ever existed due to a since-fixed bug, and
-// watching them would diverge from the legacy recovery set.
-// SQL watches persisted addresses from both branches in every eligible scope.
+// storeScanAddresses loads persisted receiving addresses eligible for recovery.
+// KVDB can read its native watch addresses directly without listing account
+// metadata. SQL watches both branches in every eligible account.
 func (s *syncer) storeScanAddresses(
 	ctx context.Context) ([]address.Address, error) {
+
+	if store, ok := s.store.(interface {
+		ListRecoveryAddresses(ctx context.Context) ([]address.Address,
+			error)
+	}); ok {
+		return store.ListRecoveryAddresses(ctx)
+	}
 
 	// Apply the account policy before paging addresses so key-only scripts
 	// never become scan watches, even when the recovery window is zero.
@@ -3120,24 +3120,8 @@ func (s *syncer) storeImportedScanAddresses(
 	})
 }
 
-// storeScanAddressRelevant reports whether a stored address row belongs in the
-// recovery scan set for its account shape and key scope.
-func (s *syncer) storeScanAddressRelevant(isRawImported, isDefaultScope bool,
-	info db.AddressInfo) bool {
-
-	// SQL has no legacy branch restriction on persisted account addresses.
-	if s.addrStore == nil || isRawImported || isDefaultScope {
-		return true
-	}
-
-	return info.Branch == waddrmgr.InternalBranch
-}
-
 // storeAccountScanAddresses traverses a single account's addresses,
-// converting each stored script into its wallet address. KVDB mirrors legacy
-// ForEachRelevantActiveAddress filtering: addresses in default key scopes are
-// all relevant, while non-default key scopes only contribute their
-// internal-branch (change) addresses.
+// converting each stored script into its wallet address.
 func (s *syncer) storeAccountScanAddresses(ctx context.Context,
 	account db.AccountInfo) ([]address.Address, error) {
 
@@ -3146,19 +3130,11 @@ func (s *syncer) storeAccountScanAddresses(ctx context.Context,
 		return nil, err
 	}
 
-	// In KVDB, outside the default key scopes only the internal (change)
-	// branch is relevant, matching ForEachRelevantActiveAddress's handling of
-	// change addresses that a since-fixed bug created in non-default scopes.
-	isDefaultScope := waddrmgr.IsDefaultScope(
-		waddrmgr.KeyScope(account.KeyScope),
-	)
-	isRawImported := keylessImportedAccount(account)
-
 	query := db.ListAddressesQuery{
 		WalletID: s.walletID,
 		Page:     pageReq,
 	}
-	if !isRawImported {
+	if !keylessImportedAccount(account) {
 		scope := account.KeyScope
 		accountName := account.AccountName
 
@@ -3167,18 +3143,9 @@ func (s *syncer) storeAccountScanAddresses(ctx context.Context,
 	}
 
 	var addrs []address.Address //nolint:prealloc // No count in the iterator.
-	// The KVDB iterator reuses one materialized account across pages.
 	for info, err := range s.store.IterAddresses(ctx, query) {
 		if err != nil {
 			return nil, fmt.Errorf("list scan addresses: %w", err)
-		}
-
-		// SQL also watches persisted external children in custom scopes.
-		if !s.storeScanAddressRelevant(
-			isRawImported, isDefaultScope, info,
-		) {
-
-			continue
 		}
 
 		addr, err := s.watchAddress(info.ScriptPubKey)

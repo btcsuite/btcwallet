@@ -11,6 +11,47 @@ import (
 	"github.com/btcsuite/btcwallet/walletdb"
 )
 
+// ListRecoveryAddresses returns the persisted receiving addresses eligible for
+// KVDB recovery. It uses the same scope and branch selection as LoadWatchSet
+// and reads all addresses from one walletdb snapshot.
+func (s *Store) ListRecoveryAddresses(ctx context.Context) (
+	[]address.Address, error) {
+
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	var addrs []address.Address
+
+	err = s.db.View(func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgr.NamespaceKey)
+		if ns == nil {
+			return errMissingAddrmgrNamespace
+		}
+
+		return s.addrStore.ForEachWatchAddress(
+			ctx, ns, func(addr address.Address) error {
+				addrs = append(addrs, addr)
+
+				return nil
+			},
+		)
+	}, func() {
+		addrs = nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list recovery addresses: %w", err)
+	}
+
+	err = ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	return addrs, nil
+}
+
 // LoadWatchSet reads legacy address and output interests in one native view.
 // The single-wallet adapter ignores walletID, as its other Wallet reads do.
 func (s *Store) LoadWatchSet(ctx context.Context, _ uint32) (db.WatchSet,
