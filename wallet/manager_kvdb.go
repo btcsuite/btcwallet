@@ -33,6 +33,10 @@ type kvdbManagerBackend struct {
 // Compile-time assertion that kvdbManagerBackend implements managerBackend.
 var _ managerBackend = (*kvdbManagerBackend)(nil)
 
+// Compile-time assertion that the KVDB Store keeps the native recovery address
+// read, so renaming it cannot silently fall back to the account traversal.
+var _ recoveryAddressLister = (*kvdb.Store)(nil) //nolint:staticcheck // KVDB.
+
 // openKVDB acquires the handle the backend will close after its wallets stop.
 func (cfg ManagerConfig) openKVDB(ctx context.Context) (walletdb.DB, error) {
 	// The caller selects the namespace and driver. A nil success would

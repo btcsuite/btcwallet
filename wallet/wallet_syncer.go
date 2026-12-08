@@ -3059,16 +3059,23 @@ func keylessImportedAccount(info db.AccountInfo) bool {
 	return info.IsImported && len(info.PublicKey) == 0
 }
 
+// recoveryAddressLister is implemented by a Store that can return its
+// recovery addresses in one native read, without listing account metadata.
+// The KVDB Store implements it; SQL stores use the account traversal in
+// storeScanAddresses instead.
+type recoveryAddressLister interface {
+	// ListRecoveryAddresses returns every persisted receiving address that
+	// recovery must watch, using the same selection as live watches.
+	ListRecoveryAddresses(ctx context.Context) ([]address.Address, error)
+}
+
 // storeScanAddresses loads persisted receiving addresses eligible for recovery.
-// KVDB can read its native watch addresses directly without listing account
-// metadata. SQL watches both branches in every eligible account.
+// A recoveryAddressLister answers from its native watch selection. Other
+// stores watch both branches in every eligible account.
 func (s *syncer) storeScanAddresses(
 	ctx context.Context) ([]address.Address, error) {
 
-	if store, ok := s.store.(interface {
-		ListRecoveryAddresses(ctx context.Context) ([]address.Address,
-			error)
-	}); ok {
+	if store, ok := s.store.(recoveryAddressLister); ok {
 		return store.ListRecoveryAddresses(ctx)
 	}
 
