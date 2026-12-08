@@ -98,18 +98,7 @@ func assertRenameableAccount(ns walletdb.ReadBucket,
 	}
 
 	if isImported {
-		// Only a declared import exposes its native slot as a known
-		// account number. Older and inferred imports have no declaration.
-		_, number, err := readAccountCreatedAt(
-			ns, scopedMgr.Scope(), acctNum,
-		)
-		if err != nil {
-			return err
-		}
-
-		if number == nil {
-			return db.ErrAccountNotFound
-		}
+		return db.ErrAccountNotFound
 	}
 
 	return nil

@@ -511,8 +511,8 @@ func (s *Store) createDerivedAccountsInTx(ctx context.Context,
 	return plan.Results, nil
 }
 
-// scopeClassificationInputs prepares per-scope accounts and numberless
-// imported slot exclusions for existing vs newly created scopes.
+// scopeClassificationInputs prepares per-scope accounts and imported internal
+// slot exclusions for existing vs newly created scopes.
 func scopeClassificationInputs(ops *createDerivedAccountOps,
 	params db.CreateDerivedAccountsParams, allAccts []db.AccountInfo,
 	allNums []uint32) ([]db.AccountInfo, map[uint32]struct{},
@@ -535,19 +535,19 @@ func scopeClassificationInputs(ops *createDerivedAccountOps,
 
 	inScope := make([]db.AccountInfo, 0, len(allAccts))
 
-	nilSlots := make(map[uint32]struct{})
+	importedSlots := make(map[uint32]struct{})
 	for i, acct := range allAccts {
 		if acct.KeyScope != params.Scope {
 			continue
 		}
 
 		inScope = append(inScope, acct)
-		if acct.AccountNumber == nil {
-			nilSlots[allNums[i]] = struct{}{}
+		if acct.IsImported {
+			importedSlots[allNums[i]] = struct{}{}
 		}
 	}
 
-	return inScope, nilSlots, allAccts
+	return inScope, importedSlots, allAccts
 }
 
 // classifyKVDBBatch ensures scope, checks schema, and classifies the batch.
@@ -567,7 +567,7 @@ func classifyKVDBBatch(ctx context.Context, ops *createDerivedAccountOps,
 		return schema, nil, nil, err
 	}
 
-	inScope, nilSlots, allAccts := scopeClassificationInputs(
+	inScope, importedSlots, allAccts := scopeClassificationInputs(
 		ops, params, allAccts, allNums,
 	)
 
@@ -577,7 +577,7 @@ func classifyKVDBBatch(ctx context.Context, ops *createDerivedAccountOps,
 	}
 
 	for _, m := range plan.Missing {
-		if _, occupied := nilSlots[m.Account.AccountNumber]; occupied {
+		if _, occupied := importedSlots[m.Account.AccountNumber]; occupied {
 			return schema, nil, nil,
 				fmt.Errorf("account %d conflict: %w",
 					m.Account.AccountNumber,

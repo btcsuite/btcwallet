@@ -2771,8 +2771,9 @@ func TestCreateImportedAccountDefaultIdentity(t *testing.T) {
 	}
 }
 
-// TestRenameAccountNumberedImported checks the numeric rename selector accepts
-// an imported account whose declared BIP44 number is retained by the store.
+// TestRenameAccountNumberedImported verifies numeric RenameAccount rejects a
+// numbered imported account while OldName rename succeeds and retains its
+// declared BIP44 number.
 func TestRenameAccountNumberedImported(t *testing.T) {
 	t.Parallel()
 
@@ -2796,17 +2797,26 @@ func TestRenameAccountNumberedImported(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	name := "renamed import"
+	oldName := "numbered rename"
+	newName := "renamed import"
 
-	// Act: rename through the public number rather than the mutable name.
+	// Act: Reject numeric RenameAccount on the imported account, then rename
+	// successfully by OldName.
 	err = store.RenameAccount(t.Context(), db.RenameAccountParams{
 		Scope:         scope,
 		AccountNumber: &number,
-		NewName:       name,
+		NewName:       newName,
+	})
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+	err = store.RenameAccount(t.Context(), db.RenameAccountParams{
+		Scope:   scope,
+		OldName: oldName,
+		NewName: newName,
 	})
 
 	// Assert: both public selectors read the new name and unchanged declared
-	// number, proving numeric rename does not discard the import's known path.
+	// number, proving OldName rename does not discard the import's known path.
 	require.NoError(t, err)
 
 	for _, query := range []db.GetAccountQuery{
@@ -2817,13 +2827,13 @@ func TestRenameAccountNumberedImported(t *testing.T) {
 		},
 		{
 			Scope:       scope,
-			Name:        &name,
+			Name:        &newName,
 			SkipBalance: true,
 		},
 	} {
 		info, err := store.GetAccount(t.Context(), query)
 		require.NoError(t, err)
-		require.Equal(t, name, info.AccountName)
+		require.Equal(t, newName, info.AccountName)
 		require.Equal(t, &number, info.AccountNumber)
 	}
 }
