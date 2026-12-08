@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
@@ -811,6 +812,23 @@ func BuildNodeBenchmarkSpendTx(tb testing.TB, prevOut wire.OutPoint,
 	tx.AddTxOut(changeOut)
 
 	return tx
+}
+
+// NewNodeBenchmarkPsbtPacket constructs a bare unsigned PSBT carrying one
+// external recipient output matching NodeBenchmarkSpendAmount for FundPsbt
+// benchmarks.
+func NewNodeBenchmarkPsbtPacket(tb testing.TB,
+	script []byte) *psbt.Packet {
+
+	tb.Helper()
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxOut(wire.NewTxOut(NodeBenchmarkSpendAmount, script))
+
+	packet, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(tb, err)
+
+	return packet
 }
 
 // NodeBenchmarkImportAccountKey derives a deterministic, unique neutered

@@ -52,6 +52,11 @@ case "$bench_method" in
         ;;
     lease-output) bench_api=LeaseOutput; bench_supports_profile=0 ;;
     release-output) bench_api=ReleaseOutput; bench_supports_profile=0 ;;
+    create-transaction)
+        bench_api=CreateTransaction
+        bench_supports_profile=0
+        ;;
+    fund-psbt) bench_api=FundPsbt; bench_supports_profile=0 ;;
 esac
 
 # Named collections select a fresh native leaf only without an explicit pair.
