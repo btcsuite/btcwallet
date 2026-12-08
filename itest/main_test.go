@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/chain/port"
+	"github.com/btcsuite/btcwallet/wallet"
 )
 
 var (
@@ -43,6 +44,12 @@ var (
 			"randomness",
 	)
 )
+
+// isSQLBackend reports whether the test run targets a SQL storage backend.
+func isSQLBackend() bool {
+	return *dbBackend == string(wallet.DBBackendSQLite) ||
+		*dbBackend == string(wallet.DBBackendPostgres)
+}
 
 // init configures rpctest to allocate unique listener ports.
 func init() {

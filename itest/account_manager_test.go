@@ -2588,7 +2588,7 @@ func testAccountManagerImportAccount(h *bwtest.HarnessTest) {
 	)
 
 	require.NoError(h, err, "failed to import account")
-	require.Nil(h, imported.AccountNumber, "imported account has a number")
+	requireImportedAccountZero(h, imported)
 	require.Equal(h, accountName, imported.AccountName)
 	require.True(h, imported.IsImported, "account is not imported")
 	require.True(
@@ -2767,13 +2767,14 @@ func testAccountManagerPreserveImportedSchema(h *bwtest.HarnessTest) {
 			require.NoError(h, err)
 
 			// Assert: The public import keeps the selected schema and true
-			// scope/XPub identity without an invented account number. Full
-			// account equality across reopen catches lost metadata; the same
-			// independent script oracle checks both sets of addresses.
+			// scope/XPub identity; both SQL and kvdb retain the depth-3 XPub
+			// account number. Full account equality across reopen catches lost
+			// metadata; the same independent script oracle checks both sets of
+			// addresses.
 			require.Equal(h, tc.schema, imported.AddrSchema)
 			require.Equal(h, tc.scope, imported.KeyScope)
 			require.Equal(h, []byte(accountKey.String()), imported.PublicKey)
-			require.Nil(h, imported.AccountNumber)
+			requireImportedAccountZero(h, imported)
 			require.Equal(h, tc.schema, before.AddrSchema)
 			require.Equal(h, before, durable)
 
@@ -2930,7 +2931,7 @@ func testAccountManagerPreviewAccountImport(h *bwtest.HarnessTest) {
 	require.Equal(h, accountName, preview.AccountName)
 	require.True(h, preview.IsImported, "preview is not imported")
 	require.True(h, preview.IsWatchOnly, "preview is not watch-only")
-	require.Nil(h, preview.AccountNumber, "preview has an account number")
+	requireImportedAccountZero(h, preview)
 	require.Equal(h, keys.scope, preview.KeyScope)
 	require.Equal(h, []byte(keys.accountKey.String()), preview.PublicKey)
 	require.NotNil(
@@ -3277,30 +3278,46 @@ func testAccountManagerRejectDeclaredAccountImport(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to list accounts before rejection")
 
 	// A declared import takes its number from the XPub's hardened child.
-	testCases := []struct {
+	isSQL := isSQLBackend()
+
+	type rejectCase struct {
 		name       string
 		accountKey *hdkeychain.ExtendedKey
 		scope      waddrmgr.KeyScope
 		wantErr    error
-	}{
-		{
-			name:       "occupied number",
-			accountKey: keys.accountKey,
-			scope:      keys.scope,
-			wantErr:    wallet.ErrAccountAlreadyExists,
-		},
-		{
-			name:       "occupied number with collision",
-			accountKey: keys.otherAccountKey,
-			scope:      keys.scope,
-			wantErr:    wallet.ErrAccountAlreadyExists,
-		},
+	}
+
+	testCases := []rejectCase{
 		{
 			name:       "vacant number with collision",
 			accountKey: keys.otherAccountKey,
 			scope:      vacantScope,
 			wantErr:    wallet.ErrAccountIdentityCollision,
 		},
+	}
+	if isSQL {
+		testCases = append(testCases, rejectCase{
+			name:       "occupied derived number with collision",
+			accountKey: keys.otherAccountKey,
+			scope:      keys.scope,
+			wantErr:    wallet.ErrAccountIdentityCollision,
+		})
+	} else {
+		testCases = append(
+			testCases,
+			rejectCase{
+				name:       "occupied number",
+				accountKey: keys.accountKey,
+				scope:      keys.scope,
+				wantErr:    wallet.ErrAccountAlreadyExists,
+			},
+			rejectCase{
+				name:       "occupied number with collision",
+				accountKey: keys.otherAccountKey,
+				scope:      keys.scope,
+				wantErr:    wallet.ErrAccountAlreadyExists,
+			},
+		)
 	}
 
 	for _, tc := range testCases {
@@ -3488,7 +3505,7 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	)
 	require.NoError(h, err)
 	require.True(h, externalAccount.IsWatchOnly)
-	require.Nil(h, externalAccount.AccountNumber)
+	requireImportedAccountZero(h, externalAccount)
 
 	external, err := w.NewAddress(ctx, wallet.NewAccountSelectorByName(
 		keys.scope, externalAccount.AccountName,
@@ -3505,7 +3522,14 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, expectedPubKey, external.PubKey)
 	require.False(h, external.Imported)
-	require.Nil(h, external.Derivation)
+
+	require.Equal(h, &wallet.AddressDerivation{
+		KeyScope:             keys.scope,
+		Account:              0,
+		Branch:               0,
+		Index:                0,
+		MasterKeyFingerprint: &inputFingerprint,
+	}, external.Derivation)
 
 	// Arrange one confirmed output for each custodian. The miner transaction
 	// supplies independent outpoints, avoiding assumptions about output order.
@@ -3639,39 +3663,17 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	// Assert ownership never grants local signing authority for external keys.
 	require.ErrorIs(h, err, wallet.ErrNoAssocPrivateKey)
 	require.Nil(h, unlocking)
+}
 
-	// Arrange a numbered external account in a separate scope: the numberless
-	// BIP84 import already occupies native slot one on kvdb. A valid spend of
-	// its child must reach account-secret refusal without adding chain state.
-	scope := waddrmgr.KeyScope{Purpose: 1017, Coin: keys.scope.Coin}
-	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
-	numbered, err := w.ImportAccount(ctx, wallet.ImportAccountParams{
-		Name:                 "numbered external custody",
-		XPub:                 keys.otherAccountKey,
-		Scope:                &scope,
-		AddrSchema:           &schema,
-		MasterKeyFingerprint: &inputFingerprint,
-	}, false)
-	require.NoError(h, err)
-	numberedChild, err := w.NewAddress(ctx, wallet.NewAccountSelectorByName(
-		scope, numbered.AccountName,
-	), false)
-	require.NoError(h, err)
-	pkScript, err := txscript.PayToAddrScript(numberedChild.Addr)
-	require.NoError(h, err)
+// requireImportedAccountZero checks both SQL and kvdb retain the XPub depth-3
+// zero account number.
+func requireImportedAccountZero(h *bwtest.HarnessTest,
+	info *wallet.AccountInfo) {
 
-	prevOut, numberedTx := createSignerTx(pkScript)
+	h.Helper()
 
-	// Act through the same public signer with a known account number and a
-	// valid previous output, so missing private material is the only refusal.
-	unlocking, err = w.ComputeUnlockingScript(
-		ctx, custodyParams(numberedTx, prevOut),
-	)
-
-	// Assert retaining a supplied path grants no private key: imported
-	// account children never derive local signing authority.
-	require.ErrorIs(h, err, wallet.ErrNoAssocPrivateKey)
-	require.Nil(h, unlocking)
+	want := wallet.AccountNumber(0)
+	require.Equal(h, &want, info.AccountNumber)
 }
 
 // custodyParams binds each signing request to its exact previous output.

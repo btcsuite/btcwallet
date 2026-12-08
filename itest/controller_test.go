@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
 	"github.com/btcsuite/btcwallet/bwtest/wait"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/stretchr/testify/require"
 )
@@ -286,6 +287,69 @@ func testControllerRescanBounds(h *bwtest.HarnessTest) {
 	require.Equal(h, before, after)
 	_, err = w.GetTx(h.Context(), payment.Hash)
 	require.ErrorIs(h, err, wallet.ErrTxNotFound)
+}
+
+// testControllerRescanImportedCoexistingZero verifies targeted rescans recover
+// funds for an imported BIP84 account whose XPub shares account zero with the
+// wallet's derived default account.
+func testControllerRescanImportedCoexistingZero(h *bwtest.HarnessTest) {
+	// Skip kvdb because it forbids importing account zero alongside an active
+	// derived BIP84 default account.
+	if !isSQLBackend() {
+		h.Skip("kvdb rejects coexisting imported and derived slot zero")
+	}
+
+	// Arrange: Create an unlocked spendable wallet with a derived BIP84
+	// default account zero, then fund a separate imported account zero in the
+	// same scope.
+	ctx := h.Context()
+	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
+	h.NewWalletAddressOfType(w, waddrmgr.WitnessPubKey)
+
+	const accountName = "coexisting-external"
+
+	target, funding := h.FundUnimportedAccountInScope(
+		w, waddrmgr.KeyScopeBIP0084, accountName, oneBTC,
+	)
+	payment := funding.WalletOutpoints[0]
+
+	importedAccount, err := w.GetAccount(ctx, target)
+	require.NoError(h, err)
+	require.True(h, importedAccount.IsImported)
+
+	wantZero := wallet.AccountNumber(0)
+	require.Equal(h, &wantZero, importedAccount.AccountNumber)
+
+	derivedAccount, err := w.GetAccount(
+		ctx, wallet.NewAccountSelectorByNumber(
+			waddrmgr.KeyScopeBIP0084, 0,
+		),
+	)
+	require.NoError(h, err)
+	require.False(h, derivedAccount.IsImported)
+
+	// Act: Rescan from the funding block targeting only the imported account by
+	// name selector.
+	err = w.Rescan(
+		ctx, uint32(funding.BlockHeight),
+		[]wallet.AccountSelector{target},
+	)
+	require.NoError(h, err)
+
+	// Assert: Recovery attributes the confirmed output exclusively to the
+	// coexisting imported watch-only account.
+	err = wait.NoError(func() error {
+		_, err := w.GetTx(ctx, payment.Hash)
+
+		return err
+	}, pollTimeout)
+	require.NoError(h, err, "rescan did not recover coexisting payment")
+
+	utxo, err := w.GetUtxo(ctx, payment)
+	require.NoError(h, err)
+	require.Equal(h, btcutil.Amount(oneBTC), utxo.Amount)
+	require.Equal(h, accountName, utxo.Account)
+	require.False(h, utxo.Spendable)
 }
 
 // requireLocked asserts the wallet's Info reports the expected locked state.
