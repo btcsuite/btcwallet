@@ -819,6 +819,32 @@ func TestNodeBenchmarkWorkloadSyncedTip(t *testing.T) {
 	require.Equal(t, batch.SyncedTo.Hash, gotHash)
 }
 
+// TestNodeBenchmarkChainBlockHashes verifies that NodeBenchmarkChain serves
+// deterministic reference block hashes across inclusive height ranges up to tip
+// and omits heights past tip.
+func TestNodeBenchmarkChainBlockHashes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: build NodeBenchmarkChain for the smoke workload and fetch its
+	// expected final confirmed tip hash and height.
+	workload := NodeBenchmarkCases()[3]
+	chain := NewNodeBenchmarkChain(workload)
+	tipHash, tipHeight := workload.SyncedTip()
+
+	// Act: request a block hash range spanning across the chain tip height.
+	hashes, err := chain.GetBlockHashes(
+		int64(tipHeight-1), int64(tipHeight+5),
+	)
+
+	// Assert: only confirmed heights up to tip are returned, ending at tipHash.
+	require.NoError(t, err)
+	require.Len(t, hashes, 2)
+	require.Equal(
+		t, lndReferenceBlockHash(uint32(tipHeight-1)), hashes[0],
+	)
+	require.Equal(t, tipHash, hashes[1])
+}
+
 // TestNodeBenchmarkImportAccountKeyDistinct verifies that consecutive
 // NodeBenchmarkImportAccountKey calls derive distinct neutered regtest BIP84
 // keys configured with WitnessPubKey.

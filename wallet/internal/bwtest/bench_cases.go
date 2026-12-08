@@ -1,10 +1,12 @@
 package bwtest
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +19,11 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -851,4 +856,155 @@ func NodeBenchmarkImportAccountKey(tb testing.TB,
 	require.NoError(tb, err)
 
 	return pubKey, purposeKey.ParentFingerprint(), waddrmgr.WitnessPubKey
+}
+
+// NodeBenchmarkLiveWaitTimeout bounds startup sync and rebroadcast readiness
+// waits across SQL and maintained KVDB write harnesses.
+const NodeBenchmarkLiveWaitTimeout = 30 * time.Second
+
+// NodeBenchmarkChain wraps MempoolChain with a fixed synced tip, deterministic
+// reference block history for startup rollback validation, and a live-wait
+// readiness signal closed on the syncer's first BlockEvents poll.
+type NodeBenchmarkChain struct {
+	*bwmock.MempoolChain
+
+	// tipHash is the workload's final confirmed block hash.
+	tipHash chainhash.Hash
+
+	// tipHeight is the workload's final confirmed block height.
+	tipHeight int32
+
+	// liveReady closes once when the syncer enters WaitLive / BlockEvents.
+	liveReady chan struct{}
+
+	// readyOnce guards closing liveReady on first BlockEvents poll.
+	readyOnce sync.Once
+}
+
+// A compile-time assertion to ensure NodeBenchmarkChain implements
+// chain.Interface.
+var _ chain.Interface = (*NodeBenchmarkChain)(nil)
+
+// NewNodeBenchmarkChain returns a synced mempool chain stub matching workload's
+// deterministic tip and confirmed block history.
+func NewNodeBenchmarkChain(
+	workload NodeBenchmarkWorkload) *NodeBenchmarkChain {
+
+	tipHash, tipHeight := workload.SyncedTip()
+
+	return &NodeBenchmarkChain{
+		MempoolChain: &bwmock.MempoolChain{},
+		tipHash:      tipHash,
+		tipHeight:    tipHeight,
+		liveReady:    make(chan struct{}),
+	}
+}
+
+// IsCurrent reports true so startup proceeds to rollback and live wait.
+func (c *NodeBenchmarkChain) IsCurrent() bool { return true }
+
+// GetBestBlock returns the workload's fixed synced tip hash and height.
+func (c *NodeBenchmarkChain) GetBestBlock() (*chainhash.Hash, int32, error) {
+	hash := c.tipHash
+
+	return &hash, c.tipHeight, nil
+}
+
+// BlockStamp returns the workload's fixed synced tip as a BlockStamp.
+func (c *NodeBenchmarkChain) BlockStamp() (*waddrmgr.BlockStamp, error) {
+	return &waddrmgr.BlockStamp{
+		Hash:   c.tipHash,
+		Height: c.tipHeight,
+	}, nil
+}
+
+// GetBlockHashes returns deterministic reference block hashes for inclusive
+// confirmed heights in [max(1, start), min(end, tipHeight)].
+func (c *NodeBenchmarkChain) GetBlockHashes(start,
+	end int64) ([]chainhash.Hash, error) {
+
+	if start < 1 {
+		start = 1
+	}
+
+	if end > int64(c.tipHeight) {
+		end = int64(c.tipHeight)
+	}
+
+	if start > end {
+		return nil, nil
+	}
+
+	hashes := make([]chainhash.Hash, 0, end-start+1)
+	for height := start; height <= end; height++ {
+		hashes = append(hashes, lndReferenceBlockHash(uint32(height)))
+	}
+
+	return hashes, nil
+}
+
+// SubscribeChainEvents returns a noop subscription that signals liveReady when
+// the syncer polls BlockEvents after completing startup rebroadcast.
+func (c *NodeBenchmarkChain) SubscribeChainEvents(
+	_ context.Context) chain.EventSubscription {
+
+	return &openNoopEventSubscription{chain: c}
+}
+
+// WaitLive blocks until the syncer enters live BlockEvents wait or ctx ends.
+func (c *NodeBenchmarkChain) WaitLive(ctx context.Context) error {
+	select {
+	case <-c.liveReady:
+		return nil
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// openNoopEventSubscription satisfies openSubscription/waitForNextEvent without
+// emitting blocks or mempool txns, while letting watch calls respect context.
+type openNoopEventSubscription struct {
+	chain *NodeBenchmarkChain
+}
+
+// A compile-time assertion to ensure openNoopEventSubscription implements
+// chain.EventSubscription.
+var _ chain.EventSubscription = (*openNoopEventSubscription)(nil)
+
+// BlockEvents closes liveReady once to signal startup rebroadcast completion.
+func (s *openNoopEventSubscription) BlockEvents() <-chan chain.Event {
+	s.chain.readyOnce.Do(func() {
+		close(s.chain.liveReady)
+	})
+
+	return nil
+}
+
+// MempoolTxns returns nil because NodeBenchmarkChain emits no mempool stream.
+func (s *openNoopEventSubscription) MempoolTxns() <-chan *wtxmgr.TxRecord {
+	return nil
+}
+
+// Done returns nil because the noop subscription stays open for the run.
+func (s *openNoopEventSubscription) Done() <-chan struct{} { return nil }
+
+// Err returns nil because no subscription error is ever raised.
+func (s *openNoopEventSubscription) Err() error { return nil }
+
+// Cancel is a no-op for the idle benchmark subscription.
+func (s *openNoopEventSubscription) Cancel() {}
+
+// WatchAddrs returns ctx.Err() so refreshLiveWatches succeeds while live.
+func (s *openNoopEventSubscription) WatchAddrs(ctx context.Context,
+	_ []address.Address) error {
+
+	return ctx.Err()
+}
+
+// WatchOutputs returns ctx.Err() so refreshLiveWatches succeeds while live.
+func (s *openNoopEventSubscription) WatchOutputs(ctx context.Context,
+	_ []*wire.OutPoint) error {
+
+	return ctx.Err()
 }
