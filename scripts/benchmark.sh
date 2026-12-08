@@ -57,6 +57,12 @@ case "$bench_method" in
         bench_supports_profile=0
         ;;
     fund-psbt) bench_api=FundPsbt; bench_supports_profile=0 ;;
+    label-tx) bench_api=LabelTx ;;
+    delete-unconfirmed-tx)
+        bench_api=DeleteUnconfirmedTx
+        bench_has_legacy=0
+        bench_supports_profile=0
+        ;;
 esac
 
 # Named collections select a fresh native leaf only without an explicit pair.
