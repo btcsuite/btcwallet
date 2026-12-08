@@ -88,10 +88,11 @@ CREATE INDEX idx_accounts_scope ON accounts (scope_id);
 CREATE UNIQUE INDEX uidx_accounts_wallet_scope_account_name
 ON accounts (wallet_id, scope_id, account_name);
 
--- Unique index to prevent duplicate BIP44 account numbers within a key scope.
+-- Unique index to prevent duplicate derived BIP44 account numbers within a key
+-- scope while allowing imported accounts to coexist on overlapping numbers.
 CREATE UNIQUE INDEX uidx_accounts_scope_account_number
 ON accounts (scope_id, account_number)
-WHERE account_number IS NOT NULL;
+WHERE is_derived = 1 AND account_number IS NOT NULL;
 
 -- Unique indexes to support composite child-table foreign keys.
 CREATE UNIQUE INDEX uidx_accounts_id_wallet_scope
