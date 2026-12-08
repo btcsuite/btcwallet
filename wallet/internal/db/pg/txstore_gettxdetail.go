@@ -169,17 +169,12 @@ func (o *getTxDetailOps) LoadTxOwnedInputs(ctx context.Context,
 }
 
 // LoadOwnedOutputs loads all wallet-owned outputs created by the
-// selected transaction rows and groups them by tx id.
-func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context,
-	walletID uint32, txIDs []int64) (
-	map[int64][]db.TxOwnedOutput, error) {
+// selected transaction rows and groups them by tx id. It needs no wallet ID:
+// PostgreSQL never reuses a row ID, so the IDs select only that wallet's rows.
+func (o *txDetailEdgesOps) LoadOwnedOutputs(ctx context.Context, _ uint32,
+	txIDs []int64) (map[int64][]db.TxOwnedOutput, error) {
 
-	rows, err := o.q.ListOwnedOutputsByTxIDs(
-		ctx, sqlc.ListOwnedOutputsByTxIDsParams{
-			WalletID: int64(walletID),
-			TxIds:    txIDs,
-		},
-	)
+	rows, err := o.q.ListOwnedOutputsByTxIDs(ctx, txIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list owned outputs by tx ids: %w", err)
 	}

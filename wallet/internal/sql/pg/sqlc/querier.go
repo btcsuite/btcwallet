@@ -463,9 +463,12 @@ type Querier interface {
 	//   the tx detail read model.
 	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 	//   NULL for account_name instead of being dropped.
+	// - Has no wallet filter: the caller passes one wallet's tx IDs, BIGSERIAL
+	//   never reuses them, and a trigger keeps each UTXO's address in its
+	//   creating transaction's wallet.
 	// Performance:
 	// - Uses the provided tx-id array to bound the scan to the selected rows.
-	ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error)
+	ListOwnedOutputsByTxIDs(ctx context.Context, txIds []int64) ([]ListOwnedOutputsByTxIDsRow, error)
 	ListRawImportedAddressScripts(ctx context.Context, arg ListRawImportedAddressScriptsParams) ([]ListRawImportedAddressScriptsRow, error)
 	// Lists victim txids for a given replacement txid.
 	//

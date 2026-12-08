@@ -217,6 +217,9 @@ ORDER BY t.block_height, t.confirmed_order, t.id;
 --   the tx detail read model.
 -- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 --   NULL for account_name instead of being dropped.
+-- - Has no wallet filter: the caller passes one wallet's tx IDs, BIGSERIAL
+--   never reuses them, and a trigger keeps each UTXO's address in its
+--   creating transaction's wallet.
 -- Performance:
 -- - Uses the provided tx-id array to bound the scan to the selected rows.
 SELECT
@@ -225,14 +228,9 @@ SELECT
     u.amount,
     acc.account_name
 FROM utxos AS u
-INNER JOIN transactions AS t ON u.tx_id = t.id
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    t.wallet_id = sqlc.arg('wallet_id')
-    AND a.wallet_id = sqlc.arg('wallet_id')
-    AND u.tx_id = any(sqlc.arg('tx_ids')::BIGINT [])
+WHERE u.tx_id = any(sqlc.arg('tx_ids')::BIGINT [])
 ORDER BY u.tx_id, u.output_index;
 
 -- name: ListOwnedInputPrevOutputsByTxHashes :many
