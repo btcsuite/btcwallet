@@ -27,7 +27,8 @@ RETURNING id, account_number, created_at;
 
 -- name: CreateImportedAccount :one
 -- Creates a new imported xpub account under the given scope. Imported xpub
--- accounts retain a known account number when their scope is declared.
+-- accounts retain their depth-three BIP44 account number as non-unique
+-- derivation metadata (`is_derived = FALSE`) without advancing cursors.
 -- The synchronization policy is bound verbatim as immutable account metadata;
 -- recording it here deliberately performs no chain operation.
 INSERT INTO accounts (
@@ -48,8 +49,8 @@ SELECT
     sqlc.arg('account_name') AS account_name,
     FALSE AS is_derived,
     sqlc.arg('no_chain_sync') AS no_chain_sync,
-    -- A declared scope completes the XPub's encoded account path; NULL
-    -- preserves imports whose full path is unknown.
+    -- Optional BIP44 account index encoded by the XPub's hardened child;
+    -- NULL remains accepted by the Store for numberless imports.
     sqlc.narg('account_number') AS account_number,
     sqlc.arg('public_key') AS public_key,
     sqlc.arg('master_fingerprint') AS master_fingerprint,
@@ -81,6 +82,7 @@ WHERE
     a.wallet_id = sqlc.arg('wallet_id')
     AND ks.purpose = sqlc.arg('purpose')
     AND ks.coin_type = sqlc.arg('coin_type')
+    AND a.is_derived = TRUE
     AND a.account_number = sqlc.arg('account_number');
 
 -- name: GetAccountByScopeAndName :one
@@ -133,7 +135,7 @@ SELECT
 FROM accounts AS a
 INNER JOIN key_scopes AS ks ON a.scope_id = ks.id
 INNER JOIN wallets AS w ON a.wallet_id = w.id
-WHERE a.scope_id = $1 AND a.account_number = $2;
+WHERE a.scope_id = $1 AND a.is_derived = TRUE AND a.account_number = $2;
 
 -- name: GetAccountByWalletScopeAndName :one
 -- Returns a single account by wallet id, scope tuple, and account name.
@@ -193,6 +195,7 @@ WHERE
     ks.wallet_id = $1
     AND ks.purpose = $2
     AND ks.coin_type = $3
+    AND a.is_derived = TRUE
     AND a.account_number = $4;
 
 -- name: GetAccountPropsById :one
@@ -389,6 +392,7 @@ WHERE
             AND key_scopes.purpose = sqlc.arg('purpose')
             AND key_scopes.coin_type = sqlc.arg('coin_type')
     )
+    AND is_derived = TRUE
     AND account_number = sqlc.arg('account_number');
 
 -- name: UpdateAccountNameByWalletScopeAndName :execrows

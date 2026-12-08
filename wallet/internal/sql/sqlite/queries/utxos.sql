@@ -249,8 +249,9 @@ WHERE
     AND (
         cast(sqlc.narg('account_number') AS INTEGER) IS NULL
         OR (
-            -- Select imported accounts too when their account number matches.
-            acc.account_number
+            -- Restrict numeric balance lookups to wallet-derived accounts.
+            acc.is_derived = TRUE
+            AND acc.account_number
             = cast(sqlc.narg('account_number') AS INTEGER)
         )
     )
