@@ -32,6 +32,7 @@ fi
 # Method selectors exist for installed read and write consumers. Explicit
 # package and pattern inputs bypass automatic mapping and collection expansion.
 bench_api=
+bench_has_legacy=1
 bench_supports_profile=1
 case "$bench_method" in
     list-unspent) bench_api=ListUnspent ;;
@@ -43,6 +44,12 @@ case "$bench_method" in
     get-account) bench_api=GetAccount ;;
     list-accounts) bench_api=ListAccounts ;;
     broadcast) bench_api=Broadcast; bench_supports_profile=0 ;;
+    new-address) bench_api=NewAddress; bench_supports_profile=0 ;;
+    allocate-next-key)
+        bench_api=AllocateNextKey
+        bench_has_legacy=0
+        bench_supports_profile=0
+        ;;
 esac
 
 # Named collections select a fresh native leaf only without an explicit pair.
@@ -50,6 +57,11 @@ if [[ -n "$bench_api" &&
     -z "$bench_pkg" && -z "$bench_case" ]]; then
     if [[ -n "$bench_profile" && "$bench_supports_profile" == 0 ]]; then
         echo "Method $bench_method does not support profiling" >&2
+        exit 1
+    fi
+
+    if [[ "$bench_db" == legacy && "$bench_has_legacy" == 0 ]]; then
+        echo "Method $bench_method has no legacy counterpart" >&2
         exit 1
     fi
 
@@ -61,18 +73,33 @@ if [[ -n "$bench_api" &&
         [[ "$bench_db" == all || "$bench_profile" == all ]]; then
         bench_orders=("$bench_db")
         if [[ "$bench_db" == all ]]; then
-            bench_orders=('legacy kvdb postgres sqlite')
-            if [[ -z "$bench_profile" ]]; then
+            if [[ "$bench_has_legacy" == 1 ]]; then
+                bench_orders=('legacy kvdb postgres sqlite')
+                if [[ -z "$bench_profile" ]]; then
 
-                # Spread possible early/late host-load and cache effects across
-                # backends by putting each in every position twice. b.Loop only
-                # controls one invocation; rotation reduces possible order bias.
-                bench_orders+=(
-                    'kvdb postgres sqlite legacy' 'postgres sqlite legacy kvdb'
-                    'sqlite legacy kvdb postgres' 'postgres kvdb legacy sqlite'
-                    'kvdb legacy sqlite postgres' 'legacy sqlite postgres kvdb'
-                    'sqlite postgres kvdb legacy'
-                )
+                    # Spread possible early/late host-load and cache effects
+                    # across backends by putting each in every position twice.
+                    # b.Loop only controls one invocation; rotation reduces
+                    # possible order bias.
+                    bench_orders+=(
+                        'kvdb postgres sqlite legacy'
+                        'postgres sqlite legacy kvdb'
+                        'sqlite legacy kvdb postgres'
+                        'postgres kvdb legacy sqlite'
+                        'kvdb legacy sqlite postgres'
+                        'legacy sqlite postgres kvdb'
+                        'sqlite postgres kvdb legacy'
+                    )
+                fi
+            else
+                bench_orders=('kvdb postgres sqlite')
+                if [[ -z "$bench_profile" ]]; then
+                    bench_orders+=(
+                        'postgres sqlite kvdb' 'sqlite kvdb postgres'
+                        'kvdb sqlite postgres' 'sqlite postgres kvdb'
+                        'postgres kvdb sqlite'
+                    )
+                fi
             fi
         fi
         bench_profiles=("$bench_profile")
