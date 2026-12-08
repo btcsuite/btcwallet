@@ -1244,25 +1244,14 @@ func TestCreateDerivedAccountsBatchSuccess(t *testing.T) {
 		scopeID := GetKeyScopeID(t, store.Queries(), walletID, scope1017)
 		requireScopeBatchState(t, store.DB(), scopeID, 3, 3, 3)
 	})
-}
 
-// TestCreateDerivedAccountsBatchError verifies numbered-imported conflicts and
-// durable SQL rollback when a second insert fails inside the batch tx.
-func TestCreateDerivedAccountsBatchError(t *testing.T) {
-	t.Parallel()
-
-	scope1017 := db.KeyScope{
-		Purpose: 1017,
-		Coin:    0,
-	}
-	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
-
-	t.Run("numbered imported conflict", func(t *testing.T) {
+	t.Run("coexists with numbered imported account", func(t *testing.T) {
 		t.Parallel()
 
-		// Arrange: occupy slot 1 with a numbered imported account.
+		// Arrange: occupy imported number 1 while leaving derived slot 1
+		// available.
 		store := NewTestStore(t)
-		walletID := newWallet(t, store, "batch-import-conflict-sql")
+		walletID := newWallet(t, store, "batch-import-coexist-sql")
 		slot1 := uint32(1)
 
 		_, err := store.CreateImportedAccount(
@@ -1277,7 +1266,7 @@ func TestCreateDerivedAccountsBatchError(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		// Act: request derived batch slot 1 over the occupied slot.
+		// Act: request derived batch slots 0 and 1 alongside imported number 1.
 		got, err := store.CreateDerivedAccounts(
 			t.Context(), db.CreateDerivedAccountsParams{
 				WalletID:   walletID,
@@ -1296,15 +1285,29 @@ func TestCreateDerivedAccountsBatchError(t *testing.T) {
 			}, SpendableDeriveFn(),
 		)
 
-		// Assert: conflict fails the batch and writes zero derived rows.
-		require.ErrorIs(t, err, db.ErrAccountNumberConflict)
-		require.Nil(t, got)
+		// Assert: derived slots 0 and 1 are written while keeping imported 1.
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Equal(t, uint32(1), *got[1].AccountNumber)
+		require.False(t, got[1].IsImported)
 
 		scopeID := GetKeyScopeID(
 			t, store.Queries(), walletID, scope1017,
 		)
-		requireScopeBatchState(t, store.DB(), scopeID, 1, 0, 2)
+		requireScopeBatchState(t, store.DB(), scopeID, 3, 2, 2)
 	})
+}
+
+// TestCreateDerivedAccountsBatchError verifies durable SQL rollback when a
+// second insert fails inside the batch tx.
+func TestCreateDerivedAccountsBatchError(t *testing.T) {
+	t.Parallel()
+
+	scope1017 := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
 
 	t.Run("mid-batch insert trigger rolls back", func(t *testing.T) {
 		t.Parallel()

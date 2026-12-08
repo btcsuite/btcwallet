@@ -5,6 +5,7 @@ package itest
 import (
 	"bytes"
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -565,30 +566,33 @@ func TestCreateImportedAccountNumberedRollback(t *testing.T) {
 	custom := db.KeyScope{Purpose: 1017, Coin: 0}
 
 	tests := []struct {
-		name       string
-		ownerScope db.KeyScope
-		scope      db.KeyScope
-		schema     *db.ScopeAddrSchema
-		number     uint32
-		key        string
-		want       error
+		name          string
+		ownerScope    db.KeyScope
+		scope         db.KeyScope
+		schema        *db.ScopeAddrSchema
+		candidateName string
+		number        uint32
+		key           string
+		want          error
 	}{
 		{
-			name:       "occupied number",
-			ownerScope: db.KeyScopeBIP0084,
-			scope:      db.KeyScopeBIP0084,
-			number:     7,
-			key:        other.String(),
-			want:       db.ErrAccountNumberConflict,
+			name:          "duplicate name",
+			ownerScope:    db.KeyScopeBIP0084,
+			scope:         db.KeyScopeBIP0084,
+			candidateName: "owner",
+			number:        7,
+			key:           other.String(),
+			want:          db.ErrAccountNameConflict,
 		},
 		{
-			name:       "identity across scopes",
-			ownerScope: db.KeyScopeBIP0084,
-			scope:      custom,
-			schema:     &witness,
-			number:     7,
-			key:        key.String(),
-			want:       db.ErrAccountIdentityCollision,
+			name:          "identity across scopes",
+			ownerScope:    db.KeyScopeBIP0084,
+			scope:         custom,
+			schema:        &witness,
+			candidateName: "numbered-candidate",
+			number:        7,
+			key:           key.String(),
+			want:          db.ErrAccountIdentityCollision,
 		},
 	}
 	for _, tc := range tests {
@@ -627,7 +631,8 @@ func TestCreateImportedAccountNumberedRollback(t *testing.T) {
 			require.NoError(t, err)
 
 			candidate := owner
-			candidate.Name, candidate.Scope = "numbered-candidate", tc.scope
+			candidate.Name = tc.candidateName
+			candidate.Scope = tc.scope
 			candidate.AccountNumber = &tc.number
 			candidate.AddrSchema = tc.schema
 			candidate.PublicKey = []byte(tc.key)
@@ -698,35 +703,93 @@ func TestCreateImportedAccountNumberedPreview(t *testing.T) {
 	require.Equal(t, [4]int64{}, counts)
 }
 
-// TestCreateImportedAccountNumberedCursor verifies a committed numbered import
-// leaves the next sequential account creator beyond its occupied slot.
+// TestCreateImportedAccountNumberedCursor verifies committed numbered imports
+// leave the nonzero sequential derived-account cursor untouched, allow
+// distinct XPubs to share that slot up to the 31-bit boundary, and coexist with
+// the subsequent derived account allocated at that exact cursor.
 func TestCreateImportedAccountNumberedCursor(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: establish BIP49 with its existing mixed schema and prepare an
-	// imported account using that same schema and supported spending material.
+	// Arrange: Advance BIP49's derived cursor to nonzero slot 1 by creating a
+	// numberless import and derived account 0 first, then prepare imports
+	// sharing slot 1 and the 31-bit boundary.
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "numbered-import-cursor")
 	scope := db.KeyScopeBIP0049Plus
 	CreateImportedAccount(t, store, walletID, scope, "numberless", false)
-	mixed := db.ScopeAddrMap[scope]
-	number := uint32(7)
 
-	// Act: commit the numbered import, then use the existing sequential
-	// derivation callback rather than selecting another exact number.
-	imported, err := store.CreateImportedAccount(
-		t.Context(), db.CreateImportedAccountParams{
-			WalletID:            walletID,
-			Scope:               scope,
-			Name:                "numbered",
-			AccountNumber:       &number,
-			AddrSchema:          &mixed,
-			PublicKey:           RandomBytes(33),
-			EncryptedPrivateKey: RandomBytes(32),
-		},
+	firstDerived, err := store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			WalletID: walletID,
+			Scope:    scope,
+			Name:     "derived-zero",
+		}, SpendableDeriveFn(),
 	)
 	require.NoError(t, err)
-	next, err := store.CreateDerivedAccount(
+	require.Equal(t, uint32(0), *firstDerived.AccountNumber)
+
+	mixed := db.ScopeAddrMap[scope]
+	slotZero := uint32(0)
+	slotOne := uint32(1)
+	maxImported := uint32(math.MaxInt32)
+
+	specs := []struct {
+		name string
+		num  uint32
+	}{
+		{
+			name: "numbered-zero-a",
+			num:  slotZero,
+		},
+		{
+			name: "numbered-zero-b",
+			num:  slotZero,
+		},
+		{
+			name: "numbered-one",
+			num:  slotOne,
+		},
+		{
+			name: "numbered-max-31bit",
+			num:  maxImported,
+		},
+	}
+
+	// Act: Commit coexisting zero-number, slot-1, and 31-bit boundary imports,
+	// allocate a child address at the 31-bit boundary and read it back, then
+	// allocate the next derived account sequentially.
+	results := make([]*db.AccountInfo, len(specs))
+	impErrs := make([]error, len(specs))
+
+	for i, spec := range specs {
+		num := spec.num
+		results[i], impErrs[i] = store.CreateImportedAccount(
+			t.Context(), db.CreateImportedAccountParams{
+				WalletID:            walletID,
+				Scope:               scope,
+				Name:                spec.name,
+				AccountNumber:       &num,
+				AddrSchema:          &mixed,
+				PublicKey:           RandomBytes(33),
+				EncryptedPrivateKey: RandomBytes(32),
+			},
+		)
+	}
+
+	maxChild, childErr := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			WalletID:    walletID,
+			Scope:       scope,
+			AccountName: "numbered-max-31bit",
+		},
+	)
+	readChild, readErr := store.GetAddress(
+		t.Context(), db.GetAddressQuery{
+			WalletID:     walletID,
+			ScriptPubKey: maxChild.ScriptPubKey,
+		},
+	)
+	next, nextErr := store.CreateDerivedAccount(
 		t.Context(), db.CreateDerivedAccountParams{
 			WalletID: walletID,
 			Scope:    scope,
@@ -734,12 +797,20 @@ func TestCreateImportedAccountNumberedCursor(t *testing.T) {
 		}, SpendableDeriveFn(),
 	)
 
-	// Assert: imported custody remains intact and the shared cursor gives the
-	// derived creator the next unoccupied number with the same branch schema.
-	require.NoError(t, err)
-	require.True(t, imported.IsImported)
-	require.Equal(t, number, *imported.AccountNumber)
-	require.Equal(t, mixed, imported.AddrSchema)
+	// Assert: Imports retain their supplied indices (including coexisting zeros
+	// and max 31-bit child derivation) while the derived cursor allocates 1.
+	for i, spec := range specs {
+		require.NoError(t, impErrs[i])
+		require.True(t, results[i].IsImported)
+		require.Equal(t, spec.num, *results[i].AccountNumber)
+		require.Equal(t, mixed, results[i].AddrSchema)
+	}
+
+	require.NoError(t, childErr)
+	require.NoError(t, readErr)
+	require.Equal(t, &maxImported, maxChild.AccountNumber)
+	require.Equal(t, &maxImported, readChild.AccountNumber)
+	require.NoError(t, nextErr)
 	require.False(t, next.IsImported)
-	require.Equal(t, number+1, *next.AccountNumber)
+	require.Equal(t, slotOne, *next.AccountNumber)
 }

@@ -2902,8 +2902,9 @@ func TestListUTXOsSyncedHeightAndFilters(t *testing.T) {
 func TestListUTXOsFiltersByAccount(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: fund one wallet-derived and one imported numbered owner.
-	// Their distinct outputs expose any filtering on imported status.
+	// Arrange: Fund derived default account zero and imported account one so
+	// numeric filters prove only derived UTXOs are matched. Also fund a
+	// coexisting imported account sharing slot zero.
 	store := NewTestStore(t)
 	walletID := newWatchOnlyWallet(t, store, "wallet-list-utxos-account")
 	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
@@ -2920,11 +2921,26 @@ func TestListUTXOsFiltersByAccount(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	zero := uint32(0)
+	_, err = store.CreateImportedAccount(t.Context(),
+		db.CreateImportedAccountParams{
+			WalletID:      walletID,
+			Scope:         db.KeyScopeBIP0084,
+			Name:          "coexisting-zero",
+			AccountNumber: &zero,
+			PublicKey:     RandomBytes(33),
+		},
+	)
+	require.NoError(t, err)
+
 	defaultAddr := newDerivedAddress(
 		t, store, walletID, db.KeyScopeBIP0084, "default", false,
 	)
 	savingsAddr := newDerivedAddress(
 		t, store, walletID, db.KeyScopeBIP0084, "savings", false,
+	)
+	coexistingAddr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "coexisting-zero", false,
 	)
 
 	txDefault := newRegularTx(
@@ -2934,6 +2950,10 @@ func TestListUTXOsFiltersByAccount(t *testing.T) {
 	txSavings := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
 		[]*wire.TxOut{{Value: 17000, PkScript: savingsAddr.ScriptPubKey}},
+	)
+	txCoexisting := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 18000, PkScript: coexistingAddr.ScriptPubKey}},
 	)
 
 	err = store.CreateTx(t.Context(), db.CreateTxParams{
@@ -2954,39 +2974,55 @@ func TestListUTXOsFiltersByAccount(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Act: query numeric ownership whether or not the account is imported.
-	scope := db.KeyScopeBIP0084
-	utxos, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
 		WalletID: walletID,
-		Scope:    &scope,
-		Account:  &account,
+		Tx:       txCoexisting,
+		Received: time.Unix(1710001620, 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
-
-	// Assert: address conversion and all numeric balance filters retain
-	// the supplied owner and its value without reporting false corruption.
 	require.NoError(t, err)
-	require.Len(t, utxos, 1)
-	require.Equal(t, txSavings.TxHash(), utxos[0].OutPoint.Hash)
-	require.Equal(t, "savings", utxos[0].AccountName)
+
+	scope := db.KeyScopeBIP0084
+	savingsName := "savings"
+
+	// Act: Query UTXOs by imported-only number one, by shared number zero, and
+	// by imported account name.
+	importedOnlyUtxos, errNumImported := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID: walletID,
+			Scope:    &scope,
+			Account:  &account,
+		},
+	)
+	sharedZeroUtxos, errNumShared := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID: walletID,
+			Scope:    &scope,
+			Account:  &zero,
+		},
+	)
+	savingsUtxos, errNameSavings := store.ListUTXOs(
+		t.Context(), db.ListUtxosQuery{
+			WalletID:    walletID,
+			Scope:       &scope,
+			AccountName: &savingsName,
+		},
+	)
+
+	// Assert: Numeric UTXO filters ignore imported outputs in both isolated
+	// and coexisting slots, whereas name queries select the imported account.
+	require.NoError(t, errNumImported)
+	require.Empty(t, importedOnlyUtxos)
+	require.NoError(t, errNumShared)
+	require.Len(t, sharedZeroUtxos, 1)
+	require.Equal(t, txDefault.TxHash(), sharedZeroUtxos[0].OutPoint.Hash)
+	require.Equal(t, "default", sharedZeroUtxos[0].AccountName)
+	require.NoError(t, errNameSavings)
+	require.Len(t, savingsUtxos, 1)
+	require.Equal(t, txSavings.TxHash(), savingsUtxos[0].OutPoint.Hash)
 	require.Equal(t, account, *savingsAddr.AccountNumber)
 	require.True(t, savingsAddr.IsImported)
-
-	info, err := store.GetAccount(t.Context(), db.GetAccountQuery{
-		WalletID:      walletID,
-		Scope:         scope,
-		AccountNumber: &account,
-	})
-	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(17000), info.UnconfirmedBalance)
-	require.True(t, info.IsImported)
-
-	balance, err := store.Balance(t.Context(), db.BalanceParams{
-		WalletID: walletID,
-		Scope:    &scope,
-		Account:  &account,
-	})
-	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(17000), balance.Total)
 }
 
 // TestAccountNumberFiltersExcludeImportedAccounts verifies that numeric account
@@ -3716,9 +3752,18 @@ func TestBalanceNameFilterDisambiguatesImportedXpub(t *testing.T) {
 	)
 
 	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, derivedName)
-	CreateImportedAccount(
-		t, store, walletID, db.KeyScopeBIP0084, importedName, true,
+
+	zero := uint32(0)
+	_, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			WalletID:      walletID,
+			Name:          importedName,
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &zero,
+			PublicKey:     RandomBytes(33),
+		},
 	)
+	require.NoError(t, err)
 
 	derivedAddr := newDerivedAddress(
 		t, store, walletID, db.KeyScopeBIP0084, derivedName, false,
@@ -3726,7 +3771,7 @@ func TestBalanceNameFilterDisambiguatesImportedXpub(t *testing.T) {
 	importedScript := RandomBytes(22)
 	scopeID := GetKeyScopeID(t, queries, walletID, db.KeyScopeBIP0084)
 	importedAccountID := GetAccountID(t, queries, scopeID, importedName)
-	err := createDerivedAddressRaw(
+	err = createDerivedAddressRaw(
 		t, queries, walletID, importedAccountID, 0, 0,
 		importedScript,
 	)
@@ -3764,22 +3809,34 @@ func TestBalanceNameFilterDisambiguatesImportedXpub(t *testing.T) {
 
 	scope := db.KeyScopeBIP0084
 	importedBalanceName := importedName
-	balance, err := store.Balance(t.Context(), db.BalanceParams{
+	derivedBalanceName := derivedName
+
+	// Act: Query balance by imported account name, by derived account name, and
+	// by shared numeric account slot zero.
+	importedBalance, errImp := store.Balance(t.Context(), db.BalanceParams{
 		WalletID: walletID,
 		Scope:    &scope,
 		Name:     &importedBalanceName,
 	})
-	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(22000), balance.Total)
-
-	derivedBalanceName := derivedName
-	balance, err = store.Balance(t.Context(), db.BalanceParams{
+	derivedBalance, errDer := store.Balance(t.Context(), db.BalanceParams{
 		WalletID: walletID,
 		Scope:    &scope,
 		Name:     &derivedBalanceName,
 	})
-	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(11000), balance.Total)
+	numericZeroBalance, errNum := store.Balance(t.Context(), db.BalanceParams{
+		WalletID: walletID,
+		Scope:    &scope,
+		Account:  &zero,
+	})
+
+	// Assert: Name filters disambiguate coexisting accounts, while the numeric
+	// filter on shared slot zero returns only the derived account's balance.
+	require.NoError(t, errImp)
+	require.Equal(t, btcutil.Amount(22000), importedBalance.Total)
+	require.NoError(t, errDer)
+	require.Equal(t, btcutil.Amount(11000), derivedBalance.Total)
+	require.NoError(t, errNum)
+	require.Equal(t, btcutil.Amount(11000), numericZeroBalance.Total)
 }
 
 // newCoinbaseTx builds a simple coinbase fixture transaction.
