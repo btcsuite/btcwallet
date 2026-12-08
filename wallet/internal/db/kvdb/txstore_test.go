@@ -2528,6 +2528,161 @@ func TestApplyScanBatchRejectsNilTx(t *testing.T) {
 	require.ErrorIs(t, err, db.ErrInvalidParam)
 }
 
+// recordMinedTx records a wallet transaction with one credit, mined in the
+// given block, and returns its hash.
+func recordMinedTx(t *testing.T, dbConn walletdb.DB, txStore *wtxmgr.Store,
+	block wtxmgr.BlockMeta) chainhash.Hash {
+
+	t.Helper()
+
+	msg := wire.NewMsgTx(2)
+	msg.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{0xEE}},
+	})
+	msg.AddTxOut(&wire.TxOut{Value: 4_000, PkScript: []byte{0x51}})
+
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(msg, block.Time)
+	require.NoError(t, err)
+
+	err = walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+		err := txStore.InsertTx(ns, rec, &block)
+		if err != nil {
+			return err
+		}
+
+		return txStore.AddCredit(ns, rec, &block, 0, false)
+	})
+	require.NoError(t, err)
+
+	return rec.Hash
+}
+
+// requireMinedIn asserts that the transaction is still recorded in block.
+func requireMinedIn(t *testing.T, dbConn walletdb.DB, txStore *wtxmgr.Store,
+	txHash chainhash.Hash, block wtxmgr.Block) {
+
+	t.Helper()
+
+	err := walletdb.View(dbConn, func(tx walletdb.ReadTx) error {
+		details, err := txStore.TxDetails(
+			tx.ReadBucket(wtxmgrNamespaceKey), &txHash,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, details)
+		require.Equal(t, block, details.Block.Block)
+
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestApplyScanBatchRejectsStaleBlock verifies that a scan batch replacing a
+// block the tx store still records fails with ErrBlockMismatch and writes
+// nothing, so the syncer disconnects the stale block first, as it does for the
+// SQL backends. A batch that repeats the recorded block still applies.
+func TestApplyScanBatchRejectsStaleBlock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: record a wallet transaction mined in block 103.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, dbConn)
+	mgr := newAddrStore(t, dbConn)
+	t.Cleanup(mgr.Close)
+	store := NewStore(dbConn, txStore, mgr)
+
+	stale := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 103, Hash: chainhash.Hash{0xA3}},
+		Time:  time.Unix(103, 0),
+	}
+	txHash := recordMinedTx(t, dbConn, txStore, stale)
+	tip := mgr.SyncedTo()
+
+	scopedMgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	keyCount := externalKeyCount(
+		t, dbConn, scopedMgr, waddrmgr.DefaultAccountNum,
+	)
+
+	// Act: scan a replacement block at the same height, together with a
+	// horizon the batch would otherwise extend.
+	err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		Horizons: []db.ScanHorizon{{
+			Scope:       db.KeyScopeBIP0084,
+			Account:     waddrmgr.DefaultAccountNum,
+			AccountName: waddrmgr.DefaultAccountName,
+			Branch:      waddrmgr.ExternalBranch,
+			Index:       keyCount + 5,
+		}},
+		SyncedBlocks: []db.Block{{
+			Hash:      chainhash.Hash{0xB3},
+			Height:    103,
+			Timestamp: time.Unix(103, 0),
+		}},
+	})
+
+	// Assert: the rejected batch leaves the horizon, the sync tip and the
+	// recorded block unchanged, and the recorded block itself still
+	// applies.
+	require.ErrorIs(t, err, db.ErrBlockMismatch)
+	require.Equal(t, keyCount, externalKeyCount(
+		t, dbConn, scopedMgr, waddrmgr.DefaultAccountNum,
+	))
+	require.Equal(t, tip, mgr.SyncedTo())
+	requireMinedIn(t, dbConn, txStore, txHash, stale.Block)
+
+	err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		SyncedBlocks: []db.Block{{
+			Hash:      stale.Hash,
+			Height:    103,
+			Timestamp: stale.Time,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int32(103), mgr.SyncedTo().Height)
+}
+
+// TestApplyTxBatchRejectsStaleSyncedTo verifies that a live batch whose sync
+// tip replaces a block the tx store still records fails with ErrBlockMismatch
+// and writes nothing, as the SQL backends do when they ensure the tip block.
+func TestApplyTxBatchRejectsStaleSyncedTo(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: record a wallet transaction mined in block 103.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, dbConn)
+	mgr := newAddrStore(t, dbConn)
+	t.Cleanup(mgr.Close)
+	store := NewStore(dbConn, txStore, mgr)
+
+	stale := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 103, Hash: chainhash.Hash{0xA3}},
+		Time:  time.Unix(103, 0),
+	}
+	txHash := recordMinedTx(t, dbConn, txStore, stale)
+	tip := mgr.SyncedTo()
+
+	// Act: advance the live tip to a replacement block at that height.
+	err := store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+		SyncedTo: &db.Block{
+			Hash:      chainhash.Hash{0xB3},
+			Height:    103,
+			Timestamp: time.Unix(103, 0),
+		},
+	})
+
+	// Assert: the tip and the recorded block are unchanged.
+	require.ErrorIs(t, err, db.ErrBlockMismatch)
+	require.Equal(t, tip, mgr.SyncedTo())
+	requireMinedIn(t, dbConn, txStore, txHash, stale.Block)
+}
+
 // TestApplyScanBatchEvictsHorizonOnPostExtensionReadError verifies that kvdb
 // evicts live derived-address state if an account-state read fails after a scan
 // horizon extension mutates the address manager cache.
