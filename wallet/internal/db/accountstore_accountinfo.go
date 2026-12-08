@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 )
 
@@ -100,15 +101,38 @@ type AccountPropsRow[AddrTypeId ~int16 | ~int64] struct {
 	ExternalTypeID AddrTypeId
 }
 
-// validateAccountNumber converts a database account number to uint32 while
-// enforcing the wallet-compatible derived account ceiling.
-func validateAccountNumber(accountNumber int64) (uint32, error) {
-	if accountNumber > int64(MaxAccountNumber) {
+// validateAccountNumberWithMax converts a database account number to uint32
+// while enforcing the given inclusive upper bound.
+func validateAccountNumberWithMax(accountNumber int64,
+	maxAccountNumber uint32) (uint32, error) {
+
+	if accountNumber > int64(maxAccountNumber) {
 		return 0, fmt.Errorf("%w: account number %d exceeds max %d",
-			ErrMaxAccountNumberReached, accountNumber, MaxAccountNumber)
+			ErrMaxAccountNumberReached, accountNumber,
+			maxAccountNumber)
 	}
 
 	return Int64ToUint32(accountNumber)
+}
+
+// validateAccountNumber converts a database account number to uint32 while
+// enforcing the wallet-compatible derived account ceiling.
+func validateAccountNumber(accountNumber int64) (uint32, error) {
+	return validateAccountNumberWithMax(accountNumber, MaxAccountNumber)
+}
+
+// validateOriginAccountNumber converts a persisted account number to uint32
+// using the origin-appropriate ceiling. Wallet-derived accounts enforce
+// MaxAccountNumber while imported accounts allow the full 31-bit BIP32 range.
+func validateOriginAccountNumber(accountNumber int64,
+	isDerived bool) (uint32, error) {
+
+	maxAccountNumber := MaxAccountNumber
+	if !isDerived {
+		maxAccountNumber = hdkeychain.HardenedKeyStart - 1
+	}
+
+	return validateAccountNumberWithMax(accountNumber, maxAccountNumber)
 }
 
 // optionalAccountID converts a positive SQL account row ID to a pointer.
@@ -126,11 +150,16 @@ func optionalAccountID(rowID int64) (*uint32, error) {
 	return accountID, nil
 }
 
-// optionalAccountNumber converts a nullable SQL account number to a pointer.
-func optionalAccountNumber(accountNumber sql.NullInt64) (*uint32, error) {
+// optionalAccountNumber converts a nullable SQL account number to a pointer
+// using the origin-appropriate ceiling.
+func optionalAccountNumber(accountNumber sql.NullInt64,
+	isDerived bool) (*uint32, error) {
+
 	var result *uint32
 	if accountNumber.Valid {
-		converted, err := validateAccountNumber(accountNumber.Int64)
+		converted, err := validateOriginAccountNumber(
+			accountNumber.Int64, isDerived,
+		)
 		if err != nil {
 			return nil, fmt.Errorf("account number: %w", err)
 		}
@@ -197,16 +226,16 @@ func validateAccountShape(isDerived bool,
 	return nil
 }
 
-// DerivedAddressAccountNumber converts a derived account number from an
-// account lookup row to the wallet-compatible uint32 account number.
-func DerivedAddressAccountNumber(accountNumber sql.NullInt64) (uint32,
-	error) {
+// DerivedAddressAccountNumber converts an account number from a lookup row
+// to uint32 using the origin-appropriate ceiling.
+func DerivedAddressAccountNumber(accountNumber sql.NullInt64,
+	isDerived bool) (uint32, error) {
 
 	if !accountNumber.Valid {
 		return 0, ErrNilDBAccountNumber
 	}
 
-	return validateAccountNumber(accountNumber.Int64)
+	return validateOriginAccountNumber(accountNumber.Int64, isDerived)
 }
 
 // DerivedAddressAccountSchema builds the effective address schema from the
@@ -246,7 +275,9 @@ func AccountPropsRowToInfo[AddrTypeId ~int16 | ~int64](
 		return nil, err
 	}
 
-	accountNum, err := optionalAccountNumber(row.AccountNumber)
+	accountNum, err := optionalAccountNumber(
+		row.AccountNumber, row.IsDerived,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +564,9 @@ func AccountRowToInfo[AccOriginId ~int16 | ~int64](
 		return nil, err
 	}
 
-	accountNum, err := optionalAccountNumber(row.AccountNumber)
+	accountNum, err := optionalAccountNumber(
+		row.AccountNumber, row.IsDerived,
+	)
 	if err != nil {
 		return nil, err
 	}
