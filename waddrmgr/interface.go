@@ -242,6 +242,11 @@ type AccountStore interface {
 	AccountProperties(ns walletdb.ReadBucket,
 		account uint32) (*AccountProperties, error)
 
+	// AccountPropertiesUncached returns the properties of an account
+	// directly from ns without reading or populating the in-memory cache.
+	AccountPropertiesUncached(ns walletdb.ReadBucket,
+		account uint32) (*AccountProperties, error)
+
 	// LastExternalAddress returns the last external address for an account.
 	LastExternalAddress(ns walletdb.ReadBucket,
 		account uint32) (ManagedAddress, error)

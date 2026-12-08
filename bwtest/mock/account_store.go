@@ -44,6 +44,14 @@ func (m *AccountStore) AccountProperties(ns walletdb.ReadBucket,
 	return args.Get(0).(*waddrmgr.AccountProperties), args.Error(1)
 }
 
+// AccountPropertiesUncached implements the waddrmgr.AccountStore interface.
+func (m *AccountStore) AccountPropertiesUncached(ns walletdb.ReadBucket,
+	account uint32) (*waddrmgr.AccountProperties, error) {
+
+	args := m.Called(ns, account)
+	return args.Get(0).(*waddrmgr.AccountProperties), args.Error(1)
+}
+
 // LastExternalAddress implements the waddrmgr.AccountStore interface.
 func (m *AccountStore) LastExternalAddress(ns walletdb.ReadBucket,
 	account uint32) (waddrmgr.ManagedAddress, error) {

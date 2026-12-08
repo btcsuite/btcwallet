@@ -620,8 +620,16 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 	// Encrypt the private key.
 	//
 	// NOTE: The privKeyBytes here are set into the managed address which
-	// are cleared when locked, so they aren't cleared here.
+	// are cleared when locked, so they are only cleared on error paths.
 	privKeyBytes := privKey.Serialize()
+
+	wipePrivKey := true
+	defer func() {
+		if wipePrivKey {
+			zero.Bytes(privKeyBytes)
+		}
+	}()
+
 	privKeyEncrypted, err := s.rootManager.cryptoKeyPriv.Encrypt(privKeyBytes)
 	if err != nil {
 		str := "failed to encrypt private key"
@@ -662,6 +670,8 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 	// imported key, so we can't actually re-derive it to ensure
 	// things match up. As a result, we'll exit early here.
 	if acctInfo == nil || acctInfo.acctKeyPriv == nil {
+		wipePrivKey = false
+
 		return managedAddr, nil
 	}
 
@@ -685,6 +695,8 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 			"failed after rederiving: %w",
 			managedAddr.address, err)
 	}
+
+	wipePrivKey = false
 
 	return managedAddr, nil
 }

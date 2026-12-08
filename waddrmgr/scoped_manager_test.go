@@ -1023,3 +1023,244 @@ func TestEvictDerivedAddressesInvalidatesAccountCache(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+// TestPutDerivedAccountWithKeysUncached verifies PutDerivedAccountWithKeys and
+// AccountPropertiesUncached validate rows without populating live caches so
+// concurrent readers cannot observe uncommitted accounts before commit.
+func TestPutDerivedAccountWithKeysUncached(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uncommitted rollback stays invisible", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: unlock an isolated BIP84 scoped manager.
+		teardown, db, mgr := setupManager(t)
+		t.Cleanup(teardown)
+
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			return mgr.Unlock(ns, privPassphrase)
+		})
+		require.NoError(t, err)
+
+		acctStore, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+		require.NoError(t, err)
+
+		scopedMgr, ok := acctStore.(*ScopedKeyManager)
+		require.True(t, ok)
+
+		scopedMgr.mtx.RLock()
+		initialUnlockLen := len(scopedMgr.deriveOnUnlock)
+		scopedMgr.mtx.RUnlock()
+
+		// Act: write slot 1 inside an open tx, verify uncached and
+		// concurrent cached reads before returning a forced rollback.
+		var viewErr error
+
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			pub, priv, derr := scopedMgr.DeriveAccountKeys(ns, 1)
+			if derr != nil {
+				return derr
+			}
+
+			perr := scopedMgr.PutDerivedAccountWithKeys(
+				ns, 1, "provisional", pub, priv,
+			)
+			if perr != nil {
+				return perr
+			}
+
+			props, uerr := scopedMgr.AccountPropertiesUncached(ns, 1)
+			if uerr != nil {
+				return uerr
+			}
+
+			require.Equal(t, "provisional", props.AccountName)
+
+			isImported, ierr := scopedMgr.IsImportedAccount(ns, 1)
+			if ierr != nil {
+				return ierr
+			}
+
+			require.False(t, isImported)
+
+			viewErr = walletdb.View(db, func(rtx walletdb.ReadTx) error {
+				rns := rtx.ReadBucket(waddrmgrNamespaceKey)
+				_, gerr := scopedMgr.AccountProperties(rns, 1)
+
+				return gerr
+			})
+
+			return errForcedRollback
+		})
+
+		// Assert: pre-commit view, cache state, and post-rollback view
+		// all treat slot 1 as absent without touching deriveOnUnlock.
+		require.ErrorIs(t, err, errForcedRollback)
+		require.True(t, IsError(viewErr, ErrAccountNotFound))
+
+		scopedMgr.mtx.RLock()
+		_, cached := scopedMgr.acctInfo[1]
+		afterUnlockLen := len(scopedMgr.deriveOnUnlock)
+		scopedMgr.mtx.RUnlock()
+
+		require.False(t, cached)
+		require.Equal(t, initialUnlockLen, afterUnlockLen)
+
+		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			_, gerr := scopedMgr.AccountProperties(ns, 1)
+
+			return gerr
+		})
+		require.True(t, IsError(err, ErrAccountNotFound))
+	})
+
+	t.Run("commit leaves cache empty until read", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: unlock an isolated BIP84 scoped manager.
+		teardown, db, mgr := setupManager(t)
+		t.Cleanup(teardown)
+
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			return mgr.Unlock(ns, privPassphrase)
+		})
+		require.NoError(t, err)
+
+		acctStore, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+		require.NoError(t, err)
+
+		scopedMgr, ok := acctStore.(*ScopedKeyManager)
+		require.True(t, ok)
+
+		// Act: commit derived slot 1 without reading through the cache.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			pub, priv, derr := scopedMgr.DeriveAccountKeys(ns, 1)
+			if derr != nil {
+				return derr
+			}
+
+			return scopedMgr.PutDerivedAccountWithKeys(
+				ns, 1, "provisional", pub, priv,
+			)
+		})
+		require.NoError(t, err)
+
+		scopedMgr.mtx.RLock()
+		_, cachedBeforeRead := scopedMgr.acctInfo[1]
+		scopedMgr.mtx.RUnlock()
+
+		var props *AccountProperties
+
+		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+			var perr error
+
+			props, perr = scopedMgr.AccountProperties(ns, 1)
+
+			return perr
+		})
+
+		scopedMgr.mtx.RLock()
+		_, cachedAfterRead := scopedMgr.acctInfo[1]
+		scopedMgr.mtx.RUnlock()
+
+		// Assert: slot 1 stays uncached until normal read populates it.
+		require.False(t, cachedBeforeRead)
+		require.NoError(t, err)
+		require.Equal(t, "provisional", props.AccountName)
+		require.True(t, cachedAfterRead)
+	})
+
+	t.Run("locked rollback keeps unlock healthy", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: derive valid keys for slot 1 while unlocked, then
+		// lock the manager and record the initial unlock-queue length.
+		teardown, db, mgr := setupManager(t)
+		t.Cleanup(teardown)
+
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			return mgr.Unlock(ns, privPassphrase)
+		})
+		require.NoError(t, err)
+
+		acctStore, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+		require.NoError(t, err)
+
+		scopedMgr, ok := acctStore.(*ScopedKeyManager)
+		require.True(t, ok)
+
+		var pub, priv []byte
+
+		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+			var derr error
+
+			pub, priv, derr = scopedMgr.DeriveAccountKeys(ns, 1)
+
+			return derr
+		})
+		require.NoError(t, err)
+		require.NoError(t, mgr.Lock())
+
+		scopedMgr.mtx.RLock()
+		initialUnlockLen := len(scopedMgr.deriveOnUnlock)
+		scopedMgr.mtx.RUnlock()
+
+		// Act: write slot 1 while locked inside a rolled-back update
+		// transaction, then unlock the manager again.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			perr := scopedMgr.PutDerivedAccountWithKeys(
+				ns, 1, "locked-provisional", pub, priv,
+			)
+			if perr != nil {
+				return perr
+			}
+
+			return errForcedRollback
+		})
+
+		unlockErr := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			return mgr.Unlock(ns, privPassphrase)
+		})
+
+		// Assert: rollback leaves deriveOnUnlock untouched, unlock
+		// succeeds, and slot 1 stays absent by name and number.
+		require.ErrorIs(t, err, errForcedRollback)
+
+		scopedMgr.mtx.RLock()
+		afterUnlockLen := len(scopedMgr.deriveOnUnlock)
+		scopedMgr.mtx.RUnlock()
+
+		require.Equal(t, initialUnlockLen, afterUnlockLen)
+		require.NoError(t, unlockErr)
+
+		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+			_, lookupErr := scopedMgr.LookupAccount(
+				ns, "locked-provisional",
+			)
+			require.True(t, IsError(lookupErr, ErrAccountNotFound))
+
+			_, propsErr := scopedMgr.AccountProperties(ns, 1)
+			require.True(t, IsError(propsErr, ErrAccountNotFound))
+
+			return nil
+		})
+		require.NoError(t, err)
+	})
+}

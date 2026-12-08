@@ -26,8 +26,10 @@ func (s *ScopedKeyManager) AllocateDerivedAccountNumber(
 }
 
 // PutDerivedAccountWithKeys persists a derived account row using the
-// caller-supplied account material. The plaintext public key is encrypted
-// with cryptoKeyPub; the supplied encryptedPrivKey is persisted as-is.
+// caller-supplied account material and validates the persisted row without
+// populating the live cache so uncommitted writes stay invisible until commit.
+// The plaintext public key is encrypted with cryptoKeyPub; the supplied
+// encryptedPrivKey is persisted as-is.
 //
 // Run inside walletdb.Update. The scoped account cursor advances monotonically;
 // sequential callers may allocate first in the same transaction.
@@ -87,9 +89,7 @@ func (s *ScopedKeyManager) PutDerivedAccountWithKeys(
 		}
 	}
 
-	_, err = s.loadAccountInfo(ns, account)
-
-	return err
+	return s.validateAccountInfoUncached(ns, account)
 }
 
 // DeriveAccountKeys derives the account-level extended public key and
