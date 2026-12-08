@@ -49,36 +49,51 @@ func (params *CreateDerivedAccountParams) Validate() error {
 		return ErrMissingAccountName
 	}
 
-	err := requireUnreservedAccountName(params.Name)
+	err := validateAccountScopeAndSchema(
+		params.Name, params.Scope, params.AddrSchema,
+	)
+	if err != nil {
+		return err
+	}
+
+	// Exact selection excludes the imported-account sentinel; nil retains
+	// the existing sequential subset.
+	if params.AccountNumber != nil &&
+		*params.AccountNumber > MaxAccountNumber {
+
+		return fmt.Errorf("exact account number: %w", ErrInvalidParam)
+	}
+
+	return nil
+}
+
+// validateAccountScopeAndSchema checks shared name, unhardened scope, and
+// branch schema constraints for derived and numbered imported accounts.
+func validateAccountScopeAndSchema(name string, scope KeyScope,
+	addrSchema *ScopeAddrSchema) error {
+
+	err := requireUnreservedAccountName(name)
 	if err != nil {
 		return err
 	}
 
 	// Validate before adding hardened offsets so malformed path components
 	// cannot wrap into a different derivation path or consume a scope cursor.
-	if params.Scope.Purpose >= hdkeychain.HardenedKeyStart ||
-		params.Scope.Coin >= hdkeychain.HardenedKeyStart {
+	if scope.Purpose >= hdkeychain.HardenedKeyStart ||
+		scope.Coin >= hdkeychain.HardenedKeyStart {
 
 		return fmt.Errorf("hardened scope component: %w", ErrInvalidParam)
 	}
 
-	// Exact selection excludes the imported-account sentinel; nil retains
-	// the existing sequential subset.
-	if params.AccountNumber != nil {
-		if *params.AccountNumber > MaxAccountNumber {
-			return fmt.Errorf("exact account number: %w", ErrInvalidParam)
-		}
-	}
-
 	// Account branches must be derivable from one key; script-bearing and
 	// raw-key forms cannot serve as account address schemas.
-	if params.AddrSchema != nil {
+	if addrSchema != nil {
 		allowed := []AddressType{
 			PubKeyHash, NestedWitnessPubKey, WitnessPubKey, TaprootPubKey,
 		}
 		for _, addrType := range []AddressType{
-			params.AddrSchema.ExternalAddrType,
-			params.AddrSchema.InternalAddrType,
+			addrSchema.ExternalAddrType,
+			addrSchema.InternalAddrType,
 		} {
 			if !slices.Contains(allowed, addrType) {
 				return fmt.Errorf("account branch schema: %w",
@@ -463,7 +478,8 @@ type BatchDerivedAccountPlan struct {
 }
 
 // ClassifyBatchDerivedAccounts preserves matching existing derived accounts
-// in scope and rejects name, number, imported, or sync-policy conflicts.
+// in scope and rejects name, derived-slot, or sync-policy conflicts. Imported
+// accounts reserve their names only and never conflict with derived numbers.
 func ClassifyBatchDerivedAccounts(params CreateDerivedAccountsParams,
 	existingInScope []AccountInfo) (*BatchDerivedAccountPlan, error) {
 
@@ -472,7 +488,7 @@ func ClassifyBatchDerivedAccounts(params CreateDerivedAccountsParams,
 
 	for _, acct := range existingInScope {
 		byName[acct.AccountName] = struct{}{}
-		if acct.AccountNumber != nil {
+		if !acct.IsImported && acct.AccountNumber != nil {
 			byNum[*acct.AccountNumber] = acct
 		}
 	}
@@ -482,10 +498,10 @@ func ClassifyBatchDerivedAccounts(params CreateDerivedAccountsParams,
 	}
 
 	// Preserve matching derived entries with zeroed balances; reject any
-	// slot, name, import, or sync-policy conflict before key derivation.
+	// slot, name, or sync-policy conflict before key derivation.
 	for i, req := range params.Accounts {
 		if acct, ok := byNum[req.AccountNumber]; ok {
-			if acct.IsImported || acct.AccountName != req.Name ||
+			if acct.AccountName != req.Name ||
 				acct.NoChainSync != params.NoChainSync {
 
 				return nil, fmt.Errorf("account %d conflict: %w",

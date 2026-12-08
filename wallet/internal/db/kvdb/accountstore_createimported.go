@@ -89,6 +89,14 @@ func validateImportedAccountParams(params db.CreateImportedAccountParams,
 		return nil, nil, err
 	}
 
+	// Deprecated KVDB reserves MaxAccountNumber+1 for ImportedAddrAccount.
+	if params.AccountNumber != nil &&
+		*params.AccountNumber > db.MaxAccountNumber {
+
+		return nil, nil, fmt.Errorf("exact account number: %w",
+			db.ErrMaxAccountNumberReached)
+	}
+
 	err = params.ValidateWatchOnly(walletIsWatchOnly)
 	if err != nil {
 		return nil, nil, err
@@ -98,13 +106,9 @@ func validateImportedAccountParams(params db.CreateImportedAccountParams,
 		return nil, nil, errImportedAccountWithPriv
 	}
 
-	pubKey, err := hdkeychain.NewKeyFromString(string(params.PublicKey))
+	pubKey, err := parseImportedAccountKey(params.PublicKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse account public key: %w", err)
-	}
-
-	if pubKey.IsPrivate() {
-		return nil, nil, errImportedAccountWithPriv
+		return nil, nil, err
 	}
 
 	// Schema conversion belongs to validation, so persistence can reuse the
@@ -122,6 +126,21 @@ func validateImportedAccountParams(params db.CreateImportedAccountParams,
 	}
 
 	return pubKey, addrSchema, nil
+}
+
+// parseImportedAccountKey decodes the account public key and rejects extended
+// private key payloads on imported account creation.
+func parseImportedAccountKey(rawKey []byte) (*hdkeychain.ExtendedKey, error) {
+	pubKey, err := hdkeychain.NewKeyFromString(string(rawKey))
+	if err != nil {
+		return nil, fmt.Errorf("parse account public key: %w", err)
+	}
+
+	if pubKey.IsPrivate() {
+		return nil, errImportedAccountWithPriv
+	}
+
+	return pubKey, nil
 }
 
 // putImportedAccount writes a validated imported account using waddrmgr's
