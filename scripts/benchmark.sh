@@ -63,6 +63,8 @@ case "$bench_method" in
         bench_has_legacy=0
         bench_supports_profile=0
         ;;
+    new-account) bench_api=NewAccount; bench_supports_profile=0 ;;
+    import-account) bench_api=ImportAccount; bench_supports_profile=0 ;;
 esac
 
 # Named collections select a fresh native leaf only without an explicit pair.

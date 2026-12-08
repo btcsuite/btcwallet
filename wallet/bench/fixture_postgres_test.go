@@ -103,6 +103,25 @@ type sqlDerivedBranchBaseline struct {
 
 // sqlAccountScopeBaseline records the open PostgreSQL reset connection and
 // pre-iteration key-scope state so account creation writes reset cleanly.
+type sqlAccountScopeBaseline struct {
+	// conn holds the dedicated PostgreSQL connection closed at cleanup.
+	conn *pgx.Conn
+
+	// walletID identifies the restored benchmark wallet row.
+	walletID int64
+
+	// scopeID identifies the key_scopes row restored after each iteration.
+	scopeID int64
+
+	// nextAccountNumber stores the scope counter restored after deletions.
+	nextAccountNumber int64
+
+	// maxAccountID stores the highest seeded account ID in this scope.
+	maxAccountID int64
+}
+
+// openPostgresResetConn opens a dedicated PostgreSQL connection configured with
+// the native wallet search_path and registers cleanup closure.
 func openPostgresResetConn(tb testing.TB, dsn string) *pgx.Conn {
 	tb.Helper()
 
@@ -282,3 +301,126 @@ func deletePostgresDerivedAddresses(ctx context.Context, tx pgx.Tx,
 
 // captureAccountScope snapshots the key scope cursor and maximum seeded
 // account ID before timed NewAccount or ImportAccount writes begin.
+func (f *sqlBenchmarkFixture) captureAccountScope(tb testing.TB,
+	walletID uint32, scope waddrmgr.KeyScope) sqlAccountScopeBaseline {
+
+	tb.Helper()
+
+	var accountScopeID, nextAccountNumber, maxAccountID int64
+
+	conn := openPostgresResetConn(tb, f.config.DataSource)
+
+	const scopeQuery = `
+		SELECT id, next_account_number
+		FROM key_scopes
+		WHERE wallet_id = $1
+			AND purpose = $2
+			AND coin_type = $3
+	`
+
+	err := conn.QueryRow(
+		tb.Context(), scopeQuery, int64(walletID),
+		int64(scope.Purpose), int64(scope.Coin),
+	).Scan(&accountScopeID, &nextAccountNumber)
+	require.NoError(tb, err)
+
+	const maxAccountQuery = `
+		SELECT COALESCE(MAX(id), 0)
+		FROM accounts
+		WHERE wallet_id = $1 AND scope_id = $2
+	`
+
+	err = conn.QueryRow(
+		tb.Context(), maxAccountQuery, int64(walletID), accountScopeID,
+	).Scan(&maxAccountID)
+	require.NoError(tb, err)
+
+	return sqlAccountScopeBaseline{
+		conn:              conn,
+		walletID:          int64(walletID),
+		scopeID:           accountScopeID,
+		nextAccountNumber: nextAccountNumber,
+		maxAccountID:      maxAccountID,
+	}
+}
+
+// reset atomically deletes newly created or imported account rows and restores
+// the key scope account counter on PostgreSQL, failing if no account row was
+// removed.
+func (b sqlAccountScopeBaseline) reset(ctx context.Context) error {
+	tx, err := b.conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin account scope reset: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	// Delete encrypted account secrets before removing parent account rows
+	// and restoring the scope's next-account counter.
+	err = deletePostgresNewAccounts(ctx, tx, b)
+	if err != nil {
+		return err
+	}
+
+	const updateScopeQuery = `
+		UPDATE key_scopes
+		SET next_account_number = $1
+		WHERE id = $2 AND wallet_id = $3
+	`
+
+	tag, err := tx.Exec(
+		ctx, updateScopeQuery, b.nextAccountNumber, b.scopeID,
+		b.walletID,
+	)
+	if err != nil {
+		return fmt.Errorf("restore scope cursor: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("expected 1 updated key scope row, got %d",
+			tag.RowsAffected())
+	}
+
+	return tx.Commit(ctx)
+}
+
+// deletePostgresNewAccounts deletes account_secrets and accounts created after
+// the baseline snapshot in dependency order and verifies at least one account
+// row was removed.
+func deletePostgresNewAccounts(ctx context.Context, tx pgx.Tx,
+	b sqlAccountScopeBaseline) error {
+
+	const deleteSecretsQuery = `
+		DELETE FROM account_secrets
+		WHERE account_id IN (
+			SELECT id
+			FROM accounts
+			WHERE wallet_id = $1 AND scope_id = $2 AND id > $3
+		)
+	`
+
+	_, err := tx.Exec(
+		ctx, deleteSecretsQuery, b.walletID, b.scopeID, b.maxAccountID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete account secrets: %w", err)
+	}
+
+	const deleteAccountsQuery = `
+		DELETE FROM accounts
+		WHERE wallet_id = $1 AND scope_id = $2 AND id > $3
+	`
+
+	tag, err := tx.Exec(
+		ctx, deleteAccountsQuery, b.walletID, b.scopeID, b.maxAccountID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete accounts: %w", err)
+	}
+
+	if tag.RowsAffected() == 0 {
+		return errors.New("expected deleted account rows, got 0")
+	}
+
+	return nil
+}

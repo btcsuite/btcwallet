@@ -79,6 +79,26 @@ type sqlDerivedBranchBaseline struct {
 
 // sqlAccountScopeBaseline records the open SQLite reset connection and
 // pre-iteration key-scope state so account creation writes reset cleanly.
+type sqlAccountScopeBaseline struct {
+	// db holds the dedicated single-connection SQLite handle closed at
+	// benchmark cleanup.
+	db *sql.DB
+
+	// walletID identifies the restored benchmark wallet row.
+	walletID int64
+
+	// scopeID identifies the key_scopes row restored after each iteration.
+	scopeID int64
+
+	// nextAccountNumber stores the scope counter restored after deletions.
+	nextAccountNumber int64
+
+	// maxAccountID stores the highest seeded account ID in this scope.
+	maxAccountID int64
+}
+
+// openSQLiteResetDB opens a dedicated single-connection SQLite handle with WAL,
+// foreign keys, and busy timeout enabled and registers cleanup closure.
 func openSQLiteResetDB(tb testing.TB, dataSource string) *sql.DB {
 	tb.Helper()
 
@@ -291,3 +311,136 @@ func deleteSQLiteAddressesByID(ctx context.Context, tx *sql.Tx,
 
 // captureAccountScope snapshots the key scope cursor and maximum seeded
 // account ID before timed NewAccount or ImportAccount writes begin.
+func (f *sqlBenchmarkFixture) captureAccountScope(tb testing.TB,
+	walletID uint32, scope waddrmgr.KeyScope) sqlAccountScopeBaseline {
+
+	tb.Helper()
+
+	var accountScopeID, nextAccountNumber, maxAccountID int64
+
+	db := openSQLiteResetDB(tb, f.config.DataSource)
+
+	const scopeQuery = `
+		SELECT id, next_account_number
+		FROM key_scopes
+		WHERE wallet_id = ?
+			AND purpose = ?
+			AND coin_type = ?
+	`
+
+	err := db.QueryRowContext(
+		tb.Context(), scopeQuery, int64(walletID),
+		int64(scope.Purpose), int64(scope.Coin),
+	).Scan(&accountScopeID, &nextAccountNumber)
+	require.NoError(tb, err)
+
+	const maxAccountQuery = `
+		SELECT COALESCE(MAX(id), 0)
+		FROM accounts
+		WHERE wallet_id = ? AND scope_id = ?
+	`
+
+	err = db.QueryRowContext(
+		tb.Context(), maxAccountQuery, int64(walletID), accountScopeID,
+	).Scan(&maxAccountID)
+	require.NoError(tb, err)
+
+	return sqlAccountScopeBaseline{
+		db:                db,
+		walletID:          int64(walletID),
+		scopeID:           accountScopeID,
+		nextAccountNumber: nextAccountNumber,
+		maxAccountID:      maxAccountID,
+	}
+}
+
+// reset atomically deletes newly created or imported account rows and restores
+// the key scope account counter on SQLite, failing if no account row was
+// removed.
+func (b sqlAccountScopeBaseline) reset(ctx context.Context) error {
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin account scope reset: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	// Delete encrypted account secrets before removing parent account rows
+	// and restoring the scope's next-account counter.
+	err = deleteSQLiteNewAccounts(ctx, tx, b)
+	if err != nil {
+		return err
+	}
+
+	const updateScopeQuery = `
+		UPDATE key_scopes
+		SET next_account_number = ?
+		WHERE id = ? AND wallet_id = ?
+	`
+
+	res, err := tx.ExecContext(
+		ctx, updateScopeQuery, b.nextAccountNumber, b.scopeID,
+		b.walletID,
+	)
+	if err != nil {
+		return fmt.Errorf("restore scope cursor: %w", err)
+	}
+
+	updated, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated scope count: %w", err)
+	}
+
+	if updated != 1 {
+		return fmt.Errorf("expected 1 updated key scope row, got %d",
+			updated)
+	}
+
+	return tx.Commit()
+}
+
+// deleteSQLiteNewAccounts deletes account_secrets and accounts created after
+// the baseline snapshot in dependency order and verifies at least one account
+// row was removed.
+func deleteSQLiteNewAccounts(ctx context.Context, tx *sql.Tx,
+	b sqlAccountScopeBaseline) error {
+
+	const deleteSecretsQuery = `
+		DELETE FROM account_secrets
+		WHERE account_id IN (
+			SELECT id
+			FROM accounts
+			WHERE wallet_id = ? AND scope_id = ? AND id > ?
+		)
+	`
+
+	_, err := tx.ExecContext(
+		ctx, deleteSecretsQuery, b.walletID, b.scopeID, b.maxAccountID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete account secrets: %w", err)
+	}
+
+	const deleteAccountsQuery = `
+		DELETE FROM accounts
+		WHERE wallet_id = ? AND scope_id = ? AND id > ?
+	`
+
+	res, err := tx.ExecContext(
+		ctx, deleteAccountsQuery, b.walletID, b.scopeID, b.maxAccountID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete accounts: %w", err)
+	}
+
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read deleted account count: %w", err)
+	}
+
+	if deleted == 0 {
+		return errors.New("expected deleted account rows, got 0")
+	}
+
+	return nil
+}
