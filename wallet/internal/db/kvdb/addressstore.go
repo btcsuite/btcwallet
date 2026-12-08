@@ -144,7 +144,7 @@ func derivedAddressInfos(ns walletdb.ReadWriteBucket,
 		return nil, err
 	}
 
-	if params.AccountNumber != nil && accountInfo.AccountNumber == nil {
+	if params.AccountNumber != nil && accountInfo.IsImported {
 		return nil, db.ErrAccountNotFound
 	}
 
@@ -1380,7 +1380,8 @@ func managedAddressInfoWithWatchOnly(
 	}
 
 	derivation, err := managedAddressDerivation(
-		ns, managedAddr, keyScope, accountNumber, accountImported,
+		ns, manager, managedAddr, keyScope, accountNumber,
+		accountImported,
 	)
 	if err != nil {
 		return nil, err
@@ -1391,9 +1392,9 @@ func managedAddressInfoWithWatchOnly(
 		masterFingerprint *uint32
 	)
 	if derivation.hasPath {
-		// Native HD rows carry a scalar fingerprint, including their legacy
-		// zero default. Raw imports have no such origin metadata.
-		masterFingerprint = &derivation.fingerprint
+		// Native derived rows and caller-fingerprinted accounts expose a
+		// fingerprint; omitted-fingerprint imports keep nil.
+		masterFingerprint = derivation.fingerprint
 		accountNumberPtr = derivation.accountNumber
 	}
 
@@ -1421,7 +1422,7 @@ type managedAddrDerivation struct {
 	accountNumber *uint32
 	branch        uint32
 	index         uint32
-	fingerprint   uint32
+	fingerprint   *uint32
 	keyScope      db.KeyScope
 	pubKey        []byte
 	hasPath       bool
@@ -1430,9 +1431,10 @@ type managedAddrDerivation struct {
 // managedAddressDerivation extracts optional HD derivation fields from a
 // managed address, using persisted root metadata when native rows lack it.
 func managedAddressDerivation(
-	ns walletdb.ReadBucket, managedAddr waddrmgr.ManagedAddress,
-	defaultScope db.KeyScope, defaultAccount uint32,
-	accountImported bool) (managedAddrDerivation, error) {
+	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
+	managedAddr waddrmgr.ManagedAddress, defaultScope db.KeyScope,
+	defaultAccount uint32, accountImported bool) (managedAddrDerivation,
+	error) {
 
 	result := managedAddrDerivation{
 		accountNumber: &defaultAccount,
@@ -1457,37 +1459,87 @@ func managedAddressDerivation(
 	result.accountNumber = &path.InternalAccount
 	result.branch = path.Branch
 	result.index = path.Index
-	result.fingerprint = path.MasterKeyFingerprint
 	result.keyScope = db.KeyScope(scope)
 	result.hasPath = true
 
-	// A supplied account's internal native slot cannot establish a hardened
-	// account component; only declaration metadata makes that number known.
+	// Imported XPub children preserve declared numbers when present and
+	// otherwise recover the depth-3 hardened BIP44 index from the stored XPub.
 	if accountImported {
-		_, number, err := readAccountCreatedAt(
-			ns, scope, defaultAccount,
+		number, err := readImportedAddressAccountNumber(
+			ns, manager, scope, defaultAccount,
 		)
 		if err != nil {
-			return result, fmt.Errorf("read account number: %w", err)
+			return result, err
 		}
 
 		result.accountNumber = number
 	}
 
-	// Only derived accounts write this side metadata. Imported and legacy
-	// account children retain their native fingerprint when no entry exists.
-	fingerprint, known, err := getAccountMasterFingerprint(
-		ns, scope, defaultAccount,
+	fingerprint, known, err := resolveChildMasterFingerprint(
+		ns, scope, defaultAccount, accountImported,
+		path.MasterKeyFingerprint,
 	)
 	if err != nil {
-		return result, fmt.Errorf("read child fingerprint: %w", err)
+		return result, err
 	}
 
 	if known {
-		result.fingerprint = fingerprint
+		result.fingerprint = &fingerprint
 	}
 
 	return result, nil
+}
+
+// resolveChildMasterFingerprint resolves a managed child's optional master
+// fingerprint, delegating imported accounts to the shared imported resolver so
+// account and child reads interpret omitted versus explicit zero identically.
+func resolveChildMasterFingerprint(ns walletdb.ReadBucket,
+	scope waddrmgr.KeyScope, internalAccount uint32,
+	accountImported bool, nativeFingerprint uint32) (uint32, bool, error) {
+
+	if accountImported {
+		return resolveImportedMasterFingerprint(
+			ns, scope, internalAccount, nativeFingerprint,
+		)
+	}
+
+	fingerprint, known, err := getAccountMasterFingerprint(
+		ns, scope, internalAccount,
+	)
+	if err != nil {
+		return 0, false, fmt.Errorf("read child fingerprint: %w", err)
+	}
+
+	if known {
+		return fingerprint, true, nil
+	}
+
+	return nativeFingerprint, true, nil
+}
+
+// readImportedAddressAccountNumber reads the BIP44 account number for an
+// imported XPub child, falling back to the persisted depth-3 XPub child index
+// when side metadata does not hold a declared number.
+func readImportedAddressAccountNumber(ns walletdb.ReadBucket,
+	manager waddrmgr.AccountStore, scope waddrmgr.KeyScope,
+	internalAccount uint32) (*uint32, error) {
+
+	_, number, err := readAccountCreatedAt(ns, scope, internalAccount)
+	if err != nil {
+		return nil, fmt.Errorf("read account number: %w", err)
+	}
+
+	if number != nil {
+		return number, nil
+	}
+
+	props, err := manager.AccountProperties(ns, internalAccount)
+	if err != nil {
+		return nil, fmt.Errorf("read imported account properties: %w",
+			err)
+	}
+
+	return importedAccountOriginNumber(props.AccountPubKey), nil
 }
 
 // managedAddressPubKey returns a managed address's public key using its

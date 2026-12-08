@@ -572,6 +572,109 @@ func TestAddressStoreImportedXpubChildHasNoAccountNumber(t *testing.T) {
 	require.True(t, listed.Items[0].IsWatchOnly)
 }
 
+// TestAddressStoreImportedOriginAndFingerprint verifies that KVDB account and
+// child address reads recover depth-3 hardened BIP44 account numbers alongside
+// nil omitted fingerprints and explicit zero fingerprints without changing slot
+// storage.
+func TestAddressStoreImportedOriginAndFingerprint(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Import an omitted-fingerprint depth-3 account-0 XPub alongside
+	// derived account 0 and an explicit-zero-fingerprint depth-3 account-1
+	// XPub, then allocate one child address under each account.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	addrStore := newSpendableAddrMgr(t, dbConn)
+	store := NewStore(dbConn, nil, addrStore)
+	omittedName := "imported-fp-omitted"
+	explicitName := "imported-fp-explicit-zero"
+
+	var zero, one uint32 = 0, 1
+
+	omittedCreated, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			Name:      omittedName,
+			Scope:     db.KeyScopeBIP0084,
+			PublicKey: deriveExternalDepth3PubKey(t, 0xDD, zero),
+		},
+	)
+	require.NoError(t, err)
+
+	omittedChild, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: omittedName,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	explicitCreated, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			Name:              explicitName,
+			Scope:             db.KeyScopeBIP0084,
+			PublicKey:         deriveExternalDepth3PubKey(t, 0xDD, one),
+			MasterFingerprint: &zero,
+		},
+	)
+	require.NoError(t, err)
+
+	explicitChild, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: explicitName,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	// Act: Read both persisted imported accounts and their child addresses.
+	omittedAcct, omittedAcctErr := store.GetAccount(
+		t.Context(), db.GetAccountQuery{
+			Scope:       db.KeyScopeBIP0084,
+			Name:        &omittedName,
+			SkipBalance: true,
+		},
+	)
+	readOmittedChild, omittedChildErr := store.GetAddress(
+		t.Context(), db.GetAddressQuery{
+			ScriptPubKey: omittedChild.ScriptPubKey,
+		},
+	)
+	explicitAcct, explicitAcctErr := store.GetAccount(
+		t.Context(), db.GetAccountQuery{
+			Scope:       db.KeyScopeBIP0084,
+			Name:        &explicitName,
+			SkipBalance: true,
+		},
+	)
+	readExplicitChild, explicitChildErr := store.GetAddress(
+		t.Context(), db.GetAddressQuery{
+			ScriptPubKey: explicitChild.ScriptPubKey,
+		},
+	)
+
+	// Assert: Both accounts and child paths recover their depth-3 account
+	// indices while keeping omitted fingerprints nil and explicit zero as &0.
+	require.NoError(t, omittedAcctErr)
+	require.NoError(t, omittedChildErr)
+	require.NoError(t, explicitAcctErr)
+	require.NoError(t, explicitChildErr)
+	require.Equal(t, &zero, omittedCreated.AccountNumber)
+	require.Equal(t, &zero, omittedAcct.AccountNumber)
+	require.Equal(t, &zero, omittedChild.AccountNumber)
+	require.Equal(t, &zero, readOmittedChild.AccountNumber)
+	require.Equal(t, &one, explicitCreated.AccountNumber)
+	require.Equal(t, &one, explicitAcct.AccountNumber)
+	require.Equal(t, &one, explicitChild.AccountNumber)
+	require.Equal(t, &one, readExplicitChild.AccountNumber)
+	require.Nil(t, omittedAcct.MasterKeyFingerprint)
+	require.Nil(t, omittedChild.MasterKeyFingerprint)
+	require.Nil(t, readOmittedChild.MasterKeyFingerprint)
+	require.Equal(t, &zero, explicitAcct.MasterKeyFingerprint)
+	require.Equal(t, &zero, explicitChild.MasterKeyFingerprint)
+	require.Equal(t, &zero, readExplicitChild.MasterKeyFingerprint)
+}
+
 // TestAddressStoreNewDerivedAddressWatchOnlyWallet verifies that derived
 // address metadata inherits wallet-level watch-only mode.
 func TestAddressStoreNewDerivedAddressWatchOnlyWallet(t *testing.T) {
