@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
@@ -217,4 +218,155 @@ func TestListTxDetailsOwnedInputsSharedParent(t *testing.T) {
 	require.Equal(t, []db.TxOwnedInput{
 		{Index: 1, Amount: 60000, AccountName: "shared"},
 	}, details[0].OwnedInputs)
+}
+
+// TestListTxDetailsOwnedInputsListedParent verifies that ListTxDetails
+// resolves owned inputs whose parent is also a listed row, alongside inputs
+// whose parent is outside the range, in input-index order.
+//
+// Scenario:
+//   - An older parent pays the first wallet once. A newer parent pays the
+//     first wallet ten times, the second wallet once, and one external
+//     script. A child one block later spends those outputs out of order.
+//
+// Setup:
+//   - Record the older parent, then the newer parent in both wallets with
+//     each wallet's own credits, then the child in the first wallet.
+//
+// Action:
+//   - List the newer parent's block and the child's block in the first
+//     wallet, leaving the older parent outside the range.
+//
+// Assertions:
+//   - The newer parent carries only the first wallet's outputs, in
+//     output-index order.
+//   - The child carries the first wallet's credits from both parents, in
+//     input-index order, and none for the second wallet's credit, the
+//     external output, or the external input.
+func TestListTxDetailsOwnedInputsListedParent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record an older and a newer parent, then the child.
+	store := NewTestStore(t)
+
+	walletIDs := make([]uint32, 0, 2)
+	addrs := make([][]byte, 0, 2)
+
+	for _, name := range []string{
+		"wallet-list-tx-details-listed-parent-a",
+		"wallet-list-tx-details-listed-parent-b",
+	} {
+		id := newWallet(t, store, name)
+		createDerivedAccount(t, store, id, db.KeyScopeBIP0084, "listed")
+		addr := newDerivedAddress(
+			t, store, id, db.KeyScopeBIP0084, "listed", false,
+		)
+
+		walletIDs = append(walletIDs, id)
+		addrs = append(addrs, addr.ScriptPubKey)
+	}
+
+	const olderHeight = 800
+
+	older := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 70_000, PkScript: addrs[0]}},
+	)
+	olderBlock := CreateBlockFixture(
+		t, store.Queries(), walletIDs[0], olderHeight,
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletIDs[0],
+		Tx:       older,
+		Received: time.Unix(1710008000, 0),
+		Block:    &olderBlock,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	}))
+
+	// Outputs 0-9 pay the first wallet, 10 the second, and 11 nobody.
+	// Credits are inserted in map order, and ten of them make an order that
+	// matches output order unlikely.
+	const firstCreditCount = 10
+
+	newerOutputs := make([]*wire.TxOut, 0, firstCreditCount+2)
+	firstCredits := make(map[uint32]address.Address, firstCreditCount)
+	wantOutputs := make([]db.TxOwnedOutput, 0, firstCreditCount)
+
+	for i := range uint32(firstCreditCount) {
+		amount := 80_000 + int64(i)
+		newerOutputs = append(newerOutputs, &wire.TxOut{
+			Value: amount, PkScript: addrs[0],
+		})
+		firstCredits[i] = nil
+		wantOutputs = append(wantOutputs, db.TxOwnedOutput{
+			Index:       i,
+			Amount:      btcutil.Amount(amount),
+			AccountName: "listed",
+		})
+	}
+
+	newerOutputs = append(newerOutputs,
+		&wire.TxOut{Value: 80_010, PkScript: addrs[1]},
+		&wire.TxOut{Value: 80_011, PkScript: []byte{0x51}},
+	)
+
+	newer := newRegularTx([]wire.OutPoint{randomOutPoint()}, newerOutputs)
+	newerCredits := []map[uint32]address.Address{firstCredits, {10: nil}}
+
+	for i, id := range walletIDs {
+		block := CreateBlockFixture(t, store.Queries(), id, olderHeight+1)
+		require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+			WalletID: id,
+			Tx:       newer,
+			Received: time.Unix(1710008010, 0),
+			Block:    &block,
+			Status:   db.TxStatusPublished,
+			Credits:  newerCredits[i],
+		}))
+	}
+
+	newerHash := newer.TxHash()
+	child := newRegularTx(
+		[]wire.OutPoint{
+			{Hash: newerHash, Index: 3},
+			{Hash: older.TxHash(), Index: 0},
+			{Hash: newerHash, Index: 10},
+			randomOutPoint(),
+			{Hash: newerHash, Index: 0},
+			{Hash: newerHash, Index: 11},
+		},
+		[]*wire.TxOut{{Value: 230_000, PkScript: []byte{0x51}}},
+	)
+	childBlock := CreateBlockFixture(
+		t, store.Queries(), walletIDs[0], olderHeight+2,
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletIDs[0],
+		Tx:       child,
+		Received: time.Unix(1710008020, 0),
+		Block:    &childBlock,
+		Status:   db.TxStatusPublished,
+	}))
+
+	// Act: List the newer parent and the child in the first wallet.
+	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
+		WalletID:    walletIDs[0],
+		StartHeight: olderHeight + 1,
+		EndHeight:   olderHeight + 2,
+	})
+
+	// Assert: Each row carries only the first wallet's edges, in order.
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+
+	require.Equal(t, newerHash, details[0].Hash)
+	require.Equal(t, wantOutputs, details[0].OwnedOutputs)
+
+	require.Equal(t, child.TxHash(), details[1].Hash)
+	require.Equal(t, []db.TxOwnedInput{
+		{Index: 0, Amount: 80_003, AccountName: "listed"},
+		{Index: 1, Amount: 70_000, AccountName: "listed"},
+		{Index: 4, Amount: 80_000, AccountName: "listed"},
+	}, details[1].OwnedInputs)
 }
