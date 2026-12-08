@@ -157,6 +157,10 @@ type AddressInfo struct {
 	// outputs affected by conflicting transactions. It is zero when
 	// the caller omits balance calculation.
 	Balance btcutil.Amount
+
+	// accountImported records whether the owning account holds external or
+	// watch-only key material even when the child derives along an HD path.
+	accountImported bool
 }
 
 // AddressDerivation captures the wallet derivation metadata for one address.
@@ -403,13 +407,14 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 	internal := storeAddr.HasDerivationPath && storeAddr.Branch == 1
 
 	info := AddressInfo{
-		Addr:       addr,
-		AddrType:   addrType,
-		Imported:   !storeAddr.HasDerivationPath,
-		Internal:   internal,
-		Compressed: storeAddressPubKeyCompressed(storeAddr.PubKey),
-		Used:       storeAddr.IsUsed,
-		Balance:    storeAddr.Balance,
+		Addr:            addr,
+		AddrType:        addrType,
+		Imported:        !storeAddr.HasDerivationPath,
+		Internal:        internal,
+		Compressed:      storeAddressPubKeyCompressed(storeAddr.PubKey),
+		Used:            storeAddr.IsUsed,
+		Balance:         storeAddr.Balance,
+		accountImported: storeAddr.HasDerivationPath && storeAddr.IsImported,
 	}
 
 	if len(storeAddr.PubKey) == 0 {

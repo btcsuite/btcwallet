@@ -3674,9 +3674,9 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 		ctx, custodyParams(numberedTx, prevOut),
 	)
 
-	// Assert retaining a supplied path grants no private key: the numbered
-	// account reaches its empty-secret check and produces no unlocking data.
-	require.ErrorIs(h, err, wallet.ErrWatchOnlyAccount)
+	// Assert retaining a supplied path grants no private key: imported
+	// account children never derive local signing authority.
+	require.ErrorIs(h, err, wallet.ErrNoAssocPrivateKey)
 	require.Nil(h, unlocking)
 }
 

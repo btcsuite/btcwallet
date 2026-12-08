@@ -3577,3 +3577,38 @@ func TestSpendingScriptFromStoredDecodedCleanupAmbiguous(t *testing.T) {
 		require.Equal(t, make([]byte, len(leaf.Script)), leaf.Script)
 	}
 }
+
+// TestCanUseAddressInfoDerivationRejectsImportedAccount verifies that an
+// imported-XPub child carrying account 0 cannot satisfy local derivation
+// checks or select account zero's private key for signing.
+func TestCanUseAddressInfoDerivationRejectsImportedAccount(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build an imported account-0 BIP84 child address metadata
+	// record with an explicit fingerprint so Derivation is populated.
+	accountZero := uint32(0)
+	_, script, pubBytes := expectedStoreAddress(
+		t, storeDerivationAccountPubKey(t), db.WitnessPubKey, 0, 0,
+	)
+	info, err := addressInfoFromStoreAddress(&db.AddressInfo{
+		AccountNumber:        &accountZero,
+		MasterKeyFingerprint: &accountZero,
+		KeyScope:             db.KeyScope(waddrmgr.KeyScopeBIP0084),
+		AddrType:             db.WitnessPubKey,
+		IsImported:           true,
+		HasDerivationPath:    true,
+		ScriptPubKey:         script,
+		PubKey:               pubBytes,
+	}, &chainParams, btcec.ParsePubKey)
+	require.NoError(t, err)
+	require.NotNil(t, info.Derivation)
+
+	// Act: Probe local derivation eligibility and vault key selection.
+	canDerive := canUseAddressInfoDerivation(info)
+	selector, _, keyErr := addressKey(info, script)
+
+	// Assert: Imported account custody refuses local signing derivation.
+	require.False(t, canDerive)
+	require.Nil(t, selector)
+	require.ErrorIs(t, keyErr, ErrNoAssocPrivateKey)
+}
