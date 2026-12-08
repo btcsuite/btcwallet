@@ -480,8 +480,8 @@ func (s *syncer) refreshLiveWatches(ctx context.Context,
 	return sub.WatchOutputs(ctx, outpoints)
 }
 
-// watchAddress decodes a receiving script for live and recovery watches.
-// Both paths select the first address using this Wallet's network.
+// watchAddress selects the first address in a stored watch script using the
+// wallet's network. Native KVDB recovery loads addresses directly.
 func (s *syncer) watchAddress(script []byte) (address.Address, error) {
 	_, addrs, _, err := txscript.ExtractPkScriptAddrs(script, s.cfg.ChainParams)
 	if err != nil {
