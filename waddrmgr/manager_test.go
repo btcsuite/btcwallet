@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/davecgh/go-spew/spew"
+	dcrdschnorr "github.com/decred/dcrd/dcrec/secp256k1/v4/schnorr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1409,7 +1411,7 @@ func testNewAccount(tc *testContext) bool {
 		// Creating new accounts in watching-only mode should return ErrWatchingOnly
 		err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-			_, err := tc.manager.NewAccount(ns, "test")
+			_, err := tc.manager.NewAccount(ns, "acct-watch-only")
 			return err
 		})
 		if !checkManagerError(
@@ -1424,7 +1426,7 @@ func testNewAccount(tc *testContext) bool {
 	// Creating new accounts when wallet is locked should return ErrLocked
 	err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		_, err := tc.manager.NewAccount(ns, "test")
+		_, err := tc.manager.NewAccount(ns, "acct-locked")
 		return err
 	})
 	if !checkManagerError(
@@ -1507,7 +1509,7 @@ func testNewAccount(tc *testContext) bool {
 func testLookupAccount(tc *testContext) bool {
 	// Lookup accounts created earlier in testNewAccount
 	expectedAccounts := map[string]uint32{
-		defaultAccountName:      DefaultAccountNum,
+		DefaultAccountName:      DefaultAccountNum,
 		ImportedAddrAccountName: ImportedAddrAccount,
 	}
 
@@ -1778,7 +1780,7 @@ func testManagerAPI(tc *testContext, caseCreatedWatchingOnly bool) {
 
 		testNewAccount(tc)
 		expectedAccounts := map[string]uint32{
-			defaultAccountName: DefaultAccountNum,
+			DefaultAccountName: DefaultAccountNum,
 		}
 		testLookupExpectedAccount(tc, expectedAccounts, 0)
 		//testForEachAccount(tc)
@@ -1844,11 +1846,15 @@ func testConvertWatchingOnly(tc *testContext) bool {
 	// Run all of the manager API tests against the converted manager and
 	// close it. We'll also retrieve the default scope (BIP0044) from the
 	// manager in order to use.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		tc.t.Errorf("unable to fetch bip 44 scope %v", err)
 		return false
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(tc.t, ok)
+
 	testManagerAPI(&testContext{
 		t:               tc.t,
 		caseName:        tc.caseName,
@@ -1874,11 +1880,14 @@ func testConvertWatchingOnly(tc *testContext) bool {
 	}
 	defer mgr.Close()
 
-	scopedMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		tc.t.Errorf("unable to fetch bip 44 scope %v", err)
 		return false
 	}
+
+	scopedMgr, ok = sMgr.(*ScopedKeyManager)
+	require.True(tc.t, ok)
 
 	testManagerAPI(&testContext{
 		t:               tc.t,
@@ -1961,7 +1970,7 @@ func TestManager(t *testing.T) {
 		{
 			name:                "created with seed",
 			createdWatchingOnly: false,
-			rootKey:             rootKey,
+			rootKey:             testRootKey(t),
 			privPassphrase:      privPassphrase,
 		},
 		{
@@ -2049,10 +2058,13 @@ func testManagerCase(t *testing.T, caseName string,
 		return
 	}
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		t.Fatalf("(%s) unable to fetch default scope: %v", caseName, err)
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	if caseCreatedWatchingOnly {
 		accountKey := deriveTestAccountKey(t)
@@ -2070,7 +2082,7 @@ func testManagerCase(t *testing.T, caseName string,
 		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 			_, err = scopedMgr.NewAccountWatchingOnly(
-				ns, defaultAccountName, acctKeyPub, 0, nil,
+				ns, DefaultAccountName, acctKeyPub, 0, nil,
 			)
 			return err
 		})
@@ -2108,10 +2120,13 @@ func testManagerCase(t *testing.T, caseName string,
 	}
 	defer mgr.Close()
 
-	scopedMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		t.Fatalf("(%s) unable to fetch default scope: %v", caseName, err)
 	}
+
+	scopedMgr, ok = sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 	tc := &testContext{
 		t:               t,
 		caseName:        caseName,
@@ -2335,7 +2350,7 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -2374,7 +2389,10 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 				t.Fatalf("unable to fetch scope %v: %v", scope, err)
 			}
 
-			externalAddr, err := sMgr.NextExternalAddresses(
+			scopedMgr, ok := sMgr.(*ScopedKeyManager)
+			require.True(t, ok)
+
+			externalAddr, err := scopedMgr.NextExternalAddresses(
 				ns, DefaultAccountNum, 1,
 			)
 			if err != nil {
@@ -2389,7 +2407,7 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 					ScopeAddrMap[scope].ExternalAddrType)
 			}
 
-			internalAddr, err := sMgr.NextInternalAddresses(
+			internalAddr, err := scopedMgr.NextInternalAddresses(
 				ns, DefaultAccountNum, 1,
 			)
 			if err != nil {
@@ -2421,11 +2439,12 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 		ExternalAddrType: NestedWitnessPubKey,
 		InternalAddrType: WitnessPubKey,
 	}
-	var scopedMgr *ScopedKeyManager
+
+	var sMgr AccountStore
 	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-		scopedMgr, err = mgr.NewScopedKeyManager(ns, testScope, addrSchema)
+		sMgr, err = mgr.NewScopedKeyManager(ns, testScope, addrSchema)
 		if err != nil {
 			return err
 		}
@@ -2435,6 +2454,9 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to read db: %v", err)
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	// The manager was just created, we should be able to look it up within
 	// the root manager.
@@ -2481,7 +2503,7 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 			NestedWitnessPubKey, externalAddr[0].AddrType())
 	}
 
-	_, ok := externalAddr[0].Address().(*address.AddressScriptHash)
+	_, ok = externalAddr[0].Address().(*address.AddressScriptHash)
 	if !ok {
 		t.Fatalf("wrong type: %T", externalAddr[0].Address())
 	}
@@ -2518,10 +2540,13 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 
 	// We should be able to retrieve the new scoped manager that we just
 	// created.
-	scopedMgr, err = mgr.FetchScopedKeyManager(testScope)
+	sMgr, err = mgr.FetchScopedKeyManager(testScope)
 	if err != nil {
 		t.Fatalf("attempt to read created mgr failed: %v", err)
 	}
+
+	scopedMgr, ok = sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	// If we fetch the last generated external address, it should map
 	// exactly to the address that we just generated.
@@ -2577,6 +2602,71 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 	}
 }
 
+// TestManagerLockWipesLastAccountAddresses verifies that locking the root
+// manager also zeroes the cleartext private key bytes held by the account-level
+// last external and internal managed addresses.
+func TestManagerLockWipesLastAccountAddresses(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create and unlock a manager, then warm the default account info
+	// while unlocked so its cached last addresses hold cleartext private keys.
+	teardown, db, mgr := setupManager(t)
+	t.Cleanup(teardown)
+
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		return mgr.Unlock(ns, privPassphrase)
+	})
+	require.NoError(t, err)
+
+	acctStore, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	scopedMgr, ok := acctStore.(*ScopedKeyManager)
+	require.True(t, ok)
+
+	var (
+		lastExternalAddr *managedAddress
+		lastInternalAddr *managedAddress
+	)
+
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+		scopedMgr.mtx.Lock()
+		defer scopedMgr.mtx.Unlock()
+
+		acctInfo, err := scopedMgr.loadAccountInfo(ns, DefaultAccountNum)
+		if err != nil {
+			return err
+		}
+
+		var ok bool
+
+		lastExternalAddr, ok = acctInfo.lastExternalAddr.(*managedAddress)
+		require.True(t, ok)
+
+		lastInternalAddr, ok = acctInfo.lastInternalAddr.(*managedAddress)
+		require.True(t, ok)
+
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, lastExternalAddr.privKeyCT)
+	require.NotEmpty(t, lastInternalAddr.privKeyCT)
+
+	// Act: Lock the root manager, which should wipe all cached cleartext key
+	// material.
+	mgr.mtx.Lock()
+	mgr.lock()
+	mgr.mtx.Unlock()
+
+	// Assert: The account-level last addresses no longer retain cleartext key
+	// bytes.
+	require.Nil(t, lastExternalAddr.privKeyCT)
+	require.Nil(t, lastInternalAddr.privKeyCT)
+}
+
 // TestRootHDKeyNeutering tests that callers are unable to create new scoped
 // managers once the root HD key has been deleted from the database.
 func TestRootHDKeyNeutering(t *testing.T) {
@@ -2594,7 +2684,7 @@ func TestRootHDKeyNeutering(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -2686,7 +2776,7 @@ func TestNewRawAccount(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -2707,10 +2797,13 @@ func TestNewRawAccount(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
 	if err != nil {
 		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0084, err)
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	// With the scoped manager retrieved, we'll attempt to create a new raw
 	// account by number.
@@ -2767,10 +2860,13 @@ func TestNewRawAccountWatchingOnly(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0044, err)
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	accountKey := deriveTestAccountKey(t)
 	if accountKey == nil {
@@ -2796,15 +2892,16 @@ func TestNewRawAccountWatchingOnly(t *testing.T) {
 // TestNewRawAccountHybrid is similar to TestNewRawAccountWatchingOnly
 // except that the manager is created normally with a seed. This test
 // shows that watch-only accounts can be added to managers with
-// non-watch-only accounts.
+// non-watch-only accounts, including extension across unlocking.
 func TestNewRawAccountHybrid(t *testing.T) {
 	t.Parallel()
 
 	teardown, db := emptyDB(t)
 	defer teardown()
 
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
+	// Arrange a locked signing manager, then import an external account and
+	// derive its public children. This loads the watch-only account and its
+	// last-address cache entries that previously broke local unlocking.
 	var mgr *Manager
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
@@ -2812,7 +2909,7 @@ func TestNewRawAccountHybrid(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -2828,10 +2925,13 @@ func TestNewRawAccountHybrid(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	if err != nil {
 		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0044, err)
 	}
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	accountKey := deriveTestAccountKey(t)
 	if accountKey == nil {
@@ -2858,6 +2958,30 @@ func TestNewRawAccountHybrid(t *testing.T) {
 	}
 
 	testNewRawAccount(t, mgr, db, accountNum, scopedMgr)
+
+	// Act by extending the external branch past its next index while locked,
+	// unlocking the local root, and extending again with the root unlocked.
+	// These are the same public extension/unlock paths used by recovery.
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		err := scopedMgr.ExtendExternalAddresses(ns, accountNum, 3)
+		if err != nil {
+			return err
+		}
+
+		err = mgr.Unlock(ns, privPassphrase)
+		if err != nil {
+			return err
+		}
+
+		return scopedMgr.ExtendExternalAddresses(ns, accountNum, 5)
+	})
+
+	// Assert external public derivation remains valid in both lock states
+	// and never prevents the containing signing manager from unlocking.
+	require.NoError(t, err)
+	require.False(t, mgr.IsLocked())
 }
 
 func testNewRawAccount(t *testing.T, _ *Manager, db walletdb.DB,
@@ -2932,7 +3056,7 @@ func TestDeriveFromKeyPathCache(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -2951,10 +3075,13 @@ func TestDeriveFromKeyPathCache(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
 	require.NoError(
 		t, err, "unable to fetch scope %v: %v", KeyScopeBIP0044, err,
 	)
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	keyPath := DerivationPath{
 		InternalAccount: 0,
@@ -3049,10 +3176,13 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+	sMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
 	require.NoError(
 		t, err, "unable to fetch scope %v: %v", KeyScopeBIP0086, err,
 	)
+
+	scopedMgr, ok := sMgr.(*ScopedKeyManager)
+	require.True(t, ok)
 
 	externalPath := DerivationPath{
 		InternalAccount: 0,
@@ -3172,7 +3302,7 @@ func TestManagedAddressValidation(t *testing.T) {
 			return err
 		}
 		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
+			ns, testRootKey(t), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -3256,11 +3386,14 @@ func TestManagedAddressValidation(t *testing.T) {
 				scope)
 
 			t.Run(testName, func(t *testing.T) {
-				scopedMgr, err := mgr.FetchScopedKeyManager(scope)
+				sMgr, err := mgr.FetchScopedKeyManager(scope)
 				require.NoError(
 					t, err, "unable to fetch scope %v: %v",
 					KeyScopeBIP0086, err,
 				)
+
+				scopedMgr, ok := sMgr.(*ScopedKeyManager)
+				require.True(t, ok)
 
 				var addr ManagedAddress
 
@@ -3300,4 +3433,576 @@ func TestManagedAddressValidation(t *testing.T) {
 		}
 	}
 
+}
+
+// TestNewScopedKeyManagerCommit verifies a new scope stays transaction-local
+// until commit, so rollback cannot publish its manager or address-type indexes.
+func TestNewScopedKeyManagerCommit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		txErr error
+	}{
+		{
+			name: "commit",
+		},
+		{
+			name:  "rollback",
+			txErr: walletdb.ErrDryRunRollBack,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: unlock a real manager whose canonical scopes are
+			// already loaded, then retain its address-type indexes before
+			// creating the absent purpose-1017 scope in either outcome.
+			cleanup, db, mgr := setupManager(t)
+			t.Cleanup(cleanup)
+
+			err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+				return mgr.Unlock(
+					tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase,
+				)
+			})
+			require.NoError(t, err)
+
+			scope := KeyScope{Purpose: 1017, Coin: 0}
+			schema := ScopeAddrMap[KeyScopeBIP0084]
+			external := append([]KeyScope(nil),
+				mgr.ScopesForExternalAddrType(schema.ExternalAddrType)...)
+			internal := append([]KeyScope(nil),
+				mgr.ScopesForInternalAddrTypes(schema.InternalAddrType)...)
+
+			// Act: create the scope and capture its global visibility
+			// before the transaction chooses commit or rollback. Retain
+			// the returned manager independently of global registration.
+			var scoped AccountStore
+
+			var duringLookup error
+
+			var duringExternal, duringInternal []KeyScope
+
+			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				var err error
+
+				scoped, err = mgr.NewScopedKeyManager(
+					tx.ReadWriteBucket(waddrmgrNamespaceKey), scope, schema,
+				)
+				if err != nil {
+					return err
+				}
+
+				_, duringLookup = mgr.FetchScopedKeyManager(scope)
+				duringExternal = append([]KeyScope(nil),
+					mgr.ScopesForExternalAddrType(schema.ExternalAddrType)...)
+				duringInternal = append([]KeyScope(nil),
+					mgr.ScopesForInternalAddrTypes(schema.InternalAddrType)...)
+
+				return tc.txErr
+			})
+
+			// Assert: neither outcome publishes before commit. Rollback
+			// retains the original indexes; success publishes the exact
+			// returned manager and both of its address-type entries.
+			require.NotNil(t, scoped)
+			require.True(t, IsError(duringLookup, ErrScopeNotFound))
+			require.Equal(t, external, duringExternal)
+			require.Equal(t, internal, duringInternal)
+
+			registered, lookupErr := mgr.FetchScopedKeyManager(scope)
+			if tc.txErr != nil {
+				require.ErrorIs(t, err, tc.txErr)
+				require.True(t, IsError(lookupErr, ErrScopeNotFound))
+				require.Nil(t, registered)
+				require.Equal(t, external,
+					mgr.ScopesForExternalAddrType(schema.ExternalAddrType))
+				require.Equal(t, internal,
+					mgr.ScopesForInternalAddrTypes(schema.InternalAddrType))
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NoError(t, lookupErr)
+			require.Same(t, scoped, registered)
+			require.Contains(t,
+				mgr.ScopesForExternalAddrType(schema.ExternalAddrType), scope)
+			require.Contains(t,
+				mgr.ScopesForInternalAddrTypes(schema.InternalAddrType), scope)
+		})
+	}
+}
+
+// TestManagerImportConcurrentLockSuccess verifies that importing public keys
+// with earlier start blocks concurrently with Manager Lock and Unlock cycles
+// never deadlocks on s.mtx -> m.mtx lock inversions or races on startBlock.
+func TestManagerImportConcurrentLockSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a manager with a non-zero initial start block height
+	// and pre-generate distinct public keys so every ImportPublicKey call
+	// rewinds startBlock and exercises maybeUpdateStartBlock.
+	cleanup, db, mgr := setupManager(t)
+	t.Cleanup(cleanup)
+
+	const iterations = 25
+
+	mgr.mtx.Lock()
+	mgr.syncState.startBlock = BlockStamp{Height: iterations + 10}
+	mgr.mtx.Unlock()
+
+	scoped, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	pubKeys := make([]*btcec.PublicKey, iterations)
+	for i := range iterations {
+		privKey, genErr := btcec.NewPrivateKey()
+		require.NoError(t, genErr)
+
+		pubKeys[i] = privKey.PubKey()
+	}
+
+	var wg sync.WaitGroup
+
+	errCh := make(chan error, 2)
+
+	// Act: Import distinct public keys at strictly decreasing block heights
+	// concurrently with repeated Unlock and Lock cycles.
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for i, pubKey := range pubKeys {
+			bs := &BlockStamp{Height: int32(iterations - i)}
+
+			importErr := walletdb.Update(db, func(
+				tx walletdb.ReadWriteTx) error {
+
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+				_, err := scoped.ImportPublicKey(ns, pubKey, bs)
+
+				return err
+			})
+			if importErr != nil {
+				errCh <- importErr
+
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for range iterations {
+			unlockErr := walletdb.View(db, func(
+				tx walletdb.ReadTx) error {
+
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+				return mgr.Unlock(ns, privPassphrase)
+			})
+			if unlockErr != nil {
+				errCh <- unlockErr
+
+				return
+			}
+
+			lockErr := mgr.Lock()
+			if lockErr != nil {
+				errCh <- lockErr
+
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+
+	// Assert: Every concurrent import and Lock/Unlock cycle completed
+	// without error or deadlock, and startBlock rewound to the earliest
+	// imported height.
+	for loopErr := range errCh {
+		require.NoError(t, loopErr)
+	}
+
+	mgr.mtx.RLock()
+	gotHeight := mgr.syncState.startBlock.Height
+	mgr.mtx.RUnlock()
+	require.Equal(t, int32(1), gotHeight)
+}
+
+// runConcurrentAddressKeyReads exercises public address-key readers
+// (ManagedPubKeyAddressHasPrivateKey, ManagedAddressSecret, and Validate) for
+// iterations cycles, returning the first unexpected error.
+func runConcurrentAddressKeyReads(db walletdb.DB, scoped *ScopedKeyManager,
+	pendingPubAddr ManagedPubKeyAddress,
+	validatable ValidatableManagedAddress, validatePriv *btcec.PrivateKey,
+	iterations int) error {
+
+	var msg [32]byte
+
+	readAddrSecret := func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		_, _, _, secErr := scoped.ManagedAddressSecret(
+			ns, pendingPubAddr.Address(),
+		)
+
+		return secErr
+	}
+
+	for range iterations {
+		_, hasErr := ManagedPubKeyAddressHasPrivateKey(pendingPubAddr)
+		if hasErr != nil {
+			return hasErr
+		}
+
+		secErr := walletdb.View(db, readAddrSecret)
+		if secErr != nil {
+			return secErr
+		}
+
+		// Repopulate validateAddr's cleartext cache whenever the
+		// manager is unlocked so Validate contends with Lock wiping
+		// a.privKeyCT.
+		_, privErr := validatable.PrivKey()
+		if privErr != nil && !IsError(privErr, ErrLocked) {
+			return privErr
+		}
+
+		valErr := validatable.Validate(msg, validatePriv)
+		if valErr != nil && !errors.Is(valErr, ErrInvalidSignature) {
+			return valErr
+		}
+	}
+
+	return nil
+}
+
+// runConcurrentLockUnlockCycles repeatedly unlocks and locks mgr for
+// iterations cycles, returning the first error encountered.
+func runConcurrentLockUnlockCycles(db walletdb.DB, mgr *Manager,
+	iterations int) error {
+
+	unlockMgr := func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+		return mgr.Unlock(ns, privPassphrase)
+	}
+
+	for range iterations {
+		unlockErr := walletdb.View(db, unlockMgr)
+		if unlockErr != nil {
+			return unlockErr
+		}
+
+		lockErr := mgr.Lock()
+		if lockErr != nil {
+			return lockErr
+		}
+	}
+
+	return nil
+}
+
+// TestManagerUnlockConcurrentReadersSuccess verifies that concurrent
+// AccountProperties reads and public address-key readers never race with
+// Manager Unlock and Lock transitions over cached account state, pending
+// deriveOnUnlock entries, and managedAddress private-key fields.
+func TestManagerUnlockConcurrentReadersSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive one unlocked BIP-0084 address with its private key
+	// for concurrent Validate calls, then lock and queue a second address
+	// in deriveOnUnlock so concurrent readers contend with Unlock/Lock.
+	cleanup, db, mgr := setupManager(t)
+	t.Cleanup(cleanup)
+
+	acctStore, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	scoped, ok := acctStore.(*ScopedKeyManager)
+	require.True(t, ok)
+
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+		return mgr.Unlock(ns, privPassphrase)
+	})
+	require.NoError(t, err)
+
+	nextExternal := func() ManagedAddress {
+		var derived ManagedAddress
+
+		updateErr := walletdb.Update(db, func(
+			tx walletdb.ReadWriteTx) error {
+
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			addrs, nextErr := scoped.NextExternalAddresses(
+				ns, DefaultAccountNum, 1,
+			)
+			if nextErr != nil {
+				return nextErr
+			}
+
+			derived = addrs[0]
+
+			return nil
+		})
+		require.NoError(t, updateErr)
+
+		return derived
+	}
+
+	validateAddr := nextExternal()
+
+	validatable, ok := validateAddr.(ValidatableManagedAddress)
+	require.True(t, ok)
+
+	validatePriv, err := validatable.PrivKey()
+	require.NoError(t, err)
+	t.Cleanup(validatePriv.Zero)
+
+	require.NoError(t, mgr.Lock())
+
+	pendingAddr := nextExternal()
+
+	pendingPubAddr, ok := pendingAddr.(ManagedPubKeyAddress)
+	require.True(t, ok)
+
+	const (
+		numPropReaders = 4
+		iterations     = 25
+	)
+
+	var wg sync.WaitGroup
+
+	errCh := make(chan error, numPropReaders+2)
+
+	// Act: Run concurrent AccountProperties readers, public address-key
+	// readers (ManagedPubKeyAddressHasPrivateKey, ManagedAddressSecret,
+	// and Validate), and repeated Unlock/Lock cycles.
+	readAccountProps := func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		_, propErr := scoped.AccountProperties(ns, DefaultAccountNum)
+
+		return propErr
+	}
+
+	for range numPropReaders {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for range iterations {
+				viewErr := walletdb.View(db, readAccountProps)
+				if viewErr != nil {
+					errCh <- viewErr
+
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		readErr := runConcurrentAddressKeyReads(
+			db, scoped, pendingPubAddr, validatable, validatePriv,
+			iterations,
+		)
+		if readErr != nil {
+			errCh <- readErr
+		}
+	}()
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		cycleErr := runConcurrentLockUnlockCycles(db, mgr, iterations)
+		if cycleErr != nil {
+			errCh <- cycleErr
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+
+	// Assert: Every concurrent AccountProperties read, address-key read,
+	// and Lock/Unlock cycle succeeded without unexpected errors or races.
+	for loopErr := range errCh {
+		require.NoError(t, loopErr)
+	}
+}
+
+// TestScopedAddressCallbackAllowsLockTransitions verifies that a scoped
+// address callback can complete an unlock and lock cycle and read another
+// scope before returning.
+func TestScopedAddressCallbackAllowsLockTransitions(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a locked manager with one BIP86 address so iteration enters
+	// the callback, and a BIP84 account to read from that callback.
+	cleanup, db, mgr := setupManager(t)
+	t.Cleanup(cleanup)
+
+	iterScope, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+	require.NoError(t, err)
+	readScope, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		_, err := iterScope.NextExternalAddresses(
+			ns, DefaultAccountNum, 1,
+		)
+
+		return err
+	})
+	require.NoError(t, err)
+
+	// Act by waiting for both root transitions inside the callback, then
+	// read the other scope's account through the open read transaction.
+	var props *AccountProperties
+
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		check := func(ManagedAddress) error {
+			// Use a worker so a timeout can release an iterator
+			// that prevents the root transition from finishing.
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+
+				done <- runConcurrentLockUnlockCycles(db, mgr, 1)
+			}()
+
+			// Join after the iterator returns if the wait times out.
+			t.Cleanup(func() { <-done })
+
+			select {
+			case err := <-done:
+				if err != nil {
+					return err
+				}
+			case <-time.After(3 * time.Second):
+				return errors.New("transition blocked by callback")
+			}
+
+			var err error
+
+			props, err = readScope.AccountProperties(
+				ns, DefaultAccountNum,
+			)
+
+			return err
+		}
+
+		return iterScope.ForEachAccountAddress(
+			ns, DefaultAccountNum, check,
+		)
+	})
+
+	// Assert both transitions finished before the callback returned
+	// and the account read reached the other scope.
+	require.NoError(t, err)
+	require.NotNil(t, props)
+}
+
+// TestManagedAddressValidateLockedError verifies that Validate preserves the
+// per-family error contract after the manager locks and clears privKeyCT:
+// ECDSA scopes return ErrInvalidSignature without looping, and Taproot scopes
+// preserve the wrapped schnorr.ErrPrivateKeyIsZero error chain.
+func TestManagedAddressValidateLockedError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		scope   KeyScope
+		wantErr error
+	}{
+		{
+			name:    "locked witness v0 returns invalid signature",
+			scope:   KeyScopeBIP0084,
+			wantErr: ErrInvalidSignature,
+		},
+		{
+			name:    "locked taproot preserves zero private key error",
+			scope:   KeyScopeBIP0086,
+			wantErr: dcrdschnorr.ErrPrivateKeyIsZero,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Derive an unlocked address in the target
+			// scope, retain its private key, then lock the manager
+			// so a.privKeyCT is cleared.
+			cleanup, db, mgr := setupManager(t)
+			t.Cleanup(cleanup)
+
+			scoped, err := mgr.FetchScopedKeyManager(tc.scope)
+			require.NoError(t, err)
+
+			var (
+				validatable ValidatableManagedAddress
+				privKey     *btcec.PrivateKey
+			)
+
+			err = walletdb.Update(db, func(
+				tx walletdb.ReadWriteTx) error {
+
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				unlockErr := mgr.Unlock(ns, privPassphrase)
+				if unlockErr != nil {
+					return unlockErr
+				}
+
+				addrs, nextErr := scoped.NextExternalAddresses(
+					ns, DefaultAccountNum, 1,
+				)
+				if nextErr != nil {
+					return nextErr
+				}
+
+				derived, ok := addrs[0].(ValidatableManagedAddress)
+				if !ok {
+					return errors.New("not validatable")
+				}
+
+				validatable = derived
+				privKey, nextErr = validatable.PrivKey()
+
+				return nextErr
+			})
+			require.NoError(t, err)
+			t.Cleanup(privKey.Zero)
+			require.NoError(t, mgr.Lock())
+
+			// Act: Validate the address after Lock cleared its
+			// cleartext key cache.
+			err = validatable.Validate([32]byte{1}, privKey)
+
+			// Assert: The address family's expected sentinel error
+			// is preserved.
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
 }

@@ -5,8 +5,10 @@
 package waddrmgr
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -16,7 +18,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcwallet/internal/zero"
 	"github.com/btcsuite/btcwallet/walletdb"
 )
@@ -36,6 +37,16 @@ var (
 	// invalid.
 	ErrInvalidSignature = fmt.Errorf("private key sig doesn't validate " +
 		"against pubkey")
+
+	// ErrUnknownSigningMethod is returned when an address type reports a
+	// signing method the current validation path does not understand.
+	ErrUnknownSigningMethod = errors.New("unknown signing method")
+
+	// errUnsupportedManagedPubKeyAddress is returned when a public-key
+	// address implementation cannot expose encrypted private-key state.
+	errUnsupportedManagedPubKeyAddress = errors.New(
+		"unsupported managed pubkey address",
+	)
 )
 
 // AddressType represents the various address types waddrmgr is currently able
@@ -178,6 +189,25 @@ type ManagedPubKeyAddress interface {
 	// imported keys, the first value will be set to false to indicate that
 	// we don't know exactly how the key was derived.
 	DerivationInfo() (KeyScope, DerivationPath, bool)
+}
+
+// ManagedPubKeyAddressHasPrivateKey reports whether the managed public-key
+// address carries encrypted private-key material.
+func ManagedPubKeyAddressHasPrivateKey(addr ManagedPubKeyAddress) (bool,
+	error) {
+
+	managedAddr, ok := addr.(*managedAddress)
+	if !ok {
+		return false, errUnsupportedManagedPubKeyAddress
+	}
+
+	// Read encrypted key occupancy under privKeyMutex so callers inspecting
+	// a cached address do not race with Unlock or ConvertToWatchingOnly.
+	managedAddr.privKeyMutex.Lock()
+	hasPrivKey := len(managedAddr.privKeyEncrypted) > 0
+	managedAddr.privKeyMutex.Unlock()
+
+	return hasPrivKey, nil
 }
 
 // ValidatableManagedAddress is a type of managed pubkey address that can
@@ -499,21 +529,36 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 	// make sure we can generate a signature that verifies under the target
 	// public key.
 	//
-	// TODO(roasbeef): potentially run _all_ checks then see which one
-	// fails?
 	var sig signature
 
-	addrPrivKey, _ := btcec.PrivKeyFromBytes(a.privKeyCT)
+	// Snapshot the cleartext private key under privKeyMutex so concurrent
+	// lock or unlock transitions cannot race with signature validation.
+	a.privKeyMutex.Lock()
+	privKeyCopy := bytes.Clone(a.privKeyCT)
+	a.privKeyMutex.Unlock()
 
-	switch a.addrType {
-	// For the "legacy" addr types, we'll generate an ECDSA signature to
-	// verify against.
-	case NestedWitnessPubKey, PubKeyHash, WitnessPubKey:
+	addrPrivKey, _ := btcec.PrivKeyFromBytes(privKeyCopy)
+	defer addrPrivKey.Zero()
+
+	zero.Bytes(privKeyCopy)
+
+	signingMethod, err := a.addrType.SigningMethod()
+	if err != nil {
+		return err
+	}
+
+	switch signingMethod {
+	case SigningMethodLegacy, SigningMethodWitnessV0:
+		// Return ErrInvalidSignature when the cleartext cache is empty
+		// so ecdsa.Sign is never invoked with a zero scalar, which
+		// loops indefinitely in RFC 6979 signing.
+		if len(privKeyCopy) == 0 {
+			return ErrInvalidSignature
+		}
+
 		sig = ecdsa.Sign(addrPrivKey, msg[:])
 
-	// For the newer taproot addr type, we'll generate a schnorr signature
-	// to verify against.
-	case TaprootPubKey:
+	case SigningMethodTaprootKeySpend:
 		sig, err = schnorr.Sign(addrPrivKey, msg[:])
 		if err != nil {
 			return fmt.Errorf("unable to generate validate "+
@@ -521,8 +566,8 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 		}
 
 	default:
-		return fmt.Errorf("unable to validate addr, unknown type: %v",
-			a.addrType)
+		return fmt.Errorf("%w: %v", ErrUnknownSigningMethod,
+			signingMethod)
 	}
 
 	if !sig.Verify(msg[:], basePubKey) {
@@ -539,81 +584,21 @@ func newManagedAddressWithoutPrivKey(m *ScopedKeyManager,
 	derivationPath DerivationPath, pubKey *btcec.PublicKey, compressed bool,
 	addrType AddressType) (*managedAddress, error) {
 
-	// Create a pay-to-pubkey-hash address from the public key.
-	var pubKeyHash []byte
-	if compressed {
-		pubKeyHash = address.Hash160(pubKey.SerializeCompressed())
-	} else {
-		pubKeyHash = address.Hash160(pubKey.SerializeUncompressed())
+	pubKeyBytes := pubKey.SerializeCompressed()
+	if !compressed {
+		pubKeyBytes = pubKey.SerializeUncompressed()
 	}
 
-	var newAddress address.Address
-	var err error
-
-	switch addrType {
-
-	case NestedWitnessPubKey:
-		// For this address type we'll generate an address which is
-		// backwards compatible to Bitcoin nodes running 0.6.0 onwards, but
-		// allows us to take advantage of segwit's scripting improvements,
-		// and malleability fixes.
-
-		// First, we'll generate a normal p2wkh address from the pubkey hash.
-		witAddr, err := address.NewAddressWitnessPubKeyHash(
-			pubKeyHash, m.rootManager.chainParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Next we'll generate the witness program which can be used as a
-		// pkScript to pay to this generated address.
-		witnessProgram, err := txscript.PayToAddrScript(witAddr)
-		if err != nil {
-			return nil, err
-		}
-
-		// Finally, we'll use the witness program itself as the pre-image
-		// to a p2sh address. In order to spend, we first use the
-		// witnessProgram as the sigScript, then present the proper
-		// <sig, pubkey> pair as the witness.
-		newAddress, err = address.NewAddressScriptHash(
-			witnessProgram, m.rootManager.chainParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-	case PubKeyHash:
-		newAddress, err = address.NewAddressPubKeyHash(
-			pubKeyHash, m.rootManager.chainParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-	case WitnessPubKey:
-		newAddress, err = address.NewAddressWitnessPubKeyHash(
-			pubKeyHash, m.rootManager.chainParams,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-	case TaprootPubKey:
-		tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
-
-		newAddress, err = address.NewAddressTaproot(
-			schnorr.SerializePubKey(tapKey), m.rootManager.chainParams,
-		)
-		if err != nil {
-			return nil, err
-		}
+	address, err := addrType.AddrFromPubKeyBytes(
+		pubKeyBytes, m.rootManager.chainParams,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	return &managedAddress{
 		manager:          m,
-		address:          newAddress,
+		address:          address,
 		derivationPath:   derivationPath,
 		imported:         false,
 		internal:         false,
@@ -635,8 +620,16 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 	// Encrypt the private key.
 	//
 	// NOTE: The privKeyBytes here are set into the managed address which
-	// are cleared when locked, so they aren't cleared here.
+	// are cleared when locked, so they are only cleared on error paths.
 	privKeyBytes := privKey.Serialize()
+
+	wipePrivKey := true
+	defer func() {
+		if wipePrivKey {
+			zero.Bytes(privKeyBytes)
+		}
+	}()
+
 	privKeyEncrypted, err := s.rootManager.cryptoKeyPriv.Encrypt(privKeyBytes)
 	if err != nil {
 		str := "failed to encrypt private key"
@@ -677,6 +670,8 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 	// imported key, so we can't actually re-derive it to ensure
 	// things match up. As a result, we'll exit early here.
 	if acctInfo == nil || acctInfo.acctKeyPriv == nil {
+		wipePrivKey = false
+
 		return managedAddr, nil
 	}
 
@@ -700,6 +695,8 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 			"failed after rederiving: %w",
 			managedAddr.address, err)
 	}
+
+	wipePrivKey = false
 
 	return managedAddr, nil
 }
@@ -764,6 +761,21 @@ type baseScriptAddress struct {
 	scriptEncrypted []byte
 	scriptClearText []byte
 	scriptMutex     sync.Mutex
+}
+
+// encryptedScript returns the stored, still-encrypted script material for the
+// address. It is nil for watch-only script addresses that persist no script.
+func (a *baseScriptAddress) encryptedScript() []byte {
+	return a.scriptEncrypted
+}
+
+// scriptIsSecret reports whether the stored script ciphertext is encrypted
+// under the script crypto key (CKTScript) rather than the public crypto key
+// (CKTPublic). The base type is used only by pay-to-script-hash addresses,
+// whose script is always secret; witnessScriptAddress overrides this with its
+// per-address flag.
+func (a *baseScriptAddress) scriptIsSecret() bool {
+	return true
 }
 
 var _ clearTextScriptSetter = (*baseScriptAddress)(nil)
@@ -1000,6 +1012,15 @@ func (a *witnessScriptAddress) Script() ([]byte, error) {
 	// script stored in memory can be cleared at any time. Otherwise,
 	// the returned script could be invalidated from under the caller.
 	return a.unlock(cryptoKey)
+}
+
+// scriptIsSecret reports whether the stored script ciphertext is encrypted
+// under the script crypto key (CKTScript) rather than the public crypto key
+// (CKTPublic). It mirrors the key selection in Script above and applies to
+// pay-to-witness-script-hash and (via embedding) taproot script-path
+// addresses, whose secrecy is fixed at import time.
+func (a *witnessScriptAddress) scriptIsSecret() bool {
+	return a.isSecretScript
 }
 
 // Enforce witnessScriptAddress satisfies the ManagedScriptAddress interface.

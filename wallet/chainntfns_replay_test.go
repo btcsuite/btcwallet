@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/require"
@@ -46,19 +47,34 @@ func reorgCoinbase(t *testing.T, tag byte) *wtxmgr.TxRecord {
 func TestDisconnectCoinbaseSpends(t *testing.T) {
 	t.Parallel()
 
-	w, cleanup := testWalletWatchingOnly(t)
-	t.Cleanup(cleanup)
-	t.Cleanup(func() { require.NoError(t, w.db.Close()) })
+	// Arrange a real legacy database with the credited spend graph and
+	// explicit chain responses needed by this rollback scenario.
+	w := testWalletWatchingOnly(t)
+	t.Cleanup(func() {
+		w.StopDeprecated()
+		w.WaitForShutdown()
+		require.NoError(t, w.db.Close())
+	})
 
-	w.chainClient = &reorgChainClient{
-		mockChainClient: &mockChainClient{
-			getBestBlockHeight: 200,
-			getBlockHeader:     &wire.BlockHeader{Timestamp: time.Unix(1, 0)},
-		},
-		blockHashes: map[int64]chainhash.Hash{
-			1: {9}, 2: {2}, 3: {9}, 102: {102},
-		},
+	// Arrange the shared chain mock with exact calls for each rollback.
+	client := &bwmock.Chain{}
+	t.Cleanup(func() { client.AssertExpectations(t) })
+	client.On("Stop").Return().Once()
+	client.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(200), nil,
+	).Twice()
+	client.On("GetBlockHeader", chainParams.GenesisHash).
+		Return(&wire.BlockHeader{Timestamp: time.Unix(1, 0)}, nil).Once()
+
+	for height, hash := range map[int64]chainhash.Hash{
+		1: {9}, 2: {2}, 3: {9}, 102: {102},
+	} {
+		client.On("GetBlockHash", height).Return(&hash, nil).Twice()
 	}
+
+	w.chainClient = client
+	defer w.StopDeprecated()
+
 	old := reorgRecord(t, 60)
 	coinbaseMsg := reorgCoinbase(t, 61).MsgTx
 	// Output 0 stays spent, output 1 becomes unspent when the mixed
@@ -94,7 +110,9 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 	oldBlock, coinbaseBlock := reorgBlock(1), reorgBlock(2)
 	orphanBlock, spendBlock := reorgBlock(3), reorgBlock(102)
 	leaseID := wtxmgr.LockID{1}
-	outpoint := wire.OutPoint{Hash: coinbase.Hash}
+	// This branch uses duration leases. Lock an unspent canonical output
+	// to verify replay retains its lock without confirmation-lease APIs.
+	outpoint := wire.OutPoint{Hash: coinbase.Hash, Index: 1}
 
 	updateErr := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
@@ -102,13 +120,12 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 		addReorgCredit(t, w, tx, coinbase, &coinbaseBlock, false)
 
 		for _, index := range []uint32{1, 2} {
-			require.NoError(t, w.TxStore.AddCredit(
+			require.NoError(t, w.txStore.AddCredit(
 				ns, coinbase, &coinbaseBlock, index, false,
 			))
 		}
 
-		_, err := w.TxStore.LockOutput(ns, leaseID, outpoint, time.Hour,
-			wtxmgr.WithReleaseAfterSpend(200))
+		_, err := w.txStore.LockOutput(ns, leaseID, outpoint, time.Hour)
 		require.NoError(t, err)
 		addReorgCredit(t, w, tx, parent, &spendBlock, true)
 		addReorgCredit(t, w, tx, child, &spendBlock, false)
@@ -118,7 +135,7 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 		addReorgCredit(t, w, tx, orphanPending, nil, false)
 		addReorgCredit(t, w, tx, orphanPendingChild, nil, false)
 		addReorgCredit(t, w, tx, mixed, nil, false)
-		require.NoError(t, w.TxStore.PutTxLabel(ns, parent.Hash, "retained"))
+		require.NoError(t, w.txStore.PutTxLabel(ns, parent.Hash, "retained"))
 
 		return w.connectBlock(tx, oldBlock)
 	})
@@ -127,12 +144,17 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 	// Record the callback that forwards unspent events to public clients.
 	var unspent []wire.OutPoint
 
-	notify := w.TxStore.NotifyUnspent
-	w.TxStore.NotifyUnspent = func(hash *chainhash.Hash, index uint32) {
+	store, ok := w.txStore.(*wtxmgr.Store)
+	require.True(t, ok)
+
+	notify := store.NotifyUnspent
+	store.NotifyUnspent = func(hash *chainhash.Hash, index uint32) {
 		unspent = append(unspent, wire.OutPoint{Hash: *hash, Index: index})
 		notify(hash, index)
 	}
 
+	// Act first with an aborted database update, then retry the same
+	// disconnect so notification delivery is checked at commit time.
 	// An error after successful replay must discard queued notifications
 	// along with the database changes. Retry against the same history.
 	abortErr := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
@@ -152,6 +174,8 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 
 			return err
 		}))
+	// Assert persisted credit/debit metadata, ancestry cleanup, labels,
+	// duration leases, and only committed spentness notifications.
 	// Only removing the mixed-ancestry spend changes spentness. Unchanged
 	// spent and unspent credits must not produce replay notifications.
 	require.ElementsMatch(t, []wire.OutPoint{
@@ -171,7 +195,7 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 			{pending, -1, true, true, 800},
 			{pendingChild, -1, false, false, 700},
 		} {
-			detail, err := w.TxStore.TxDetails(ns, &test.rec.Hash)
+			detail, err := w.txStore.TxDetails(ns, &test.rec.Hash)
 			require.NoError(t, err)
 			require.NotNil(t, detail)
 			require.Equal(t, test.height, detail.Block.Height)
@@ -189,39 +213,39 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 		for _, rec := range []*wtxmgr.TxRecord{
 			orphanCoinbase, orphanPending, orphanPendingChild, mixed,
 		} {
-			detail, err := w.TxStore.TxDetails(ns, &rec.Hash)
+			detail, err := w.txStore.TxDetails(ns, &rec.Hash)
 			require.NoError(t, err)
 			require.Nil(t, detail)
 		}
 
-		cbDetail, err := w.TxStore.TxDetails(ns, &coinbase.Hash)
+		cbDetail, err := w.txStore.TxDetails(ns, &coinbase.Hash)
 		require.NoError(t, err)
 		require.NotNil(t, cbDetail)
 		require.Equal(t, coinbaseBlock, cbDetail.Block)
 		require.Equal(t, coinbase.Received, cbDetail.Received)
 		require.Equal(t, []wtxmgr.CreditRecord{
 			{Amount: 1000, Index: 0, Spent: true},
-			{Amount: 1000, Index: 1},
+			{Amount: 1000, Index: 1, Locked: true},
 			{Amount: 1000, Index: 2},
 		}, cbDetail.Credits)
 
-		label, err := w.TxStore.TxLabel(ns, parent.Hash)
+		label, err := w.txStore.FetchTxLabel(ns, parent.Hash)
 		require.NoError(t, err)
 		require.Equal(t, "retained", label)
 
-		locks, err := w.TxStore.ListLockedOutputs(ns)
+		locks, err := w.txStore.ListLockedOutputs(ns)
 		require.NoError(t, err)
 		require.Len(t, locks, 1)
 		require.Equal(t, leaseID, locks[0].LockID)
-		require.EqualValues(t, 102, locks[0].ConfirmedSpendHeight)
+		require.Equal(t, outpoint, locks[0].Outpoint)
 
-		confirmed, err := w.TxStore.Balance(ns, 1, 200)
+		confirmed, err := w.txStore.Balance(ns, 1, 200)
 		require.NoError(t, err)
-		require.EqualValues(t, 2000, confirmed)
+		require.EqualValues(t, 1000, confirmed)
 
-		total, err := w.TxStore.Balance(ns, 0, 200)
+		total, err := w.txStore.Balance(ns, 0, 200)
 		require.NoError(t, err)
-		require.EqualValues(t, 3600, total)
+		require.EqualValues(t, 2600, total)
 
 		return nil
 	}))
@@ -232,17 +256,32 @@ func TestDisconnectCoinbaseSpends(t *testing.T) {
 func TestDisconnectConflictingSpends(t *testing.T) {
 	t.Parallel()
 
-	w, cleanup := testWalletWatchingOnly(t)
-	t.Cleanup(cleanup)
-	t.Cleanup(func() { require.NoError(t, w.db.Close()) })
+	// Arrange a real legacy database with the credited spend graph and
+	// explicit chain responses needed by this rollback scenario.
+	w := testWalletWatchingOnly(t)
+	t.Cleanup(func() {
+		w.StopDeprecated()
+		w.WaitForShutdown()
+		require.NoError(t, w.db.Close())
+	})
 
-	w.chainClient = &reorgChainClient{
-		mockChainClient: &mockChainClient{
-			getBestBlockHeight: 2,
-			getBlockHeader:     &wire.BlockHeader{Timestamp: time.Unix(1, 0)},
-		},
-		blockHashes: map[int64]chainhash.Hash{1: {9}, 2: {2}},
+	// Arrange the shared chain mock with exact calls for each rollback.
+	client := &bwmock.Chain{}
+	t.Cleanup(func() { client.AssertExpectations(t) })
+	client.On("Stop").Return().Once()
+	client.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(2), nil,
+	).Once()
+	client.On("GetBlockHeader", chainParams.GenesisHash).
+		Return(&wire.BlockHeader{Timestamp: time.Unix(1, 0)}, nil).Once()
+
+	for height, hash := range map[int64]chainhash.Hash{1: {9}, 2: {2}} {
+		client.On("GetBlockHash", height).Return(&hash, nil).Once()
 	}
+
+	w.chainClient = client
+	defer w.StopDeprecated()
+
 	funding := reorgRecord(t, 70)
 	orphan := reorgSpend(t, funding, 900)
 	orphanChild := reorgSpend(t, orphan, 800)
@@ -258,26 +297,29 @@ func TestDisconnectConflictingSpends(t *testing.T) {
 
 			return w.connectBlock(tx, oldBlock)
 		}))
+	// Act by disconnecting the stored orphan through one legacy update.
 	require.NoError(t, walletdb.Update(w.db,
 		func(tx walletdb.ReadWriteTx) error {
 			return w.disconnectBlock(tx, oldBlock)
 		}))
+	// Assert canonical debits and balances survive while the conflicting
+	// orphan spend and its unmined descendants disappear.
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(wtxmgrNamespaceKey)
 		for _, rec := range []*wtxmgr.TxRecord{orphan, orphanChild} {
-			detail, err := w.TxStore.TxDetails(ns, &rec.Hash)
+			detail, err := w.txStore.TxDetails(ns, &rec.Hash)
 			require.NoError(t, err)
 			require.Nil(t, detail)
 		}
 
-		detail, err := w.TxStore.TxDetails(ns, &canonical.Hash)
+		detail, err := w.txStore.TxDetails(ns, &canonical.Hash)
 		require.NoError(t, err)
 		require.EqualValues(t, 2, detail.Block.Height)
 		require.Len(t, detail.Debits, 1)
 		require.EqualValues(t, 1000, detail.Debits[0].Amount)
 
 		for _, minConf := range []int32{0, 1} {
-			balance, err := w.TxStore.Balance(ns, minConf, 2)
+			balance, err := w.txStore.Balance(ns, minConf, 2)
 			require.NoError(t, err)
 			require.EqualValues(t, 700, balance)
 		}
@@ -322,14 +364,30 @@ func (b failingReorgBucket) Put(key, value []byte) error {
 func TestDisconnectReplayFailure(t *testing.T) {
 	t.Parallel()
 
-	w, cleanup := testWalletWatchingOnly(t)
-	t.Cleanup(cleanup)
-	t.Cleanup(func() { require.NoError(t, w.db.Close()) })
+	// Arrange a real legacy database with the credited spend graph and
+	// explicit chain responses needed by this rollback scenario.
+	w := testWalletWatchingOnly(t)
+	t.Cleanup(func() {
+		w.StopDeprecated()
+		w.WaitForShutdown()
+		require.NoError(t, w.db.Close())
+	})
 
-	w.chainClient = &reorgChainClient{
-		mockChainClient: &mockChainClient{getBestBlockHeight: 3},
-		blockHashes:     map[int64]chainhash.Hash{1: {9}, 2: {2}, 3: {3}},
+	// Arrange the shared chain mock with exact calls for each rollback.
+	client := &bwmock.Chain{}
+	t.Cleanup(func() { client.AssertExpectations(t) })
+	client.On("Stop").Return().Once()
+	client.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(3), nil,
+	).Once()
+
+	for height, hash := range map[int64]chainhash.Hash{1: {9}, 2: {2}, 3: {3}} {
+		client.On("GetBlockHash", height).Return(&hash, nil).Once()
 	}
+
+	w.chainClient = client
+	defer w.StopDeprecated()
+
 	records := []*wtxmgr.TxRecord{
 		reorgRecord(t, 80), reorgRecord(t, 81), reorgRecord(t, 82),
 	}
@@ -343,6 +401,7 @@ func TestDisconnectReplayFailure(t *testing.T) {
 
 			return nil
 		}))
+	// Act with a bucket that rejects restoration after rollback begins.
 	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := failingReorgBucket{
 			ReadWriteBucket: tx.ReadWriteBucket(wtxmgrNamespaceKey),
@@ -351,6 +410,8 @@ func TestDisconnectReplayFailure(t *testing.T) {
 
 		return w.rollbackBlockHistory(ns, 1)
 	})
+	// Assert the failed update preserves every original transaction and
+	// balance rather than leaving a partially replayed history.
 	require.ErrorIs(t, err, errReorgWrite)
 	assertReorgHistory(t, w, records, heights)
 }
@@ -360,17 +421,34 @@ func TestDisconnectReplayFailure(t *testing.T) {
 func TestDisconnectOrphanCoinbaseSpend(t *testing.T) {
 	t.Parallel()
 
-	w, cleanup := testWalletWatchingOnly(t)
-	t.Cleanup(cleanup)
-	t.Cleanup(func() { require.NoError(t, w.db.Close()) })
+	// Arrange a real legacy database with the credited spend graph and
+	// explicit chain responses needed by this rollback scenario.
+	w := testWalletWatchingOnly(t)
+	t.Cleanup(func() {
+		w.StopDeprecated()
+		w.WaitForShutdown()
+		require.NoError(t, w.db.Close())
+	})
 
-	w.chainClient = &reorgChainClient{
-		mockChainClient: &mockChainClient{
-			getBestBlockHeight: 102,
-			getBlockHeader:     &wire.BlockHeader{Timestamp: time.Unix(1, 0)},
-		},
-		blockHashes: map[int64]chainhash.Hash{1: {9}, 2: {2}, 102: {9}},
+	// Arrange the shared chain mock with exact calls for each rollback.
+	client := &bwmock.Chain{}
+	t.Cleanup(func() { client.AssertExpectations(t) })
+	client.On("Stop").Return().Once()
+	client.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(102), nil,
+	).Once()
+	client.On("GetBlockHeader", chainParams.GenesisHash).
+		Return(&wire.BlockHeader{Timestamp: time.Unix(1, 0)}, nil).Once()
+
+	for height, hash := range map[int64]chainhash.Hash{
+		1: {9}, 2: {2}, 102: {9},
+	} {
+		client.On("GetBlockHash", height).Return(&hash, nil).Once()
 	}
+
+	w.chainClient = client
+	defer w.StopDeprecated()
+
 	old := reorgRecord(t, 90)
 	coinbase := reorgCoinbase(t, 91)
 	spend := reorgSpend(t, coinbase, 900)
@@ -386,26 +464,29 @@ func TestDisconnectOrphanCoinbaseSpend(t *testing.T) {
 		return w.connectBlock(tx, oldBlock)
 	})
 	require.NoError(t, err)
+	// Act by removing the orphan block and its confirmed descendants.
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		return w.disconnectBlock(tx, oldBlock)
 	})
 	require.NoError(t, err)
+	// Assert the valid coinbase remains mined and its detached spend
+	// chain survives as unmined with its credited balance intact.
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(wtxmgrNamespaceKey)
 		for _, rec := range []*wtxmgr.TxRecord{spend, child} {
-			detail, err := w.TxStore.TxDetails(ns, &rec.Hash)
+			detail, err := w.txStore.TxDetails(ns, &rec.Hash)
 			require.NoError(t, err)
 			require.NotNil(t, detail)
 			require.EqualValues(t, -1, detail.Block.Height)
 			require.Len(t, detail.Credits, 1)
 		}
 
-		detail, err := w.TxStore.TxDetails(ns, &coinbase.Hash)
+		detail, err := w.txStore.TxDetails(ns, &coinbase.Hash)
 		require.NoError(t, err)
 		require.EqualValues(t, 2, detail.Block.Height)
 		require.True(t, detail.Credits[0].Spent)
 
-		balance, err := w.TxStore.Balance(ns, 0, 102)
+		balance, err := w.txStore.Balance(ns, 0, 102)
 		require.NoError(t, err)
 		require.EqualValues(t, 1800, balance)
 
