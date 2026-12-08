@@ -94,7 +94,21 @@ func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
 func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
 	return dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries]{
 		Begin: func(ctx context.Context) (*sql.Tx, error) {
-			return s.db.BeginTx(ctx, nil)
+			// Serialize in-process writers before BeginTx so queued
+			// callers wait in FIFO order with context cancellation
+			// instead of spinning in SQLite's busy_timeout loop.
+			err := s.writeGate.Acquire(ctx, 1)
+			if err != nil {
+				return nil, err
+			}
+
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				s.writeGate.Release(1)
+				return nil, err
+			}
+
+			return tx, nil
 		},
 		Bind: s.queries.WithTx,
 		Commit: func(tx *sql.Tx) error {
@@ -106,6 +120,12 @@ func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
 			return err
 		},
 		Rollback: func(tx *sql.Tx) error {
+			// dbruntime.Write always defers Rollback once after a
+			// successful Begin (including after Commit or panic)
+			// and skips it on Begin failure, so releasing here is
+			// the single post-Begin release point.
+			defer s.writeGate.Release(1)
+
 			return tx.Rollback()
 		},
 	}

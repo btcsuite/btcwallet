@@ -8,9 +8,12 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	db "github.com/btcsuite/btcwallet/wallet/internal/db"
 	dberr "github.com/btcsuite/btcwallet/wallet/internal/db/err"
@@ -18,6 +21,7 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 // TestClassifyErrorReturnsOriginalErrors verifies that SQLite classification
@@ -341,7 +345,11 @@ func TestUpdateWalletCommitOutcome(t *testing.T) {
 			driverMock := &mockUpdateWalletSQL{}
 			driverMock.Test(t)
 			sqlDB := sql.OpenDB(driverMock)
-			store := &Store{db: sqlDB, queries: sqlc.New(sqlDB)}
+			store := &Store{
+				db:        sqlDB,
+				queries:   sqlc.New(sqlDB),
+				writeGate: semaphore.NewWeighted(1),
+			}
 
 			driverMock.On(
 				"Connect", mock.Anything,
@@ -384,4 +392,349 @@ func TestUpdateWalletCommitOutcome(t *testing.T) {
 			)
 		})
 	}
+}
+
+// newWriteGateTestStore creates a real SQLite Store with a multi-connection
+// pool, one wallet, and one derived account, running onFirst once on the first
+// derived-address callback invocation.
+func newWriteGateTestStore(t *testing.T,
+	onFirst func(context.Context) error) (*Store,
+	db.NewDerivedAddressParams) {
+
+	t.Helper()
+
+	const (
+		maxConns        = 4
+		scriptLen       = 22
+		p2wpkhPushData  = 0x14
+		scriptIdxOffset = 2
+		pubKeySize      = 33
+	)
+
+	identity, err := db.NewDatabaseIdentity(
+		&chaincfg.RegressionNetParams, nil,
+	)
+	require.NoError(t, err)
+
+	var firstOnce sync.Once
+
+	deriveAddress := func(ctx context.Context,
+		params db.AddressDerivationParams) (*db.DerivedAddressData,
+		error) {
+
+		var hookErr error
+
+		// Park only the first derivation inside its active write
+		// transaction so tests can coordinate an overlapping waiter
+		// while subsequent derivations proceed unimpeded.
+		firstOnce.Do(func() {
+			hookErr = onFirst(ctx)
+		})
+
+		if hookErr != nil {
+			return nil, hookErr
+		}
+
+		// Encode params.Index into a distinct P2WPKH script so SQLite's
+		// address ownership check does not treat later children as
+		// already owned.
+		script := make([]byte, scriptLen)
+		script[1] = p2wpkhPushData
+		script[scriptIdxOffset] = byte(params.Index)
+
+		return &db.DerivedAddressData{
+			ScriptPubKey: script,
+		}, nil
+	}
+
+	store, err := NewStore(t.Context(), Config{
+		DBPath:         filepath.Join(t.TempDir(), "write-gate.db"),
+		MaxConnections: maxConns,
+		Identity:       identity,
+		DeriveAddress:  deriveAddress,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, store.Close())
+	})
+
+	wallet, err := store.CreateWallet(
+		t.Context(), testWalletParams("write-gate-wallet"),
+	)
+	require.NoError(t, err)
+
+	_, err = store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			WalletID: wallet.ID,
+			Scope:    db.KeyScopeBIP0084,
+			Name:     "default",
+		},
+		func(context.Context, db.KeyScope, uint32,
+			bool) (*db.DerivedAccountData, error) {
+
+			return &db.DerivedAccountData{
+				PublicKey:           make([]byte, pubKeySize),
+				EncryptedPrivateKey: []byte{1},
+			}, nil
+		},
+	)
+	require.NoError(t, err)
+
+	return store, db.NewDerivedAddressParams{
+		WalletID:    wallet.ID,
+		Scope:       db.KeyScopeBIP0084,
+		AccountName: "default",
+	}
+}
+
+// TestNewDerivedAddressSerializesWritersSuccess verifies that overlapping
+// NewDerivedAddress calls serialize through writeGate on a single pooled
+// SQLite connection and complete once the active holder releases the gate.
+func TestNewDerivedAddressSerializesWritersSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Declare the captured synchronization channels outside the
+	// synctest bubble while keeping Store creation and store.Close cleanup
+	// outside so database/sql pool goroutines remain outside the bubble.
+	var firstEntered, releaseFirst chan struct{}
+
+	store, params := newWriteGateTestStore(
+		t, func(ctx context.Context) error {
+			close(firstEntered)
+
+			select {
+			case <-releaseFirst:
+				return nil
+
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		const opTimeout = 5 * time.Second
+
+		// Allocate the captured channels and both writer contexts
+		// inside the bubble so every blocking select case belongs to
+		// the bubble and synctest.Wait can observe durable blocking.
+		firstEntered = make(chan struct{})
+		releaseFirst = make(chan struct{})
+
+		holderCtx, holderCancel := context.WithTimeout(
+			t.Context(), opTimeout,
+		)
+		waiterCtx, waiterCancel := context.WithTimeout(
+			t.Context(), opTimeout,
+		)
+
+		var (
+			releaseOnce sync.Once
+			wg          sync.WaitGroup
+		)
+
+		releaseHolder := func() {
+			releaseOnce.Do(func() {
+				close(releaseFirst)
+			})
+		}
+
+		// Register bounded release-and-join cleanup before launching
+		// either writer so both goroutines exit before store.Close even
+		// if an intermediate assertion fails.
+		t.Cleanup(func() {
+			waiterCancel()
+			holderCancel()
+			releaseHolder()
+			wg.Wait()
+		})
+
+		firstDone := make(chan error, 1)
+		secondDone := make(chan error, 1)
+
+		// Act: Start the first writer and wait until it holds writeGate
+		// inside DeriveAddress, then start the second writer and wait
+		// for it to block deterministically at writeGate admission.
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, err := store.NewDerivedAddress(holderCtx, params)
+			firstDone <- err
+		}()
+
+		select {
+		case <-firstEntered:
+		case err := <-firstDone:
+			require.FailNowf(
+				t, "holder exited before reaching derivation",
+				"err=%v", err,
+			)
+		case <-holderCtx.Done():
+			require.NoError(t, holderCtx.Err())
+		}
+
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, err := store.NewDerivedAddress(waiterCtx, params)
+			secondDone <- err
+		}()
+
+		// Channels and contexts were created inside the bubble, so
+		// synctest.Wait returns only once writer 2 is durably parked on
+		// writeGate.Acquire while writer 1 holds the single connection.
+		synctest.Wait()
+
+		// Assert: Verify writer 2 has not completed and the pool still
+		// uses only one open connection while writer 1 holds the gate.
+		select {
+		case err := <-secondDone:
+			require.FailNowf(
+				t, "queued writer finished early",
+				"err=%v", err,
+			)
+
+		default:
+		}
+
+		stats := store.db.Stats()
+		require.Equal(t, 1, stats.OpenConnections)
+		require.Equal(t, 1, stats.InUse)
+
+		// Act: Release the holder so the queued writer acquires
+		// writeGate and completes on the same pooled connection.
+		releaseHolder()
+
+		firstErr := <-firstDone
+		secondErr := <-secondDone
+
+		// Assert: Both writers succeed without opening a second SQLite
+		// connection.
+		require.NoError(t, firstErr)
+		require.NoError(t, secondErr)
+		require.Equal(t, 1, store.db.Stats().OpenConnections)
+	})
+}
+
+// TestNewDerivedAddressWriteGateTimeoutError verifies that a queued writer
+// waiting on writeGate returns context.DeadlineExceeded promptly without
+// opening a second connection, poisoning store health, or leaking the gate.
+func TestNewDerivedAddressWriteGateTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	const (
+		holderTimeout = 5 * time.Second
+		waiterTimeout = 50 * time.Millisecond
+	)
+
+	// Arrange: Configure a store whose first derivation call blocks on
+	// releaseFirst and register bounded release-and-join cleanup before
+	// launching the holder goroutine so an early assertion failure still
+	// unblocks and joins the holder before the outer store.Close runs.
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	var (
+		releaseOnce sync.Once
+		wg          sync.WaitGroup
+	)
+
+	releaseHolder := func() {
+		releaseOnce.Do(func() {
+			close(releaseFirst)
+		})
+	}
+
+	store, params := newWriteGateTestStore(
+		t, func(ctx context.Context) error {
+			close(firstEntered)
+
+			select {
+			case <-releaseFirst:
+				return nil
+
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	)
+
+	holderCtx, holderCancel := context.WithTimeout(
+		t.Context(), holderTimeout,
+	)
+
+	t.Cleanup(func() {
+		holderCancel()
+		releaseHolder()
+		wg.Wait()
+	})
+
+	firstDone := make(chan error, 1)
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		_, err := store.NewDerivedAddress(holderCtx, params)
+		firstDone <- err
+	}()
+
+	select {
+	case <-firstEntered:
+	case err := <-firstDone:
+		require.FailNowf(
+			t, "holder exited before reaching derivation",
+			"err=%v", err,
+		)
+	case <-holderCtx.Done():
+		require.NoError(t, holderCtx.Err())
+	}
+
+	// Act: Run a second writer with a short deadline while the first writer
+	// still holds writeGate.
+	waiterCtx, waiterCancel := context.WithTimeout(
+		t.Context(), waiterTimeout,
+	)
+	defer waiterCancel()
+
+	_, waiterErr := store.NewDerivedAddress(waiterCtx, params)
+
+	// Assert: The queued writer returns context.DeadlineExceeded without
+	// opening a second connection or marking the store unhealthy.
+	require.ErrorIs(t, waiterErr, context.DeadlineExceeded)
+	require.Equal(t, 1, store.db.Stats().OpenConnections)
+	require.False(t, store.StatsSnapshot().Unhealthy)
+
+	// Act: Release and join the holder, then run a follow-up write to prove
+	// writeGate was not leaked by either writer.
+	releaseHolder()
+
+	var holderErr error
+
+	select {
+	case holderErr = <-firstDone:
+	case <-holderCtx.Done():
+		require.NoError(t, holderCtx.Err())
+	}
+
+	require.NoError(t, holderErr)
+
+	followCtx, followCancel := context.WithTimeout(
+		t.Context(), holderTimeout,
+	)
+	defer followCancel()
+
+	_, followErr := store.NewDerivedAddress(followCtx, params)
+
+	// Assert: Both the holder and follow-up write succeed on one pooled
+	// connection.
+	require.NoError(t, followErr)
+	require.Equal(t, 1, store.db.Stats().OpenConnections)
 }
