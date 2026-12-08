@@ -85,3 +85,79 @@ func BenchmarkListUnspent(b *testing.B) {
 		},
 	)
 }
+
+// BenchmarkLeaseOutput measures LeaseOutput on one native SQL backend while
+// releasing each lease outside the timer.
+func BenchmarkLeaseOutput(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, _ *sqlBenchmarkFixture, w *wallet.Wallet,
+			_ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			point := SQLBenchmarkTarget(b, w).OutPoint
+			lockID := bwtest.NodeBenchmarkLeaseLockID
+			leaseDuration := bwtest.NodeBenchmarkLeaseDuration
+
+			// Release the lease outside timing after each LeaseOutput call so
+			// the next measured lease acquisition always creates a fresh lock.
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					exp, err := w.LeaseOutput(
+						ctx, lockID, point,
+						leaseDuration,
+					)
+					runtime.KeepAlive(exp)
+
+					return err
+				},
+				Reset: func() error {
+					return w.ReleaseOutput(
+						ctx, lockID, point,
+					)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkReleaseOutput measures ReleaseOutput on one native SQL backend after
+// acquiring the output lease outside the timer.
+func BenchmarkReleaseOutput(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, _ *sqlBenchmarkFixture, w *wallet.Wallet,
+			_ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			point := SQLBenchmarkTarget(b, w).OutPoint
+			lockID := bwtest.NodeBenchmarkLeaseLockID
+			leaseDuration := bwtest.NodeBenchmarkLeaseDuration
+
+			// Acquire the lease outside timing before each ReleaseOutput call
+			// so only lock removal enters the measurement window.
+			return bwtest.WriteBenchmarkOps{
+				Prepare: func() error {
+					exp, err := w.LeaseOutput(
+						ctx, lockID, point,
+						leaseDuration,
+					)
+					runtime.KeepAlive(exp)
+
+					return err
+				},
+				Write: func() error {
+					return w.ReleaseOutput(
+						ctx, lockID, point,
+					)
+				},
+			}
+		},
+	)
+}
