@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/pkg/btcunit"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 )
@@ -127,6 +129,142 @@ func BenchmarkBroadcast(b *testing.B) {
 					chain.Reset()
 
 					return w.DeleteUnconfirmedTx(ctx, txHash)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkCreateTransaction measures persistent CreateTransaction authoring on
+// one native SQL backend while resetting the internal change branch outside
+// timing.
+func BenchmarkCreateTransaction(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, fixture *sqlBenchmarkFixture,
+			w *wallet.Wallet, _ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			// Snapshot the BIP86 internal change branch cursor so each untimed
+			// reset deletes the persisted change address and restores the
+			// derivation index without disturbing UTXOs or transactions.
+			branch := fixture.captureDerivedBranch(
+				b, w.ID(), waddrmgr.KeyScopeBIP0086,
+				waddrmgr.DefaultAccountNum, true,
+			)
+			scopedAccount := wallet.ScopedAccount{
+				AccountName: waddrmgr.DefaultAccountName,
+				KeyScope:    waddrmgr.KeyScopeBIP0086,
+			}
+			extScript := bwtest.NodeBenchmarkExternalScript(b)
+			intent := &wallet.TxIntent{
+				Outputs: []wire.TxOut{
+					*wire.NewTxOut(
+						bwtest.NodeBenchmarkSpendAmount,
+						extScript,
+					),
+				},
+				Inputs: &wallet.InputsPolicy{
+					Strategy: wallet.CoinSelectionLargest,
+					MinConfs: bwtest.
+						NodeBenchmarkSpendMinConfs,
+					Source: &scopedAccount,
+				},
+				ChangeSource: &scopedAccount,
+				FeeRate: btcunit.NewSatPerKVByte(
+					bwtest.
+						NodeBenchmarkSpendFeeRateSatPerKVByte,
+				),
+				DryRun: false,
+			}
+
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					tx, err := w.CreateTransaction(
+						ctx, intent,
+					)
+					runtime.KeepAlive(tx)
+
+					return err
+				},
+				Reset: func() error {
+					return branch.reset(ctx)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkFundPsbt measures persistent FundPsbt funding on one native SQL
+// backend while releasing selected input leases and resetting change outside
+// timing.
+func BenchmarkFundPsbt(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, fixture *sqlBenchmarkFixture,
+			w *wallet.Wallet, _ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			// Snapshot the BIP86 internal change branch so each untimed reset
+			// deletes the derived change row after releasing leased inputs.
+			branch := fixture.captureDerivedBranch(
+				b, w.ID(), waddrmgr.KeyScopeBIP0086,
+				waddrmgr.DefaultAccountNum, true,
+			)
+			scopedAccount := wallet.ScopedAccount{
+				AccountName: waddrmgr.DefaultAccountName,
+				KeyScope:    waddrmgr.KeyScopeBIP0086,
+			}
+			packet := bwtest.NewNodeBenchmarkPsbtPacket(
+				b, bwtest.NodeBenchmarkExternalScript(b),
+			)
+			intent := &wallet.FundIntent{
+				Packet: packet,
+				Policy: &wallet.InputsPolicy{
+					Strategy: wallet.CoinSelectionLargest,
+					MinConfs: bwtest.
+						NodeBenchmarkSpendMinConfs,
+					Source: &scopedAccount,
+				},
+				FeeRate: btcunit.NewSatPerKVByte(
+					bwtest.
+						NodeBenchmarkSpendFeeRateSatPerKVByte,
+				),
+				ChangeSource: &scopedAccount,
+				NoLease:      false,
+			}
+
+			var funded *wallet.FundResult
+
+			// Measure persistent PSBT funding with input leases,
+			// then release leases and reset change outside timing
+			// so coin selection keeps seeing the same UTXOs.
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					res, err := w.FundPsbt(ctx, intent)
+					funded = res
+
+					return err
+				},
+				Reset: func() error {
+					ins := funded.Packet.UnsignedTx.TxIn
+					for _, txIn := range ins {
+						op := txIn.PreviousOutPoint
+						err := w.ReleaseOutput(
+							ctx, funded.LeaseID, op,
+						)
+						if err != nil {
+							return err
+						}
+					}
+
+					return branch.reset(ctx)
 				},
 			}
 		},
