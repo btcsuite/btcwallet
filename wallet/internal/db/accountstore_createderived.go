@@ -12,9 +12,9 @@ import (
 )
 
 var (
-	// errNilAccountDerivationFunc is returned when derived account creation
+	// ErrNilAccountDerivationFunc is returned when derived account creation
 	// is called without a derivation callback.
-	errNilAccountDerivationFunc = errors.New(
+	ErrNilAccountDerivationFunc = errors.New(
 		"account derivation callback is nil",
 	)
 
@@ -85,6 +85,50 @@ func (params *CreateDerivedAccountParams) Validate() error {
 					ErrInvalidParam)
 			}
 		}
+	}
+
+	return nil
+}
+
+// Validate validates required batch fields, intra-batch uniqueness, and
+// delegates per-account name, path, and schema rules to
+// CreateDerivedAccountParams.Validate.
+func (params *CreateDerivedAccountsParams) Validate() error {
+	if len(params.Accounts) == 0 {
+		return fmt.Errorf("empty batch accounts: %w", ErrInvalidParam)
+	}
+
+	var (
+		seenNums  = make(map[uint32]struct{}, len(params.Accounts))
+		seenNames = make(map[string]struct{}, len(params.Accounts))
+	)
+	for _, acct := range params.Accounts {
+		num := acct.AccountNumber
+		single := CreateDerivedAccountParams{
+			WalletID:      params.WalletID,
+			Scope:         params.Scope,
+			AddrSchema:    params.AddrSchema,
+			Name:          acct.Name,
+			AccountNumber: &num,
+		}
+
+		err := single.Validate()
+		if err != nil {
+			return err
+		}
+
+		if _, dup := seenNums[num]; dup {
+			return fmt.Errorf("duplicate account number %d: %w",
+				num, ErrInvalidParam)
+		}
+
+		if _, dup := seenNames[acct.Name]; dup {
+			return fmt.Errorf("duplicate account name %q: %w",
+				acct.Name, ErrInvalidParam)
+		}
+
+		seenNums[num] = struct{}{}
+		seenNames[acct.Name] = struct{}{}
 	}
 
 	return nil
@@ -180,13 +224,14 @@ func validateDerivedAccountData(data *DerivedAccountData,
 	return nil
 }
 
-// deriveAndValidate invokes the wallet-supplied derivation callback with
-// the freshly allocated account number and validates the returned
-// material against the wallet's watch-only mode. It returns the same
-// "derive account: ..." wrap on both the callback and validation errors
-// so callers see a single error shape regardless of which step failed.
-func deriveAndValidate(ctx context.Context, scope KeyScope, accNum uint32,
-	walletIsWatchOnly bool,
+// DeriveAndValidateAccount invokes the wallet-supplied derivation callback
+// for the supplied account number and validates the returned material against
+// the wallet's watch-only mode. Callers own account-number allocation
+// ordering. It returns the same "derive account: ..." wrap on both
+// callback and validation errors so callers see a single error shape
+// regardless of which step failed.
+func DeriveAndValidateAccount(ctx context.Context, scope KeyScope,
+	accNum uint32, walletIsWatchOnly bool,
 	deriveFn AccountDerivationFunc) (*DerivedAccountData, error) {
 
 	derived, err := deriveFn(ctx, scope, accNum, walletIsWatchOnly)
@@ -257,7 +302,7 @@ func allocateAndDeriveAccount(ctx context.Context,
 			return 0, nil, err
 		}
 
-		derived, err := deriveAndValidate(
+		derived, err := DeriveAndValidateAccount(
 			ctx, params.Scope, accNum, walletIsWatchOnly, deriveFn,
 		)
 
@@ -317,7 +362,7 @@ func CreateDerivedAccountWithOps(ctx context.Context,
 	deriveFn AccountDerivationFunc) (*AccountInfo, error) {
 
 	if deriveFn == nil {
-		return nil, errNilAccountDerivationFunc
+		return nil, ErrNilAccountDerivationFunc
 	}
 
 	err := params.Validate()
@@ -334,7 +379,9 @@ func CreateDerivedAccountWithOps(ctx context.Context,
 		return nil, fmt.Errorf("wallet watch only: %w", err)
 	}
 
-	scopeID, addrSchema, err := ensureDerivedAccountScope(ctx, params, ops)
+	scopeID, addrSchema, err := EnsureDerivedScope(
+		ctx, params.WalletID, params.Scope, params.AddrSchema, ops,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -374,25 +421,245 @@ func CreateDerivedAccountWithOps(ctx context.Context,
 	), nil
 }
 
-// ensureDerivedAccountScope checks the persisted schema in the creation
-// transaction before allocation, since another creator may have established
-// the scope after public admission.
-func ensureDerivedAccountScope(ctx context.Context,
-	params CreateDerivedAccountParams,
+// EnsureDerivedScope ensures scope exists and verifies its persisted schema
+// in the creation transaction before allocation, since another creator may
+// have established the scope.
+func EnsureDerivedScope(ctx context.Context, walletID uint32, scope KeyScope,
+	reqSchema *ScopeAddrSchema,
 	ops CreateDerivedAccountOps) (int64, ScopeAddrSchema, error) {
 
 	scopeID, schema, err := ops.EnsureScope(
-		ctx, params.WalletID, params.Scope, params.AddrSchema,
+		ctx, walletID, scope, reqSchema,
 	)
 	if err != nil {
 		return 0, ScopeAddrSchema{}, fmt.Errorf("ensure scope: %w", err)
 	}
 
-	if params.AddrSchema != nil && *params.AddrSchema != schema {
+	if reqSchema != nil && *reqSchema != schema {
 		return 0, ScopeAddrSchema{}, fmt.Errorf(
 			"conflicting scope schema: %w", ErrInvalidParam,
 		)
 	}
 
 	return scopeID, schema, nil
+}
+
+// BatchMissingAccount records a missing batch entry and its request index.
+type BatchMissingAccount struct {
+	// Index is the position of Account in params.Accounts.
+	Index int
+
+	// Account is the requested derived account name and exact number.
+	Account BatchDerivedAccount
+}
+
+// BatchDerivedAccountPlan holds request-ordered matches and missing items.
+type BatchDerivedAccountPlan struct {
+	// Results aligns 1:1 with params.Accounts in request order.
+	Results []AccountInfo
+
+	// Missing holds batch entries requiring derivation and insertion.
+	Missing []BatchMissingAccount
+}
+
+// ClassifyBatchDerivedAccounts preserves matching existing derived accounts
+// in scope and rejects name, number, imported, or sync-policy conflicts.
+func ClassifyBatchDerivedAccounts(params CreateDerivedAccountsParams,
+	existingInScope []AccountInfo) (*BatchDerivedAccountPlan, error) {
+
+	byNum := make(map[uint32]AccountInfo, len(existingInScope))
+	byName := make(map[string]struct{}, len(existingInScope))
+
+	for _, acct := range existingInScope {
+		byName[acct.AccountName] = struct{}{}
+		if acct.AccountNumber != nil {
+			byNum[*acct.AccountNumber] = acct
+		}
+	}
+
+	plan := &BatchDerivedAccountPlan{
+		Results: make([]AccountInfo, len(params.Accounts)),
+	}
+
+	// Preserve matching derived entries with zeroed balances; reject any
+	// slot, name, import, or sync-policy conflict before key derivation.
+	for i, req := range params.Accounts {
+		if acct, ok := byNum[req.AccountNumber]; ok {
+			if acct.IsImported || acct.AccountName != req.Name ||
+				acct.NoChainSync != params.NoChainSync {
+
+				return nil, fmt.Errorf("account %d conflict: %w",
+					req.AccountNumber, ErrAccountNumberConflict)
+			}
+
+			acct.ConfirmedBalance = 0
+			acct.UnconfirmedBalance = 0
+			plan.Results[i] = acct
+
+			continue
+		}
+
+		if _, used := byName[req.Name]; used {
+			return nil, fmt.Errorf("account name %q conflict: %w",
+				req.Name, ErrAccountNameConflict)
+		}
+
+		plan.Missing = append(plan.Missing, BatchMissingAccount{
+			Index:   i,
+			Account: req,
+		})
+	}
+
+	return plan, nil
+}
+
+// CreateDerivedAccountsOps adds wallet listing to CreateDerivedAccountOps.
+type CreateDerivedAccountsOps interface {
+	CreateDerivedAccountOps
+	ListWalletAccounts(ctx context.Context, walletID uint32) ([]AccountInfo,
+		error)
+}
+
+// CreateDerivedAccountsWithOps validates, classifies, derives, identity-checks,
+// and atomically inserts missing derived accounts in one backend write tx.
+func CreateDerivedAccountsWithOps(ctx context.Context,
+	params CreateDerivedAccountsParams, ops CreateDerivedAccountsOps,
+	deriveFn AccountDerivationFunc) ([]AccountInfo, error) {
+
+	if deriveFn == nil {
+		return nil, ErrNilAccountDerivationFunc
+	}
+
+	err := params.Validate()
+	if err != nil {
+		return nil, err
+	}
+
+	watchOnly, err := ops.PrepareWalletForAccountCreation(ctx, params.WalletID)
+	if err != nil {
+		return nil, fmt.Errorf("wallet watch only: %w", err)
+	}
+
+	scopeID, schema, err := EnsureDerivedScope(
+		ctx, params.WalletID, params.Scope, params.AddrSchema, ops,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	plan, derived, maxNum, err := prepareBatchAccounts(
+		ctx, params, schema, watchOnly, ops, deriveFn,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(plan.Missing) == 0 {
+		return plan.Results, nil
+	}
+
+	err = commitBatchAccounts(
+		ctx, ops, scopeID, schema, watchOnly, params, plan, maxNum,
+		derived,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return plan.Results, nil
+}
+
+// prepareBatchAccounts loads existing accounts, classifies requested entries,
+// derives missing keys, and verifies wallet-wide XPub identity uniqueness.
+func prepareBatchAccounts(ctx context.Context,
+	params CreateDerivedAccountsParams, schema ScopeAddrSchema,
+	watchOnly bool, ops CreateDerivedAccountsOps,
+	deriveFn AccountDerivationFunc) (*BatchDerivedAccountPlan,
+	[]*DerivedAccountData, uint32, error) {
+
+	allAccts, err := ops.ListWalletAccounts(ctx, params.WalletID)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("list wallet accounts: %w", err)
+	}
+
+	var inScope []AccountInfo
+	for _, a := range allAccts {
+		if a.KeyScope == params.Scope {
+			inScope = append(inScope, a)
+		}
+	}
+
+	plan, err := ClassifyBatchDerivedAccounts(params, inScope)
+	if err != nil || len(plan.Missing) == 0 {
+		return plan, nil, 0, err
+	}
+
+	derived := make([]*DerivedAccountData, len(plan.Missing))
+	cands := make([]AccountInfo, len(plan.Missing))
+	maxNum := plan.Missing[0].Account.AccountNumber
+
+	for i, m := range plan.Missing {
+		d, err := DeriveAndValidateAccount(
+			ctx, params.Scope, m.Account.AccountNumber, watchOnly,
+			deriveFn,
+		)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+
+		derived[i] = d
+		cands[i] = AccountInfo{
+			KeyScope: params.Scope, AddrSchema: schema, PublicKey: d.PublicKey,
+		}
+		maxNum = max(maxNum, m.Account.AccountNumber)
+	}
+
+	err = CheckAccountIdentities(cands, allAccts)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	return plan, derived, maxNum, nil
+}
+
+// commitBatchAccounts advances the scope cursor once and inserts missing rows.
+func commitBatchAccounts(ctx context.Context, ops CreateDerivedAccountsOps,
+	scopeID int64, schema ScopeAddrSchema, watchOnly bool,
+	params CreateDerivedAccountsParams, plan *BatchDerivedAccountPlan,
+	maxNum uint32, derived []*DerivedAccountData) error {
+
+	// Advance scope cursor once to max(created) before inserting rows.
+	_, _, err := allocateAndPreviewAccountNumber(ctx, ops, scopeID, &maxNum)
+	if err != nil {
+		return err
+	}
+
+	for i, m := range plan.Missing {
+		row, err := ops.CreateDerivedAccount(
+			ctx, scopeID, int64(m.Account.AccountNumber),
+			m.Account.Name, params.NoChainSync, derived[i],
+		)
+		if err != nil {
+			return fmt.Errorf("create account: %w", err)
+		}
+
+		accNum, err := derivedAccountNumber(row.AccountNumber)
+		if err != nil {
+			return err
+		}
+
+		acctID, err := optionalAccountID(row.AccountID)
+		if err != nil {
+			return err
+		}
+
+		plan.Results[m.Index] = *BuildAccountInfo(
+			acctID, &accNum, m.Account.Name, false, 0, 0, 0,
+			watchOnly, params.NoChainSync, row.CreatedAt,
+			params.Scope, schema, derived[i].PublicKey,
+			&derived[i].MasterKeyFingerprint, 0, 0,
+		)
+	}
+
+	return nil
 }

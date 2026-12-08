@@ -233,8 +233,8 @@ func resolveMasterFingerprintForAccount(ns walletdb.ReadBucket,
 	return nil, nil //nolint:nilnil // Absence triggers the wallet fallback.
 }
 
-// committedAccountProperties reads an account's waddrmgr properties with the
-// name its snapshot holds. waddrmgr updates its cached account name inside
+// committedAccountProperties reads an account's waddrmgr properties with
+// the name its snapshot holds. waddrmgr updates its cached account name inside
 // the rename transaction, before that transaction commits, so the cache can
 // hold a name this read's snapshot does not. Reading the name from the
 // snapshot keeps a later lookup by that name on the same account.
@@ -269,6 +269,34 @@ func loadAccountInfo(ns walletdb.ReadBucket,
 	if err != nil {
 		return nil, err
 	}
+
+	return buildAccountInfo(
+		ns, scopedMgr, accountNumber, props, walletWatchOnly,
+	)
+}
+
+// loadAccountInfoUncached materializes a db.AccountInfo directly from ns
+// without reading or populating waddrmgr's live account cache.
+func loadAccountInfoUncached(ns walletdb.ReadBucket,
+	scopedMgr waddrmgr.AccountStore, accountNumber uint32,
+	walletWatchOnly bool) (*db.AccountInfo, error) {
+
+	props, err := scopedMgr.AccountPropertiesUncached(ns, accountNumber)
+	if err != nil {
+		return nil, translateAccountErr(err, db.ErrAccountNotFound)
+	}
+
+	return buildAccountInfo(
+		ns, scopedMgr, accountNumber, props, walletWatchOnly,
+	)
+}
+
+// buildAccountInfo populates a db.AccountInfo from preloaded account
+// properties and ns metadata.
+func buildAccountInfo(ns walletdb.ReadBucket,
+	scopedMgr waddrmgr.AccountStore, accountNumber uint32,
+	props *waddrmgr.AccountProperties,
+	walletWatchOnly bool) (*db.AccountInfo, error) {
 
 	accountIsImported, err := scopedMgr.IsImportedAccount(
 		ns, accountNumber,

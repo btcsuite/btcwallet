@@ -330,6 +330,34 @@ type NewAccountParams struct {
 	NoChainSync bool
 }
 
+// BatchAccount selects one exact root-derived account to create or reuse
+// inside NewBatchAccounts.
+type BatchAccount struct {
+	// Name must be valid and unique within the batch scope.
+	Name string
+
+	// AccountNumber selects the exact root-derived account number.
+	AccountNumber AccountNumber
+}
+
+// NewBatchAccountsParams configures atomic single-scope exact derived
+// account creation via NewBatchAccounts.
+type NewBatchAccountsParams struct {
+	// Scope identifies the purpose and coin type used for derivation.
+	Scope waddrmgr.KeyScope
+
+	// AddrSchema specifies both account-key branch types. A new custom scope
+	// requires it; an existing scope requires a match when non-nil.
+	AddrSchema *waddrmgr.ScopeAddrSchema
+
+	// Accounts lists the exact derived accounts to create or verify.
+	Accounts []BatchAccount
+
+	// NoChainSync requests exclusion from automatic chain synchronization
+	// on SQL. KVDB ignores it and reports false.
+	NoChainSync bool
+}
+
 // AccountManager provides a high-level interface for managing wallet
 // accounts.
 //
@@ -375,6 +403,19 @@ type AccountManager interface {
 	// must inspect stored state before retrying, never blindly repeat it.
 	NewAccount(ctx context.Context, params NewAccountParams) (*AccountInfo,
 		error)
+
+	// NewBatchAccounts atomically creates any missing derived accounts within
+	// one key scope and returns the full batch in request order. A new custom
+	// scope requires AddrSchema; existing scopes must match any provided
+	// AddrSchema. On SQL, an existing account matches only when it is derived
+	// with the same name and NoChainSync policy and stays untouched; otherwise
+	// the entire batch fails with ErrAccountAlreadyExists. KVDB ignores
+	// NoChainSync and reports false. ConfirmedBalance and UnconfirmedBalance
+	// are not loaded and are always zero for both newly created and reused
+	// accounts. ErrIndeterminateCommit means persistence may have succeeded;
+	// callers must inspect stored state before retrying.
+	NewBatchAccounts(ctx context.Context,
+		params NewBatchAccountsParams) ([]AccountInfo, error)
 
 	// ListAccounts returns a list of all accounts managed by the wallet.
 	ListAccounts(ctx context.Context) ([]AccountInfo, error)
@@ -519,6 +560,28 @@ func (w *Wallet) accountInfoFromStore(
 	}, nil
 }
 
+// accountInfosFromStore converts internal Store snapshots into wallet-owned
+// public results while preserving a nil slice.
+func (w *Wallet) accountInfosFromStore(
+	infos []db.AccountInfo) ([]AccountInfo, error) {
+
+	if infos == nil {
+		return nil, nil
+	}
+
+	results := make([]AccountInfo, len(infos))
+	for i := range infos {
+		result, err := w.accountInfoFromStore(&infos[i])
+		if err != nil {
+			return nil, err
+		}
+
+		results[i] = *result
+	}
+
+	return results, nil
+}
+
 // formatDerivedAccountPubKey converts a derived non-watch-only BIP-49 or
 // BIP-84 extended public key to its canonical SLIP-0132 version prefix using
 // waddrmgr.ScopeHDVersion. All other scopes return a plain cloned copy without
@@ -564,6 +627,16 @@ type newAccountReq struct {
 	// params carries the caller inputs through the existing admission path.
 	params db.CreateDerivedAccountParams
 	resp   chan accountResp
+}
+
+// newBatchAccountsReq carries batch derived-account inputs and a buffered
+// result across the Wallet's terminal admission boundary.
+type newBatchAccountsReq struct {
+	reqCtx
+
+	// params carries validated caller inputs through the admission path.
+	params db.CreateDerivedAccountsParams
+	resp   chan listAccountsResp
 }
 
 // requireAccountNameAvailable skips balance work because only name occupancy
@@ -676,7 +749,10 @@ func (w *Wallet) NewAccount(ctx context.Context,
 func (w *Wallet) handleNewAccount(req newAccountReq) {
 	// Admission makes Stop drain the persisted-scope read together with the
 	// write. Reject scope conflicts before preparing secrets or mutating Store.
-	err := w.validateNewAccountScope(req.ctx, &req.params)
+	err := w.validateDerivedScope(
+		req.ctx, req.params.Scope, req.params.AddrSchema,
+		req.params.AccountNumber != nil,
+	)
 	if err != nil {
 		req.resp <- accountResp{err: err}
 
@@ -731,23 +807,174 @@ func (w *Wallet) handleNewAccount(req newAccountReq) {
 	}
 }
 
+// NewBatchAccounts atomically creates any missing exact derived accounts in
+// params.Scope and returns the complete batch in request order. A new custom
+// scope requires AddrSchema, and any non-nil AddrSchema on an existing scope
+// must match it. On SQL, an existing account matches only when it is derived
+// with the same name and NoChainSync policy and stays untouched; otherwise
+// the entire batch fails with ErrAccountAlreadyExists. KVDB ignores
+// NoChainSync and reports false. ConfirmedBalance and UnconfirmedBalance
+// are not loaded and are always zero for both newly created and reused
+// accounts. Once admitted, the call waits for the Store outcome even after
+// cancellation; ErrIndeterminateCommit means persistence may have succeeded.
+func (w *Wallet) NewBatchAccounts(ctx context.Context,
+	params NewBatchAccountsParams) ([]AccountInfo, error) {
+
+	err := w.state.validateStarted()
+	if err != nil {
+		return nil, err
+	}
+
+	// A ready receiver must not admit an already-canceled request.
+	err = ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	dbParams, err := validateNewBatchAccounts(w.id, params)
+	if err != nil {
+		return nil, err
+	}
+
+	// Spendable derivation requires an unlocked wallet; watch-only wallets
+	// instead report their mode refusal after scope validation.
+	if !w.IsWatchOnly() {
+		err = w.state.canSign()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	req := newBatchAccountsReq{
+		reqCtx: reqCtx{ctx: ctx},
+		params: dbParams,
+		resp:   make(chan listAccountsResp, 1),
+	}
+
+	err = w.sendReq(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	// An admitted write may commit despite cancellation. Await its outcome
+	// so cancellation cannot hide the Store's indeterminate-commit identity.
+	resp := <-req.resp
+
+	return resp.infos, newAccountErr(resp.err)
+}
+
+// handleNewBatchAccounts performs derivation and batch persistence only after
+// mainLoop admits the request; handleReq owns its shutdown completion.
+func (w *Wallet) handleNewBatchAccounts(req newBatchAccountsReq) {
+	// Admission makes Stop drain the persisted-scope read together with the
+	// write. Reject scope conflicts before preparing secrets or mutating Store.
+	err := w.validateDerivedScope(
+		req.ctx, req.params.Scope, req.params.AddrSchema, true,
+	)
+	if err != nil {
+		req.resp <- listAccountsResp{err: err}
+
+		return
+	}
+
+	if w.IsWatchOnly() {
+		req.resp <- listAccountsResp{err: errWatchOnlyAccountDerivation}
+
+		return
+	}
+
+	deriveFn, err := w.buildAccountDeriveFn(req.ctx)
+	if err != nil {
+		req.resp <- listAccountsResp{err: err}
+
+		return
+	}
+
+	infos, err := w.store.CreateDerivedAccounts(
+		req.ctx, req.params, deriveFn,
+	)
+	if err != nil {
+		req.resp <- listAccountsResp{err: err}
+
+		return
+	}
+
+	accounts, err := w.accountInfosFromStore(infos)
+	req.resp <- listAccountsResp{
+		infos: accounts,
+		err:   err,
+	}
+}
+
+// validateNewBatchAccounts validates account names, branch schemas, and exact
+// batch derivation inputs before Wallet admission, snapshotting caller data.
+func validateNewBatchAccounts(walletID uint32,
+	params NewBatchAccountsParams) (db.CreateDerivedAccountsParams, error) {
+
+	accounts := make([]db.BatchDerivedAccount, len(params.Accounts))
+	for i, acct := range params.Accounts {
+		accounts[i] = db.BatchDerivedAccount{
+			Name:          acct.Name,
+			AccountNumber: uint32(acct.AccountNumber),
+		}
+	}
+
+	converted, err := convertAccountSchema(params.AddrSchema)
+	if err != nil {
+		return db.CreateDerivedAccountsParams{}, err
+	}
+
+	dbParams := db.CreateDerivedAccountsParams{
+		WalletID:    walletID,
+		Scope:       db.KeyScope(params.Scope),
+		AddrSchema:  converted,
+		Accounts:    accounts,
+		NoChainSync: params.NoChainSync,
+	}
+
+	// Reuse Store batch validation so public and persistence boundaries
+	// share empty-batch, duplicate, path, and branch-schema checks.
+	err = dbParams.Validate()
+	if err != nil {
+		return db.CreateDerivedAccountsParams{}, fmt.Errorf(
+			"%w: %s", ErrInvalidParam, err.Error(),
+		)
+	}
+
+	return dbParams, nil
+}
+
+// convertAccountSchema rejects script-path Taproot branch schemas and converts
+// the optional schema pointer to the internal db representation.
+func convertAccountSchema(
+	schema *waddrmgr.ScopeAddrSchema) (*db.ScopeAddrSchema, error) {
+
+	// The legacy conversion folds script-path taproot into its key-path
+	// counterpart. Reject it before that information is lost; Store
+	// validation rejects the remaining non-account branch types afterward.
+	if schema != nil && (schema.ExternalAddrType == waddrmgr.TaprootScript ||
+		schema.InternalAddrType == waddrmgr.TaprootScript) {
+
+		return nil, fmt.Errorf("script-path account schema: %w",
+			ErrInvalidParam)
+	}
+
+	converted, err := dbScopeAddrSchema(schema)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidParam, err.Error())
+	}
+
+	return converted, nil
+}
+
 // validateNewAccountSchema checks branch types and the complete path without
 // Store access, so NewAccount can reject malformed input before admission.
 func validateNewAccountSchema(params *db.CreateDerivedAccountParams,
 	schema *waddrmgr.ScopeAddrSchema) error {
 
-	// The legacy conversion folds script-path taproot into its key-path
-	// counterpart. Reject it before that information is lost; Store validation
-	// rejects the remaining non-account branch types after conversion.
-	if schema != nil && (schema.ExternalAddrType == waddrmgr.TaprootScript ||
-		schema.InternalAddrType == waddrmgr.TaprootScript) {
-
-		return fmt.Errorf("script-path account schema: %w", ErrInvalidParam)
-	}
-
-	converted, err := dbScopeAddrSchema(schema)
+	converted, err := convertAccountSchema(schema)
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrInvalidParam, err.Error())
+		return err
 	}
 
 	params.AddrSchema = converted
@@ -762,22 +989,22 @@ func validateNewAccountSchema(params *db.CreateDerivedAccountParams,
 	return nil
 }
 
-// validateNewAccountScope checks persisted scope metadata rather than account
+// validateDerivedScope checks persisted scope metadata rather than account
 // overrides and requires enough information to establish a new custom scope.
-func (w *Wallet) validateNewAccountScope(ctx context.Context,
-	params *db.CreateDerivedAccountParams) error {
+func (w *Wallet) validateDerivedScope(ctx context.Context, scope db.KeyScope,
+	reqSchema *db.ScopeAddrSchema, exact bool) error {
 
 	// Omission preserves lazy canonical creation without an extra read.
-	defaultSchema, canonical := db.ScopeAddrMap[params.Scope]
-	if canonical && params.AddrSchema == nil {
+	defaultSchema, canonical := db.ScopeAddrMap[scope]
+	if canonical && reqSchema == nil {
 		return nil
 	}
 
-	schema, err := w.store.GetKeyScopeSchema(ctx, w.id, params.Scope)
+	schema, err := w.store.GetKeyScopeSchema(ctx, w.id, scope)
 	switch {
 	case errors.Is(err, db.ErrKeyScopeNotFound):
 		if !canonical {
-			if params.AddrSchema == nil || params.AccountNumber == nil {
+			if reqSchema == nil || !exact {
 				return fmt.Errorf("new scope needs schema and number: %w",
 					db.ErrInvalidParam)
 			}
@@ -794,7 +1021,7 @@ func (w *Wallet) validateNewAccountScope(ctx context.Context,
 		return err
 	}
 
-	if params.AddrSchema != nil && *params.AddrSchema != schema {
+	if reqSchema != nil && *reqSchema != schema {
 		return fmt.Errorf("conflicting scope schema: %w", db.ErrInvalidParam)
 	}
 
@@ -934,21 +1161,7 @@ func (w *Wallet) listAccountInfos(ctx context.Context,
 		return nil, err
 	}
 
-	if infos == nil {
-		return nil, nil
-	}
-
-	results := make([]AccountInfo, len(infos))
-	for i := range infos {
-		result, err := w.accountInfoFromStore(&infos[i])
-		if err != nil {
-			return nil, err
-		}
-
-		results[i] = *result
-	}
-
-	return results, nil
+	return w.accountInfosFromStore(infos)
 }
 
 // handleListAccounts performs the Store read for any admitted list variant;

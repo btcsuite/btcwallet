@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -2825,4 +2826,431 @@ func TestRenameAccountNumberedImported(t *testing.T) {
 		require.Equal(t, name, info.AccountName)
 		require.Equal(t, &number, info.AccountNumber)
 	}
+}
+
+// TestCreateDerivedAccountsBatch256 verifies creating 256 purpose-1017
+// accounts commits on real bbolt, reuses native account 0, normalizes
+// NoChainSync to false, advances lastAccount to 255, and is idempotent.
+func TestCreateDerivedAccountsBatch256(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare 256 purpose-1017 specs against a spendable store.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	scope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	accts := make([]db.BatchDerivedAccount, 256)
+	accts[0] = db.BatchDerivedAccount{
+		Name:          "default",
+		AccountNumber: 0,
+	}
+
+	for i := uint32(1); i < 256; i++ {
+		accts[i] = db.BatchDerivedAccount{
+			Name:          fmt.Sprintf("act:%d", i),
+			AccountNumber: i,
+		}
+	}
+
+	params := db.CreateDerivedAccountsParams{
+		Scope:       scope,
+		AddrSchema:  &schema,
+		Accounts:    accts,
+		NoChainSync: true,
+	}
+	derive := kvdbDeriveFnFixture(t, mgr)
+
+	// Act: create all 256 accounts and rerun the identical batch.
+	got, err := store.CreateDerivedAccounts(t.Context(), params, derive)
+	require.NoError(t, err)
+
+	again, err := store.CreateDerivedAccounts(t.Context(), params, derive)
+
+	// Assert: 256 accounts exist with NoChainSync false, idempotent rerun
+	// matches, and waddrmgr advances lastAccount to 255.
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	require.Equal(t, uint32(0), *got[0].AccountNumber)
+	require.Equal(t, uint32(255), *got[255].AccountNumber)
+	require.False(t, got[0].NoChainSync)
+	require.Equal(t, got[0].PublicKey, again[0].PublicKey)
+	require.Equal(t, got[255].PublicKey, again[255].PublicKey)
+
+	scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScope(scope))
+	require.NoError(t, err)
+
+	err = walletdb.View(store.db, func(tx walletdb.ReadTx) error {
+		last, lastErr := scoped.LastAccount(
+			tx.ReadBucket(waddrmgr.NamespaceKey),
+		)
+		if lastErr != nil {
+			return lastErr
+		}
+
+		if last != 255 {
+			return fmt.Errorf("expected lastAccount 255, got %d", last)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestCreateDerivedAccountsNewScopeOrdering verifies custom-scope native
+// account 0 preservation when omitted and default-name release when renamed.
+func TestCreateDerivedAccountsNewScopeOrdering(t *testing.T) {
+	t.Parallel()
+
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	scope := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+
+	t.Run("omit zero preserves native default", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: prepare a fresh spendable store without scope 1017.
+		store, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		// Act: create only slot 1 in the new custom scope.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				Scope:      scope,
+				AddrSchema: &schema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+				},
+			},
+			kvdbDeriveFnFixture(t, mgr),
+		)
+
+		// Assert: slot 1 exists and native account 0 survived.
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, uint32(1), *got[0].AccountNumber)
+
+		defName := waddrmgr.DefaultAccountName
+		defAcct, err := store.GetAccount(
+			t.Context(), db.GetAccountQuery{
+				Scope:       scope,
+				Name:        &defName,
+				SkipBalance: true,
+			},
+		)
+		require.NoError(t, err)
+		require.Equal(t, uint32(0), *defAcct.AccountNumber)
+	})
+
+	t.Run("slot 7 claims default before slot 0 renames", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: prepare a fresh spendable store without scope 1017.
+		store, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		// Act: claim "default" on slot 7 before renaming slot 0.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				Scope:      scope,
+				AddrSchema: &schema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          waddrmgr.DefaultAccountName,
+						AccountNumber: 7,
+					},
+					{
+						Name:          "renamed-zero",
+						AccountNumber: 0,
+					},
+				},
+			},
+			kvdbDeriveFnFixture(t, mgr),
+		)
+
+		// Assert: both succeed and preserve requested [7, 0] ordering.
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Equal(t, uint32(7), *got[0].AccountNumber)
+		require.Equal(t, waddrmgr.DefaultAccountName, got[0].AccountName)
+		require.Equal(t, uint32(0), *got[1].AccountNumber)
+		require.Equal(t, "renamed-zero", got[1].AccountName)
+	})
+}
+
+// TestCreateDerivedAccountsEdgeErrors verifies numberless imported internal
+// slot conflicts, new-scope default name collisions, and mid-batch rollback.
+func TestCreateDerivedAccountsEdgeErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("numberless imported internal slot conflict", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: import a numberless key consuming slot 1 in BIP84.
+		store, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		derive := kvdbDeriveFnFixture(t, mgr)
+		impScope := db.KeyScope{
+			Purpose: 999,
+			Coin:    0,
+		}
+		impKey, err := derive(t.Context(), impScope, 1, false)
+		require.NoError(t, err)
+
+		createdImp, err := store.CreateImportedAccount(
+			t.Context(), db.CreateImportedAccountParams{
+				Scope:     db.KeyScopeBIP0084,
+				Name:      "legacy-slot-1",
+				PublicKey: impKey.PublicKey,
+			},
+		)
+		require.NoError(t, err)
+
+		// Act: request derived batch slot 1 over the imported slot.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				Scope: db.KeyScopeBIP0084,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "slot1",
+						AccountNumber: 1,
+					},
+				},
+			},
+			derive,
+		)
+
+		// Assert: rejected with number conflict and existing row intact.
+		require.ErrorIs(t, err, db.ErrAccountNumberConflict)
+		require.Nil(t, got)
+
+		impName := "legacy-slot-1"
+		after, err := store.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:       db.KeyScopeBIP0084,
+			Name:        &impName,
+			SkipBalance: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, createdImp, after)
+	})
+
+	t.Run("new scope omitting zero rejects default name", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: fresh store without custom scope 1017.
+		store, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+
+		// Act: omit account 0 while reusing reserved "default" name.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				Scope: db.KeyScope{
+					Purpose: 1017,
+					Coin:    0,
+				},
+				AddrSchema: &schema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "default",
+						AccountNumber: 1,
+					},
+				},
+			},
+			kvdbDeriveFnFixture(t, mgr),
+		)
+
+		// Assert: rejected as account name conflict.
+		require.ErrorIs(t, err, db.ErrAccountNameConflict)
+		require.Nil(t, got)
+	})
+
+	t.Run("mid-batch bbolt failure rolls back earlier slot", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: existing BIP84 store ready for valid slot 1 followed
+		// by oversized slot 2 triggering bbolt ErrKeyTooLarge.
+		store, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		// Act: write slot 1 and fail slot 2 within one Store call.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				Scope: db.KeyScopeBIP0084,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+					{
+						Name:          strings.Repeat("a", 32769),
+						AccountNumber: 2,
+					},
+				},
+			},
+			kvdbDeriveFnFixture(t, mgr),
+		)
+
+		// Assert: transaction fails and slot 1 is absent by name & num.
+		require.ErrorIs(t, err, walletdb.ErrKeyTooLarge)
+		require.Nil(t, got)
+
+		act1Name := "act:1"
+		_, err = store.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:       db.KeyScopeBIP0084,
+			Name:        &act1Name,
+			SkipBalance: true,
+		})
+		require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+		slot1 := uint32(1)
+		_, err = store.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &slot1,
+			SkipBalance:   true,
+		})
+		require.ErrorIs(t, err, db.ErrAccountNotFound)
+	})
+
+	t.Run("commit failure keeps uncommitted slot invisible", func(
+		t *testing.T) {
+
+		t.Parallel()
+
+		// Arrange: wrap the real DB so tx.Commit injects a failure
+		// after the batch write closure completes, inspecting concurrent
+		// Store and native lookups right before rollback runs.
+		baseStore, mgr, cleanup := newAccountStoreFixture(t)
+		t.Cleanup(cleanup)
+
+		scoped, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+		require.NoError(t, err)
+
+		slot1 := uint32(1)
+		beforeRollbackCalled := false
+
+		var (
+			preCommitStoreErr  error
+			preCommitNativeErr error
+		)
+
+		wrappedDB := &commitFailDB{
+			DB:       baseStore.db,
+			failNext: true,
+			beforeRollback: func() {
+				beforeRollbackCalled = true
+				_, preCommitStoreErr = baseStore.GetAccount(
+					t.Context(), db.GetAccountQuery{
+						Scope:         db.KeyScopeBIP0084,
+						AccountNumber: &slot1,
+						SkipBalance:   true,
+					},
+				)
+				preCommitNativeErr = walletdb.View(
+					baseStore.db,
+					func(tx walletdb.ReadTx) error {
+						ns := tx.ReadBucket(
+							waddrmgr.NamespaceKey,
+						)
+						_, perr := scoped.AccountProperties(
+							ns, slot1,
+						)
+
+						return perr
+					},
+				)
+			},
+		}
+		store := NewStore(wrappedDB, nil, mgr)
+		derive := kvdbDeriveFnFixture(t, mgr)
+		params := db.CreateDerivedAccountsParams{
+			Scope: db.KeyScopeBIP0084,
+			Accounts: []db.BatchDerivedAccount{
+				{
+					Name:          "act:1",
+					AccountNumber: 1,
+				},
+			},
+		}
+
+		// Act: attempt batch creation that aborts during tx.Commit.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(), params, derive,
+		)
+
+		// Assert: pre-commit Store and native lookups stay absent
+		// before rollback and after rollback.
+		require.ErrorIs(t, err, errInjectedCommit)
+		require.Nil(t, got)
+		require.True(t, beforeRollbackCalled)
+		require.ErrorIs(t, preCommitStoreErr, db.ErrAccountNotFound)
+		require.True(
+			t, waddrmgr.IsError(
+				preCommitNativeErr, waddrmgr.ErrAccountNotFound,
+			),
+		)
+
+		act1Name := "act:1"
+		_, err = baseStore.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:       db.KeyScopeBIP0084,
+			Name:        &act1Name,
+			SkipBalance: true,
+		})
+		require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+		_, err = baseStore.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &slot1,
+			SkipBalance:   true,
+		})
+		require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+		err = walletdb.View(baseStore.db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgr.NamespaceKey)
+			_, perr := scoped.AccountProperties(ns, slot1)
+
+			return perr
+		})
+		require.True(
+			t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound),
+		)
+
+		// Act: commit the same batch cleanly after the failed attempt.
+		committed, err := baseStore.CreateDerivedAccounts(
+			t.Context(), params, derive,
+		)
+
+		// Assert: committed slot is readable from committed storage.
+		require.NoError(t, err)
+		require.Len(t, committed, 1)
+
+		read, err := baseStore.GetAccount(t.Context(), db.GetAccountQuery{
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &slot1,
+			SkipBalance:   true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "act:1", read.AccountName)
+	})
 }

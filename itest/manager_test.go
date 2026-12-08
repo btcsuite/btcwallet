@@ -230,6 +230,10 @@ func testManagerStartReopen(h *bwtest.HarnessTest) {
 
 	firstInfo, err := w.Info(h.Context())
 	require.NoError(h, err, "failed to query initial wallet info")
+	require.Equal(
+		h, params.Name, firstInfo.Name,
+		"initial wallet info name mismatch",
+	)
 
 	birthdayBlock := firstInfo.BirthdayBlock
 	require.NotEqual(
@@ -255,8 +259,20 @@ func testManagerStartReopen(h *bwtest.HarnessTest) {
 	h.RegisterWallet(manager, reloaded)
 
 	require.NotSame(h, w, reloaded, "reload returned the torn-down instance")
+	// Legacy KVDB does not persist a wallet name across manager restarts.
+	wantReloadedName := params.Name
+	if *dbBackend != string(wallet.DBBackendSQLite) &&
+		*dbBackend != string(wallet.DBBackendPostgres) {
+
+		wantReloadedName = ""
+	}
+
 	reloadedInfo, err := reloaded.Info(h.Context())
 	require.NoError(h, err, "failed to query reloaded wallet info")
+	require.Equal(
+		h, wantReloadedName, reloadedInfo.Name,
+		"reloaded wallet info name mismatch",
+	)
 	require.Equal(
 		h, birthdayBlock.Height, reloadedInfo.BirthdayBlock.Height,
 		"reloaded wallet restored a different birthday block height",

@@ -42,6 +42,30 @@ func (s *Store) CreateDerivedAccount(ctx context.Context,
 	return info, nil
 }
 
+// CreateDerivedAccounts runs the shared CreateDerivedAccountsWithOps workflow
+// in one atomic SQLite write transaction.
+func (s *Store) CreateDerivedAccounts(ctx context.Context,
+	params db.CreateDerivedAccountsParams,
+	deriveFn db.AccountDerivationFunc) ([]db.AccountInfo, error) {
+
+	var results []db.AccountInfo
+
+	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+		var err error
+
+		results, err = db.CreateDerivedAccountsWithOps(
+			ctx, params, createDerivedAccountOps{q: qtx}, deriveFn,
+		)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
 // createDerivedAccountOps adapts SQLite sqlc queries to the shared
 // CreateDerivedAccount workflow.
 type createDerivedAccountOps struct {
@@ -139,4 +163,16 @@ func (o createDerivedAccountOps) CreateDerivedAccount(ctx context.Context,
 		AccountNumber: row.AccountNumber,
 		CreatedAt:     row.CreatedAt,
 	}, nil
+}
+
+// ListWalletAccounts implements db.CreateDerivedAccountsOps.
+func (o createDerivedAccountOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]db.AccountInfo, error) {
+
+	return accountListQueries(o).ListAll(
+		ctx, db.ListAccountsQuery{
+			WalletID:    walletID,
+			SkipBalance: true,
+		},
+	)
 }

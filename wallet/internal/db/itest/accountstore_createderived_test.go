@@ -1102,3 +1102,256 @@ func TestCreateAccountIdentityConcurrent(t *testing.T) {
 	require.Zero(t, addresses)
 	require.Equal(t, wantNext, next)
 }
+
+// TestCreateDerivedAccountsBatchSuccess verifies atomic 256-account batch
+// creation in a single commit and untouched preservation of pre-existing rows.
+func TestCreateDerivedAccountsBatchSuccess(t *testing.T) {
+	t.Parallel()
+
+	scope1017 := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+
+	t.Run("256 purpose-1017 accounts", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: build 256 purpose-1017 account entries for one batch.
+		store := NewTestStore(t)
+		walletID := newWallet(t, store, "batch-256-sql")
+		accts := make([]db.BatchDerivedAccount, 256)
+		accts[0] = db.BatchDerivedAccount{
+			Name:          "default",
+			AccountNumber: 0,
+		}
+
+		for i := uint32(1); i < 256; i++ {
+			accts[i] = db.BatchDerivedAccount{
+				Name:          fmt.Sprintf("act:%d", i),
+				AccountNumber: i,
+			}
+		}
+
+		// Act: create all 256 accounts in one Store batch write.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(), db.CreateDerivedAccountsParams{
+				WalletID:    walletID,
+				Scope:       scope1017,
+				AddrSchema:  &schema,
+				Accounts:    accts,
+				NoChainSync: true,
+			}, SpendableDeriveFn(),
+		)
+
+		// Assert: all 256 rows persist and advance the scope cursor.
+		require.NoError(t, err)
+		require.Len(t, got, 256)
+		require.True(t, got[0].NoChainSync)
+		require.True(t, got[255].NoChainSync)
+
+		scopeID := GetKeyScopeID(t, store.Queries(), walletID, scope1017)
+		requireScopeBatchState(t, store.DB(), scopeID, 256, 256, 256)
+	})
+
+	t.Run("partial provisioning preserves existing", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: seed slot 0 with a derived address and snapshot state.
+		store := NewTestStore(t)
+		walletID := newWallet(t, store, "batch-partial-sql")
+		zero := uint32(0)
+
+		_, err := store.CreateDerivedAccount(
+			t.Context(), db.CreateDerivedAccountParams{
+				WalletID:      walletID,
+				Scope:         scope1017,
+				AddrSchema:    &schema,
+				Name:          "default",
+				AccountNumber: &zero,
+				NoChainSync:   true,
+			}, SpendableDeriveFn(),
+		)
+		require.NoError(t, err)
+
+		_, err = store.NewDerivedAddress(
+			t.Context(), db.NewDerivedAddressParams{
+				WalletID:    walletID,
+				Scope:       scope1017,
+				AccountName: "default",
+			},
+		)
+		require.NoError(t, err)
+
+		acctQuery := db.GetAccountQuery{
+			WalletID:      walletID,
+			Scope:         scope1017,
+			AccountNumber: &zero,
+			SkipBalance:   true,
+		}
+		secQuery := db.GetAccountSecretQuery{
+			WalletID:      walletID,
+			Scope:         scope1017,
+			AccountNumber: zero,
+		}
+
+		beforeInfo, err := store.GetAccount(t.Context(), acctQuery)
+		require.NoError(t, err)
+
+		beforeSecret, err := store.GetAccountSecret(
+			t.Context(), secQuery,
+		)
+		require.NoError(t, err)
+
+		// Act: run a batch covering existing 0 and missing 1..2.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(), db.CreateDerivedAccountsParams{
+				WalletID:    walletID,
+				Scope:       scope1017,
+				AddrSchema:  &schema,
+				NoChainSync: true,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+					{
+						Name:          "act:2",
+						AccountNumber: 2,
+					},
+				},
+			}, SpendableDeriveFn(),
+		)
+
+		// Assert: account 0 metadata and secret stayed identical.
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+
+		afterInfo, err := store.GetAccount(t.Context(), acctQuery)
+		require.NoError(t, err)
+		require.Equal(t, beforeInfo, afterInfo)
+
+		afterSecret, err := store.GetAccountSecret(
+			t.Context(), secQuery,
+		)
+		require.NoError(t, err)
+		require.Equal(t, beforeSecret, afterSecret)
+
+		scopeID := GetKeyScopeID(t, store.Queries(), walletID, scope1017)
+		requireScopeBatchState(t, store.DB(), scopeID, 3, 3, 3)
+	})
+}
+
+// TestCreateDerivedAccountsBatchError verifies numbered-imported conflicts and
+// durable SQL rollback when a second insert fails inside the batch tx.
+func TestCreateDerivedAccountsBatchError(t *testing.T) {
+	t.Parallel()
+
+	scope1017 := db.KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+
+	t.Run("numbered imported conflict", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: occupy slot 1 with a numbered imported account.
+		store := NewTestStore(t)
+		walletID := newWallet(t, store, "batch-import-conflict-sql")
+		slot1 := uint32(1)
+
+		_, err := store.CreateImportedAccount(
+			t.Context(), db.CreateImportedAccountParams{
+				WalletID:      walletID,
+				Scope:         scope1017,
+				Name:          "imp-1",
+				AccountNumber: &slot1,
+				AddrSchema:    &schema,
+				PublicKey:     RandomBytes(33),
+			},
+		)
+		require.NoError(t, err)
+
+		// Act: request derived batch slot 1 over the occupied slot.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(), db.CreateDerivedAccountsParams{
+				WalletID:   walletID,
+				Scope:      scope1017,
+				AddrSchema: &schema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+				},
+			}, SpendableDeriveFn(),
+		)
+
+		// Assert: conflict fails the batch and writes zero derived rows.
+		require.ErrorIs(t, err, db.ErrAccountNumberConflict)
+		require.Nil(t, got)
+
+		scopeID := GetKeyScopeID(
+			t, store.Queries(), walletID, scope1017,
+		)
+		requireScopeBatchState(t, store.DB(), scopeID, 1, 0, 2)
+	})
+
+	t.Run("mid-batch insert trigger rolls back", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: seed slot 0 and install a trigger failing slot 2.
+		store := NewTestStore(t)
+		walletID := newWallet(t, store, "batch-trigger-rollback-sql")
+		zero := uint32(0)
+
+		_, err := store.CreateDerivedAccount(
+			t.Context(), db.CreateDerivedAccountParams{
+				WalletID:      walletID,
+				Scope:         scope1017,
+				AddrSchema:    &schema,
+				Name:          "default",
+				AccountNumber: &zero,
+			}, SpendableDeriveFn(),
+		)
+		require.NoError(t, err)
+
+		scopeID := GetKeyScopeID(
+			t, store.Queries(), walletID, scope1017,
+		)
+		installFailAccountInsertTrigger(t, store.DB(), scopeID, 2)
+
+		// Act: run batch inserting slots 1 and 2 where 2 fails in SQL.
+		got, err := store.CreateDerivedAccounts(
+			t.Context(), db.CreateDerivedAccountsParams{
+				WalletID:   walletID,
+				Scope:      scope1017,
+				AddrSchema: &schema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+					{
+						Name:          "act:2",
+						AccountNumber: 2,
+					},
+				},
+			}, SpendableDeriveFn(),
+		)
+
+		// Assert: tx aborts on constraint error and restores prior rows.
+		requireConstraintSQLError(t, err)
+		require.Nil(t, got)
+		requireScopeBatchState(t, store.DB(), scopeID, 1, 1, 1)
+	})
+}

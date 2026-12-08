@@ -1131,6 +1131,10 @@ type commitFailDB struct {
 	walletdb.DB
 
 	failNext bool
+
+	// beforeRollback is invoked inside an injected commit failure after
+	// the write closure succeeds and before tx.Rollback runs.
+	beforeRollback func()
 }
 
 // Update executes a write transaction and injects one commit failure when
@@ -1156,6 +1160,10 @@ func (db *commitFailDB) Update(f func(walletdb.ReadWriteTx) error,
 
 	if db.failNext {
 		db.failNext = false
+		if db.beforeRollback != nil {
+			db.beforeRollback()
+		}
+
 		_ = tx.Rollback()
 
 		return errInjectedCommit

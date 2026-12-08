@@ -426,6 +426,26 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 	derivationPath DerivationPath, acctInfo *accountInfo) (
 	ManagedAddress, error) {
 
+	ma, err := s.keyToManagedMode(
+		derivedKey, derivationPath, acctInfo, true,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return ma, nil
+}
+
+// keyToManagedMode converts a derived extended key into a managed address and
+// zeroes derivedKey on return. When trackUnlock is true, locked
+// non-watch-only derivations are queued for unlock hydration.
+func (s *ScopedKeyManager) keyToManagedMode(
+	derivedKey *hdkeychain.ExtendedKey, derivationPath DerivationPath,
+	acctInfo *accountInfo, trackUnlock bool) (*managedAddress, error) {
+
+	// Ensure derivedKey is always cleared after address construction.
+	defer derivedKey.Zero()
+
 	// Choose the appropriate type of address to derive since it's possible
 	// for a watch-only account to have a different schema from the
 	// manager's.
@@ -433,19 +453,19 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 	addrType := s.accountAddrType(acctInfo, internal)
 
 	// Create a new managed address based on the public or private key
-	// depending on whether the passed key is private.  Also, zero the key
-	// after creating the managed address from it.
+	// depending on whether the passed key is private.
 	ma, err := newManagedAddressFromExtKey(
 		s, derivationPath, derivedKey, addrType, acctInfo,
 	)
-	defer derivedKey.Zero()
 	if err != nil {
 		return nil, err
 	}
 
 	// External children remain public-only; only local children can acquire
 	// private material when the signing manager is later unlocked.
-	if !derivedKey.IsPrivate() && acctInfo.acctType != accountWatchOnly {
+	if trackUnlock && !derivedKey.IsPrivate() &&
+		acctInfo.acctType != accountWatchOnly {
+
 		info := unlockDeriveInfo{
 			managedAddr: ma,
 			branch:      derivationPath.Branch,
@@ -454,7 +474,7 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 		s.deriveOnUnlock = append(s.deriveOnUnlock, &info)
 	}
 
-	if derivationPath.Branch == InternalBranch {
+	if internal {
 		ma.internal = true
 	}
 
@@ -496,34 +516,28 @@ func (s *ScopedKeyManager) deriveKey(acctInfo *accountInfo, branch,
 	return addressKey, nil
 }
 
-// loadAccountInfo attempts to load and cache information about the given
-// account from the database.   This includes what is necessary to derive new
-// keys for it and track the state of the internal and external branches.
-//
-// This function MUST be called with the manager lock held for writes.
-func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
-	account uint32) (*accountInfo, error) {
+// decryptAccountKey decrypts a persisted extended key string using cryptoKey.
+func decryptAccountKey(cryptoKey EncryptorDecryptor,
+	encryptedKey []byte) (*hdkeychain.ExtendedKey, error) {
 
-	// Return the account info from cache if it's available.
-	if acctInfo, ok := s.acctInfo[account]; ok {
-		return acctInfo, nil
+	serializedKey, err := cryptoKey.Decrypt(encryptedKey)
+	if err != nil {
+		return nil, err
 	}
+	defer zero.Bytes(serializedKey)
 
-	// The account is either invalid or just wasn't cached, so attempt to
-	// load the information from the database.
+	return hdkeychain.NewKeyFromString(string(serializedKey))
+}
+
+// fetchAccountInfoDecrypted reads and decrypts the persisted account row
+// without reading or mutating in-memory caches. It returns the decrypted
+// accountInfo, whether private key material was populated, and any error.
+func (s *ScopedKeyManager) fetchAccountInfoDecrypted(ns walletdb.ReadBucket,
+	account uint32) (*accountInfo, bool, error) {
+
 	rowInterface, err := fetchAccountInfo(ns, &s.scope, account)
 	if err != nil {
-		return nil, maybeConvertDbError(err)
-	}
-
-	decryptKey := func(cryptoKey EncryptorDecryptor,
-		encryptedKey []byte) (*hdkeychain.ExtendedKey, error) {
-
-		serializedKey, err := cryptoKey.Decrypt(encryptedKey)
-		if err != nil {
-			return nil, err
-		}
-		return hdkeychain.NewKeyFromString(string(serializedKey))
+		return nil, false, maybeConvertDbError(err)
 	}
 
 	// The wallet will only contain private keys for default accounts if the
@@ -531,8 +545,6 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	watchOnly := s.rootManager.WatchOnly()
 	hasPrivateKey := !s.rootManager.IsLocked() && !watchOnly
 
-	// Create the new account info with the known information. The rest of
-	// the fields are filled out below.
 	var acctInfo *accountInfo
 	switch row := rowInterface.(type) {
 	case *dbDefaultAccountRow:
@@ -546,25 +558,29 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 
 		// Use the crypto public key to decrypt the account public
 		// extended key.
-		acctInfo.acctKeyPub, err = decryptKey(
+		acctInfo.acctKeyPub, err = decryptAccountKey(
 			s.rootManager.cryptoKeyPub, row.pubKeyEncrypted,
 		)
 		if err != nil {
 			str := fmt.Sprintf("failed to decrypt public key for "+
 				"account %d", account)
-			return nil, managerError(ErrCrypto, str, err)
+
+			return nil, false, managerError(ErrCrypto, str, err)
 		}
 
 		if hasPrivateKey {
 			// Use the crypto private key to decrypt the account
 			// private extended keys.
-			acctInfo.acctKeyPriv, err = decryptKey(
+			acctInfo.acctKeyPriv, err = decryptAccountKey(
 				s.rootManager.cryptoKeyPriv, row.privKeyEncrypted,
 			)
 			if err != nil {
 				str := fmt.Sprintf("failed to decrypt private "+
 					"key for account %d", account)
-				return nil, managerError(ErrCrypto, str, err)
+
+				return nil, false, managerError(
+					ErrCrypto, str, err,
+				)
 			}
 		}
 
@@ -580,64 +596,135 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 
 		// Use the crypto public key to decrypt the account public
 		// extended key.
-		acctInfo.acctKeyPub, err = decryptKey(
+		acctInfo.acctKeyPub, err = decryptAccountKey(
 			s.rootManager.cryptoKeyPub, row.pubKeyEncrypted,
 		)
 		if err != nil {
 			str := fmt.Sprintf("failed to decrypt public key for "+
 				"account %d", account)
-			return nil, managerError(ErrCrypto, str, err)
+
+			return nil, false, managerError(ErrCrypto, str, err)
 		}
 
 		hasPrivateKey = false
 
 	default:
 		str := fmt.Sprintf("unsupported account type %T", row)
-		return nil, managerError(ErrDatabase, str, nil)
+		return nil, false, managerError(ErrDatabase, str, nil)
 	}
 
-	// Derive and cache the managed address for the last external address.
-	branch, index := ExternalBranch, acctInfo.nextExternalIndex
+	return acctInfo, hasPrivateKey, nil
+}
+
+// deriveBranchLastAddress derives the managed address at the latest used
+// index of branch (or index 0 when unused). When trackUnlock is true, locked
+// derivations register for unlock hydration; otherwise manager caches stay
+// untouched.
+func (s *ScopedKeyManager) deriveBranchLastAddress(acctInfo *accountInfo,
+	account, branch, nextIndex uint32, hasPrivateKey,
+	trackUnlock bool) (*managedAddress, error) {
+
+	index := nextIndex
 	if index > 0 {
 		index--
 	}
-	lastExtAddrPath := DerivationPath{
+
+	path := DerivationPath{
 		InternalAccount:      account,
 		Account:              acctInfo.acctKeyPub.ChildIndex(),
 		Branch:               branch,
 		Index:                index,
 		MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
 	}
-	lastExtKey, err := s.deriveKey(acctInfo, branch, index, hasPrivateKey)
+
+	derivedKey, err := s.deriveKey(acctInfo, branch, index, hasPrivateKey)
 	if err != nil {
 		return nil, err
 	}
-	lastExtAddr, err := s.keyToManaged(lastExtKey, lastExtAddrPath, acctInfo)
+
+	return s.keyToManagedMode(derivedKey, path, acctInfo, trackUnlock)
+}
+
+// validateAccountInfoUncached verifies a newly written account row and its
+// initial branch derivations directly from ns without populating live caches,
+// wiping temporary branch private keys before returning.
+//
+// This function MUST be called with the manager lock held for writes.
+func (s *ScopedKeyManager) validateAccountInfoUncached(ns walletdb.ReadBucket,
+	account uint32) error {
+
+	acctInfo, hasPrivateKey, err := s.fetchAccountInfoDecrypted(ns, account)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if acctInfo.acctKeyPriv != nil {
+			acctInfo.acctKeyPriv.Zero()
+		}
+	}()
+
+	extAddr, err := s.deriveBranchLastAddress(
+		acctInfo, account, ExternalBranch, acctInfo.nextExternalIndex,
+		hasPrivateKey, false,
+	)
+	if err != nil {
+		return err
+	}
+
+	defer extAddr.lock()
+
+	intAddr, err := s.deriveBranchLastAddress(
+		acctInfo, account, InternalBranch, acctInfo.nextInternalIndex,
+		hasPrivateKey, false,
+	)
+	if err != nil {
+		return err
+	}
+
+	defer intAddr.lock()
+
+	return nil
+}
+
+// loadAccountInfo attempts to load and cache information about the given
+// account from the database.   This includes what is necessary to derive new
+// keys for it and track the state of the internal and external branches.
+//
+// This function MUST be called with the manager lock held for writes.
+func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
+	account uint32) (*accountInfo, error) {
+
+	// Return the account info from cache if it's available.
+	if acctInfo, ok := s.acctInfo[account]; ok {
+		return acctInfo, nil
+	}
+
+	acctInfo, hasPrivateKey, err := s.fetchAccountInfoDecrypted(ns, account)
 	if err != nil {
 		return nil, err
 	}
+
+	// Derive and cache the managed addresses for the last external and
+	// internal addresses.
+	lastExtAddr, err := s.deriveBranchLastAddress(
+		acctInfo, account, ExternalBranch, acctInfo.nextExternalIndex,
+		hasPrivateKey, true,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	acctInfo.lastExternalAddr = lastExtAddr
 
-	// Derive and cache the managed address for the last internal address.
-	branch, index = InternalBranch, acctInfo.nextInternalIndex
-	if index > 0 {
-		index--
-	}
-	lastIntAddrPath := DerivationPath{
-		InternalAccount:      account,
-		Account:              acctInfo.acctKeyPub.ChildIndex(),
-		Branch:               branch,
-		Index:                index,
-		MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
-	}
-	lastIntKey, err := s.deriveKey(acctInfo, branch, index, hasPrivateKey)
+	lastIntAddr, err := s.deriveBranchLastAddress(
+		acctInfo, account, InternalBranch, acctInfo.nextInternalIndex,
+		hasPrivateKey, true,
+	)
 	if err != nil {
 		return nil, err
 	}
-	lastIntAddr, err := s.keyToManaged(lastIntKey, lastIntAddrPath, acctInfo)
-	if err != nil {
-		return nil, err
-	}
+
 	acctInfo.lastInternalAddr = lastIntAddr
 
 	// Add it to the cache and return it when everything is successful.
@@ -645,63 +732,79 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	return acctInfo, nil
 }
 
+// buildAccountProperties constructs AccountProperties from a decrypted
+// accountInfo record, normalizing version bytes for default key scopes.
+func (s *ScopedKeyManager) buildAccountProperties(account uint32,
+	acctInfo *accountInfo) (*AccountProperties, error) {
+
+	props := &AccountProperties{
+		AccountNumber:        account,
+		KeyScope:             s.scope,
+		AccountName:          acctInfo.acctName,
+		ExternalKeyCount:     acctInfo.nextExternalIndex,
+		InternalKeyCount:     acctInfo.nextInternalIndex,
+		AccountPubKey:        acctInfo.acctKeyPub,
+		MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+		IsWatchOnly: s.rootManager.WatchOnly() ||
+			acctInfo.acctKeyPriv == nil,
+		AddrSchema: acctInfo.addrSchema,
+	}
+
+	// Export the account public key with the correct version
+	// corresponding to the manager's key scope for non-watch-only
+	// accounts. This isn't done for watch-only accounts to maintain
+	// the account public key consistent with what the caller
+	// provided. Note that his is only done for the default key
+	// scopes, as we only know the HD versions for those.
+	isDefaultKeyScope := IsDefaultScope(s.scope)
+	if acctInfo.acctType == accountDefault && isDefaultKeyScope {
+		var err error
+
+		props.AccountPubKey, err = s.cloneKeyWithVersion(
+			acctInfo.acctKeyPub,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to retrieve "+
+				"account public key: %w", err)
+		}
+	}
+
+	return props, nil
+}
+
 // AccountProperties returns properties associated with the account, such as
 // the account number, name, and the number of derived and imported keys.
 func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	account uint32) (*AccountProperties, error) {
 
+	return s.accountProperties(ns, account, true)
+}
+
+// AccountPropertiesUncached returns properties associated with the account
+// directly from the supplied bucket without reading or populating the in-memory
+// account cache. Use this inside open write transactions so uncommitted rows
+// never become visible to concurrent readers via the live cache.
+func (s *ScopedKeyManager) AccountPropertiesUncached(ns walletdb.ReadBucket,
+	account uint32) (*AccountProperties, error) {
+
+	return s.accountProperties(ns, account, false)
+}
+
+// accountProperties reads AccountProperties with optional live cache usage.
+func (s *ScopedKeyManager) accountProperties(ns walletdb.ReadBucket,
+	account uint32, useCache bool) (*AccountProperties, error) {
+
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
-	props := &AccountProperties{
-		AccountNumber: account,
-		KeyScope:      s.scope,
-	}
-
-	// Until keys can be imported into any account, special handling is
-	// required for the imported account.
-	//
-	// loadAccountInfo errors when using it on the imported account since
-	// the accountInfo struct is filled with a BIP0044 account's extended
-	// keys, and the imported accounts has none.
-	//
-	// Since only the imported account allows imports currently, the number
-	// of imported keys for any other account is zero, and since the
-	// imported account cannot contain non-imported keys, the external and
-	// internal key counts for it are zero.
-	if account != ImportedAddrAccount {
-		acctInfo, err := s.loadAccountInfo(ns, account)
-		if err != nil {
-			return nil, err
+	if account == ImportedAddrAccount {
+		props := &AccountProperties{
+			AccountNumber: account,
+			KeyScope:      s.scope,
+			// Reserved, non-changeable name.
+			AccountName: ImportedAddrAccountName,
+			IsWatchOnly: s.rootManager.WatchOnly(),
 		}
-		props.AccountName = acctInfo.acctName
-		props.ExternalKeyCount = acctInfo.nextExternalIndex
-		props.InternalKeyCount = acctInfo.nextInternalIndex
-		props.AccountPubKey = acctInfo.acctKeyPub
-		props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
-		props.IsWatchOnly = s.rootManager.WatchOnly() ||
-			acctInfo.acctKeyPriv == nil
-		props.AddrSchema = acctInfo.addrSchema
-
-		// Export the account public key with the correct version
-		// corresponding to the manager's key scope for non-watch-only
-		// accounts. This isn't done for watch-only accounts to maintain
-		// the account public key consistent with what the caller
-		// provided. Note that his is only done for the default key
-		// scopes, as we only know the HD versions for those.
-		isDefaultKeyScope := IsDefaultScope(s.scope)
-		if acctInfo.acctType == accountDefault && isDefaultKeyScope {
-			props.AccountPubKey, err = s.cloneKeyWithVersion(
-				acctInfo.acctKeyPub,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("failed to retrieve "+
-					"account public key: %w", err)
-			}
-		}
-	} else {
-		props.AccountName = ImportedAddrAccountName // reserved, nonchangable
-		props.IsWatchOnly = s.rootManager.WatchOnly()
 
 		// Could be more efficient if this was tracked by the db.
 		var importedKeyCount uint32
@@ -714,9 +817,29 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 			return nil, err
 		}
 		props.ImportedKeyCount = importedKeyCount
+
+		return props, nil
 	}
 
-	return props, nil
+	if useCache {
+		acctInfo, err := s.loadAccountInfo(ns, account)
+		if err != nil {
+			return nil, err
+		}
+
+		return s.buildAccountProperties(account, acctInfo)
+	}
+
+	acctInfo, _, err := s.fetchAccountInfoDecrypted(ns, account)
+	if err != nil {
+		return nil, err
+	}
+
+	if acctInfo.acctKeyPriv != nil {
+		defer acctInfo.acctKeyPriv.Zero()
+	}
+
+	return s.buildAccountProperties(account, acctInfo)
 }
 
 // AccountSecret reads the persisted account row and returns the stored
@@ -3036,6 +3159,22 @@ func (s *ScopedKeyManager) IsWatchOnlyAccount(ns walletdb.ReadBucket,
 	return acctInfo.acctKeyPriv == nil, nil
 }
 
+// isAccountCachedImported reports whether account is already in the live
+// cache and whether that cached entry is watch-only.
+func (s *ScopedKeyManager) isAccountCachedImported(
+	account uint32) (bool, bool) {
+
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+
+	acctInfo, ok := s.acctInfo[account]
+	if !ok {
+		return false, false
+	}
+
+	return acctInfo.acctType == accountWatchOnly, true
+}
+
 // IsImportedAccount reports whether the persisted account row is a
 // watch-only (imported) row, independent of wallet lock state. Unlike
 // IsWatchOnlyAccount, the result is derived from the on-disk account
@@ -3047,15 +3186,18 @@ func (s *ScopedKeyManager) IsImportedAccount(ns walletdb.ReadBucket,
 		return true, nil
 	}
 
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	acctInfo, err := s.loadAccountInfo(ns, account)
-	if err != nil {
-		return false, err
+	if isImported, cached := s.isAccountCachedImported(account); cached {
+		return isImported, nil
 	}
 
-	return acctInfo.acctType == accountWatchOnly, nil
+	rowInterface, err := fetchAccountInfo(ns, &s.scope, account)
+	if err != nil {
+		return false, maybeConvertDbError(err)
+	}
+
+	_, isImported := rowInterface.(*dbWatchOnlyAccountRow)
+
+	return isImported, nil
 }
 
 // ScopeHDVersion returns the canonical SLIP-0132 HD extended public key

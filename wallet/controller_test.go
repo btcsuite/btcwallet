@@ -1930,6 +1930,7 @@ func TestControllerInfo(t *testing.T) {
 
 	// Arrange: Create and start a test wallet with mocked subsystems.
 	w, deps := createTestWalletWithMocks(t)
+	w.cfg.Name = "test-wallet"
 
 	birthday := time.Unix(1_700_000_000, 0).UTC()
 	syncedTo := &db.Block{
@@ -1958,15 +1959,20 @@ func TestControllerInfo(t *testing.T) {
 	require.NoError(t, w.start(t.Context()))
 
 	deps.store.On("GetWallet", mock.Anything, mock.Anything).Return(
-		&db.WalletInfo{Birthday: birthday, SyncedTo: syncedTo}, nil,
+		&db.WalletInfo{
+			Name:     "test-wallet",
+			Birthday: birthday,
+			SyncedTo: syncedTo,
+		}, nil,
 	).Once()
 
 	// Act: Read local metadata from the started Wallet.
 	info, err := w.Info(t.Context())
 
 	// Assert: The snapshot includes the stored birthday and committed tip
-	// along with the configured backend and the local lock state.
+	// along with the configured name, backend, and local lock state.
 	require.NoError(t, err)
+	require.Equal(t, "test-wallet", info.Name)
 	require.Equal(t, "mock", info.Backend)
 	require.Equal(t, int32(100), info.BirthdayBlock.Height)
 	require.Equal(t, birthday, info.Birthday)
