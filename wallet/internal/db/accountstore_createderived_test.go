@@ -35,6 +35,123 @@ func TestCreateDerivedAccountParamsValidate(t *testing.T) {
 	require.ErrorIs(t, err, ErrReservedAccountName)
 }
 
+// TestCreateDerivedAccountsParamsValidateSuccess verifies a valid single-scope
+// batch with distinct names and exact account numbers passes validation.
+func TestCreateDerivedAccountsParamsValidateSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare a valid custom-scope batch matching lnd's key-family
+	// schema and unique account entries.
+	params := CreateDerivedAccountsParams{
+		Scope: KeyScope{
+			Purpose: 1017,
+			Coin:    0,
+		},
+		AddrSchema: &ScopeAddrSchema{
+			ExternalAddrType: WitnessPubKey,
+			InternalAddrType: WitnessPubKey,
+		},
+		Accounts: []BatchDerivedAccount{
+			{
+				Name:          "default",
+				AccountNumber: 0,
+			},
+			{
+				Name:          "act:1",
+				AccountNumber: 1,
+			},
+		},
+		NoChainSync: true,
+	}
+
+	// Act: validate the batch request before any backend work runs.
+	err := params.Validate()
+
+	// Assert: well-formed batch requests pass without error.
+	require.NoError(t, err)
+}
+
+// TestCreateDerivedAccountsParamsValidateError verifies batch-only validation
+// rules (empty batch and duplicate number or name) plus shared item checks.
+func TestCreateDerivedAccountsParamsValidateError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: define invalid batch-specific inputs and one shared-item rule
+	// to prove delegation to the common name validator.
+	tests := []struct {
+		name    string
+		params  CreateDerivedAccountsParams
+		wantErr error
+	}{
+		{
+			name: "empty accounts batch",
+			params: CreateDerivedAccountsParams{
+				Scope: KeyScopeBIP0084,
+			},
+			wantErr: ErrInvalidParam,
+		},
+		{
+			name: "duplicate account number",
+			params: CreateDerivedAccountsParams{
+				Scope: KeyScopeBIP0084,
+				Accounts: []BatchDerivedAccount{
+					{
+						Name:          "a",
+						AccountNumber: 1,
+					},
+					{
+						Name:          "b",
+						AccountNumber: 1,
+					},
+				},
+			},
+			wantErr: ErrInvalidParam,
+		},
+		{
+			name: "duplicate account name",
+			params: CreateDerivedAccountsParams{
+				Scope: KeyScopeBIP0084,
+				Accounts: []BatchDerivedAccount{
+					{
+						Name:          "dup",
+						AccountNumber: 1,
+					},
+					{
+						Name:          "dup",
+						AccountNumber: 2,
+					},
+				},
+			},
+			wantErr: ErrInvalidParam,
+		},
+		{
+			name: "delegates reserved account name check",
+			params: CreateDerivedAccountsParams{
+				Scope: KeyScopeBIP0084,
+				Accounts: []BatchDerivedAccount{
+					{
+						Name:          DefaultImportedAccountName,
+						AccountNumber: 1,
+					},
+				},
+			},
+			wantErr: ErrReservedAccountName,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: run batch validation on the malformed params.
+			err := test.params.Validate()
+
+			// Assert: the expected typed validation sentinel is returned.
+			require.ErrorIs(t, err, test.wantErr)
+		})
+	}
+}
+
 // TestCreateDerivedAccountRejectsInvalidPath verifies malformed derivation
 // components fail before backend operations.
 func TestCreateDerivedAccountRejectsInvalidPath(t *testing.T) {
@@ -513,7 +630,7 @@ func TestCreateDerivedAccountWithOpsNilDeriveFn(t *testing.T) {
 	)
 
 	require.Nil(t, info)
-	require.ErrorIs(t, err, errNilAccountDerivationFunc)
+	require.ErrorIs(t, err, ErrNilAccountDerivationFunc)
 	ops.AssertNotCalled(t, "PrepareWalletForAccountCreation")
 	ops.AssertNotCalled(t, "EnsureScope")
 	ops.AssertNotCalled(t, "AllocateAccountNumber")
@@ -779,6 +896,28 @@ func (m *mockCreateDerivedAccountOps) CreateDerivedAccount(ctx context.Context,
 	return row, args.Error(1)
 }
 
+// mockCreateDerivedAccountsOps extends mockCreateDerivedAccountOps with
+// wallet-wide account listing for batch workflow tests.
+type mockCreateDerivedAccountsOps struct {
+	mockCreateDerivedAccountOps
+}
+
+var _ CreateDerivedAccountsOps = (*mockCreateDerivedAccountsOps)(nil)
+
+// ListWalletAccounts implements CreateDerivedAccountsOps.
+func (m *mockCreateDerivedAccountsOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]AccountInfo, error) {
+
+	args := m.Called(ctx, walletID)
+
+	accounts, ok := args.Get(0).([]AccountInfo)
+	if !ok {
+		return nil, mockTypeError("ListWalletAccounts result")
+	}
+
+	return accounts, args.Error(1)
+}
+
 // deriveFnRecorder captures the AccountDerivationFunc invocations performed by
 // CreateDerivedAccountWithOps so tests can assert call ordering and arguments.
 type deriveFnRecorder struct {
@@ -885,4 +1024,381 @@ func TestCreateDerivedAccountRejectsScopeConflict(t *testing.T) {
 	require.Nil(t, info)
 	require.Empty(t, derive.calls)
 	ops.AssertExpectations(t)
+}
+
+// testBatchParams builds a purpose-1017 CreateDerivedAccountsParams fixture.
+func testBatchParams(noChainSync bool,
+	accounts ...BatchDerivedAccount) CreateDerivedAccountsParams {
+
+	schema := ScopeAddrMap[KeyScopeBIP0084]
+
+	return CreateDerivedAccountsParams{
+		WalletID: 7,
+		Scope: KeyScope{
+			Purpose: 1017,
+			Coin:    0,
+		},
+		AddrSchema:  &schema,
+		NoChainSync: noChainSync,
+		Accounts:    accounts,
+	}
+}
+
+// newTestBatchOps constructs a mockCreateDerivedAccountsOps expecting wallet
+// preparation, scope ensuring, and wallet listing once.
+func newTestBatchOps(t *testing.T,
+	existing []AccountInfo) *mockCreateDerivedAccountsOps {
+
+	t.Helper()
+
+	scope1017 := KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	schema := ScopeAddrMap[KeyScopeBIP0084]
+
+	ops := &mockCreateDerivedAccountsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("PrepareWalletForAccountCreation", mock.Anything, uint32(7)).
+		Return(false, nil).Once()
+	ops.On("EnsureScope", mock.Anything, uint32(7), scope1017, &schema).
+		Return(int64(3), schema, nil).Once()
+	ops.On("ListWalletAccounts", mock.Anything, uint32(7)).
+		Return(existing, nil).Once()
+
+	return ops
+}
+
+// expectBatchCreates declares expected AllocateAccountNumber and
+// CreateDerivedAccount calls once for missing batch accounts.
+func expectBatchCreates(ops *mockCreateDerivedAccountsOps, maxAcct uint32,
+	noChainSync bool, accts ...BatchDerivedAccount) {
+
+	ops.On("AllocateAccountNumber", mock.Anything, int64(3), &maxAcct).
+		Return(int64(maxAcct), nil).Once()
+
+	for _, entry := range accts {
+		num := entry.AccountNumber
+		ops.On(
+			"CreateDerivedAccount", mock.Anything, int64(3),
+			int64(num), entry.Name, noChainSync, mock.Anything,
+		).Return(CreateDerivedAccountRow{
+			AccountID: int64(num + 100),
+			AccountNumber: sql.NullInt64{
+				Int64: int64(num),
+				Valid: true,
+			},
+			CreatedAt: time.Unix(int64(num)+200, 0),
+		}, nil).Once()
+	}
+}
+
+// testUniqueBatchDeriveFn returns a derivation callback producing distinct
+// valid XPub keys per account number and tracking derivation count.
+func testUniqueBatchDeriveFn(t *testing.T,
+	calls *int) AccountDerivationFunc {
+
+	t.Helper()
+
+	return func(_ context.Context, _ KeyScope, acctNum uint32,
+		_ bool) (*DerivedAccountData, error) {
+
+		*calls++
+
+		return &DerivedAccountData{
+			PublicKey:            testAccountXPub(t, byte(acctNum+10)),
+			EncryptedPrivateKey:  []byte{byte(acctNum)},
+			MasterKeyFingerprint: 0x42,
+		}, nil
+	}
+}
+
+// TestCreateDerivedAccountsWithOpsSuccess verifies out-of-order creation with
+// single cursor advance, partial match preservation with balance zeroing, and
+// all-existing no-op batches.
+func TestCreateDerivedAccountsWithOpsSuccess(t *testing.T) {
+	t.Parallel()
+
+	scope1017 := KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	witnessSchema := ScopeAddrMap[KeyScopeBIP0084]
+	acct0 := uint32(0)
+	origTime := time.Unix(99, 0)
+	a0 := BatchDerivedAccount{
+		Name:          "default",
+		AccountNumber: 0,
+	}
+	a1 := BatchDerivedAccount{
+		Name:          "act:1",
+		AccountNumber: 1,
+	}
+	a2 := BatchDerivedAccount{
+		Name:          "act:2",
+		AccountNumber: 2,
+	}
+	a5 := BatchDerivedAccount{
+		Name:          "act:5",
+		AccountNumber: 5,
+	}
+
+	tests := []struct {
+		name         string
+		existing     []AccountInfo
+		create       []BatchDerivedAccount
+		maxCreateNum uint32
+		params       CreateDerivedAccountsParams
+		wantNums     []uint32
+		wantDerived  int
+		wantTime0    time.Time
+	}{
+		{
+			name:         "new batch out of order",
+			create:       []BatchDerivedAccount{a5, a2},
+			maxCreateNum: 5,
+			params:       testBatchParams(true, a5, a2),
+			wantNums:     []uint32{5, 2},
+			wantDerived:  2,
+			wantTime0:    time.Unix(205, 0),
+		},
+		{
+			name: "partial existing match preserved",
+			existing: []AccountInfo{
+				{
+					AccountNumber:      &acct0,
+					AccountName:        "default",
+					KeyScope:           scope1017,
+					AddrSchema:         witnessSchema,
+					PublicKey:          testAccountXPub(t, 1),
+					NoChainSync:        true,
+					ConfirmedBalance:   500,
+					UnconfirmedBalance: 50,
+					CreatedAt:          origTime,
+				},
+			},
+			create:       []BatchDerivedAccount{a1},
+			maxCreateNum: 1,
+			params:       testBatchParams(true, a0, a1),
+			wantNums:     []uint32{0, 1},
+			wantDerived:  1,
+			wantTime0:    origTime,
+		},
+		{
+			name: "all existing no-op",
+			existing: []AccountInfo{
+				{
+					AccountNumber: &acct0,
+					AccountName:   "default",
+					KeyScope:      scope1017,
+					AddrSchema:    witnessSchema,
+					NoChainSync:   true,
+					CreatedAt:     origTime,
+				},
+			},
+			params:      testBatchParams(true, a0),
+			wantNums:    []uint32{0},
+			wantDerived: 0,
+			wantTime0:   origTime,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: expect one AllocateAccountNumber call at max
+			// when missing items exist, plus matched row preservation.
+			ops := newTestBatchOps(t, test.existing)
+			if len(test.create) > 0 {
+				expectBatchCreates(
+					ops, test.maxCreateNum, true,
+					test.create...,
+				)
+			}
+
+			derivedCount := 0
+
+			// Act: run CreateDerivedAccountsWithOps for the batch.
+			got, err := CreateDerivedAccountsWithOps(
+				t.Context(), test.params, ops,
+				testUniqueBatchDeriveFn(t, &derivedCount),
+			)
+
+			// Assert: verify order, balance zeroing, derive count, and
+			// preserved vs created timestamp.
+			require.NoError(t, err)
+			require.Equal(t, test.wantDerived, derivedCount)
+			require.Len(t, got, len(test.wantNums))
+			require.Equal(t, test.wantTime0, got[0].CreatedAt)
+			require.Zero(t, got[0].ConfirmedBalance)
+			require.Zero(t, got[0].UnconfirmedBalance)
+
+			for i, wantNum := range test.wantNums {
+				require.NotNil(t, got[i].AccountNumber)
+				require.Equal(t, wantNum, *got[i].AccountNumber)
+				require.True(t, got[i].NoChainSync)
+			}
+		})
+	}
+}
+
+// TestCreateDerivedAccountsWithOpsError verifies conflict matrix aborts before
+// derivation, exact child unavailability without skipping, and XPub collision.
+func TestCreateDerivedAccountsWithOpsError(t *testing.T) {
+	t.Parallel()
+
+	scope1017 := KeyScope{
+		Purpose: 1017,
+		Coin:    0,
+	}
+	witnessSchema := ScopeAddrMap[KeyScopeBIP0084]
+	collidingXPub := testAccountXPub(t, 44)
+	acct1 := uint32(1)
+	acct2 := uint32(2)
+
+	existingScope := []AccountInfo{
+		{
+			KeyScope:      scope1017,
+			AccountNumber: &acct1,
+			AccountName:   "derived-one",
+			NoChainSync:   true,
+		},
+		{
+			KeyScope:      scope1017,
+			AccountNumber: &acct2,
+			AccountName:   "imported-two",
+			IsImported:    true,
+			NoChainSync:   true,
+		},
+		{
+			KeyScope:      scope1017,
+			AccountNumber: nil,
+			AccountName:   "imported-numberless",
+			IsImported:    true,
+		},
+	}
+
+	tests := []struct {
+		name            string
+		existing        []AccountInfo
+		params          CreateDerivedAccountsParams
+		deriveData      *DerivedAccountData
+		deriveErr       error
+		wantErr         error
+		wantDeriveCalls int
+	}{
+		{
+			name:     "name conflict with derived number",
+			existing: existingScope,
+			params: testBatchParams(true, BatchDerivedAccount{
+				Name:          "derived-one",
+				AccountNumber: 5,
+			}),
+			deriveData:      newSpendableDerivedAccountData(),
+			wantErr:         ErrAccountNameConflict,
+			wantDeriveCalls: 0,
+		},
+		{
+			name:     "name conflict with numberless import",
+			existing: existingScope,
+			params: testBatchParams(true, BatchDerivedAccount{
+				Name:          "imported-numberless",
+				AccountNumber: 5,
+			}),
+			deriveData:      newSpendableDerivedAccountData(),
+			wantErr:         ErrAccountNameConflict,
+			wantDeriveCalls: 0,
+		},
+		{
+			name:     "number conflict with different name",
+			existing: existingScope,
+			params: testBatchParams(true, BatchDerivedAccount{
+				Name:          "other",
+				AccountNumber: 1,
+			}),
+			deriveData:      newSpendableDerivedAccountData(),
+			wantErr:         ErrAccountNumberConflict,
+			wantDeriveCalls: 0,
+		},
+		{
+			name:     "number conflict with imported account",
+			existing: existingScope,
+			params: testBatchParams(true, BatchDerivedAccount{
+				Name:          "imported-two",
+				AccountNumber: 2,
+			}),
+			deriveData:      newSpendableDerivedAccountData(),
+			wantErr:         ErrAccountNumberConflict,
+			wantDeriveCalls: 0,
+		},
+		{
+			name:     "number conflict with NoChainSync mismatch",
+			existing: existingScope,
+			params: testBatchParams(false, BatchDerivedAccount{
+				Name:          "derived-one",
+				AccountNumber: 1,
+			}),
+			deriveData:      newSpendableDerivedAccountData(),
+			wantErr:         ErrAccountNumberConflict,
+			wantDeriveCalls: 0,
+		},
+		{
+			name: "exact child unavailable fails without skipping",
+			params: testBatchParams(false, BatchDerivedAccount{
+				Name:          "act:5",
+				AccountNumber: 5,
+			}),
+			deriveErr:       ErrAccountChildUnavailable,
+			wantErr:         ErrAccountChildUnavailable,
+			wantDeriveCalls: 1,
+		},
+		{
+			name: "xpub identity collision",
+			existing: []AccountInfo{
+				{
+					KeyScope:   KeyScopeBIP0084,
+					AddrSchema: witnessSchema,
+					PublicKey:  collidingXPub,
+				},
+			},
+			params: testBatchParams(false, BatchDerivedAccount{
+				Name:          "default",
+				AccountNumber: 0,
+			}),
+			deriveData: &DerivedAccountData{
+				PublicKey:            collidingXPub,
+				EncryptedPrivateKey:  []byte{0xde},
+				MasterKeyFingerprint: 0x42,
+			},
+			wantErr:         ErrAccountIdentityCollision,
+			wantDeriveCalls: 1,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: expect lock, scope ensure, and wallet listing.
+			ops := newTestBatchOps(t, test.existing)
+			rec := &deriveFnRecorder{
+				returnData: test.deriveData,
+				returnErr:  test.deriveErr,
+			}
+
+			// Act: run CreateDerivedAccountsWithOps with failing input.
+			got, err := CreateDerivedAccountsWithOps(
+				t.Context(), test.params, ops, rec.fn(),
+			)
+
+			// Assert: fails with typed sentinel at expected derive bound.
+			require.ErrorIs(t, err, test.wantErr)
+			require.Nil(t, got)
+			require.Len(t, rec.calls, test.wantDeriveCalls)
+		})
+	}
 }

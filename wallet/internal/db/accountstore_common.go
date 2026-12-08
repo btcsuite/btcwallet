@@ -67,6 +67,55 @@ func CheckAccountIdentity(candidate AccountInfo, accounts []AccountInfo) error {
 	return nil
 }
 
+// CheckAccountIdentities checks candidates against committed wallet accounts
+// and earlier batch candidates in O(N+M), returning ErrAccountIdentityCollision
+// on equal XPub payloads with overlapping branch schemas.
+func CheckAccountIdentities(candidates []AccountInfo,
+	existing []AccountInfo) error {
+
+	byPayload := make(map[string][]AccountInfo, len(existing)+len(candidates))
+	for _, acct := range existing {
+		if key := string(AccountXPubPayload(acct.PublicKey)); key != "" {
+			byPayload[key] = append(byPayload[key], acct)
+		}
+	}
+
+	// Reject candidates overlapping either committed owners or earlier
+	// candidates so intra-batch collisions fail deterministically.
+	for _, c := range candidates {
+		key := string(AccountXPubPayload(c.PublicKey))
+		if key == "" {
+			continue
+		}
+
+		if accountCollidesWithOwners(c, byPayload[key]) {
+			return ErrAccountIdentityCollision
+		}
+
+		byPayload[key] = append(byPayload[key], c)
+	}
+
+	return nil
+}
+
+// accountCollidesWithOwners reports whether candidate shares an overlapping
+// branch schema with any existing owner. Batch candidates are pre-insert rows
+// and never carry an existing AccountID.
+func accountCollidesWithOwners(candidate AccountInfo,
+	owners []AccountInfo) bool {
+
+	for _, owner := range owners {
+		if AccountSchemasOverlap(
+			candidate.AddrSchema, owner.AddrSchema,
+		) {
+
+			return true
+		}
+	}
+
+	return false
+}
+
 // AccountSchemasOverlap reports whether corresponding branches can derive the
 // same scripts from equal XPub payloads. Cross-branch equality is disjoint
 // because external and internal branches derive through /0 and /1.

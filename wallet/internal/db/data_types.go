@@ -568,6 +568,34 @@ type CreateDerivedAccountParams struct {
 	NoChainSync bool
 }
 
+// BatchDerivedAccount specifies one exact account in a batch creation request.
+type BatchDerivedAccount struct {
+	// Name is the unique account name within Scope.
+	Name string
+
+	// AccountNumber selects this exact root-derived account index.
+	AccountNumber uint32
+}
+
+// CreateDerivedAccountsParams holds inputs for single-scope batch account
+// creation.
+type CreateDerivedAccountsParams struct {
+	// WalletID is the wallet owning the accounts.
+	WalletID uint32
+
+	// Scope is the shared derivation key scope.
+	Scope KeyScope
+
+	// AddrSchema selects a new scope's schema or validates an existing one.
+	AddrSchema *ScopeAddrSchema
+
+	// Accounts lists distinct derived accounts to create or verify in order.
+	Accounts []BatchDerivedAccount
+
+	// NoChainSync skips chain sync on SQL; kvdb ignores it.
+	NoChainSync bool
+}
+
 // CreateImportedAccountParams contains the data required to store an imported
 // account from an external extended key.
 type CreateImportedAccountParams struct {
