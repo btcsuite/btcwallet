@@ -1522,6 +1522,7 @@ func (w *Wallet) handleImportAccount(req importAccountReq) {
 	// so the request is built before that name can be looked up.
 	params, err := importAccountParams(
 		req.account, w.id, w.cfg.ChainParams, req.dryRun,
+		w.addrStore == nil,
 	)
 	if err != nil {
 		if errors.Is(err, ErrInvalidAccountKey) {
@@ -1558,7 +1559,9 @@ func (w *Wallet) handleImportAccount(req importAccountReq) {
 func (w *Wallet) importAccountInternal(ctx context.Context,
 	account ImportAccountParams, dryRun bool) (*AccountInfo, error) {
 
-	params, err := importAccountParams(account, w.id, w.cfg.ChainParams, dryRun)
+	params, err := importAccountParams(
+		account, w.id, w.cfg.ChainParams, dryRun, w.addrStore == nil,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1567,9 +1570,11 @@ func (w *Wallet) importAccountInternal(ctx context.Context,
 }
 
 // importAccountParams validates the same account input for public imports and
-// Manager preflight, retaining a known number only when Scope is declared.
+// Manager preflight. SQL retains the XPub depth-3 account number even when
+// Scope is inferred; deprecated KVDB omits inferred numbers and enforces
+// MaxAccountNumber on declared numbers.
 func importAccountParams(account ImportAccountParams, walletID uint32,
-	chainParams *chaincfg.Params, dryRun bool) (
+	chainParams *chaincfg.Params, dryRun, preserveInferredNumber bool) (
 	db.CreateImportedAccountParams, error) {
 
 	var params db.CreateImportedAccountParams
@@ -1587,27 +1592,72 @@ func importAccountParams(account ImportAccountParams, walletID uint32,
 		masterFingerprint = &value
 	}
 
-	// Inferred imports retain the existing version/address-type selection.
-	// Declared imports use the key's child index and existing path validator.
-	var scope waddrmgr.KeyScope
+	scope, addrSchema, err := resolveImportAccountScopeAndSchema(account)
+	if err != nil {
+		return params, err
+	}
 
-	schema := account.AddrSchema
-	if account.Scope == nil {
-		if schema != nil {
-			return params, fmt.Errorf("schema requires scope: %w",
-				ErrInvalidParam)
-		}
-
-		scope, schema, err = keyScopeFromPubKey(account.XPub, &account.AddrType)
-	} else {
-		scope = *account.Scope
-
+	// Retain the depth-3 BIP44 account index for declared scopes and for SQL
+	// inferred scopes; deprecated KVDB omits inferred numbers to match legacy
+	// slot semantics.
+	if account.Scope != nil || preserveInferredNumber {
 		number := account.XPub.ChildIndex() - hdkeychain.HardenedKeyStart
 		params.AccountNumber = &number
 	}
 
+	result := db.CreateImportedAccountParams{
+		WalletID:          walletID,
+		Name:              account.Name,
+		Scope:             db.KeyScope(scope),
+		AccountNumber:     params.AccountNumber,
+		MasterFingerprint: masterFingerprint,
+		PublicKey:         []byte(account.XPub.String()),
+		DryRun:            dryRun,
+		AddrSchema:        addrSchema,
+		NoChainSync:       account.NoChainSync,
+	}
+
+	err = result.Validate()
 	if err != nil {
-		return params, err
+		return params, fmt.Errorf("%w: %s", ErrInvalidParam, err.Error())
+	}
+
+	if !preserveInferredNumber && result.AccountNumber != nil &&
+		*result.AccountNumber > db.MaxAccountNumber {
+
+		return params, fmt.Errorf("exact account number: %w",
+			ErrInvalidParam)
+	}
+
+	return result, nil
+}
+
+// resolveImportAccountScopeAndSchema determines the key scope and converts the
+// validated address schema for an imported account request.
+func resolveImportAccountScopeAndSchema(account ImportAccountParams) (
+	waddrmgr.KeyScope, *db.ScopeAddrSchema, error) {
+
+	var (
+		scope waddrmgr.KeyScope
+		err   error
+	)
+
+	schema := account.AddrSchema
+	if account.Scope == nil {
+		if schema != nil {
+			return scope, nil, fmt.Errorf("schema requires scope: "+
+				"%w", ErrInvalidParam)
+		}
+
+		scope, schema, err = keyScopeFromPubKey(
+			account.XPub, &account.AddrType,
+		)
+	} else {
+		scope = *account.Scope
+	}
+
+	if err != nil {
+		return scope, nil, err
 	}
 
 	// A reused scope may carry an earlier strict import's schema. Resolve
@@ -1617,40 +1667,19 @@ func importAccountParams(account ImportAccountParams, walletID uint32,
 	if schema == nil {
 		canonical, ok := waddrmgr.ScopeAddrMap[scope]
 		if !ok {
-			return params, fmt.Errorf("custom scope needs schema: %w",
-				ErrInvalidParam)
+			return scope, nil, fmt.Errorf("custom scope needs "+
+				"schema: %w", ErrInvalidParam)
 		}
 
 		schema = &canonical
 	}
 
-	// Reuse hardened-path and schema validation only for declared imports.
-	if params.AccountNumber != nil {
-		path := db.CreateDerivedAccountParams{
-			Name:          account.Name,
-			Scope:         db.KeyScope(scope),
-			AccountNumber: params.AccountNumber,
-		}
-
-		err = validateNewAccountSchema(&path, schema)
-		if err != nil {
-			return params, err
-		}
+	addrSchema, err := convertAccountSchema(schema)
+	if err != nil {
+		return scope, nil, err
 	}
 
-	params.AddrSchema, err = dbScopeAddrSchema(schema)
-
-	return db.CreateImportedAccountParams{
-		WalletID:          walletID,
-		Name:              account.Name,
-		Scope:             db.KeyScope(scope),
-		AccountNumber:     params.AccountNumber,
-		MasterFingerprint: masterFingerprint,
-		PublicKey:         []byte(account.XPub.String()),
-		DryRun:            dryRun,
-		AddrSchema:        params.AddrSchema,
-		NoChainSync:       account.NoChainSync,
-	}, err
+	return scope, addrSchema, nil
 }
 
 // persistImportedAccount shares persistence and result conversion with

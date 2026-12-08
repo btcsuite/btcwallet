@@ -453,6 +453,20 @@ func (h *HarnessTest) FundUnimportedAccount(w *wallet.Wallet,
 		Purpose: unimportedFundingPurpose,
 		Coin:    h.NetParams().HDCoinType,
 	}
+
+	return h.FundUnimportedAccountInScope(
+		w, scope, "unimported funding", amounts...,
+	)
+}
+
+// FundUnimportedAccountInScope pays one output per amount to an external
+// account in scope under account index 0, mines a confirmation block, and then
+// imports that account into w under name before any scan sees the funding tx.
+func (h *HarnessTest) FundUnimportedAccountInScope(w *wallet.Wallet,
+	scope waddrmgr.KeyScope, name string,
+	amounts ...btcutil.Amount) (wallet.AccountSelector, WalletFunding) {
+
+	h.Helper()
 	accountKey, err := hdkeychain.NewMaster(
 		h.SeedFromTestName(), h.NetParams(),
 	)
@@ -498,7 +512,7 @@ func (h *HarnessTest) FundUnimportedAccount(w *wallet.Wallet,
 
 	schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
 	params := wallet.ImportAccountParams{
-		Name:       "unimported funding",
+		Name:       name,
 		Scope:      &scope,
 		AddrSchema: &schema,
 		XPub:       accountKey,
