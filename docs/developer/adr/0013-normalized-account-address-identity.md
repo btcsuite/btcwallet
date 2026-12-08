@@ -36,13 +36,19 @@ Normalize account and address identity around real persisted identity only:
 
 | Case | Parent | Number | Child path |
 | --- | --- | --- | --- |
-| Wallet-root-derived account | `accounts` row | required | N/A |
-| Caller-supplied XPub, unnumbered | `accounts` row | none | N/A |
-| Caller-supplied XPub, numbered | `accounts` row | required | N/A |
-| Root-derived child address | root account | required | branch/index |
+| Wallet-root-derived account | `accounts` row | `0 .. db.MaxAccountNumber` | N/A |
+| Caller-supplied XPub, unnumbered | `accounts` row | none (`account_number IS NULL`) | N/A |
+| Caller-supplied XPub, numbered | `accounts` row | `0 .. math.MaxInt32` | N/A |
+| Root-derived child address | root account | `0 .. db.MaxAccountNumber` | branch/index |
 | Unnumbered-XPub child address | caller-supplied account | none | branch/index |
-| Numbered-XPub child address | caller-supplied account | required | branch/index |
+| Numbered-XPub child address | caller-supplied account | `0 .. math.MaxInt32` | branch/index |
 | Raw imported address | none | none | none; no scope |
+
+Here `db.MaxAccountNumber` is `math.MaxInt32 - 1` (`2,147,483,646`), leaving one
+slot reserved for `waddrmgr.ImportedAddrAccount` (`2,147,483,647`). Imported
+account origins cover the full 31-bit pre-hardening index range
+`0 .. math.MaxInt32` (`0` to `2,147,483,647`), where the upper bound corresponds
+to encoded hardened child `0xffffffff`.
 
 The SQL primitive is `is_derived` rather than `is_imported`. An imported-xpub
 child address is imported from a user perspective, but it is still derived from
@@ -61,26 +67,33 @@ branch and address children from an account XPub.
 account-level public key, master fingerprint, next external/internal derivation
 indexes, an `is_derived` provenance bit, and a nullable `account_number`.
 
-Wallet-root-derived accounts set `is_derived` and have a non-null account
-number. Unnumbered caller-supplied XPub accounts clear `is_derived` and leave
-`account_number` NULL. Numbered caller-supplied XPub accounts also clear
-`is_derived`, because the wallet did not derive their account key, but retain
-the real non-null hardened account component encoded by the supplied
-depth-three XPub.
+Wallet-root-derived accounts set `is_derived` (`TRUE`) and require a non-null
+account number in `0 .. db.MaxAccountNumber` (`2147483646`, reserving
+`2147483647` for `waddrmgr.ImportedAddrAccount`). Imported XPub accounts clear
+`is_derived` (`FALSE`) because the wallet did not derive their account key. On
+SQLite and PostgreSQL, public `ImportAccount` always extracts and stores the
+depth-3 hardened account index (`0 .. hdkeychain.HardenedKeyStart - 1`, up to
+`2147483647` / child `0xffffffff`) in `account_number` regardless of whether
+`Scope` is inferred or explicit, while the lower-level SQL Store request
+(`CreateImportedAccountParams`) keeps `AccountNumber` nullable (`NULL` valid for
+numberless Store imports). Raw SQL imports remain accountless with no
+`accounts` row.
 
-There is no `derived_accounts` table. The account ID remains an internal Store
-identity for all account shapes. It is not a portable public identifier.
-Numbered public lookup uses `(scope, account_number)` for either root-derived
-or numbered caller-supplied provenance. An unnumbered caller-supplied account
-has no number and is selected by its mutable name within its scope.
+There is no `derived_accounts` table. `(scope_id, account_number)` uniqueness
+applies strictly to derived accounts (`is_derived = TRUE`). Multiple imported
+XPub accounts in the same scope can share an `account_number` with each other
+and with local derived accounts, while remaining unique per wallet/scope by
+`account_name` and XPub identity (`CheckAccountIdentity`).
 
-All numbered accounts in one wallet scope share the same account-number
-namespace regardless of provenance. A numbered caller-supplied account
-occupies its `(scope, account_number)` slot, and another account that declares
-the same pair is rejected. Wallet-root-derived and caller-supplied accounts may
-coexist under the custody policy in
-[ADR 0012](0012-wallet-level-watch-only-uniformity.md).
-The numbered namespace does not acquire a separate caller-supplied domain.
+Any SQL query or in-memory numeric selector that resolves by `(scope,
+account_number)`—including `NewAccountSelectorByNumber`, `GetAccountSecret`,
+numeric `RenameAccount`, `Balance`, `ListUTXOs`, `NewDerivedAddress`, and SQL
+derived `Rescan` targets—must filter `is_derived = TRUE` (or
+`!info.IsImported`). Imported and watch-only (`ModeShell`) accounts are
+selected by `(scope, name)` via `NewAccountSelectorByName`, including targeted
+rescans through `Controller.Rescan([]AccountSelector)`. The internal account
+ID remains a Store identity for all account shapes and is not a portable
+public identifier.
 
 Account provenance, account-number presence and value, master-fingerprint
 presence and value, scope, effective address schema, `NoChainSync`, and XPub
@@ -113,9 +126,10 @@ cannot authenticate the hardened purpose or coin ancestors or the supplied
 fingerprint. `ImportAccountParams.MasterKeyFingerprint` uses the wallet-owned
 `*MasterFingerprint`: SQL preserves nil as absent and a non-nil zero as a
 valid supplied fingerprint. The BIP32 fingerprint is a four-byte hash prefix
-and can be all zero, so it cannot also represent omission. Legacy kvdb rows
-have only a scalar fingerprint and retain their existing zero default when
-metadata is omitted; this does not add optional-metadata parity to kvdb.
+and can be all zero, so it cannot also represent omission. Legacy kvdb persists
+caller-supplied imported fingerprints in its side bucket so omitted
+fingerprints read back as nil and explicit zero reads back as `&0` on both
+account and child paths, matching SQL.
 Wallet-derived accounts use the wallet-computed fingerprint.
 
 #### Account Creation Requests
@@ -134,30 +148,41 @@ Sequential KVDB creation continues to require an existing scope.
 `NoChainSync` remains a SQL policy. KVDB ignores it and always reports false,
 including for exact root-derived accounts. Derived KVDB children use the
 account's persisted root fingerprint when available, with the native fallback
-retained for legacy metadata. Imported KVDB accounts retain their existing
-optional fingerprint representation.
+retained for legacy metadata. Imported KVDB accounts record optional
+fingerprint presence in the side bucket so reads distinguish nil from `&0`.
 
 `ImportAccount` accepts `ImportAccountParams` and the existing `dryRun`
 argument. The renamed existing account record also supplies
 `CreateWalletParams.InitialAccounts`, so initial and live imports share the
 same key, name, fingerprint, scope and schema validation.
 
-A nil `Scope` retains XPub-version/address-type inference and a numberless
-import. A declared `Scope` retains the number encoded by the XPub's hardened
-account child. `AddrSchema` requires a declared scope; canonical scopes use
-their existing default schema when omitted, while custom scopes require one.
-The declared purpose and coin type select the scope independently of the
-extended-key version, which is still checked for the configured network.
+A nil `Scope` infers the canonical `btcwallet` scope from the XPub version and
+`AddrType`, which uses `Coin: 0` across all networks (`KeyScopeBIP0049Plus`,
+`KeyScopeBIP0084`, `KeyScopeBIP0086`). Callers importing an XPub derived under
+a non-zero coin type (such as SLIP-0044 testnet `m/84'/1'/0'`) or a
+non-standard hardened purpose must supply an explicit `Scope` (and `AddrSchema`
+for custom scopes). On SQL backends, `ImportAccount` unconditionally extracts
+`XPub.ChildIndex() - hdkeychain.HardenedKeyStart` into `AccountNumber` for
+both nil and explicit `Scope`. Deprecated KVDB retains legacy `waddrmgr` slot
+allocation on write (inferred-scope imports omit declaration metadata;
+declared imports occupy their native slot up to `db.MaxAccountNumber`) while
+recovering depth-3 hardened XPub account numbers on read when declaration
+metadata is absent.
 
-Both SQL backends reuse the imported-account transaction to insert the optional
-number and advance the existing `next_account_number` cursor. Numbered imports
-remain `is_derived=false` and must return the requested effective schema before
-commit. Failures and dry runs roll back account, secret, scope and cursor
-writes. kvdb reuses its watch-only account writer at the known number and
-advances its existing account cursor without consuming lower holes. Its existing
-account metadata record retains the optional number alongside the timestamp;
-old and inferred imports keep an unknown number. Account and address reads,
-numeric selection and reopening preserve declared imports on either backend.
+SQL `CreateImportedAccount` persists the imported account's `AccountNumber`
+with `is_derived=false` without advancing `key_scopes.next_account_number` and
+must return the effective schema before commit; failures and dry runs roll
+back all writes. Deprecated KVDB reuses its existing watch-only account writer
+and slot cursor without redesign. Numeric selectors resolve derived accounts
+(`is_derived=true` on SQL and non-imported accounts on KVDB) only. Address-based
+signing refuses imported-XPub children across all backends with
+`ErrNoAssocPrivateKey`.
+
+Targeted rescans accept `[]AccountSelector` (`Controller.Rescan`) so callers can
+address derived accounts by number and either derived or imported accounts by
+`(scope, name)` even when multiple accounts share account `0` or `N`. Targeted
+rescans resolve selectors once per scan into immutable `(Scope, AccountID)`
+identities so concurrent renames or name reuse cannot redirect tail passes.
 
 The shared import input accepts `NoChainSync` on SQL backends, defaulting to
 false. It excludes the account from automatic chain synchronization through
@@ -233,12 +258,12 @@ within one wallet. SQL row IDs happen to have wider uniqueness, but shared code
 must not depend on that backend-specific property.
 
 kvdb populates the adapter identity for wallet-derived accounts, imported-XPub
-accounts, and its imported-address pseudo-account. An imported account has no
-public `AccountNumber` under the legacy ordinary-import contract, but waddrmgr
-still persists an unmasked internal account number for scoped lookup. Recovery
-also uses the adapter identity to key per-account state and stamp scan
-horizons. Returning no kvdb adapter identity would therefore make imported-
-account recovery and numeric kvdb lookup ambiguous or unusable.
+accounts, and its imported-address pseudo-account. While kvdb can recover a
+depth-3 `AccountNumber` on read for imported-XPub accounts, waddrmgr still
+persists an unmasked internal account number for scoped lookup and collision
+isolation. Recovery also uses the adapter identity to key per-account state
+and stamp scan horizons. Returning no kvdb adapter identity would therefore make
+imported-account recovery ambiguous or unusable.
 
 `AccountNumber` remains an optional known hardened account component, and
 `AccountName` remains mutable display and lookup metadata. A wallet-derived
@@ -283,20 +308,23 @@ type, and keep importing existing keys separate from wallet-seed derivation.
 
 Pros:
 
-- Unnumbered caller-supplied XPub accounts can no longer be mistaken for
-  account `0`.
-- Numbered lookup can represent both root-derived and numbered
-  caller-supplied accounts without accepting a backend ID.
+- Derived-only numeric lookup excludes imported XPub accounts sharing the same
+  BIP44 account number, so numbered callers and local key allocation never
+  collide with or select external seeds.
+- Numbered and name-based lookup cleanly separate local derived slot indexing
+  from external XPub origin metadata without adding new schema tables or joins.
 - SQL recovery can key unnumbered-XPub scan horizons by immutable internal
   `account_id` while public code uses semantic selectors.
 - Account lists remain low-cardinality reads over one identity table.
 
 Cons:
 
-- Go callers must treat account numbers as optional.
-- Code handling unnumbered caller-supplied accounts must not collapse SQL NULL
-  to Go zero.
-- Read paths must consistently reject impossible account shapes.
+- `Go` callers scanning `AccountInfo.AccountNumber` to find occupied local
+  derived slots must check `!info.IsImported && info.AccountNumber != nil`
+  rather than `AccountNumber != nil` alone.
+- Code handling unnumbered Store rows must not collapse SQL NULL to Go zero.
+- Read paths and PSBT origin emission must treat missing fingerprints as nil
+  rather than zero.
 
 ### Addresses
 
@@ -380,18 +408,20 @@ Cons:
   present for root-derived and numbered caller-supplied accounts and absent
   for unnumbered caller-supplied accounts. Shared code pairs adapter identity
   with `KeyScope` and must not expose it as a portable public account ID.
+- `AddressDerivation.MasterKeyFingerprint` is `*MasterFingerprint` (`nil` when
+  omitted, distinct from `&MasterFingerprint(0)`). `AddressInfo.ChildPath` and
+  `AddressChildPath` are removed; any HD child with a non-nil `AccountNumber`
+  exposes `AddressInfo.Derivation`, while non-HD raw addresses leave
+  `Derivation == nil`. PSBT origin emission attaches `Bip32Derivation` /
+  `TaprootBip32Derivation` only when `Derivation != nil &&
+  Derivation.MasterKeyFingerprint != nil`, while still populating script facts
+  (`RedeemScript`, `TaprootInternalKey`).
 - `db.AddressInfo` makes `AccountID` and `AccountNumber` optional. SQL raw
   imports have neither, use an empty account name and zero key scope, and are
   listed with an accountless query. Unnumbered-XPub child addresses have an
   account ID and scope inherited from their account but no account number;
-  numbered-XPub children retain their real number.
-- `AddressDerivationParams` carries an optional account number. Unnumbered-XPub
-  child addresses must not synthesize `0` and accidentally claim a full public
-  origin or derive wallet-seed keys. A numbered caller-supplied child may
-  report its caller-declared origin when its fingerprint is also known,
-  without claiming the wallet authenticated its hardened ancestors. Missing
-  fingerprint metadata omits the complete public origin while retaining the
-  child's branch/index; an explicitly supplied zero remains known.
+  imported-XPub children with a real `account_number` retain it in
+  `AddressDerivation.Account` without advancing local derived cursors.
 - `ListAddressesQuery` uses pointer selectors: both `Scope` and `AccountName`
   set means account-scoped derived children; both nil means raw imported
   addresses; one set without the other is invalid.
