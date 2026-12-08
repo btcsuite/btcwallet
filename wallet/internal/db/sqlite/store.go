@@ -11,6 +11,7 @@ import (
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
+	"golang.org/x/sync/semaphore"
 	_ "modernc.org/sqlite" // Import sqlite driver for sqlite database/sql support.
 )
 
@@ -30,6 +31,12 @@ type Store struct {
 
 	// runtimeStats tracks shared runtime counters and unhealthy state.
 	runtimeStats dbruntime.Stats
+
+	// writeGate serializes in-process SQLite write transactions in FIFO
+	// order before BeginTx so concurrent writers wait with context
+	// cancellation instead of contending across multiple connections in
+	// SQLite's busy_timeout polling loop.
+	writeGate *semaphore.Weighted
 }
 
 // NewStore creates a new SQLite-based WalletStore. It handles the full
@@ -112,6 +119,7 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 		db:            dbConn,
 		queries:       queries,
 		deriveAddress: cfg.DeriveAddress,
+		writeGate:     semaphore.NewWeighted(1),
 	}
 
 	// Hydrate before publishing the Store so its first UTXO read can use
