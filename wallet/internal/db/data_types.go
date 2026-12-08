@@ -1350,8 +1350,8 @@ type ScanHorizon struct {
 	// and numberless imported accounts cannot be identified by account number.
 	AccountID *uint32
 
-	// Account is the recovery key: targeted scans use the known BIP44
-	// number, while full SQL scans use store-local identity. Resolve ownership
+	// Account is the recovery key derived from the account's store-local
+	// AccountID for both full and targeted scans. Resolve ownership
 	// through AccountID and derive from account metadata, not this key.
 	Account uint32
 

@@ -174,6 +174,11 @@ type scanReq struct {
 	// targets specifies the caller-selected accounts for targeted rescans.
 	targets []AccountSelector
 
+	// resolvedTargets caches the Pass-1 resolved immutable identities so
+	// follow-up tail passes never re-resolve mutable names or numbers. A
+	// single Pass-1 worker writes it before <-scan.done releases tail passes.
+	resolvedTargets []scanTarget
+
 	// done, when non-nil, is a 1-buffered channel resolved once by
 	// handleScanReq after a rewind commits or fails. Targeted rescans
 	// leave done nil.
@@ -189,23 +194,25 @@ func (r *scanReq) finish(err error) {
 }
 
 // scanTarget is the internal, identity-aware form of a targeted-rescan
-// account. scanTarget resolves the durable, non-masked identity up front --
-// before any horizon load -- so the targeted path can carry AccountName as
-// the source of truth and never mis-resolve an imported target by number.
+// account resolved once on Pass 1 from a single account snapshot. Carrying
+// immutable (Scope, AccountID) prevents tail passes from drifting on renames.
 type scanTarget struct {
 	// Scope is the key scope of the targeted account.
 	Scope waddrmgr.KeyScope
 
-	// Account is the requested account number or durable row ID. For
-	// keyless targets it is waddrmgr.ImportedAddrAccount.
-	Account uint32
+	// AccountID is the durable store row ID resolved for the account, or
+	// nil when Keyless is true.
+	AccountID *uint32
 
-	// AccountName is the durable, scope-unique account identity resolved
-	// from the account snapshot. It is empty only for keyless targets,
-	// which are never resolved. Store horizon loading prefers this name
-	// over Account so a masked imported number can never collide with the
-	// default derived account.
-	AccountName string
+	// Keyless identifies the legacy raw-import bucket (or any account
+	// without an HD xpub), which contributes no recovery horizon.
+	Keyless bool
+}
+
+// scanAccountIDKey indexes accounts by scope and immutable store row ID.
+type scanAccountIDKey struct {
+	scope waddrmgr.KeyScope
+	id    uint32
 }
 
 // scanAccountNameKey indexes accounts by scope and unique account name.
@@ -220,10 +227,10 @@ type scanAccountNameKey struct {
 // account number a store-native deriver records in its derivation params.
 type storeScanAccount struct {
 	// props is the horizon snapshot recovery state consumes. Its
-	// AccountNumber is the key recovery state indexes the account by: the
-	// caller's account number for a targeted scan, and the durable store row
-	// ID for an untargeted full scan, where an imported account would
-	// otherwise collide with a derived account owning the same BIP44 number.
+	// AccountNumber is keyed by the account's durable store row ID
+	// (*info.AccountID) for both full and targeted scans so an imported
+	// account never collides with a derived account owning the same BIP44
+	// number.
 	props *waddrmgr.AccountProperties
 
 	// accountID is the durable store row identity of the account, or nil
@@ -2846,11 +2853,10 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 	return nil
 }
 
-// storeScanHorizons loads account horizon data through the store. Targets are
-// the identity-aware scanTargets produced by resolveScanTargets, so each one
-// already carries the durable AccountName that lets the Store resolve an
-// imported account without colliding with the default derived account at the
-// masked number 0.
+// storeScanHorizons dispatches full horizon loading when targets is empty, or
+// refreshes previously resolved immutable (Scope, AccountID) scan targets (and
+// skips explicit keyless entries) from Pass 1 so renames or shared BIP44
+// account numbers cannot redirect tail passes.
 func (s *syncer) storeScanHorizons(ctx context.Context,
 	targets []scanTarget) ([]storeScanAccount, error) {
 
@@ -2894,9 +2900,7 @@ func (s *syncer) storeFullScanHorizons(
 				"account id", accounts[i].AccountName)
 		}
 
-		scanAccount, err := s.storeScanAccount(
-			accounts[i], *accounts[i].AccountID,
-		)
+		scanAccount, err := s.storeScanAccount(accounts[i])
 		if err != nil {
 			return nil, err
 		}
@@ -2907,37 +2911,43 @@ func (s *syncer) storeFullScanHorizons(
 	return scanAccounts, nil
 }
 
-// storeTargetedScanHorizons loads recovery horizon accounts for already
-// resolved scan targets. Each target keeps the account number the caller named
-// as its recovery key, while the Store lookup itself prefers the durable name.
+// storeTargetedScanHorizons refreshes recovery horizons for previously
+// resolved scan targets by matching immutable (Scope, AccountID) pairs from a
+// single eligible account snapshot.
 func (s *syncer) storeTargetedScanHorizons(ctx context.Context,
 	targets []scanTarget) ([]storeScanAccount, error) {
 
+	if !hasKeyedScanTarget(targets) {
+		return nil, nil
+	}
+
+	accounts, err := s.store.ListAccounts(ctx, db.ListAccountsQuery{
+		WalletID:      s.walletID,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list scan accounts: %w", err)
+	}
+
+	byID := indexScanAccountsByID(accounts)
+
 	scanAccounts := make([]storeScanAccount, 0, len(targets))
 	for _, target := range targets {
-		// The legacy imported-address bucket is a keyless
-		// pseudo-account, not a numeric HD account, and
-		// resolveScanTargets leaves its AccountName empty. Skip it
-		// before any Store lookup: its addresses are already watched
-		// through storeScanAddresses, and the backend has no row keyed
-		// by its reserved number.
-		if target.Account == waddrmgr.ImportedAddrAccount {
+		if target.Keyless {
 			continue
 		}
 
-		info, err := s.storeScanHorizonAccount(ctx, target)
-		if err != nil {
-			return nil, err
+		info, ok := byID[scanAccountIDKey{
+			scope: target.Scope,
+			id:    *target.AccountID,
+		}]
+		if !ok {
+			return nil, fmt.Errorf("get scan account %d: %w",
+				*target.AccountID, db.ErrAccountNotFound)
 		}
 
-		// The keyless imported-address bucket has no xpub to derive
-		// lookahead addresses from. Its materialized addresses are still
-		// watched by storeScanAddresses.
-		if keylessImportedAccount(*info) {
-			continue
-		}
-
-		scanAccount, err := s.storeScanAccount(*info, target.Account)
+		scanAccount, err := s.storeScanAccount(info)
 		if err != nil {
 			return nil, err
 		}
@@ -2948,47 +2958,41 @@ func (s *syncer) storeTargetedScanHorizons(ctx context.Context,
 	return scanAccounts, nil
 }
 
-// storeScanHorizonAccount resolves one targeted scanTarget into its Store
-// account row. The lookup prefers the durable AccountName when set, mirroring
-// the ScanHorizon contract: backends mask an unknown imported number to 0
-// and GetAccount rejects a number lookup that resolves to a numberless row, so
-// resolving a numberless target by number could fail or select the default
-// account. A number lookup is therefore issued only for a derived target whose
-// name resolution is unavailable.
-func (s *syncer) storeScanHorizonAccount(ctx context.Context,
-	target scanTarget) (*db.AccountInfo, error) {
-
-	query := db.GetAccountQuery{
-		WalletID:    s.walletID,
-		Scope:       db.KeyScope(target.Scope),
-		SkipBalance: true,
+// hasKeyedScanTarget reports whether targets includes at least one keyed
+// account selector requiring a persisted scan horizon.
+func hasKeyedScanTarget(targets []scanTarget) bool {
+	for _, target := range targets {
+		if !target.Keyless {
+			return true
+		}
 	}
 
-	// Prefer the scope-unique name so a masked unknown imported number can
-	// never resolve to the default derived account; fall back to the number
-	// only when no name was resolved.
-	if target.AccountName != "" {
-		query.Name = &target.AccountName
-	} else {
-		account := target.Account
-		query.AccountNumber = &account
+	return false
+}
+
+// indexScanAccountsByID indexes account metadata rows by their immutable
+// (Scope, AccountID) pair.
+func indexScanAccountsByID(
+	accounts []db.AccountInfo) map[scanAccountIDKey]db.AccountInfo {
+
+	byID := make(map[scanAccountIDKey]db.AccountInfo, len(accounts))
+	for i := range accounts {
+		key := scanAccountIDKey{
+			scope: waddrmgr.KeyScope(accounts[i].KeyScope),
+			id:    *accounts[i].AccountID,
+		}
+		byID[key] = accounts[i]
 	}
 
-	info, err := s.store.GetAccount(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("get scan account: %w", err)
-	}
-
-	return info, nil
+	return byID
 }
 
 // storeScanAccount converts store account metadata into the recovery state
-// horizon shape. recoveryKey is the identity recovery state indexes the account
-// by; the account's own store row ID and BIP44 number are carried alongside,
-// because a horizon must be persisted against the durable row and a
-// store-native deriver must record the real account number.
-func (s *syncer) storeScanAccount(info db.AccountInfo,
-	recoveryKey uint32) (storeScanAccount, error) {
+// horizon shape, keying props.AccountNumber by the account's store row ID
+// (*info.AccountID) while carrying the durable row ID and real BIP44 account
+// number alongside for horizon persistence and derivation.
+func (s *syncer) storeScanAccount(
+	info db.AccountInfo) (storeScanAccount, error) {
 
 	accountPubKey, err := storeAccountPubKey(info)
 	if err != nil {
@@ -3007,7 +3011,7 @@ func (s *syncer) storeScanAccount(info db.AccountInfo,
 
 	return storeScanAccount{
 		props: &waddrmgr.AccountProperties{
-			AccountNumber:        recoveryKey,
+			AccountNumber:        *info.AccountID,
 			AccountName:          info.AccountName,
 			ExternalKeyCount:     info.ExternalKeyCount,
 			InternalKeyCount:     info.InternalKeyCount,
@@ -3249,12 +3253,12 @@ func (s *syncer) loadStoreScanData(ctx context.Context,
 }
 
 // loadTargetedScanState initializes a recovery state for a targeted rescan of
-// specific accounts.
+// specific accounts. Pass 1 caches resolved immutable targets on req.
 func (s *syncer) loadTargetedScanState(ctx context.Context,
-	targets []AccountSelector) (*RecoveryState, error) {
+	req *scanReq) (*RecoveryState, error) {
 
 	accounts, initialAddrs, initialUnspent, err := s.loadTargetedScanData(
-		ctx, targets,
+		ctx, req,
 	)
 	if err != nil {
 		return nil, err
@@ -3266,28 +3270,45 @@ func (s *syncer) loadTargetedScanState(ctx context.Context,
 // loadTargetedScanData retrieves all necessary data from the database to
 // initialize the recovery state for a targeted rescan.
 //
-// It first resolves the caller's AccountSelector targets into identity-aware
-// scanTargets so numeric targets stay restricted to wallet-derived accounts and
-// named targets select imported accounts by durable name.
+// Pass 1 resolves targets once and builds initial scan horizons directly from
+// that single ListAccounts snapshot. Tail passes reload horizons by the cached
+// immutable (Scope, AccountID) targets so account renames cannot drift.
 func (s *syncer) loadTargetedScanData(ctx context.Context,
-	targets []AccountSelector) ([]storeScanAccount,
-	[]address.Address, []wtxmgr.Credit, error) {
+	req *scanReq) ([]storeScanAccount, []address.Address, []wtxmgr.Credit,
+	error) {
 
-	resolved, err := s.resolveScanTargets(ctx, targets)
+	if len(req.resolvedTargets) > 0 {
+		return s.loadStoreScanData(ctx, req.resolvedTargets)
+	}
+
+	resolved, horizons, err := s.resolveScanTargets(ctx, req.targets)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	return s.loadStoreScanData(ctx, resolved)
+	req.resolvedTargets = resolved
+
+	addrs, err := s.storeScanAddresses(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	unspent, err := s.storeScanUnspent(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return horizons, addrs, unspent, nil
 }
 
-// resolveScanTargets converts caller AccountSelector rescan targets into
-// identity-aware scanTargets from a single eligible ListAccounts snapshot.
+// resolveScanTargets converts AccountSelector targets into immutable
+// scanTargets and builds their initial recovery horizons from one eligible
+// ListAccounts snapshot.
 func (s *syncer) resolveScanTargets(ctx context.Context,
-	targets []AccountSelector) ([]scanTarget, error) {
+	targets []AccountSelector) ([]scanTarget, []storeScanAccount, error) {
 
 	if len(targets) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	accounts, err := s.store.ListAccounts(ctx, db.ListAccountsQuery{
@@ -3296,38 +3317,47 @@ func (s *syncer) resolveScanTargets(ctx context.Context,
 		ChainSyncOnly: true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("list scan accounts: %w", err)
+		return nil, nil, fmt.Errorf("list scan accounts: %w", err)
 	}
 
 	byNumber := indexScanAccountsByNumber(accounts)
 	byName := indexScanAccountsByName(accounts)
 
 	resolved := make([]scanTarget, 0, len(targets))
+	horizons := make([]storeScanAccount, 0, len(targets))
+
 	for _, target := range targets {
 		info, keyless, err := selectScanTargetRow(
 			target, byNumber, byName,
 		)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if keyless || keylessImportedAccount(info) {
 			resolved = append(resolved, scanTarget{
 				Scope:   target.keyScope,
-				Account: waddrmgr.ImportedAddrAccount,
+				Keyless: true,
 			})
 
 			continue
 		}
 
+		accountID := *info.AccountID
+
+		scanAccount, err := s.storeScanAccount(info)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		resolved = append(resolved, scanTarget{
-			Scope:       target.keyScope,
-			Account:     *info.AccountID,
-			AccountName: info.AccountName,
+			Scope:     target.keyScope,
+			AccountID: &accountID,
 		})
+		horizons = append(horizons, scanAccount)
 	}
 
-	return resolved, nil
+	return resolved, horizons, nil
 }
 
 // selectScanTargetRow resolves target against derived-only numeric and name

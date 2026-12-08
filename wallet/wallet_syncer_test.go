@@ -3411,11 +3411,12 @@ func TestSyncerRecoveryExcludesNoChainSyncAccounts(t *testing.T) {
 			full, err := s.loadFullScanState(t.Context())
 			require.NoError(t, err)
 			targeted, err := s.loadTargetedScanState(
-				t.Context(), targets,
+				t.Context(), &scanReq{targets: targets},
 			)
 			require.NoError(t, err)
 			allDefaults, err := s.loadTargetedScanState(
-				t.Context(), allDefaultTargets,
+				t.Context(),
+				&scanReq{targets: allDefaultTargets},
 			)
 			require.NoError(t, err)
 			fullScripts, err := full.BuildCFilterData()
@@ -3483,7 +3484,7 @@ func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 			// Act: Request recovery for the excluded account at
 			// this window size.
 			state, err := s.loadTargetedScanState(
-				t.Context(), targets,
+				t.Context(), &scanReq{targets: targets},
 			)
 
 			// Assert: SQL excludes the account from target resolution,
@@ -3510,77 +3511,14 @@ func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 	}
 }
 
-// TestStoreScanHorizonsGetAccount verifies targeted scan horizon reads resolve
-// the account by its durable AccountName, mirroring the ScanHorizon contract:
-// the resolved scanTarget carries a name, so storeScanHorizons must query the
-// store by name and never by the maskable account number.
-func TestStoreScanHorizonsGetAccount(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Create a store-backed syncer and one resolved scanTarget that
-	// carries the durable account name.
-	const walletID uint32 = 14
-
-	store := &walletmock.Store{}
-	s := newTestSyncer(
-		Config{}, nil, nil, &mockTxPublisher{},
-		store, walletID,
-	)
-
-	target := scanTarget{
-		Scope:       waddrmgr.KeyScopeBIP0084,
-		Account:     7,
-		AccountName: "savings",
-	}
-	targetAccount := target.Account
-	account := db.AccountInfo{
-		AccountNumber:    &targetAccount,
-		AccountName:      target.AccountName,
-		ExternalKeyCount: 8,
-		InternalKeyCount: 4,
-		KeyScope:         db.KeyScope(target.Scope),
-	}
-
-	// The lookup must key on the durable name, not the account number.
-	store.On("GetAccount", mock.Anything, mock.MatchedBy(
-		func(query db.GetAccountQuery) bool {
-			return query.WalletID == walletID &&
-				query.Scope == db.KeyScope(target.Scope) &&
-				query.AccountNumber == nil &&
-				query.Name != nil &&
-				*query.Name == target.AccountName &&
-				query.SkipBalance
-		},
-	)).Return(&account, nil).Once()
-
-	// Act: Load targeted scan horizons from the store.
-	scanAccounts, err := s.storeScanHorizons(
-		t.Context(), []scanTarget{target},
-	)
-
-	// Assert: The targeted account row was converted for RecoveryState.
-	require.NoError(t, err)
-
-	props := scanAccountProps(scanAccounts)
-	require.Len(t, props, 1)
-	require.Equal(t, target.Account, props[0].AccountNumber)
-	require.Equal(t, account.ExternalKeyCount, props[0].ExternalKeyCount)
-	require.Equal(t, account.InternalKeyCount, props[0].InternalKeyCount)
-	require.Equal(t, target.Scope, props[0].KeyScope)
-	store.AssertExpectations(t)
-}
-
 // TestStoreScanHorizonsGetAccountKeepsImportedXpub verifies that targeted scan
-// horizon reads skip only the keyless imported-address bucket while preserving
-// a true imported xpub account by its durable name.
-//
-//nolint:cyclop // Asserts all three scan-target shapes in one scenario.
+// horizon reads skip only keyless targets while preserving both derived and
+// imported xpub targets matched by immutable (Scope, AccountID).
 func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: a store-backed syncer with three targets: a default derived
-	// account at number 0, the keyless imported-address bucket, and a true
-	// imported xpub account whose Store row masks its number.
+	// Arrange: Build one derived account, one keyless target, and one
+	// imported xpub account with distinct immutable store IDs.
 	const walletID uint32 = 22
 
 	store := &walletmock.Store{}
@@ -3588,89 +3526,54 @@ func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 		Config{}, nil, nil, &mockTxPublisher{}, store, walletID,
 	)
 
-	derived := waddrmgr.AccountScope{
-		Scope:   waddrmgr.KeyScopeBIP0084,
-		Account: 0,
-	}
-	derivedAccount := derived.Account
-	bucket := waddrmgr.AccountScope{
-		Scope:   waddrmgr.KeyScopeBIP0084,
-		Account: waddrmgr.ImportedAddrAccount,
-	}
-	importedXpub := waddrmgr.AccountScope{
-		Scope:   waddrmgr.KeyScopeBIP0084,
-		Account: 5,
-	}
+	derivedID := uint32(1)
+	derivedNum := uint32(0)
+	importedID := uint32(5)
 
-	// The default derived account legitimately owns number 0 and must be
-	// the only horizon emitted.
 	derivedInfo := db.AccountInfo{
-		AccountNumber:    &derivedAccount,
+		AccountID:        &derivedID,
+		AccountNumber:    &derivedNum,
 		AccountName:      waddrmgr.DefaultAccountName,
 		ExternalKeyCount: 8,
 		InternalKeyCount: 4,
-		KeyScope:         db.KeyScope(derived.Scope),
+		KeyScope:         db.KeyScope(waddrmgr.KeyScopeBIP0084),
 	}
-
-	// The true imported xpub account carries an account public key and HD
-	// key counts, but the store masks its number to nil. It must still seed a
-	// horizon under the non-masked target account number.
 	importedXpubInfo := db.AccountInfo{
+		AccountID:        &importedID,
 		AccountNumber:    nil,
 		AccountName:      "imported-xpub",
 		ExternalKeyCount: 6,
 		InternalKeyCount: 2,
-		KeyScope:         db.KeyScope(importedXpub.Scope),
+		KeyScope:         db.KeyScope(waddrmgr.KeyScopeBIP0084),
 		IsImported:       true,
 		PublicKey:        []byte(storeDerivationAccountPubKey(t).String()),
 	}
 
-	// The imported-address bucket target must be skipped before lookup. The
-	// remaining derived and imported-xpub targets carry durable names, so the
-	// store lookups must key by name instead of masked account number 0.
-	store.On("GetAccount", mock.Anything, mock.MatchedBy(
-		func(query db.GetAccountQuery) bool {
-			return query.WalletID == walletID &&
-				query.Scope == db.KeyScopeBIP0084 &&
-				query.AccountNumber == nil &&
-				query.Name != nil &&
-				*query.Name == derivedInfo.AccountName &&
-				query.SkipBalance
-		},
-	)).
-		Return(&derivedInfo, nil).Once()
-	store.On("GetAccount", mock.Anything, mock.MatchedBy(
-		func(query db.GetAccountQuery) bool {
-			return query.WalletID == walletID &&
-				query.Scope == db.KeyScopeBIP0084 &&
-				query.AccountNumber == nil &&
-				query.Name != nil &&
-				*query.Name == importedXpubInfo.AccountName &&
-				query.SkipBalance
-		},
-	)).
-		Return(&importedXpubInfo, nil).Once()
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:      walletID,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	}).Return([]db.AccountInfo{derivedInfo, importedXpubInfo}, nil).Once()
 
-	// Act: load targeted scan horizons.
+	// Act: Load targeted scan horizons across derived, keyless, and imported
+	// xpub targets.
 	scanAccounts, err := s.storeScanHorizons(t.Context(), []scanTarget{
 		{
-			Scope:       derived.Scope,
-			Account:     derived.Account,
-			AccountName: derivedInfo.AccountName,
+			Scope:     waddrmgr.KeyScopeBIP0084,
+			AccountID: &derivedID,
 		},
 		{
-			Scope:   bucket.Scope,
-			Account: bucket.Account,
+			Scope:   waddrmgr.KeyScopeBIP0084,
+			Keyless: true,
 		},
 		{
-			Scope:       importedXpub.Scope,
-			Account:     importedXpub.Account,
-			AccountName: importedXpubInfo.AccountName,
+			Scope:     waddrmgr.KeyScopeBIP0084,
+			AccountID: &importedID,
 		},
 	})
 
-	// Assert: the keyless imported-address bucket was skipped, while the
-	// default derived account and true imported xpub both emitted horizons.
+	// Assert: The keyless target was skipped while both keyed accounts emitted
+	// horizons under their immutable AccountIDs.
 	require.NoError(t, err)
 
 	props := scanAccountProps(scanAccounts)
@@ -3683,7 +3586,8 @@ func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 
 	defaultProps := byName[derivedInfo.AccountName]
 	require.NotNil(t, defaultProps)
-	require.Equal(t, derived.Account, defaultProps.AccountNumber)
+	require.Equal(t, derivedID, defaultProps.AccountNumber)
+	require.Equal(t, waddrmgr.KeyScopeBIP0084, defaultProps.KeyScope)
 	require.Equal(t, derivedInfo.ExternalKeyCount,
 		defaultProps.ExternalKeyCount)
 	require.Equal(t, derivedInfo.InternalKeyCount,
@@ -3691,7 +3595,8 @@ func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 
 	importedProps := byName[importedXpubInfo.AccountName]
 	require.NotNil(t, importedProps)
-	require.Equal(t, importedXpub.Account, importedProps.AccountNumber)
+	require.Equal(t, importedID, importedProps.AccountNumber)
+	require.Equal(t, waddrmgr.KeyScopeBIP0084, importedProps.KeyScope)
 	require.Equal(t, importedXpubInfo.ExternalKeyCount,
 		importedProps.ExternalKeyCount)
 	require.Equal(t, importedXpubInfo.InternalKeyCount,
@@ -3897,8 +3802,11 @@ func TestStoreScanHorizonsTargetedImportedBucketSkipped(t *testing.T) {
 	}
 
 	// Act: resolve the targets and load their horizons through the Store.
-	resolved, err := s.resolveScanTargets(t.Context(), targets)
+	resolved, initialHorizons, err := s.resolveScanTargets(
+		t.Context(), targets,
+	)
 	require.NoError(t, err)
+	require.Empty(t, initialHorizons)
 
 	scanAccounts, err := s.storeScanHorizons(t.Context(), resolved)
 
@@ -3909,17 +3817,14 @@ func TestStoreScanHorizonsTargetedImportedBucketSkipped(t *testing.T) {
 	require.Empty(t, props)
 }
 
-// TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived verifies the core
-// fix: a targeted rescan setup containing both the default derived account
-// (number 0) and an imported-xpub account whose public number is masked to 0
-// does not resolve the imported target as the default derived account. The
-// imported target is addressed by its non-masked internal number and emitted as
-// its own recovery horizon.
+// TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived checks a targeted
+// rescan selects the derived default account by number and imported XPub by
+// name, while rejecting numeric selection of the imported internal slot.
 func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: a real-backend syncer with the auto-created default derived
-	// account at number 0 and an imported-xpub account masked to number 0.
+	// Arrange: a real KVDB-backed syncer with the default derived account at
+	// number 0 and an imported-xpub account at a distinct internal slot.
 	s, mgr, dbConn := newStoreScanSyncer(t)
 
 	scope := waddrmgr.KeyScopeBIP0084
@@ -3927,8 +3832,7 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 		t, s, mgr, dbConn, scope, "imported-xpub",
 	)
 
-	// The imported account's internal number must differ from the default
-	// derived account's number 0, yet the Store masks it back to 0.
+	// The imported account's internal slot differs from derived slot 0.
 	require.NotEqual(t, uint32(waddrmgr.DefaultAccountNum), importedNumber)
 
 	// Target the derived default account by number and the imported-xpub
@@ -3943,18 +3847,21 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 
 	// Act: resolve both valid targets and probe the imported internal slot
 	// numerically, then load horizons for the resolved targets.
-	resolved, err := s.resolveScanTargets(t.Context(), targets)
+	resolved, initialHorizons, err := s.resolveScanTargets(
+		t.Context(), targets,
+	)
 	require.NoError(t, err)
 
-	_, errNumImported := s.resolveScanTargets(t.Context(), numericProbe)
+	_, _, errNumImported := s.resolveScanTargets(t.Context(), numericProbe)
 	require.ErrorIs(t, errNumImported, db.ErrAccountNotFound)
 
-	// The imported target must resolve to its durable name through the
-	// identity-aware manager, the identity Store horizon loading keys on
-	// instead of the maskable number.
+	// Both targets must resolve to their distinct immutable IDs before loading
+	// tail-pass horizons.
 	require.Len(t, resolved, 2)
-	require.Equal(t, waddrmgr.DefaultAccountName, resolved[0].AccountName)
-	require.Equal(t, "imported-xpub", resolved[1].AccountName)
+	require.Len(t, initialHorizons, 2)
+	require.Equal(t, uint32(waddrmgr.DefaultAccountNum),
+		*resolved[0].AccountID)
+	require.Equal(t, importedNumber, *resolved[1].AccountID)
 
 	scanAccounts, err := s.storeScanHorizons(t.Context(), resolved)
 	require.NoError(t, err)
@@ -4045,7 +3952,7 @@ func TestResolveScanTargetsDoesNotUseSQLAccountID(t *testing.T) {
 			}, nil).Once()
 
 			// Act: request that coincident row ID as a numeric selector.
-			resolved, err := s.resolveScanTargets(
+			resolved, horizons, err := s.resolveScanTargets(
 				t.Context(), []AccountSelector{
 					NewAccountSelectorByNumber(
 						scope, AccountNumber(number),
@@ -4057,6 +3964,7 @@ func TestResolveScanTargetsDoesNotUseSQLAccountID(t *testing.T) {
 			// The bare mock has no cleanup; verify its one read here.
 			require.ErrorIs(t, err, db.ErrAccountNotFound)
 			require.Nil(t, resolved)
+			require.Nil(t, horizons)
 			store.AssertExpectations(t)
 		})
 	}
@@ -4079,7 +3987,7 @@ func testSyncerAccount(id, num *uint32, name string, imported bool,
 
 // TestResolveScanTargetsSQLDerivedOnly verifies SQL numeric selectors match
 // derived accounts only while named selectors resolve coexisting imported rows
-// from one ListAccounts call.
+// into immutable (Scope, AccountID) scan targets from one ListAccounts call.
 func TestResolveScanTargetsSQLDerivedOnly(t *testing.T) {
 	t.Parallel()
 
@@ -4117,27 +4025,109 @@ func TestResolveScanTargetsSQLDerivedOnly(t *testing.T) {
 	}).Return(snapshot, nil).Twice()
 
 	// Act: Resolve derived 0 and imported "ext-zero", then probe numeric 5.
-	resolved, err := s.resolveScanTargets(
+	resolved, horizons, err := s.resolveScanTargets(
 		t.Context(), []AccountSelector{
 			NewAccountSelectorByNumber(scope, 0),
 			NewAccountSelectorByName(scope, "ext-zero"),
 		},
 	)
-	_, errNumImported := s.resolveScanTargets(
+	_, _, errNumImported := s.resolveScanTargets(
 		t.Context(), []AccountSelector{
 			NewAccountSelectorByNumber(scope, 5),
 		},
 	)
 
 	// Assert: Numeric 0 resolves derivedID, named "ext-zero" resolves
-	// importedID, and numeric 5 rejects the imported account.
+	// importedID preserving its real AccountNumber, and numeric 5 rejects the
+	// imported account.
 	require.NoError(t, err)
 	require.Len(t, resolved, 2)
-	require.Equal(t, derivedID, resolved[0].Account)
-	require.Equal(t, waddrmgr.DefaultAccountName, resolved[0].AccountName)
-	require.Equal(t, importedID, resolved[1].Account)
-	require.Equal(t, "ext-zero", resolved[1].AccountName)
+	require.Len(t, horizons, 2)
+	require.Equal(t, derivedID, *resolved[0].AccountID)
+	require.Equal(t, importedID, *resolved[1].AccountID)
+	require.Equal(t, &derivedNum, horizons[0].derivedAccountNumber)
+	require.Equal(t, &importedNum, horizons[1].derivedAccountNumber)
 	require.ErrorIs(t, errNumImported, db.ErrAccountNotFound)
+	store.AssertExpectations(t)
+}
+
+// TestLoadTargetedScanDataTailPassTracksRenamedID verifies Pass 1 calls
+// ListAccounts once for horizon resolution and tail passes match by immutable
+// (Scope, AccountID) even after the account is renamed and its prior name is
+// reused by another account.
+func TestLoadTargetedScanDataTailPassTracksRenamedID(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Pass 1 snapshot contains "alpha" (ID 10) and "beta" (ID 20);
+	// Pass 2 renames ID 10 to "gamma" and assigns "alpha" to ID 20.
+	const walletID uint32 = 19
+
+	idOne := uint32(10)
+	idTwo := uint32(20)
+	scope := waddrmgr.KeyScopeBIP0084
+	pubKey := []byte(storeDerivationAccountPubKey(t).String())
+
+	store := &walletmock.Store{}
+	s := newTestSyncer(
+		Config{ChainParams: &chainParams}, nil, nil, &mockTxPublisher{},
+		store, walletID,
+	)
+
+	passOneAccounts := []db.AccountInfo{
+		testSyncerAccount(&idOne, nil, "alpha", true, pubKey),
+		testSyncerAccount(&idTwo, nil, "beta", true, pubKey),
+	}
+	passTwoAccounts := []db.AccountInfo{
+		testSyncerAccount(&idOne, nil, "gamma", true, pubKey),
+		testSyncerAccount(&idTwo, nil, "alpha", true, pubKey),
+	}
+
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:      walletID,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	}).Return(passOneAccounts, nil).Twice()
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:      walletID,
+		SkipBalance:   true,
+		ChainSyncOnly: true,
+	}).Return(passTwoAccounts, nil).Twice()
+
+	for range 4 {
+		store.On("IterAddresses", mock.Anything, mock.MatchedBy(
+			func(query db.ListAddressesQuery) bool {
+				return query.WalletID == walletID &&
+					query.AccountName != nil
+			},
+		)).Return(addressIter()).Once()
+	}
+
+	expectImportedScanAddresses(store, walletID)
+	expectImportedScanAddresses(store, walletID)
+	store.On("ListOutputsToWatch", mock.Anything, walletID).Return(
+		[]db.UtxoInfo(nil), nil,
+	).Twice()
+
+	req := &scanReq{
+		typ:     scanTypeTargeted,
+		targets: []AccountSelector{NewAccountSelectorByName(scope, "alpha")},
+	}
+
+	// Act: Execute Pass 1, then Pass 2 on the mutated account table.
+	horizonsPass1, _, _, errPass1 := s.loadTargetedScanData(t.Context(), req)
+	horizonsPass2, _, _, errPass2 := s.loadTargetedScanData(t.Context(), req)
+
+	// Assert: Both passes follow immutable ID 10 ("gamma" on tail pass) rather
+	// than switching to ID 20 ("alpha" after reuse).
+	require.NoError(t, errPass1)
+	require.NoError(t, errPass2)
+	require.Len(t, req.resolvedTargets, 1)
+	require.Equal(t, idOne, *req.resolvedTargets[0].AccountID)
+	require.Len(t, horizonsPass1, 1)
+	require.Equal(t, "alpha", horizonsPass1[0].props.AccountName)
+	require.Len(t, horizonsPass2, 1)
+	require.Equal(t, idOne, *horizonsPass2[0].accountID)
+	require.Equal(t, "gamma", horizonsPass2[0].props.AccountName)
 	store.AssertExpectations(t)
 }
 
@@ -4758,7 +4748,10 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 	// Act: Resolve the address-only selection and load its scan inputs;
 	// having no derivation horizon must not narrow the persisted wallet reads.
 	horizons, addrs, unspent, err := s.loadTargetedScanData(
-		t.Context(), []AccountSelector{target},
+		t.Context(), &scanReq{
+			typ:     scanTypeTargeted,
+			targets: []AccountSelector{target},
+		},
 	)
 
 	// Assert: Both wallet addresses and the watched output survive despite

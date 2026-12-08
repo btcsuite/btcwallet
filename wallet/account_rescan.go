@@ -154,7 +154,7 @@ func (s *syncer) cancelAccountRescan(err error) error {
 func (s *syncer) runAccountRescanLoop(ctx context.Context,
 	scan *accountRescan, prevHash *chainhash.Hash) error {
 
-	scanState, err := s.loadTargetedScanState(ctx, scan.req.targets)
+	scanState, err := s.loadTargetedScanState(ctx, scan.req)
 	if err != nil {
 		return err
 	}
