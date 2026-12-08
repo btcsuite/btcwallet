@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
+	"github.com/stretchr/testify/require"
 )
 
 // BenchmarkGetTx selects one native SQL backend on shared node data.
@@ -265,6 +266,78 @@ func BenchmarkFundPsbt(b *testing.B) {
 					}
 
 					return branch.reset(ctx)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkLabelTx measures in-place LabelTx updates on one native SQL
+// backend by pre-seeding one label and alternating equal-length labels.
+func BenchmarkLabelTx(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, _ *sqlBenchmarkFixture, w *wallet.Wallet,
+			_ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			txHash := SQLBenchmarkTarget(b, w).OutPoint.Hash
+
+			// Pre-seed a label once before timing so each timed
+			// call updates an existing equal-length label.
+			err := w.LabelTx(
+				ctx, txHash, bwtest.NodeBenchmarkTxLabelInitial,
+			)
+			require.NoError(b, err)
+
+			labels := [2]string{
+				bwtest.NodeBenchmarkTxLabelAlternate,
+				bwtest.NodeBenchmarkTxLabelInitial,
+			}
+			idx := 0
+
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					label := labels[idx&1]
+					idx++
+
+					return w.LabelTx(ctx, txHash, label)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkDeleteUnconfirmedTx measures DeleteUnconfirmedTx on one native SQL
+// backend while broadcasting the deterministic spend tx outside timing.
+func BenchmarkDeleteUnconfirmedTx(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, _ *sqlBenchmarkFixture, w *wallet.Wallet,
+			chain *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			tx := prepareSQLBroadcastTx(b, w)
+			txHash := tx.TxHash()
+
+			// Clear mempool state and rebroadcast outside timing
+			// before DeleteUnconfirmedTx so it removes a fresh tx.
+			return bwtest.WriteBenchmarkOps{
+				Prepare: func() error {
+					chain.Reset()
+
+					return w.Broadcast(ctx, tx, "")
+				},
+				Write: func() error {
+					return w.DeleteUnconfirmedTx(
+						ctx, txHash,
+					)
 				},
 			}
 		},

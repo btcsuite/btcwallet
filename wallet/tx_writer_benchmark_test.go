@@ -6,6 +6,7 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
@@ -136,6 +137,87 @@ func BenchmarkLabelTxAPI(b *testing.B) {
 			)
 		})
 	}
+
+	// Measure shared node-scale in-place tx labeling across legacy and
+	// maintained KVDB stores.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				const overwrite = true
+
+				txHash := KVDBBenchmarkTarget(
+					b, w, true,
+				).OutPoint.Hash
+
+				// Pre-seed the label once before timing so
+				// overwrite updates the existing bucket entry.
+				err := w.LabelTransaction(
+					txHash, bwtest.NodeBenchmarkTxLabelInitial,
+					overwrite,
+				)
+				require.NoError(b, err)
+
+				labels := [2]string{
+					bwtest.NodeBenchmarkTxLabelAlternate,
+					bwtest.NodeBenchmarkTxLabelInitial,
+				}
+				idx := 0
+
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						label := labels[idx&1]
+						idx++
+
+						return w.LabelTransaction(
+							txHash, label, overwrite,
+						)
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				txHash := KVDBBenchmarkTarget(
+					b, w, false,
+				).OutPoint.Hash
+
+				// Pre-seed the label once before timing so
+				// each LabelTx overwrites an existing entry.
+				err := w.LabelTx(
+					ctx, txHash,
+					bwtest.NodeBenchmarkTxLabelInitial,
+				)
+				require.NoError(b, err)
+
+				labels := [2]string{
+					bwtest.NodeBenchmarkTxLabelAlternate,
+					bwtest.NodeBenchmarkTxLabelInitial,
+				}
+				idx := 0
+
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						label := labels[idx&1]
+						idx++
+
+						return w.LabelTx(
+							ctx, txHash, label,
+						)
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkLabelTxAPIConcurrently benchmarks LabelTx API and its deprecated
@@ -299,4 +381,41 @@ func assertLabelTxAPIsEquivalent(b *testing.B, w *Wallet, hash chainhash.Hash,
 		"LabelTx and LabelTransaction should result in the same label "+
 			"value",
 	)
+}
+
+// BenchmarkDeleteUnconfirmedTxAPI measures DeleteUnconfirmedTx on maintained
+// KVDB while rebroadcasting the deterministic spend tx outside timing.
+func BenchmarkDeleteUnconfirmedTxAPI(b *testing.B) {
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b, nil,
+			func(b *testing.B, w *Wallet,
+				chain *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				tx := prepareKVDBBroadcastTx(b, w, false)
+				txHash := tx.TxHash()
+
+				// Reset mempool and rebroadcast outside timing so
+				// each DeleteUnconfirmedTx removes the same tx.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						chain.Reset()
+
+						return w.Broadcast(
+							ctx, tx, "",
+						)
+					},
+					Write: func() error {
+						return w.DeleteUnconfirmedTx(
+							ctx, txHash,
+						)
+					},
+				}
+			},
+		)
+	})
 }
