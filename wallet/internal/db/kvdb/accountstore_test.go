@@ -124,10 +124,43 @@ func TestGetAccountByName(t *testing.T) {
 	require.False(t, info.NoChainSync)
 }
 
-// TestGetAccountByNumber verifies the AccountNumber-keyed lookup branch.
+// deriveExternalDepth3PubKey returns a neutered depth-3 BIP84 account XPub
+// from seedByte at accountIndex.
+func deriveExternalDepth3PubKey(t *testing.T, seedByte byte,
+	accountIndex uint32) []byte {
+
+	t.Helper()
+
+	key, err := hdkeychain.NewMaster(
+		bytes.Repeat([]byte{seedByte}, hdkeychain.RecommendedSeedLen),
+		&chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+
+	path := []uint32{
+		84 + hdkeychain.HardenedKeyStart,
+		hdkeychain.HardenedKeyStart,
+		accountIndex + hdkeychain.HardenedKeyStart,
+	}
+	for _, idx := range path {
+		key, err = key.Derive(idx)
+		require.NoError(t, err)
+	}
+
+	extPubKey, err := key.Neuter()
+	require.NoError(t, err)
+
+	return []byte(extPubKey.String())
+}
+
+// TestGetAccountByNumber verifies the AccountNumber-keyed lookup branch
+// resolves derived slots (including slot 0 alongside a depth-3 imported
+// account-0 XPub) and rejects imported internal slots.
 func TestGetAccountByNumber(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: Seed a derived account alongside derived slot 0 and import an
+	// unscoped depth-3 account-0 XPub occupying its own internal slot.
 	store, mgr, cleanup := newAccountStoreFixture(t)
 	t.Cleanup(cleanup)
 
@@ -136,6 +169,19 @@ func TestGetAccountByNumber(t *testing.T) {
 		t, store.db, mgr, waddrmgr.KeyScopeBIP0084, accountName,
 	)
 
+	imported, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			Scope:     db.KeyScopeBIP0084,
+			Name:      "imported-by-number",
+			PublicKey: deriveExternalDepth3PubKey(t, 0xAB, 0),
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, imported.AccountID)
+
+	zero := uint32(0)
+
+	// Act: Query both derived account numbers and probe the imported slot ID.
 	info, err := store.GetAccount(t.Context(), db.GetAccountQuery{
 		Scope: db.KeyScope{
 			Purpose: waddrmgr.KeyScopeBIP0084.Purpose,
@@ -143,9 +189,25 @@ func TestGetAccountByNumber(t *testing.T) {
 		},
 		AccountNumber: &accountNumber,
 	})
+
+	derivedZero, zeroErr := store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:         db.KeyScopeBIP0084,
+		AccountNumber: &zero,
+	})
+
+	_, importedErr := store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:         db.KeyScopeBIP0084,
+		AccountNumber: imported.AccountID,
+	})
+
+	// Assert: Derived slots resolve while numeric lookup rejects the imported
+	// internal slot.
 	require.NoError(t, err)
+	require.NoError(t, zeroErr)
 	require.NotNil(t, info)
 	require.Equal(t, accountName, info.AccountName)
+	require.False(t, derivedZero.IsImported)
+	require.ErrorIs(t, importedErr, db.ErrAccountNotFound)
 }
 
 // TestGetAccountNotFound verifies the not-found translation.
@@ -1194,7 +1256,7 @@ func TestCreateImportedAccountDryRunMissingScopeDoesNotRegisterScope(
 			require.NoError(t, previewErr)
 			require.NotNil(t, preview)
 			require.Equal(t, scope, preview.KeyScope)
-			require.Equal(t, tc.number, preview.AccountNumber)
+			require.Equal(t, &number, preview.AccountNumber)
 			require.Equal(t, key.PublicKey, preview.PublicKey)
 			require.Equal(t, schema, preview.AddrSchema)
 			require.NotNil(t, preview.MasterKeyFingerprint)
@@ -2334,11 +2396,12 @@ func TestCreateImportedAccountNumberedCursor(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Assert: exact paths remain known while the inferred key stays numberless,
-	// even though its key child and assigned slot coincide. The native public
-	// cursor must continue beyond the high slot without rewinding to the hole.
+	// Assert: Both declared paths and depth-3 inferred imports recover their
+	// hardened child index on read. The native allocation cursor must continue
+	// beyond the high slot without rewinding to the hole.
 	for i, tc := range cases {
-		require.Equal(t, tc.number, infos[i].AccountNumber)
+		require.NotNil(t, infos[i].AccountNumber)
+		require.Equal(t, tc.child, *infos[i].AccountNumber)
 	}
 
 	var last uint32
@@ -2432,8 +2495,8 @@ func TestCreateImportedAccountNumberedConflict(t *testing.T) {
 			info, err := store.CreateImportedAccount(t.Context(), params)
 
 			// Assert: slot refusal wins over key collision, no result
-			// escapes, and the complete owner remains unchanged by name,
-			// including its numberless status when no path was declared.
+			// escapes, and the complete owner remains unchanged by name while
+			// retaining its depth-3 hardened origin number on read.
 			require.ErrorIs(t, err, db.ErrAccountNumberConflict)
 			require.Nil(t, info)
 			stored, err := store.GetAccount(t.Context(), db.GetAccountQuery{
@@ -2442,7 +2505,8 @@ func TestCreateImportedAccountNumberedConflict(t *testing.T) {
 				SkipBalance: true,
 			})
 			require.NoError(t, err)
-			require.Equal(t, tc.ownerNumber, stored.AccountNumber)
+			require.NotNil(t, stored.AccountNumber)
+			require.Equal(t, tc.ownerChild, *stored.AccountNumber)
 			require.Equal(t, owner, stored)
 		})
 	}
@@ -2815,27 +2879,25 @@ func TestRenameAccountNumberedImported(t *testing.T) {
 		NewName: newName,
 	})
 
-	// Assert: both public selectors read the new name and unchanged declared
-	// number, proving OldName rename does not discard the import's known path.
+	// Assert: Name rename succeeds and retains the declared account number on
+	// named read, while numeric GetAccount stays derived-only.
 	require.NoError(t, err)
 
-	for _, query := range []db.GetAccountQuery{
-		{
-			Scope:         scope,
-			AccountNumber: &number,
-			SkipBalance:   true,
-		},
-		{
-			Scope:       scope,
-			Name:        &newName,
-			SkipBalance: true,
-		},
-	} {
-		info, err := store.GetAccount(t.Context(), query)
-		require.NoError(t, err)
-		require.Equal(t, newName, info.AccountName)
-		require.Equal(t, &number, info.AccountNumber)
-	}
+	_, err = store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:         scope,
+		AccountNumber: &number,
+		SkipBalance:   true,
+	})
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+	info, err := store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:       scope,
+		Name:        &newName,
+		SkipBalance: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, newName, info.AccountName)
+	require.Equal(t, &number, info.AccountNumber)
 }
 
 // TestCreateDerivedAccountsBatch256 verifies creating 256 purpose-1017

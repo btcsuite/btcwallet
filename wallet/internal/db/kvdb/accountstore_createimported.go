@@ -166,28 +166,9 @@ func (s *Store) putImportedAccount(ns walletdb.ReadWriteBucket,
 		return nil, err
 	}
 
-	// Native watch-only rows have no presence bit. Preserve kvdb's legacy
-	// zero default; SQL retains absence in its nullable account row.
-	var masterFingerprint uint32
-	if params.MasterFingerprint != nil {
-		masterFingerprint = *params.MasterFingerprint
-	}
-
-	// Known paths reuse the native exact-slot writer. Inferred imports keep
-	// the legacy sequential assignment, including its allocation limit.
-	var accountNumber uint32
-	if params.AccountNumber != nil {
-		accountNumber = *params.AccountNumber
-		err = scopedMgr.PutWatchOnlyAccountWithKeys(
-			ns, accountNumber, params.Name, pubKey,
-			masterFingerprint, addrSchema,
-		)
-	} else {
-		accountNumber, err = scopedMgr.NewAccountWatchingOnly(
-			ns, params.Name, pubKey, masterFingerprint, addrSchema,
-		)
-	}
-
+	accountNumber, err := writeWatchOnlyImportedAccount(
+		ns, scopedMgr, scope, params, pubKey, addrSchema,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +192,55 @@ func (s *Store) putImportedAccount(ns walletdb.ReadWriteBucket,
 	return loadAccountInfo(
 		ns, scopedMgr, accountNumber, walletIsWatchOnly,
 	)
+}
+
+// writeWatchOnlyImportedAccount persists the native watch-only account row and
+// stores caller-supplied fingerprints in the side bucket so explicit zero
+// stays distinct from an omitted fingerprint on read.
+func writeWatchOnlyImportedAccount(ns walletdb.ReadWriteBucket,
+	scopedMgr waddrmgr.AccountStore, scope waddrmgr.KeyScope,
+	params db.CreateImportedAccountParams, pubKey *hdkeychain.ExtendedKey,
+	addrSchema *waddrmgr.ScopeAddrSchema) (uint32, error) {
+
+	var masterFingerprint uint32
+	if params.MasterFingerprint != nil {
+		masterFingerprint = *params.MasterFingerprint
+	}
+
+	// Known paths reuse the native exact-slot writer. Inferred imports keep
+	// the legacy sequential assignment, including its allocation limit.
+	var (
+		accountNumber uint32
+		err           error
+	)
+	if params.AccountNumber != nil {
+		accountNumber = *params.AccountNumber
+		err = scopedMgr.PutWatchOnlyAccountWithKeys(
+			ns, accountNumber, params.Name, pubKey,
+			masterFingerprint, addrSchema,
+		)
+	} else {
+		accountNumber, err = scopedMgr.NewAccountWatchingOnly(
+			ns, params.Name, pubKey, masterFingerprint, addrSchema,
+		)
+	}
+
+	if err != nil {
+		return 0, err
+	}
+
+	if params.MasterFingerprint == nil {
+		return accountNumber, nil
+	}
+
+	err = putAccountMasterFingerprint(
+		ns, scope, accountNumber, *params.MasterFingerprint,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("persist account fingerprint: %w", err)
+	}
+
+	return accountNumber, nil
 }
 
 // scopedManagerOrCreate admits the actual native default before commit can
