@@ -512,6 +512,93 @@ func BenchmarkNewAddressAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Measure shared node-scale external address derivation on unlocked
+	// legacy and maintained KVDB stores.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				// Derive sequential BIP84 external addresses on
+				// the unlocked legacy store without database reset.
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						addr, err := w.NewAddressDeprecated(
+							waddrmgr.DefaultAccountNum,
+							waddrmgr.KeyScopeBIP0084,
+						)
+						runtime.KeepAlive(addr)
+
+						return err
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				selector := NewAccountSelectorByName(
+					waddrmgr.KeyScopeBIP0084,
+					waddrmgr.DefaultAccountName,
+				)
+
+				// Derive BIP84 external addresses sequentially
+				// because KVDB waddrmgr has no delete API.
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						info, err := w.NewAddress(
+							ctx, selector, false,
+						)
+						runtime.KeepAlive(info)
+
+						return err
+					},
+				}
+			},
+		)
+	})
+}
+
+// BenchmarkAllocateNextKeyAPI measures AllocateNextKey on the maintained KVDB
+// backend across shared node-scale fixtures.
+func BenchmarkAllocateNextKeyAPI(b *testing.B) {
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBWriteBenchmark(
+			b, nil,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				selector := NewAccountSelectorByNumber(
+					bwtest.NodeBenchmarkChannelScope(), 0,
+				)
+
+				// Derive sequential keys on channel family 0;
+				// KVDB has no rollback API for derived keys.
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						key, err := w.AllocateNextKey(
+							ctx, selector, false,
+						)
+						runtime.KeepAlive(key)
+
+						return err
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkImportPublicKeyAPI benchmarks ImportPublicKey API and its deprecated

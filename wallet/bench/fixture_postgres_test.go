@@ -4,8 +4,11 @@ package bench
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/pg"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -78,3 +81,204 @@ func setPostgresBenchmarkSequence(tb testing.TB, tx pgx.Tx,
 	_, err := tx.Exec(tb.Context(), query, relation, column)
 	require.NoError(tb, err)
 }
+
+// sqlDerivedBranchBaseline records the open PostgreSQL reset connection and
+// pre-iteration branch cursor so address or key allocations reset cleanly.
+type sqlDerivedBranchBaseline struct {
+	// conn holds the dedicated PostgreSQL connection closed at cleanup.
+	conn *pgx.Conn
+
+	// walletID identifies the restored benchmark wallet row.
+	walletID int64
+
+	// accountID identifies the account whose derived branch is reset.
+	accountID int64
+
+	// branch selects the external (0) or internal (1) derivation branch.
+	branch int64
+
+	// nextIndex stores the cursor restored on accounts after deleting rows.
+	nextIndex int64
+}
+
+// sqlAccountScopeBaseline records the open PostgreSQL reset connection and
+// pre-iteration key-scope state so account creation writes reset cleanly.
+func openPostgresResetConn(tb testing.TB, dsn string) *pgx.Conn {
+	tb.Helper()
+
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(tb, err)
+
+	cfg.RuntimeParams["search_path"] = pg.WalletSchemaName + ", pg_temp"
+
+	conn, err := pgx.ConnectConfig(tb.Context(), cfg)
+	require.NoError(tb, err)
+
+	tb.Cleanup(func() {
+		err := conn.Close(context.WithoutCancel(tb.Context()))
+		require.NoError(tb, err)
+	})
+
+	return conn
+}
+
+// captureDerivedBranch snapshots the account ID and derivation cursor for one
+// account branch before timed address or key allocation begins.
+func (f *sqlBenchmarkFixture) captureDerivedBranch(tb testing.TB,
+	walletID uint32, scope waddrmgr.KeyScope, accountNumber uint32,
+	internal bool) sqlDerivedBranchBaseline {
+
+	tb.Helper()
+
+	var accountID, nextExternal, nextInternal int64
+
+	conn := openPostgresResetConn(tb, f.config.DataSource)
+
+	const query = `
+		SELECT a.id, a.next_external_index, a.next_internal_index
+		FROM accounts AS a
+		INNER JOIN key_scopes AS ks ON ks.id = a.scope_id
+		WHERE a.wallet_id = $1
+			AND ks.wallet_id = $1
+			AND ks.purpose = $2
+			AND ks.coin_type = $3
+			AND a.account_number = $4
+	`
+
+	err := conn.QueryRow(
+		tb.Context(), query, int64(walletID), int64(scope.Purpose),
+		int64(scope.Coin), int64(accountNumber),
+	).Scan(&accountID, &nextExternal, &nextInternal)
+	require.NoError(tb, err)
+
+	branch := int64(0)
+	nextIndex := nextExternal
+
+	if internal {
+		branch = 1
+		nextIndex = nextInternal
+	}
+
+	return sqlDerivedBranchBaseline{
+		conn:      conn,
+		walletID:  int64(walletID),
+		accountID: accountID,
+		branch:    branch,
+		nextIndex: nextIndex,
+	}
+}
+
+// reset atomically deletes newly allocated derived addresses and restores the
+// account branch cursor on PostgreSQL, failing if no allocated row was
+// removed.
+func (b sqlDerivedBranchBaseline) reset(ctx context.Context) error {
+	tx, err := b.conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin derived branch reset: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	// Delete the newly derived child rows first to satisfy the foreign key on
+	// addresses before deleting parent rows and restoring the cursor.
+	addressIDs, err := deletePostgresDerivedAddresses(ctx, tx, b)
+	if err != nil {
+		return err
+	}
+
+	const deleteAddrQuery = `
+		DELETE FROM addresses
+		WHERE wallet_id = $1 AND id = ANY($2)
+	`
+
+	tag, err := tx.Exec(ctx, deleteAddrQuery, b.walletID, addressIDs)
+	if err != nil {
+		return fmt.Errorf("delete addresses: %w", err)
+	}
+
+	if tag.RowsAffected() != int64(len(addressIDs)) {
+		return fmt.Errorf("expected %d deleted address rows, got %d",
+			len(addressIDs), tag.RowsAffected())
+	}
+
+	updateQuery := `
+		UPDATE accounts
+		SET next_external_index = $1
+		WHERE id = $2 AND wallet_id = $3
+	`
+	if b.branch == 1 {
+		updateQuery = `
+			UPDATE accounts
+			SET next_internal_index = $1
+			WHERE id = $2 AND wallet_id = $3
+		`
+	}
+
+	tag, err = tx.Exec(
+		ctx, updateQuery, b.nextIndex, b.accountID, b.walletID,
+	)
+	if err != nil {
+		return fmt.Errorf("restore branch cursor: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("expected 1 updated account row, got %d",
+			tag.RowsAffected())
+	}
+
+	return tx.Commit(ctx)
+}
+
+// deletePostgresDerivedAddresses deletes derived_addresses rows at or above the
+// baseline index and returns their parent address IDs.
+func deletePostgresDerivedAddresses(ctx context.Context, tx pgx.Tx,
+	b sqlDerivedBranchBaseline) ([]int64, error) {
+
+	const deleteDerivedQuery = `
+		DELETE FROM derived_addresses
+		WHERE wallet_id = $1
+			AND account_id = $2
+			AND address_branch = $3
+			AND address_index >= $4
+		RETURNING address_id
+	`
+
+	rows, err := tx.Query(
+		ctx, deleteDerivedQuery, b.walletID, b.accountID, b.branch,
+		b.nextIndex,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("delete derived addresses: %w", err)
+	}
+
+	defer rows.Close()
+
+	var addressIDs []int64
+	for rows.Next() {
+		var addrID int64
+
+		err = rows.Scan(&addrID)
+		if err != nil {
+			return nil, fmt.Errorf("scan derived address id: %w",
+				err)
+		}
+
+		addressIDs = append(addressIDs, addrID)
+	}
+
+	err = rows.Err()
+	if err != nil {
+		return nil, fmt.Errorf("iterate deleted derived addresses: %w",
+			err)
+	}
+
+	if len(addressIDs) == 0 {
+		return nil, errors.New("expected deleted derived address " +
+			"rows, got 0")
+	}
+
+	return addressIDs, nil
+}
+
+// captureAccountScope snapshots the key scope cursor and maximum seeded
+// account ID before timed NewAccount or ImportAccount writes begin.
