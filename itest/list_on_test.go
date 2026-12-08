@@ -222,6 +222,10 @@ var allTestCases = []*testCase{
 		TestFunc: testAccountManagerCreateExactAccount,
 	},
 	{
+		Name:     "account manager create batch accounts",
+		TestFunc: testAccountManagerCreateBatchAccounts,
+	},
+	{
 		Name:     "account manager fill account hole",
 		TestFunc: testAccountManagerFillAccountHole,
 	},

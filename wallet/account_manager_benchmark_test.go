@@ -858,3 +858,105 @@ func prepareGetAccount(b *testing.B, w *Wallet,
 			return errors.Is(err, ErrAccountNotFound)
 		}
 }
+
+// batch256AccountSpecs builds the 256 derived-account descriptors (0..255)
+// used to benchmark purpose-1017 batch provisioning.
+func batch256AccountSpecs() []BatchAccount {
+	const batchCount = 256
+
+	accounts := make([]BatchAccount, batchCount)
+
+	accounts[0] = BatchAccount{
+		Name:          "default",
+		AccountNumber: 0,
+	}
+
+	for i := 1; i < batchCount; i++ {
+		accounts[i] = BatchAccount{
+			Name:          fmt.Sprintf("act:%d", i),
+			AccountNumber: AccountNumber(i),
+		}
+	}
+
+	return accounts
+}
+
+// BenchmarkNewBatchAccounts256 compares creating 256 purpose-1017 accounts
+// sequentially via NewAccount against a single NewBatchAccounts call on fresh
+// unlocked wallets.
+func BenchmarkNewBatchAccounts256(b *testing.B) {
+	scope := waddrmgr.KeyScope{
+		Purpose: 1017,
+	}
+	schema := waddrmgr.ScopeAddrSchema{
+		ExternalAddrType: waddrmgr.WitnessPubKey,
+		InternalAddrType: waddrmgr.WitnessPubKey,
+	}
+	accounts := batch256AccountSpecs()
+	baseScopes := []waddrmgr.KeyScope{waddrmgr.KeyScopeBIP0084}
+
+	b.Run("0-Before", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for range b.N {
+			b.StopTimer()
+			bw := setupBenchmarkWallet(
+				b, benchmarkWalletConfig{
+					scopes: baseScopes,
+				},
+			)
+			b.StartTimer()
+
+			for i := range accounts {
+				num := accounts[i].AccountNumber
+				_, err := bw.NewAccount(
+					b.Context(), NewAccountParams{
+						Scope:         scope,
+						Name:          accounts[i].Name,
+						AccountNumber: &num,
+						AddrSchema:    &schema,
+						NoChainSync:   true,
+					},
+				)
+				require.NoError(b, err)
+			}
+
+			b.StopTimer()
+			bw.cancel()
+			bw.StopDeprecated()
+			bw.WaitForShutdown()
+		}
+	})
+
+	b.Run("1-After", func(b *testing.B) {
+		b.ReportAllocs()
+
+		params := NewBatchAccountsParams{
+			Scope:       scope,
+			AddrSchema:  &schema,
+			Accounts:    accounts,
+			NoChainSync: true,
+		}
+
+		for range b.N {
+			b.StopTimer()
+			bw := setupBenchmarkWallet(
+				b, benchmarkWalletConfig{
+					scopes: baseScopes,
+				},
+			)
+			b.StartTimer()
+
+			infos, err := bw.NewBatchAccounts(
+				b.Context(), params,
+			)
+			require.NoError(b, err)
+			require.Len(b, infos, len(accounts))
+
+			b.StopTimer()
+			bw.cancel()
+			bw.StopDeprecated()
+			bw.WaitForShutdown()
+		}
+	})
+}

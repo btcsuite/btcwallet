@@ -1067,6 +1067,125 @@ func testAccountManagerCreateExactAccount(h *bwtest.HarnessTest) {
 	require.Equal(h, want, *durable)
 }
 
+// testAccountManagerCreateBatchAccounts verifies batch account creation,
+// overlapping idempotency, backend sync policy, and durability across reload.
+func testAccountManagerCreateBatchAccounts(h *bwtest.HarnessTest) {
+	// Arrange: configure a custom purpose-1017 scope with NoChainSync=true;
+	// SQL persists chain-sync exclusion while KVDB reports false.
+	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
+	scope := waddrmgr.KeyScope{
+		Purpose: 1017,
+	}
+	schema := waddrmgr.ScopeAddrSchema{
+		ExternalAddrType: waddrmgr.WitnessPubKey,
+		InternalAddrType: waddrmgr.WitnessPubKey,
+	}
+	wantNoChainSync := *dbBackend == string(wallet.DBBackendSQLite) ||
+		*dbBackend == string(wallet.DBBackendPostgres)
+
+	initial := []wallet.BatchAccount{
+		{
+			Name:          "default",
+			AccountNumber: 0,
+		},
+		{
+			Name:          "act:1",
+			AccountNumber: 1,
+		},
+		{
+			Name:          "act:2",
+			AccountNumber: 2,
+		},
+	}
+
+	// Act: create the initial three-account batch atomically.
+	created, err := w.NewBatchAccounts(
+		h.Context(), wallet.NewBatchAccountsParams{
+			Scope:       scope,
+			AddrSchema:  &schema,
+			Accounts:    initial,
+			NoChainSync: true,
+		},
+	)
+
+	// Assert: verify order, identity, schema, zero key counts, and policy.
+	require.NoError(h, err)
+	require.Len(h, created, len(initial))
+
+	for i, spec := range initial {
+		require.NotNil(h, created[i].AccountNumber)
+		require.Equal(h, spec.AccountNumber, *created[i].AccountNumber)
+		require.Equal(h, spec.Name, created[i].AccountName)
+		require.Equal(h, scope, created[i].KeyScope)
+		require.Equal(h, schema, created[i].AddrSchema)
+		require.Equal(h, wantNoChainSync, created[i].NoChainSync)
+		require.Zero(h, created[i].ExternalKeyCount)
+		require.Zero(h, created[i].InternalKeyCount)
+		require.NotEmpty(h, created[i].PublicKey)
+	}
+
+	// Act: repeat an overlapping batch extending to account 3.
+	overlap := []wallet.BatchAccount{
+		{
+			Name:          "act:1",
+			AccountNumber: 1,
+		},
+		{
+			Name:          "act:2",
+			AccountNumber: 2,
+		},
+		{
+			Name:          "act:3",
+			AccountNumber: 3,
+		},
+	}
+	resumed, err := w.NewBatchAccounts(
+		h.Context(), wallet.NewBatchAccountsParams{
+			Scope:       scope,
+			AddrSchema:  &schema,
+			Accounts:    overlap,
+			NoChainSync: true,
+		},
+	)
+
+	// Assert: matching accounts stay untouched while missing account 3 adds.
+	require.NoError(h, err)
+	require.Len(h, resumed, len(overlap))
+	require.Equal(h, created[1], resumed[0])
+	require.Equal(h, created[2], resumed[1])
+	require.NotNil(h, resumed[2].AccountNumber)
+	require.Equal(h, wallet.AccountNumber(3), *resumed[2].AccountNumber)
+	require.Equal(h, "act:3", resumed[2].AccountName)
+	require.Equal(h, wantNoChainSync, resumed[2].NoChainSync)
+
+	// Arrange: reload the stored wallet to confirm durability across restarts.
+	w = h.ReloadWallet(w)
+
+	// Act: query the full scope and look up the newly added trailing account.
+	scoped, err := w.ListAccountsByScope(h.Context(), scope)
+
+	// Assert: all four accounts and the canonical trailing account survive.
+	require.NoError(h, err)
+
+	for _, want := range []wallet.AccountInfo{
+		created[0],
+		created[1],
+		created[2],
+		resumed[2],
+	} {
+		require.Contains(h, scoped, want)
+	}
+
+	wantLast := resumed[2]
+	wantLast.PublicKey = canonicalAccountKey(h, wantLast.PublicKey)
+	gotLast, err := w.GetAccount(
+		h.Context(), wallet.NewAccountSelectorByNumber(scope, 3),
+	)
+	require.NoError(h, err)
+	gotLast.PublicKey = canonicalAccountKey(h, gotLast.PublicKey)
+	require.Equal(h, wantLast, *gotLast)
+}
+
 // testAccountManagerFillAccountHole verifies that reopening after sparse
 // allocation leaves lower exact account numbers available.
 func testAccountManagerFillAccountHole(h *bwtest.HarnessTest) {
