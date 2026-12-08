@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -1832,6 +1833,7 @@ func TestListAddressesQueryFiltersSuccess(t *testing.T) {
 			IncludeDetails: true,
 		})
 
+		wantFP := MasterFingerprint(f.fp)
 		// Assert: Full AddressInfo metadata and balance match.
 		require.NoError(t, listErr)
 		require.Equal(t, []AddressInfo{
@@ -1847,7 +1849,7 @@ func TestListAddressesQueryFiltersSuccess(t *testing.T) {
 					Account:              f.acctNum,
 					Branch:               1,
 					Index:                3,
-					MasterKeyFingerprint: f.fp,
+					MasterKeyFingerprint: &wantFP,
 				},
 				Balance: 750,
 			},
@@ -3592,12 +3594,13 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 			)
 			require.NoError(t, err)
 			require.True(t, result.key.PubKey.IsEqual(info.PubKey))
+			wantFP := MasterFingerprint(result.key.Origin.MasterKeyFingerprint)
 			require.Equal(t, &AddressDerivation{
 				KeyScope:             result.key.Origin.KeyScope,
 				Account:              result.key.Origin.Account,
 				Branch:               result.key.Branch,
 				Index:                result.key.Index,
-				MasterKeyFingerprint: result.key.Origin.MasterKeyFingerprint,
+				MasterKeyFingerprint: &wantFP,
 			}, info.Derivation)
 		}
 
@@ -3922,4 +3925,39 @@ func TestNewAddressKVDBWatchesOnActiveSubscription(t *testing.T) {
 	// before NewAddress returns.
 	require.NoError(t, err)
 	require.Equal(t, info.Addr, watchedAddr)
+}
+
+// TestDerivationForAddressInfoMaxImportedAccount verifies
+// derivationForAddressInfo encodes full 31-bit imported account indices.
+func TestDerivationForAddressInfoMaxImportedAccount(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build an AddressInfo with BIP84 scope and 31-bit max account.
+	childPub, err := storeDerivationAccountPubKey(t).ECPubKey()
+	require.NoError(t, err)
+
+	fp := MasterFingerprint(0x01020304)
+	info := AddressInfo{
+		PubKey: childPub,
+		Derivation: &AddressDerivation{
+			KeyScope:             waddrmgr.KeyScopeBIP0084,
+			Account:              math.MaxInt32,
+			MasterKeyFingerprint: &fp,
+		},
+	}
+
+	// Act: Encode the BIP32 origin via derivationForAddressInfo.
+	derivation, err := derivationForAddressInfo(info)
+
+	// Assert: The scope components and 31-bit account index retain their
+	// hardened offsets cleanly.
+	require.NoError(t, err)
+	require.Equal(t, uint32(fp), derivation.MasterKeyFingerprint)
+	require.Equal(t, []uint32{
+		84 + hdkeychain.HardenedKeyStart,
+		hdkeychain.HardenedKeyStart,
+		0xffffffff,
+		0,
+		0,
+	}, derivation.Bip32Path)
 }

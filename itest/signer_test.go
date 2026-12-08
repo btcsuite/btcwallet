@@ -776,10 +776,9 @@ func testSignerDeriveImportedXPub(h *bwtest.HarnessTest) {
 	account, err := w.GetAccount(ctx, sel)
 	require.NoError(h, err, "failed to read the imported account")
 	require.True(h, account.IsImported, "the account is not imported")
-	require.Nil(
-		h, account.AccountNumber,
-		"the imported account exposes a BIP44 number",
-	)
+
+	wantZero := wallet.AccountNumber(0)
+	require.Equal(h, &wantZero, account.AccountNumber)
 
 	branchKey, err := keys.accountKey.Derive(branch)
 	require.NoError(h, err, "failed to derive the expected branch")
@@ -812,8 +811,9 @@ func testSignerDeriveImportedXPub(h *bwtest.HarnessTest) {
 		Index:   index,
 	})
 
-	// Assert: The account has no portable number, so numeric selection reaches
-	// nothing rather than exposing the backend's own account identity.
+	// Assert: Numeric selectors target derived accounts only across all
+	// backends, so numeric selection reaches nothing rather than exposing the
+	// imported account.
 	require.ErrorIs(
 		h, err, wallet.ErrAccountNotInStore,
 		"a numbered selector reached the imported account",
@@ -928,7 +928,13 @@ func testUnsafeSignerRejectNumberlessXPub(h *bwtest.HarnessTest) {
 		false,
 	)
 	require.NoError(h, err)
-	require.Nil(h, info.Derivation)
+	require.Equal(h, &wallet.AddressDerivation{
+		KeyScope:             keys.scope,
+		Account:              0,
+		Branch:               0,
+		Index:                0,
+		MasterKeyFingerprint: &fingerprint,
+	}, info.Derivation)
 
 	// Act: Request the key for the owned external child.
 	key, err := w.GetPrivKeyForAddress(ctx, info.Addr)

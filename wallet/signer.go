@@ -1019,12 +1019,17 @@ func (w *Wallet) privKeyForAddressInfo(ctx context.Context,
 	internalAccount := derivation.Account
 	hardenedAccount := internalAccount + hdkeychain.HardenedKeyStart
 
+	var masterFingerprint uint32
+	if derivation.MasterKeyFingerprint != nil {
+		masterFingerprint = uint32(*derivation.MasterKeyFingerprint)
+	}
+
 	derivationPath := waddrmgr.DerivationPath{
 		InternalAccount:      internalAccount,
 		Account:              hardenedAccount,
 		Branch:               derivation.Branch,
 		Index:                derivation.Index,
-		MasterKeyFingerprint: derivation.MasterKeyFingerprint,
+		MasterKeyFingerprint: masterFingerprint,
 	}
 
 	return w.resolveDerivedPrivKeyFromStore(

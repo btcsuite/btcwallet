@@ -140,6 +140,11 @@ func createSignerPath(derivation *wallet.AddressDerivation) wallet.BIP32Path {
 	// and harden only the BIP32 account child.
 	account := hdkeychain.HardenedKeyStart + derivation.Account
 
+	var masterFingerprint uint32
+	if derivation.MasterKeyFingerprint != nil {
+		masterFingerprint = uint32(*derivation.MasterKeyFingerprint)
+	}
+
 	return wallet.BIP32Path{
 		KeyScope: derivation.KeyScope,
 		DerivationPath: waddrmgr.DerivationPath{
@@ -147,7 +152,7 @@ func createSignerPath(derivation *wallet.AddressDerivation) wallet.BIP32Path {
 			Account:              account,
 			Branch:               derivation.Branch,
 			Index:                derivation.Index,
-			MasterKeyFingerprint: derivation.MasterKeyFingerprint,
+			MasterKeyFingerprint: masterFingerprint,
 		},
 	}
 }

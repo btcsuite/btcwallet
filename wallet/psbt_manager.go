@@ -723,19 +723,9 @@ func (w *Wallet) decorateInput(ctx context.Context, pInput *psbt.PInput,
 
 	taproot := txscript.IsPayToTaproot(utxo.PkScript)
 
-	// With the managed address, we can now get the derivation information
-	// for the address.
-	derivation, err := derivationForAddressInfo(scriptInfo.AddressInfo)
-	// A known public key can describe a coin without a root origin, while
-	// a present but unusable origin must still fail.
-	if errors.Is(err, ErrDerivationPathNotFound) &&
-		scriptInfo.Derivation == nil && scriptInfo.PubKey != nil {
-
-		err = checkOriginlessInputDerivations(
-			pInput, scriptInfo.PubKey, taproot,
-		)
-	}
-
+	derivation, err := resolveInputDerivation(
+		pInput, scriptInfo.AddressInfo, taproot,
+	)
 	if err != nil {
 		return waddrmgr.SpendTypeUnknown, err
 	}
@@ -774,6 +764,34 @@ func (w *Wallet) decorateInput(ctx context.Context, pInput *psbt.PInput,
 	}
 
 	return scriptInfo.AddrType.SpendType(), nil
+}
+
+// resolveInputDerivation extracts any complete BIP32 derivation for the PSBT
+// input and validates originless inputs that expose only a public key.
+func resolveInputDerivation(pInput *psbt.PInput, info AddressInfo,
+	taproot bool) (*psbt.Bip32Derivation, error) {
+
+	// With the managed address, we can now get the derivation information
+	// for the address.
+	derivation, err := derivationForAddressInfo(info)
+
+	// A known public key can describe a coin without a complete root
+	// origin, while a present but unusable origin must still fail.
+	originless := info.Derivation == nil ||
+		info.Derivation.MasterKeyFingerprint == nil
+	if errors.Is(err, ErrDerivationPathNotFound) && originless &&
+		info.PubKey != nil {
+
+		err = checkOriginlessInputDerivations(
+			pInput, info.PubKey, taproot,
+		)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return derivation, nil
 }
 
 // checkOriginlessInputDerivations checks the key and spent-script family the
@@ -3643,56 +3661,41 @@ func createOutputInfoFromAddressInfo(txOut *wire.TxOut,
 			ErrImportedAddrNoDerivation)
 	}
 
-	// Keep the child's script facts without inventing its root fingerprint
-	// or account path. Existing script construction supplies nested redeem
-	// information independently of that optional origin.
-	if addr.Derivation == nil {
-		_, redeemScript, _, err := buildScriptsForAddressInfo(
-			addr, txOut.PkScript, nil,
-		)
-		if err != nil {
-			return nil, err
-		}
+	// Always populate known script facts (such as nested redeem scripts
+	// and Taproot internal keys) without requiring a complete root origin.
+	_, redeemScript, _, err := buildScriptsForAddressInfo(
+		addr, txOut.PkScript, nil,
+	)
+	if err != nil {
+		return nil, err
+	}
 
-		out := new(psbt.POutput)
-		out.RedeemScript = redeemScript
+	out := &psbt.POutput{
+		RedeemScript: redeemScript,
+	}
 
-		// Taproot's internal key is known even when its root origin is not.
-		if txscript.IsPayToTaproot(txOut.PkScript) {
-			out.TaprootInternalKey = addr.PubKey.SerializeCompressed()[1:]
-		}
+	taproot := txscript.IsPayToTaproot(txOut.PkScript)
+	if taproot {
+		out.TaprootInternalKey = addr.PubKey.SerializeCompressed()[1:]
+	}
+
+	if addr.Derivation == nil ||
+		addr.Derivation.MasterKeyFingerprint == nil {
 
 		return out, nil
 	}
 
-	// Include the derivation path for this output.
-	derivation := &psbt.Bip32Derivation{
-		PubKey:               addr.PubKey.SerializeCompressed(),
-		MasterKeyFingerprint: addr.Derivation.MasterKeyFingerprint,
-		Bip32Path: []uint32{
-			addr.Derivation.KeyScope.Purpose + hdkeychain.HardenedKeyStart,
-			addr.Derivation.KeyScope.Coin + hdkeychain.HardenedKeyStart,
-			addr.Derivation.Account +
-				hdkeychain.HardenedKeyStart,
-			addr.Derivation.Branch,
-			addr.Derivation.Index,
-		},
-	}
-	out := &psbt.POutput{
-		Bip32Derivation: []*psbt.Bip32Derivation{
-			derivation,
-		},
+	derivation := bip32DerivationFromAddressInfo(addr)
+	out.Bip32Derivation = []*psbt.Bip32Derivation{
+		derivation,
 	}
 
-	// Include the Taproot derivation path as well if this is a P2TR output.
-	if txscript.IsPayToTaproot(txOut.PkScript) {
-		schnorrPubKey := derivation.PubKey[1:]
+	if taproot {
 		out.TaprootBip32Derivation = []*psbt.TaprootBip32Derivation{{
-			XOnlyPubKey:          schnorrPubKey,
+			XOnlyPubKey:          derivation.PubKey[1:],
 			MasterKeyFingerprint: derivation.MasterKeyFingerprint,
 			Bip32Path:            derivation.Bip32Path,
 		}}
-		out.TaprootInternalKey = schnorrPubKey
 	}
 
 	return out, nil

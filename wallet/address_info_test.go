@@ -69,7 +69,10 @@ func TestAddressInfoFromManagedAddressPubKey(t *testing.T) {
 	require.Equal(t, uint32(1), info.Derivation.Account)
 	require.Equal(t, uint32(1), info.Derivation.Branch)
 	require.Equal(t, uint32(7), info.Derivation.Index)
-	require.Equal(t, uint32(99), info.Derivation.MasterKeyFingerprint)
+	require.NotNil(t, info.Derivation.MasterKeyFingerprint)
+	require.Equal(
+		t, MasterFingerprint(99), *info.Derivation.MasterKeyFingerprint,
+	)
 }
 
 // TestAddressInfoFromStoreAddress verifies the mapper's distinct path shapes
@@ -111,20 +114,24 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 	}
 
 	accountID := uint32(42)
+	accountSeven := uint32(7)
+	nonzeroFP := MasterFingerprint(0x11223344)
+	zeroFP := MasterFingerprint(0)
 
 	tests := []struct {
-		name         string
-		mutate       func(*db.AddressInfo)
-		wantImported bool
-		wantInternal bool
-		wantDeriv    bool
-		wantChild    bool
-		wantBranch   uint32
-		wantIndex    uint32
-		wantAccount  uint32
+		name            string
+		mutate          func(*db.AddressInfo)
+		wantImported    bool
+		wantInternal    bool
+		wantAcctImport  bool
+		wantDeriv       bool
+		wantBranch      uint32
+		wantIndex       uint32
+		wantAccount     uint32
+		wantFingerprint *MasterFingerprint
 	}{
 		{
-			name: "imported-xpub HD external by name",
+			name: "imported-xpub HD external numberless",
 			mutate: func(info *db.AddressInfo) {
 				info.IsImported = true
 				info.HasDerivationPath = true
@@ -132,46 +139,52 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 				info.Branch = waddrmgr.ExternalBranch
 				info.Index = 5
 			},
-			wantImported: false,
-			wantInternal: false,
-			wantDeriv:    false,
-			wantChild:    true,
-			wantBranch:   waddrmgr.ExternalBranch,
-			wantIndex:    5,
+			wantImported:   false,
+			wantInternal:   false,
+			wantAcctImport: true,
+			wantDeriv:      false,
 		},
 		{
-			name: "imported-xpub HD external with row ID",
+			name: "imported-xpub HD with number and no fingerprint",
 			mutate: func(info *db.AddressInfo) {
 				info.IsImported = true
 				info.HasDerivationPath = true
 				info.AccountName = watchOnlyAccount
 				info.AccountID = &accountID
+				info.AccountNumber = &accountSeven
 				info.Branch = waddrmgr.ExternalBranch
 				info.Index = 5
 			},
-			wantImported: false,
-			wantInternal: false,
-			wantDeriv:    false,
-			wantChild:    true,
-			wantBranch:   waddrmgr.ExternalBranch,
-			wantIndex:    5,
+			wantImported:   false,
+			wantInternal:   false,
+			wantAcctImport: true,
+			wantDeriv:      true,
+			wantBranch:     waddrmgr.ExternalBranch,
+			wantIndex:      5,
+			wantAccount:    accountSeven,
 		},
 		{
-			name: "imported-xpub HD internal",
+			name: "imported-xpub HD with number and fingerprint",
 			mutate: func(info *db.AddressInfo) {
+				fp := uint32(nonzeroFP)
+
 				info.IsImported = true
 				info.HasDerivationPath = true
 				info.AccountName = watchOnlyAccount
 				info.AccountID = &accountID
+				info.AccountNumber = &accountSeven
+				info.MasterKeyFingerprint = &fp
 				info.Branch = waddrmgr.InternalBranch
 				info.Index = 8
 			},
-			wantImported: false,
-			wantInternal: true,
-			wantDeriv:    false,
-			wantChild:    true,
-			wantBranch:   waddrmgr.InternalBranch,
-			wantIndex:    8,
+			wantImported:    false,
+			wantInternal:    true,
+			wantAcctImport:  true,
+			wantDeriv:       true,
+			wantBranch:      waddrmgr.InternalBranch,
+			wantIndex:       8,
+			wantAccount:     accountSeven,
+			wantFingerprint: &nonzeroFP,
 		},
 		{
 			// A raw single import has no chain position, so it carries no
@@ -181,15 +194,15 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 				info.IsImported = true
 				info.AccountName = db.DefaultImportedAccountName
 			},
-			wantImported: true,
-			wantInternal: false,
-			wantDeriv:    false,
+			wantImported:   true,
+			wantInternal:   false,
+			wantAcctImport: false,
+			wantDeriv:      false,
 		},
 		{
-			// A normal derived child has wallet-derived account
-			// metadata, so it exposes a public derivation path with
-			// a real account number.
-			name: "derived internal",
+			// A normal derived child preserves an explicit zero
+			// fingerprint pointer separately from omitted nil.
+			name: "derived internal zero fingerprint",
 			mutate: func(info *db.AddressInfo) {
 				accountNumber := uint32(3)
 				fingerprint := uint32(0)
@@ -201,12 +214,14 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 				info.Branch = waddrmgr.InternalBranch
 				info.Index = 2
 			},
-			wantImported: false,
-			wantInternal: true,
-			wantDeriv:    true,
-			wantBranch:   waddrmgr.InternalBranch,
-			wantIndex:    2,
-			wantAccount:  3,
+			wantImported:    false,
+			wantInternal:    true,
+			wantAcctImport:  false,
+			wantDeriv:       true,
+			wantBranch:      waddrmgr.InternalBranch,
+			wantIndex:       2,
+			wantAccount:     3,
+			wantFingerprint: &zeroFP,
 		},
 	}
 
@@ -225,22 +240,11 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			// Assert: Check the expected address classification
-			// and that each path shape appears only when the
-			// Store has the information it represents.
+			// Assert: Check imported custody, derivation path presence,
+			// and optional root fingerprint preservation.
 			require.Equal(t, tc.wantImported, info.Imported)
 			require.Equal(t, tc.wantInternal, info.Internal)
-
-			if tc.wantChild {
-				require.Equal(t, &AddressChildPath{
-					KeyScope:    waddrmgr.KeyScopeBIP0084,
-					AccountName: watchOnlyAccount,
-					Branch:      tc.wantBranch,
-					Index:       tc.wantIndex,
-				}, info.ChildPath)
-			} else {
-				require.Nil(t, info.ChildPath)
-			}
+			require.Equal(t, tc.wantAcctImport, info.accountImported)
 
 			if !tc.wantDeriv {
 				require.Nil(t, info.Derivation)
@@ -253,6 +257,10 @@ func TestAddressInfoFromStoreAddress(t *testing.T) {
 			require.Equal(t, tc.wantIndex, info.Derivation.Index)
 			require.Equal(
 				t, tc.wantAccount, info.Derivation.Account,
+			)
+			require.Equal(
+				t, tc.wantFingerprint,
+				info.Derivation.MasterKeyFingerprint,
 			)
 		})
 	}

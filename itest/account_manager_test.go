@@ -3506,12 +3506,6 @@ func testAccountManagerMixAccountCustody(h *bwtest.HarnessTest) {
 	require.Equal(h, expectedPubKey, external.PubKey)
 	require.False(h, external.Imported)
 	require.Nil(h, external.Derivation)
-	require.Equal(h, &wallet.AddressChildPath{
-		KeyScope:    keys.scope,
-		AccountName: externalAccount.AccountName,
-		Branch:      waddrmgr.ExternalBranch,
-		Index:       0,
-	}, external.ChildPath)
 
 	// Arrange one confirmed output for each custodian. The miner transaction
 	// supplies independent outpoints, avoiding assumptions about output order.
@@ -3744,9 +3738,9 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 	require.Equal(h, &fingerprint, created.MasterKeyFingerprint)
 	require.Equal(h, schema, created.AddrSchema)
 
-	selector := wallet.NewAccountSelectorByNumber(scope, number)
+	selector := wallet.NewAccountSelectorByName(scope, params.Name)
 
-	// Act: allocate both branches through the same numbered public selector.
+	// Act: allocate both branches through the same named public selector.
 	external, err := w.NewAddress(h.Context(), selector, false)
 	require.NoError(h, err)
 	internal, err := w.NewAddress(h.Context(), selector, true)
@@ -3757,13 +3751,15 @@ func testAccountManagerDerivePathBoundAddress(h *bwtest.HarnessTest) {
 	require.Equal(h, schema.ExternalAddrType, external.AddrType)
 	require.Equal(h, schema.InternalAddrType, internal.AddrType)
 	require.Equal(h, &wallet.AddressDerivation{
-		KeyScope: scope,
-		Account:  uint32(number),
+		KeyScope:             scope,
+		Account:              uint32(number),
+		MasterKeyFingerprint: &fingerprint,
 	}, external.Derivation)
 	require.Equal(h, &wallet.AddressDerivation{
-		KeyScope: scope,
-		Account:  uint32(number),
-		Branch:   1,
+		KeyScope:             scope,
+		Account:              uint32(number),
+		Branch:               1,
+		MasterKeyFingerprint: &fingerprint,
 	}, internal.Derivation)
 
 	// Fund the receiving child and wait for its mined block so the balance
@@ -3921,7 +3917,7 @@ func testAccountManagerAllocatePathBoundKey(h *bwtest.HarnessTest) {
 	_, err := w.ImportAccount(h.Context(), params, false)
 	require.NoError(h, err)
 
-	selector := wallet.NewAccountSelectorByNumber(scope, number)
+	selector := wallet.NewAccountSelectorByName(scope, params.Name)
 	branch, err := keys.accountKey.Derive(0)
 	require.NoError(h, err)
 
