@@ -1483,21 +1483,9 @@ func RunKVDBBenchmark(b *testing.B,
 				b.Skip("legacy baseline unavailable for this request")
 			}
 
-			// Loader owns the old runtime and its database shutdown. It
-			// reads a private copy of the same saved file as Manager.
-			path := nodeBenchmarkKVDBPath(b, workload)
-			loader := NewLoader(
-				&chainParams, filepath.Dir(path), false,
-				defaultDBTimeout, 0,
-			)
-			w, err := loader.OpenExistingWallet(
-				[]byte(InsecurePubPassphrase), false,
-			)
-			require.NoError(b, err)
-			b.Cleanup(func() {
-				require.NoError(b, loader.UnloadWallet())
-			})
-			require.NoError(b, w.UnlockDeprecated([]byte("private"), nil))
+			// openLegacyBenchmarkWallet manages the legacy runtime
+			// and its database shutdown on a private file copy.
+			w := openLegacyBenchmarkWallet(b, workload)
 
 			bwtest.BenchmarkRead(b, before(b, w, workload))
 		})
@@ -1515,6 +1503,180 @@ func RunKVDBBenchmark(b *testing.B,
 			}))
 
 			bwtest.BenchmarkRead(b, after(b, w, workload))
+		})
+	}
+}
+
+// openLegacyBenchmarkWallet opens, unlocks, and registers cleanup for a
+// private legacy Wallet copy of workload's saved KVDB snapshot.
+func openLegacyBenchmarkWallet(b *testing.B,
+	workload bwtest.NodeBenchmarkWorkload) *Wallet {
+
+	b.Helper()
+
+	path := nodeBenchmarkKVDBPath(b, workload)
+	loader := NewLoader(
+		&chainParams, filepath.Dir(path), false,
+		defaultDBTimeout, 0,
+	)
+	w, err := loader.OpenExistingWallet(
+		[]byte(InsecurePubPassphrase), false,
+	)
+	require.NoError(b, err)
+
+	b.Cleanup(func() {
+		require.NoError(b, loader.UnloadWallet())
+	})
+	require.NoError(b, w.UnlockDeprecated([]byte("private"), nil))
+
+	return w
+}
+
+// attachLegacyBenchmarkChainClient wires client into w's internal DB and chain
+// client handle and detaches it on benchmark cleanup before wallet unload.
+func attachLegacyBenchmarkChainClient(b *testing.B, w *Wallet,
+	client chain.Interface) {
+
+	b.Helper()
+
+	w.cfg.DB = w.db
+	w.chainClientLock.Lock()
+	w.chainClient = client
+	w.chainClientLock.Unlock()
+
+	b.Cleanup(func() {
+		w.chainClientLock.Lock()
+		w.chainClient = nil
+		w.chainClientLock.Unlock()
+	})
+}
+
+// attachLegacyBenchmarkWriteChain attaches chainSource to a legacy Wallet so
+// legacy Broadcast and TxCreator calls see a synced fake mempool backend.
+func attachLegacyBenchmarkWriteChain(b *testing.B, w *Wallet,
+	chainSource *bwtest.NodeBenchmarkChain) {
+
+	b.Helper()
+
+	require.NoError(b, chainSource.Start(b.Context()))
+	b.Cleanup(chainSource.Stop)
+
+	attachLegacyBenchmarkChainClient(b, w, chainSource)
+}
+
+// prepareKVDBBroadcastTx constructs a deterministic 1-in/2-out spend tx from
+// the first two cooperative UTXOs, fetching legacy prevout metadata as needed.
+func prepareKVDBBroadcastTx(b *testing.B, w *Wallet,
+	legacy bool) *wire.MsgTx {
+
+	b.Helper()
+
+	const targetCount = 2
+
+	targets := benchmarkPointReadTargets(b, w, legacy, targetCount)
+	prevValue := int64(targets[0].Amount)
+	changeScript := targets[1].PkScript
+
+	// Legacy point targets carry only outpoints and addresses, so fetch full
+	// output value and pkScript from wtxmgr before building the spend tx.
+	if legacy {
+		_, prevTxOut, _, err := w.FetchOutpointInfo(&targets[0].OutPoint)
+		require.NoError(b, err)
+
+		_, changeTxOut, _, err := w.FetchOutpointInfo(
+			&targets[1].OutPoint,
+		)
+		require.NoError(b, err)
+
+		prevValue = prevTxOut.Value
+		changeScript = changeTxOut.PkScript
+	}
+
+	return bwtest.BuildNodeBenchmarkSpendTx(
+		b, targets[0].OutPoint, prevValue, changeScript,
+	)
+}
+
+// removeLegacyUnminedTx removes tx from legacy wtxmgr unconfirmed storage so
+// repeated Broadcast calls observe an identical database baseline.
+func removeLegacyUnminedTx(w *Wallet, tx *wire.MsgTx) error {
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+	if err != nil {
+		return err
+	}
+
+	return walletdb.Update(
+		w.db,
+		func(dbTx walletdb.ReadWriteTx) error {
+			ns := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+			return w.txStore.RemoveUnminedTx(ns, rec)
+		},
+	)
+}
+
+// RunKVDBWriteBenchmark reopens each shared snapshot for legacy (0-Before) and
+// maintained (1-After) KVDB write benchmarks, attaching NodeBenchmarkChain and
+// skipping 0-Before when before is nil.
+func RunKVDBWriteBenchmark(b *testing.B,
+	before, after func(*testing.B, *Wallet, *bwtest.NodeBenchmarkChain,
+		bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps) {
+
+	b.Helper()
+
+	for _, workload := range bwtest.NodeBenchmarkCases() {
+		b.Run(workload.ID+"/0-Before", func(b *testing.B) {
+			if before == nil {
+				b.Skip("legacy baseline unavailable for this request")
+			}
+
+			w := openLegacyBenchmarkWallet(b, workload)
+
+			chainSource := bwtest.NewNodeBenchmarkChain(workload)
+			attachLegacyBenchmarkWriteChain(b, w, chainSource)
+
+			ops := before(b, w, chainSource, workload)
+			bwtest.BenchmarkWrite(b, ops)
+		})
+		b.Run(workload.ID+"/1-After", func(b *testing.B) {
+			chainSource := bwtest.NewNodeBenchmarkChain(workload)
+			path := nodeBenchmarkKVDBPath(b, workload)
+
+			manager, err := NewManager(b.Context(), ManagerConfig{
+				Backend:           DBBackendKVDB,
+				DataSource:        path,
+				ChainParams:       chainParams,
+				ChainSource:       chainSource,
+				KVDBPubPassphrase: []byte(InsecurePubPassphrase),
+			})
+			require.NoError(b, err)
+
+			b.Cleanup(func() {
+				_ = stopManagerForTest(b, manager)
+			})
+
+			_, err = manager.Start(b.Context())
+			require.NoError(b, err)
+
+			w := manager.wallets[""]
+			require.NoError(b, w.Unlock(b.Context(), UnlockRequest{
+				Passphrase: []byte("private"),
+				Timeout:    -1,
+			}))
+
+			// Wait for the syncer's first live block-event poll so
+			// startup rollback checks and rebroadcast finish
+			// before workload preparation touches mempool or DB.
+			waitTimeout := bwtest.NodeBenchmarkLiveWaitTimeout
+
+			waitCtx, cancel := context.WithTimeout(
+				b.Context(), waitTimeout,
+			)
+			defer cancel()
+
+			require.NoError(b, chainSource.WaitLive(waitCtx))
+			ops := after(b, w, chainSource, workload)
+			bwtest.BenchmarkWrite(b, ops)
 		})
 	}
 }
