@@ -724,6 +724,14 @@ const (
 	lndConfirmedExtraBlocksPerDeposit uint32 = 2
 )
 
+// NodeBenchmarkLeaseDuration is the shared lease duration used by matched
+// LeaseOutput and ReleaseOutput write benchmarks.
+const NodeBenchmarkLeaseDuration = time.Hour
+
+// NodeBenchmarkLeaseLockID identifies output leases acquired during matched
+// LeaseOutput and ReleaseOutput write benchmarks.
+var NodeBenchmarkLeaseLockID = wtxmgr.LockID{0x01, 0x02, 0x03, 0x04}
+
 // lndConfirmedBlocksForDeposit returns the total confirmed blocks emitted by
 // lndChannelHistory for one deposit unit containing channels channels.
 func lndConfirmedBlocksForDeposit(channels uint32) uint32 {

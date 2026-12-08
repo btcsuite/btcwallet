@@ -442,6 +442,72 @@ func BenchmarkLeaseOutputAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Measure shared node-scale output lease acquisition on legacy and
+	// maintained KVDB stores while releasing each lease outside timing.
+	b.Run("matched", func(b *testing.B) {
+		lockID := bwtest.NodeBenchmarkLeaseLockID
+		leaseDuration := bwtest.NodeBenchmarkLeaseDuration
+
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				point := KVDBBenchmarkTarget(b, w, true).OutPoint
+
+				// Release the lease outside timing so every
+				// LeaseOutputDeprecated call acquires anew.
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						exp, err := w.LeaseOutputDeprecated(
+							lockID, point,
+							leaseDuration,
+						)
+						runtime.KeepAlive(exp)
+
+						return err
+					},
+					Reset: func() error {
+						return w.ReleaseOutputDeprecated(
+							lockID, point,
+						)
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				point := KVDBBenchmarkTarget(b, w, false).OutPoint
+
+				// Release the lease outside timing so each
+				// maintained LeaseOutput inserts cleanly.
+				return bwtest.WriteBenchmarkOps{
+					Write: func() error {
+						exp, err := w.LeaseOutput(
+							ctx, lockID, point,
+							leaseDuration,
+						)
+						runtime.KeepAlive(exp)
+
+						return err
+					},
+					Reset: func() error {
+						return w.ReleaseOutput(
+							ctx, lockID, point,
+						)
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkReleaseOutputAPI benchmarks ReleaseOutput API and its deprecated
@@ -560,6 +626,72 @@ func BenchmarkReleaseOutputAPI(b *testing.B) {
 			}
 		})
 	}
+
+	// Measure shared node-scale output lease release on legacy and
+	// maintained KVDB stores while leasing the output outside timing.
+	b.Run("matched", func(b *testing.B) {
+		lockID := bwtest.NodeBenchmarkLeaseLockID
+		leaseDuration := bwtest.NodeBenchmarkLeaseDuration
+
+		RunKVDBWriteBenchmark(
+			b,
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				point := KVDBBenchmarkTarget(b, w, true).OutPoint
+
+				// Acquire the lease outside timing so only
+				// ReleaseOutputDeprecated is measured.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						exp, err := w.LeaseOutputDeprecated(
+							lockID, point,
+							leaseDuration,
+						)
+						runtime.KeepAlive(exp)
+
+						return err
+					},
+					Write: func() error {
+						return w.ReleaseOutputDeprecated(
+							lockID, point,
+						)
+					},
+				}
+			},
+			func(b *testing.B, w *Wallet,
+				_ *bwtest.NodeBenchmarkChain,
+				_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+				b.Helper()
+
+				ctx := b.Context()
+				point := KVDBBenchmarkTarget(b, w, false).OutPoint
+
+				// Acquire the lease outside timing so only
+				// maintained ReleaseOutput is measured.
+				return bwtest.WriteBenchmarkOps{
+					Prepare: func() error {
+						exp, err := w.LeaseOutput(
+							ctx, lockID, point,
+							leaseDuration,
+						)
+						runtime.KeepAlive(exp)
+
+						return err
+					},
+					Write: func() error {
+						return w.ReleaseOutput(
+							ctx, lockID, point,
+						)
+					},
+				}
+			},
+		)
+	})
 }
 
 // BenchmarkListLeasedOutputsAPI benchmarks ListLeasedOutputs API and its

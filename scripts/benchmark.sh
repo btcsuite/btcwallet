@@ -50,6 +50,8 @@ case "$bench_method" in
         bench_has_legacy=0
         bench_supports_profile=0
         ;;
+    lease-output) bench_api=LeaseOutput; bench_supports_profile=0 ;;
+    release-output) bench_api=ReleaseOutput; bench_supports_profile=0 ;;
 esac
 
 # Named collections select a fresh native leaf only without an explicit pair.
