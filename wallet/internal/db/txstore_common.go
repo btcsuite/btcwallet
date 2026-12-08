@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -275,7 +276,8 @@ type ListTxDetailsOps interface {
 		endHeight int32, reverse bool) ([]TxDetailBase, error)
 
 	// LoadOwnedOutputs loads every wallet-owned output created by
-	// the provided tx row IDs and groups them by creating tx ID.
+	// the provided tx row IDs and groups them by creating tx ID, in
+	// output-index order.
 	LoadOwnedOutputs(ctx context.Context, walletID uint32,
 		txIDs []int64) (map[int64][]TxOwnedOutput, error)
 
@@ -323,14 +325,92 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 		return nil, fmt.Errorf("build tx detail input outpoints: %w", err)
 	}
 
-	ownedInputs, err := ops.LoadOwnedInputs(
-		ctx, query.WalletID, inputOutpoints,
+	ownedInputs, remaining := ownedInputsFromListedParents(
+		bases, inputOutpoints, ownedOutputs,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("load tx detail inputs: %w", err)
+
+	if len(remaining) > 0 {
+		loaded, err := ops.LoadOwnedInputs(ctx, query.WalletID, remaining)
+		if err != nil {
+			return nil, fmt.Errorf("load tx detail inputs: %w", err)
+		}
+
+		mergeOwnedInputs(ownedInputs, loaded)
 	}
 
 	return buildTxDetailsFromBases(bases, msgTxs, ownedInputs, ownedOutputs)
+}
+
+// ownedInputsFromListedParents resolves inputs whose parent tx is one of the
+// listed rows from that parent's loaded owned outputs. It returns those
+// inputs grouped by spender tx ID, and the outpoints whose parent is not
+// listed. Each tx's owned outputs must be in output-index order.
+func ownedInputsFromListedParents(bases []TxDetailBase,
+	inputOutpoints []TxInputOutpoint,
+	ownedOutputs map[int64][]TxOwnedOutput) (map[int64][]TxOwnedInput,
+	[]TxInputOutpoint) {
+
+	parentIDs := make(map[chainhash.Hash]int64, len(bases))
+	for _, base := range bases {
+		// The detail builder reports a malformed hash.
+		if len(base.Hash) != chainhash.HashSize {
+			continue
+		}
+
+		parentIDs[chainhash.Hash(base.Hash)] = base.ID
+	}
+
+	ownedInputs := make(map[int64][]TxOwnedInput)
+
+	var remaining []TxInputOutpoint
+	for _, outpoint := range inputOutpoints {
+		parentID, ok := parentIDs[outpoint.PrevTxHash]
+		if !ok {
+			remaining = append(remaining, outpoint)
+			continue
+		}
+
+		outputs := ownedOutputs[parentID]
+
+		i, found := slices.BinarySearchFunc(
+			outputs, outpoint.PrevOutputIndex,
+			func(out TxOwnedOutput, index uint32) int {
+				return cmp.Compare(out.Index, index)
+			},
+		)
+		if !found {
+			continue
+		}
+
+		out := outputs[i]
+		ownedInputs[outpoint.TxID] = append(
+			ownedInputs[outpoint.TxID], TxOwnedInput{
+				Index:       outpoint.InputIndex,
+				Amount:      out.Amount,
+				AccountName: out.AccountName,
+			},
+		)
+	}
+
+	return ownedInputs, remaining
+}
+
+// mergeOwnedInputs adds loaded inputs to dst, keeping each spender's inputs
+// in input-index order.
+func mergeOwnedInputs(dst, loaded map[int64][]TxOwnedInput) {
+	for txID, inputs := range loaded {
+		existing, ok := dst[txID]
+		if !ok {
+			dst[txID] = inputs
+			continue
+		}
+
+		existing = append(existing, inputs...)
+		slices.SortFunc(existing, func(a, b TxOwnedInput) int {
+			return cmp.Compare(a.Index, b.Index)
+		})
+		dst[txID] = existing
+	}
 }
 
 // decodeTxDetailBases deserializes each base row's raw transaction once, so
