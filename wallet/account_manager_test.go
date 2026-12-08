@@ -3167,3 +3167,427 @@ func TestImportAccountNumberedKVDB(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, info, stored)
 }
+
+// TestNewBatchAccountsSuccess verifies public batch creation converts
+// extended public keys and fingerprints on canonical scopes, forwards custom
+// scope policy, invokes batch persistence once without per-account writes, and
+// preserves KVDB false-only NoChainSync reporting.
+func TestNewBatchAccountsSuccess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("canonical sql slip0132", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: derive two distinct hardened BIP-84 account xpubs so
+		// SLIP-0132 formatting and fingerprint normalization run on realistic
+		// distinct batch results.
+		w, deps := createUnlockedSQLWalletWithMocks(t)
+		stub := newStubAccountDeriveFn(t)
+		w.masterFingerprint = stub.masterKeyFingerprint
+		scope := waddrmgr.KeyScopeBIP0084
+		rawXPub0 := []byte(deriveAcctPubKey(
+			t, stub.masterKey, scope, hardenedKey(0),
+		).String())
+		rawXPub1 := []byte(deriveAcctPubKey(
+			t, stub.masterKey, scope, hardenedKey(1),
+		).String())
+		storedSchema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+
+		deps.store.On(
+			"CreateDerivedAccounts",
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				WalletID: w.id,
+				Scope:    db.KeyScope(scope),
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+				},
+				NoChainSync: true,
+			},
+			mock.Anything,
+		).Return([]db.AccountInfo{
+			{
+				AccountNumber: new(uint32(0)),
+				AccountName:   "default",
+				KeyScope:      db.KeyScope(scope),
+				AddrSchema:    storedSchema,
+				PublicKey:     rawXPub0,
+				NoChainSync:   true,
+			},
+			{
+				AccountNumber: new(uint32(1)),
+				AccountName:   "act:1",
+				KeyScope:      db.KeyScope(scope),
+				AddrSchema:    storedSchema,
+				PublicKey:     rawXPub1,
+				NoChainSync:   true,
+			},
+		}, nil).Once()
+
+		// Act: create a canonical BIP-84 batch with chain sync excluded.
+		infos, err := w.NewBatchAccounts(
+			t.Context(), NewBatchAccountsParams{
+				Scope: scope,
+				Accounts: []BatchAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+					{
+						Name:          "act:1",
+						AccountNumber: 1,
+					},
+				},
+				NoChainSync: true,
+			},
+		)
+
+		// Assert: verify SLIP-0132 version bytes, distinct per-account keys,
+		// fingerprint injection, and zero per-account fallback calls.
+		require.NoError(t, err)
+		require.Len(t, infos, 2)
+		require.Equal(t, "default", infos[0].AccountName)
+		require.Equal(t, AccountNumber(0), *infos[0].AccountNumber)
+		require.Equal(t, "act:1", infos[1].AccountName)
+		require.Equal(t, AccountNumber(1), *infos[1].AccountNumber)
+		require.NotEqual(t, infos[0].PublicKey, infos[1].PublicKey)
+		require.Regexp(t, "^[zv]pub", string(infos[0].PublicKey))
+		require.Regexp(t, "^[zv]pub", string(infos[1].PublicKey))
+		require.Equal(
+			t, MasterFingerprint(stub.masterKeyFingerprint),
+			*infos[0].MasterKeyFingerprint,
+		)
+		require.True(t, infos[0].NoChainSync)
+		deps.store.AssertNotCalled(
+			t, "CreateDerivedAccount", mock.Anything, mock.Anything,
+			mock.Anything,
+		)
+	})
+
+	t.Run("custom 1017 kvdb", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: mock a KVDB wallet opening a new custom purpose-1017 scope
+		// whose Store normalizes NoChainSync to false and preserves raw xpub.
+		w, deps := createUnlockedWalletWithMocks(t)
+		key, masterFP := importAccountTestKey(t, 1017)
+		w.masterFingerprint = masterFP
+		scope := waddrmgr.KeyScope{Purpose: 1017}
+		schema := waddrmgr.ScopeAddrSchema{
+			ExternalAddrType: waddrmgr.WitnessPubKey,
+			InternalAddrType: waddrmgr.WitnessPubKey,
+		}
+		storedSchema := db.ScopeAddrSchema{
+			ExternalAddrType: db.WitnessPubKey,
+			InternalAddrType: db.WitnessPubKey,
+		}
+		rawXPub := []byte(key.String())
+
+		deps.store.On(
+			"GetKeyScopeSchema",
+			mock.Anything,
+			w.id,
+			db.KeyScope(scope),
+		).Return(db.ScopeAddrSchema{}, db.ErrKeyScopeNotFound).Once()
+		expectAccountDeriveSetup(t, deps, newStubAccountDeriveFn(t))
+		deps.store.On(
+			"CreateDerivedAccounts",
+			t.Context(),
+			db.CreateDerivedAccountsParams{
+				WalletID:   w.id,
+				Scope:      db.KeyScope(scope),
+				AddrSchema: &storedSchema,
+				Accounts: []db.BatchDerivedAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+				},
+				NoChainSync: true,
+			},
+			mock.Anything,
+		).Return([]db.AccountInfo{
+			{
+				AccountNumber: new(uint32(0)),
+				AccountName:   "default",
+				KeyScope:      db.KeyScope(scope),
+				AddrSchema:    storedSchema,
+				PublicKey:     rawXPub,
+				NoChainSync:   false,
+			},
+		}, nil).Once()
+
+		// Act: submit a custom batch with NoChainSync requested.
+		infos, err := w.NewBatchAccounts(
+			t.Context(), NewBatchAccountsParams{
+				Scope:      scope,
+				AddrSchema: &schema,
+				Accounts: []BatchAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+				},
+				NoChainSync: true,
+			},
+		)
+
+		// Assert: custom scope preserves raw xpub and Store false policy.
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Equal(t, schema, infos[0].AddrSchema)
+		require.Equal(t, rawXPub, infos[0].PublicKey)
+		require.False(t, infos[0].NoChainSync)
+	})
+}
+
+// TestNewBatchAccountsInvalidParams verifies pre-admission batch validation
+// and persisted scope schema checks.
+func TestNewBatchAccountsInvalidParams(t *testing.T) {
+	t.Parallel()
+
+	defaultAcct := []BatchAccount{
+		{
+			Name:          "a",
+			AccountNumber: 0,
+		},
+	}
+
+	t.Run("script-path taproot schema pre-admission", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: locked started wallet with zero Store mocks configured.
+		w, _ := createStartedWalletWithMocks(t)
+
+		// Act: submit an unsupported script-path Taproot schema.
+		infos, err := w.NewBatchAccounts(
+			t.Context(), NewBatchAccountsParams{
+				Scope: waddrmgr.KeyScopeBIP0086,
+				AddrSchema: &waddrmgr.ScopeAddrSchema{
+					ExternalAddrType: waddrmgr.TaprootScript,
+					InternalAddrType: waddrmgr.TaprootPubKey,
+				},
+				Accounts: defaultAcct,
+			},
+		)
+
+		// Assert: invalid input rejects pre-admission with ErrInvalidParam.
+		require.ErrorIs(t, err, ErrInvalidParam)
+		require.Nil(t, infos)
+	})
+
+	t.Run("missing custom scope schema", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: absent custom scope without caller AddrSchema.
+		w, deps := createUnlockedSQLWalletWithMocks(t)
+		scope := waddrmgr.KeyScope{Purpose: 1017}
+		deps.store.On(
+			"GetKeyScopeSchema", mock.Anything, w.id,
+			db.KeyScope(scope),
+		).Return(db.ScopeAddrSchema{}, db.ErrKeyScopeNotFound).Once()
+
+		// Act: request custom scope creation without AddrSchema.
+		infos, err := w.NewBatchAccounts(
+			t.Context(), NewBatchAccountsParams{
+				Scope:    scope,
+				Accounts: defaultAcct,
+			},
+		)
+
+		// Assert: Store is never asked to create an underspecified scope.
+		require.ErrorIs(t, err, ErrInvalidParam)
+		require.Nil(t, infos)
+	})
+
+	t.Run("conflicting scope schema", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: persisted BIP-84 scope rejects NestedWitnessPubKey.
+		w, deps := createUnlockedSQLWalletWithMocks(t)
+		scope := waddrmgr.KeyScopeBIP0084
+		deps.store.On(
+			"GetKeyScopeSchema", mock.Anything, w.id,
+			db.KeyScope(scope),
+		).Return(db.ScopeAddrMap[db.KeyScopeBIP0084], nil).Once()
+
+		// Act: submit a schema conflicting with persisted metadata.
+		infos, err := w.NewBatchAccounts(
+			t.Context(), NewBatchAccountsParams{
+				Scope: scope,
+				AddrSchema: &waddrmgr.ScopeAddrSchema{
+					ExternalAddrType: waddrmgr.NestedWitnessPubKey,
+					InternalAddrType: waddrmgr.NestedWitnessPubKey,
+				},
+				Accounts: defaultAcct,
+			},
+		)
+
+		// Assert: schema conflict returns ErrInvalidParam without writes.
+		require.ErrorIs(t, err, ErrInvalidParam)
+		require.Nil(t, infos)
+	})
+}
+
+// TestNewBatchAccountsStateErrors verifies lifecycle, context, lock-state, and
+// watch-only guards on NewBatchAccounts.
+func TestNewBatchAccountsStateErrors(t *testing.T) {
+	t.Parallel()
+
+	sampleParams := NewBatchAccountsParams{
+		Scope: waddrmgr.KeyScopeBIP0084,
+		Accounts: []BatchAccount{
+			{
+				Name:          "default",
+				AccountNumber: 0,
+			},
+		},
+	}
+
+	t.Run("stopped wallet", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: stop wallet before NewBatchAccounts executes.
+		w, _ := createTestWalletWithMocks(t)
+		require.NoError(t, w.stop())
+
+		// Act: attempt batch creation while stopped.
+		infos, err := w.NewBatchAccounts(t.Context(), sampleParams)
+
+		// Assert: wallet lifecycle gate refuses the call immediately.
+		require.ErrorIs(t, err, ErrWalletStopped)
+		require.Nil(t, infos)
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: unlocked wallet with an already-canceled context.
+		w, _ := createUnlockedSQLWalletWithMocks(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		// Act: invoke NewBatchAccounts with canceled ctx.
+		infos, err := w.NewBatchAccounts(ctx, sampleParams)
+
+		// Assert: admission rejects pre-canceled callers upfront.
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, infos)
+	})
+
+	t.Run("locked spendable wallet", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: keep spendable wallet locked.
+		w, _ := createStartedWalletWithMocks(t)
+
+		// Act: request batch derivation without unlocking.
+		infos, err := w.NewBatchAccounts(t.Context(), sampleParams)
+
+		// Assert: signing guard rejects before Store admission.
+		require.ErrorIs(t, err, ErrStateForbidden)
+		require.Nil(t, infos)
+	})
+
+	t.Run("watch-only wallet", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: mark started wallet watch-only.
+		w, _ := createStartedWalletWithMocks(t)
+		w.isWatchOnly = true
+
+		// Act: request derived batch creation on watch-only wallet.
+		infos, err := w.NewBatchAccounts(t.Context(), sampleParams)
+
+		// Assert: public unsupported sentinel hides internal reason.
+		require.ErrorIs(t, err, ErrAccountOperationUnsupported)
+		require.NotErrorIs(t, err, errWatchOnlyAccountDerivation)
+		require.Nil(t, infos)
+	})
+}
+
+// TestNewBatchAccountsCancellationPreservesCommitError verifies cancellation
+// cannot hide an ambiguous commit outcome once NewBatchAccounts is admitted.
+func TestNewBatchAccountsCancellationPreservesCommitError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: hold an admitted batch write until released with an
+	// ambiguous commit outcome; cleanup unblocks it before fixture Stop.
+	w, deps := createUnlockedSQLWalletWithMocks(t)
+	scope := waddrmgr.KeyScopeBIP0084
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	resumeCtx, resume := context.WithCancel(t.Context())
+	t.Cleanup(resume)
+
+	entered := make(chan struct{})
+	infosCh := make(chan []AccountInfo, 1)
+	resultCh := make(chan error, 1)
+
+	deps.store.On(
+		"CreateDerivedAccounts",
+		ctx,
+		db.CreateDerivedAccountsParams{
+			WalletID: w.id,
+			Scope:    db.KeyScope(scope),
+			Accounts: []db.BatchDerivedAccount{
+				{
+					Name:          "default",
+					AccountNumber: 0,
+				},
+			},
+		},
+		mock.Anything,
+	).Run(func(mock.Arguments) {
+		close(entered)
+		<-resumeCtx.Done()
+	}).Return(nil, &dbruntime.AmbiguousTxCommitError{
+		Err: context.Canceled,
+	}).Once()
+
+	// Act: cancel caller ctx after Store admission while write is blocked.
+	go func() {
+		infos, err := w.NewBatchAccounts(
+			ctx, NewBatchAccountsParams{
+				Scope: scope,
+				Accounts: []BatchAccount{
+					{
+						Name:          "default",
+						AccountNumber: 0,
+					},
+				},
+			},
+		)
+		infosCh <- infos
+
+		resultCh <- err
+	}()
+
+	<-entered
+	cancel()
+
+	// Assert: verify NewBatchAccounts waits past cancellation and exposes
+	// only ErrIndeterminateCommit after the Store resolves ambiguity.
+	select {
+	case err := <-resultCh:
+		require.Fail(
+			t, "NewBatchAccounts returned early", "err=%v", err,
+		)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	resume()
+
+	err := <-resultCh
+	require.ErrorIs(t, err, ErrIndeterminateCommit)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, dbruntime.ErrAmbiguousTxCommit)
+	require.Nil(t, <-infosCh)
+}

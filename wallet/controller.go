@@ -1158,6 +1158,8 @@ func (w *Wallet) handleReq(req any) {
 
 	case newAccountReq:
 		w.handleNewAccount(r)
+	case newBatchAccountsReq:
+		w.handleNewBatchAccounts(r)
 	case renameAccountReq:
 		w.handleRenameAccount(r)
 	case importAccountReq:
