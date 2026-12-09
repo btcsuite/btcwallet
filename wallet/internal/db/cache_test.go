@@ -51,7 +51,7 @@ func TestUtxoCacheRowSetAddressIsolatesNumericIndex(t *testing.T) {
 	accountZero := uint32(0)
 	importedName := "ext-zero"
 
-	// Act: Populate both rows via SetAddress, load them into UtxoCache, and
+	// Act: Populate both rows via SetAddress, load them into Cache, and
 	// query cached UTXOs by numeric account 0 and imported account name.
 	errDerSet := derivedRow.SetAddress(
 		derivedShape, typeID, purpose, coin, false,
@@ -60,10 +60,10 @@ func TestUtxoCacheRowSetAddressIsolatesNumericIndex(t *testing.T) {
 		importedShape, typeID, purpose, coin, false,
 	)
 
-	update := UtxoUpdate{Rows: []UtxoCacheRow{derivedRow, importedRow}}
+	update := CacheUpdate{Rows: []UtxoCacheRow{derivedRow, importedRow}}
 	update.prepareRows()
 
-	cache := UtxoCache{wallets: map[uint32]*walletUtxoView{1: {}}}
+	cache := Cache{wallets: map[uint32]*walletView{1: {}}}
 	cache.wallets[1].apply(update)
 
 	byNumber, errNum := cache.ListUTXOs(t.Context(), ListUtxosQuery{

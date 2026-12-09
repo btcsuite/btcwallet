@@ -4210,7 +4210,7 @@ func TestOldestUnusedOrNewAddressPicksLowestIndex(t *testing.T) {
 
 	// Arrange: insert index 5 first, then indexes 2..4, so row order and
 	// index order disagree.
-	store := NewTestStore(t)
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
 	walletID := newUnusedAddressWallet(t, store)
 	queries := store.Queries()
 	scopeID := GetKeyScopeID(t, queries, walletID, db.KeyScopeBIP0084)
@@ -4226,7 +4226,10 @@ func TestOldestUnusedOrNewAddressPicksLowestIndex(t *testing.T) {
 
 	five := newChild()
 
+	// Lowering the counter is not a Store operation, so reopen to load the
+	// seeded value into the Store cache.
 	UpdateAccountNextExternalIndex(t, store.DB(), accountID, 2)
+	store = reopen()
 
 	two := newChild()
 	newChild()
@@ -4403,8 +4406,9 @@ func TestOldestUnusedOrNewAddressChainSyncDisabled(t *testing.T) {
 func TestOldestUnusedOrNewAddressExhaustedBranch(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: move the empty branch's counter past the last normal child.
-	store := NewTestStore(t)
+	// Arrange: move the empty branch's counter past the last normal child,
+	// then reopen so the Store cache loads the seeded counter.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
 	walletID := newUnusedAddressWallet(t, store)
 	queries := store.Queries()
 	scopeID := GetKeyScopeID(t, queries, walletID, db.KeyScopeBIP0084)
@@ -4412,6 +4416,7 @@ func TestOldestUnusedOrNewAddressExhaustedBranch(t *testing.T) {
 	UpdateAccountNextExternalIndex(
 		t, store.DB(), accountID, db.MaxAddressIndex+1,
 	)
+	store = reopen()
 
 	// Act: request a receiving address.
 	got, err := store.OldestUnusedOrNewAddress(

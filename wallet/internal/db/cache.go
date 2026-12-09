@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -23,19 +24,48 @@ import (
 // ErrUtxoCacheUnavailable requires reopening the Store after a lost commit.
 var ErrUtxoCacheUnavailable = errors.New("utxo cache unavailable: reopen store")
 
-// UtxoCache stores the complete committed UTXO view for a native SQL Store.
-type UtxoCache struct {
+// Cache keeps each wallet's complete committed UTXO view and account set for
+// a native SQL Store. Writes publish their changes under the same lock as
+// their native commit, so readers see a commit and its cached facts together.
+//
+// The cache assumes its Store is the database's only writer while open:
+// changes made by another process or by manual SQL are not seen until the
+// Store is reopened. ADR 0015 provides no cross-process fence.
+type Cache struct {
 	mu      sync.RWMutex
-	wallets map[uint32]*walletUtxoView
-	err     error
+	wallets map[uint32]*walletView
+
+	// utxoErr disables UTXO and balance reads and UTXO writes after a UTXO
+	// write whose commit outcome is unknown.
+	utxoErr error
+
+	// closed fails every read and write once the Store closes.
+	closed bool
+
+	// accountsStale sends every account read to SQL after a wallet
+	// creation whose commit outcome is unknown: the wallet may exist
+	// without a view.
+	accountsStale bool
+
+	// loadAccounts reads one wallet's accounts from SQL, without balances,
+	// for wallets whose cached accounts are stale.
+	loadAccounts func(context.Context, uint32) ([]AccountInfo, error)
 }
 
-// walletUtxoView keeps the same writer gate across view replacements.
-type walletUtxoView struct {
-	writer *semaphore.Weighted
-	rows   []UtxoCacheRow
-	points map[wire.OutPoint]int
-	tip    sql.NullInt64
+// walletView keeps the same writer gate across view replacements.
+type walletView struct {
+	writer   *semaphore.Weighted
+	rows     []UtxoCacheRow
+	points   map[wire.OutPoint]int
+	tip      sql.NullInt64
+	balances accountBalances
+
+	// accounts holds the wallet's accounts without balances.
+	accounts *accountView
+
+	// accountsStale sends this wallet's account reads to SQL after an
+	// account write whose commit outcome is unknown.
+	accountsStale bool
 }
 
 // UtxoCacheRow retains the SQL facts used by point and list reads.
@@ -47,6 +77,10 @@ type UtxoCacheRow struct {
 	Account   sql.NullInt64 // Account number for the number filter, if set.
 	HasLease  bool          // A lease row exists for this credit.
 	ExpiresAt sql.NullTime  // Deadline for a lease that can expire.
+
+	// BalanceAccount is the account row whose balance counts this credit.
+	// It is unset for raw imports, which account balances exclude.
+	BalanceAccount sql.NullInt64
 }
 
 // SetAddress resolves the joined scope and custody fields shared by the two
@@ -58,6 +92,10 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 	if err != nil {
 		return err
 	}
+
+	// Validation guarantees that only an HD child has an account, and that
+	// its account has the path SQL required, so raw imports stay unset.
+	r.BalanceAccount = shape.AccountID
 
 	r.Info.AddrType, err = IDToAddressType(typeID)
 	if err != nil {
@@ -90,10 +128,15 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 }
 
 // Load hydrates the cache before the Store can admit reads and writes.
-func (c *UtxoCache) Load(ctx context.Context,
+// loadUtxos reads a wallet's UTXO view and loadAccounts its accounts, in list
+// order and without balances. The cache keeps loadAccounts for wallets whose
+// cached accounts become stale.
+func (c *Cache) Load(ctx context.Context,
 	wallets func(context.Context,
 		ListWalletsQuery) iter.Seq2[WalletInfo, error],
-	load func(context.Context, uint32) (UtxoUpdate, error)) error {
+	loadUtxos func(context.Context, uint32) (CacheUpdate, error),
+	loadAccounts func(context.Context, uint32) ([]AccountInfo,
+		error)) error {
 
 	// Iterate in bounded pages, keeping the existing Store's wallet ordering.
 	const walletPageSize = 100
@@ -103,32 +146,52 @@ func (c *UtxoCache) Load(ctx context.Context,
 		return err
 	}
 
-	c.wallets = make(map[uint32]*walletUtxoView)
+	c.wallets = make(map[uint32]*walletView)
 	for info, err := range wallets(ctx, ListWalletsQuery{Page: req}) {
 		if err != nil {
 			return err
 		}
 
-		update, err := load(ctx, info.ID)
+		update, err := loadUtxos(ctx, info.ID)
 		if err != nil {
 			return fmt.Errorf("load utxos for wallet %d: %w", info.ID, err)
 		}
 
-		update.prepareRows()
-		c.wallets[info.ID] = &walletUtxoView{
-			writer: semaphore.NewWeighted(1),
-			rows:   update.Rows,
-			points: update.points,
-			tip:    update.Tip,
+		update.Accounts, err = loadAccounts(ctx, info.ID)
+		if err != nil {
+			return fmt.Errorf("load accounts for wallet %d: %w", info.ID,
+				err)
 		}
+
+		update.prepare()
+		c.wallets[info.ID] = newWalletView(update)
 	}
+
+	c.loadAccounts = loadAccounts
 
 	return nil
 }
 
+// newWalletView builds the view of a wallet from a prepared full update.
+func newWalletView(update CacheUpdate) *walletView {
+	view := &walletView{
+		writer:   semaphore.NewWeighted(1),
+		rows:     update.Rows,
+		points:   update.points,
+		tip:      update.Tip,
+		balances: update.balances,
+		accounts: update.accounts,
+	}
+	if view.accounts == nil {
+		view.accounts = newAccountView(nil)
+	}
+
+	return view
+}
+
 // GetUtxo returns a copy of one output, including credits from pending
 // transactions.
-func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
+func (c *Cache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	now time.Time) (*UtxoInfo, error) {
 
 	c.mu.RLock()
@@ -153,8 +216,80 @@ func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	return nil, fmt.Errorf("utxo %s: %w", query.OutPoint, ErrUtxoNotFound)
 }
 
+// attachAccountBalances sets each account's balance from the view's totals.
+// A wallet without a view and an account without counted credits both get
+// zero.
+func (v *walletView) attachAccountBalances(infos []AccountInfo) {
+	for i := range infos {
+		var balance accountBalance
+		if v != nil {
+			balance = v.balances.byAccount[infos[i].rowID]
+		}
+
+		infos[i].ConfirmedBalance = balance.confirmed
+		infos[i].UnconfirmedBalance = balance.unconfirmed
+	}
+}
+
+// accountBalance holds one account's totals.
+type accountBalance struct {
+	confirmed   btcutil.Amount
+	unconfirmed btcutil.Amount
+}
+
+// accountBalances holds each account's totals for one set of rows and tip.
+type accountBalances struct {
+	byAccount map[int64]accountBalance
+
+	// highest is the greatest block height among the counted confirmed
+	// credits. A tip change at or above it cannot move a credit between
+	// the confirmed and unconfirmed totals.
+	highest sql.NullInt64
+}
+
+// totalAccountBalances totals each account's credits under the rules of the
+// former SQL aggregate. The view already holds only eligible, unclaimed
+// credits; unmined credits in a conflicting branch are excluded, and a
+// credit is confirmed only at or below the wallet tip.
+func totalAccountBalances(rows []UtxoCacheRow,
+	tip sql.NullInt64) accountBalances {
+
+	totals := accountBalances{byAccount: make(map[int64]accountBalance)}
+	for i := range rows {
+		row := &rows[i]
+		if !row.BalanceAccount.Valid {
+			continue
+		}
+
+		if !row.Confirmed && row.Info.HasConflictingTx {
+			continue
+		}
+
+		id := row.BalanceAccount.Int64
+		balance := totals.byAccount[id]
+		height := int64(row.Info.Height)
+
+		if row.Confirmed {
+			totals.highest = sql.NullInt64{
+				Int64: max(totals.highest.Int64, height),
+				Valid: true,
+			}
+		}
+
+		if row.Confirmed && tip.Valid && height <= tip.Int64 {
+			balance.confirmed += row.Info.Amount
+		} else {
+			balance.unconfirmed += row.Info.Amount
+		}
+
+		totals.byAccount[id] = balance
+	}
+
+	return totals
+}
+
 // ListUTXOs returns published outputs matching the validated Store query.
-func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
+func (c *Cache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
 	now time.Time) ([]UtxoInfo, error) {
 
 	c.mu.RLock()
@@ -213,16 +348,27 @@ func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
 }
 
 // readView checks cancellation after the read lock, which may wait for a
-// native commit to finish. The caller holds the cache lock.
-func (c *UtxoCache) readView(ctx context.Context, walletID uint32) (
-	*walletUtxoView, error) {
+// native commit to finish, and fails when the UTXO view is unavailable. The
+// caller holds the cache lock.
+func (c *Cache) readView(ctx context.Context, walletID uint32) (
+	*walletView, error) {
 
-	err := ctx.Err()
+	err := c.readable(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.wallets[walletID], c.err
+	return c.wallets[walletID], c.utxoErr
+}
+
+// readable fails reads after Close or the caller's cancellation. The caller
+// holds the cache lock.
+func (c *Cache) readable(ctx context.Context) error {
+	if c.closed {
+		return dbruntime.ErrStoreUnhealthy
+	}
+
+	return ctx.Err()
 }
 
 // matches selects published credits under the caller's scope and filters.
@@ -302,9 +448,10 @@ func (r *UtxoCacheRow) leaseExpired(now time.Time) bool {
 	return r.ExpiresAt.Valid && !r.ExpiresAt.Time.After(now)
 }
 
-// UtxoUpdate carries facts observed inside the native SQL transaction. A
-// non-nil Rows slice replaces the view, including its possibly absent tip.
-type UtxoUpdate struct {
+// CacheUpdate carries facts observed inside the native SQL transaction. A
+// non-nil Rows slice replaces the view, including its possibly absent tip,
+// and a non-nil Accounts slice replaces the wallet's accounts.
+type CacheUpdate struct {
 	// NewWalletID identifies a newly committed wallet and its empty view.
 	NewWalletID uint32
 	Rows        []UtxoCacheRow        // Non-nil replaces the cached rows.
@@ -313,11 +460,39 @@ type UtxoUpdate struct {
 	Leases      []LeasedOutput        // Leases acquired or renewed here.
 	Released    *wire.OutPoint        // Outpoint whose lease was removed.
 	ExpiredBy   time.Time             // Cutoff for dropping expired leases.
+
+	// balances holds account totals prepared from Rows at Tip.
+	balances accountBalances
+
+	// Accounts holds the wallet's accounts read by the transaction, in
+	// list order and without balances.
+	Accounts []AccountInfo
+
+	// accounts indexes Accounts.
+	accounts *accountView
+
+	// Counters holds account branch counters the transaction advanced.
+	Counters []AccountCounter
+}
+
+// changesAccounts reports whether the update carries account facts.
+func (u *CacheUpdate) changesAccounts() bool {
+	return u.Accounts != nil || len(u.Counters) != 0
+}
+
+// prepare indexes a replacement while the caller still owns it exclusively,
+// so the commit lock only has to swap it in.
+func (u *CacheUpdate) prepare() {
+	if u.Accounts != nil {
+		u.accounts = newAccountView(u.Accounts)
+	}
+
+	u.prepareRows()
 }
 
 // prepareRows establishes Store order and indexes the same rows for point
 // reads. The caller still owns this replacement exclusively.
-func (u *UtxoUpdate) prepareRows() {
+func (u *CacheUpdate) prepareRows() {
 	// Metadata-only writes and empty replacements need no point index.
 	if len(u.Rows) == 0 {
 		return
@@ -337,6 +512,9 @@ func (u *UtxoUpdate) prepareRows() {
 		info.prepareAddress()
 		u.points[info.OutPoint] = i
 	}
+
+	// Total the replacement rows before taking the shared commit lock.
+	u.balances = totalAccountBalances(u.Rows, u.Tip)
 }
 
 // prepareAddress extracts the first script destination while the replacement
@@ -407,31 +585,44 @@ func (u *UtxoInfo) OutputAddress(net *chaincfg.Params) (address.Address,
 	return addr, err
 }
 
-// WriteWithUtxoCache orders same-wallet writes before they begin and publishes
+// CacheWrite names which cached facts a write may change. It decides whether
+// the write waits for the wallet's other writers and whether it stays
+// admitted once the UTXO view is unavailable.
+type CacheWrite uint8
+
+const (
+	// UtxoWrite may change UTXO rows, the tip, leases and accounts. It
+	// enters the wallet's writer gate and is refused once the UTXO view is
+	// unavailable.
+	UtxoWrite CacheWrite = iota
+
+	// AccountWrite replaces the wallet's accounts and changes no UTXO
+	// state. It enters the writer gate, so the accounts it reads cannot
+	// miss a concurrent replacement.
+	AccountWrite
+
+	// CounterWrite only advances account branch counters. Counters only
+	// grow, so it publishes them without the writer gate and does not
+	// wait for the wallet's other writes.
+	CounterWrite
+)
+
+// WriteWithCache orders same-wallet writes before they begin and publishes
 // the prepared update under the native commit lock. A nil walletID is used by
 // CreateWallet, whose ID comes from the transaction.
-func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
-	walletID *uint32, hooks dbruntime.WriteHooks,
+func WriteWithCache[Tx, Q any](ctx context.Context, cache *Cache,
+	walletID *uint32, write CacheWrite, hooks dbruntime.WriteHooks,
 	ops dbruntime.WriteTxOps[Tx, Q],
-	prepare func(Q) (UtxoUpdate, error)) error {
+	prepare func(Q) (CacheUpdate, error)) error {
 
-	cache.mu.RLock()
-
-	var wallet *walletUtxoView
-	if walletID != nil {
-		wallet = cache.wallets[*walletID]
-	}
-
-	err := cache.err
-	cache.mu.RUnlock()
-
+	wallet, err := cache.admitWrite(walletID, write)
 	if err != nil {
 		return err
 	}
 
 	// Enter before Begin so a waiting PostgreSQL writer cannot take an
 	// older snapshot, then keep the gate through commit or rollback.
-	if wallet != nil {
+	if wallet != nil && write != CounterWrite {
 		err := wallet.writer.Acquire(ctx, 1)
 		if err != nil {
 			return err
@@ -442,15 +633,17 @@ func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
 	// Reuse the native transaction runner and publish through its commit hook.
 	commit := ops.Commit
 
-	var update UtxoUpdate
+	var update CacheUpdate
 
 	ops.Commit = func(tx Tx) error {
-		// Order the prepared rows before taking the shared commit lock.
-		update.prepareRows()
+		// Index the prepared facts before taking the shared commit lock.
+		update.prepare()
 
-		return cache.commit(ctx, walletID, wallet, update, func() error {
-			return commit(tx)
-		})
+		return cache.commit(
+			ctx, walletID, wallet, write, update, func() error {
+				return commit(tx)
+			},
+		)
 	}
 
 	_, err = dbruntime.Write(ctx, hooks, ops, func(q Q) (struct{}, error) {
@@ -464,20 +657,59 @@ func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
 	return err
 }
 
+// admitWrite returns the wallet's view, if any, or the error that refuses the
+// write before it begins.
+func (c *Cache) admitWrite(walletID *uint32, write CacheWrite) (*walletView,
+	error) {
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	err := c.writable(write)
+	if err != nil {
+		return nil, err
+	}
+
+	// CreateWallet has no view yet; other writes may target a missing
+	// wallet, which SQL then refuses.
+	var wallet *walletView
+	if walletID != nil {
+		wallet = c.wallets[*walletID]
+	}
+
+	return wallet, nil
+}
+
+// writable refuses writes after Close, and UTXO writes once the UTXO view is
+// unavailable. The caller holds the cache lock.
+func (c *Cache) writable(write CacheWrite) error {
+	if c.closed {
+		return dbruntime.ErrStoreUnhealthy
+	}
+
+	if write == UtxoWrite {
+		return c.utxoErr
+	}
+
+	return nil
+}
+
 // commit keeps readers behind both the durable commit and the corresponding
 // memory change. A definite rollback leaves the previous view in place.
-func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
-	wallet *walletUtxoView, update UtxoUpdate, commit func() error) error {
+func (c *Cache) commit(ctx context.Context, walletID *uint32,
+	wallet *walletView, write CacheWrite, update CacheUpdate,
+	commit func() error) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	// Another wallet may have disabled the cache while this write ran.
-	if c.err != nil {
-		return c.err
+	err := c.writable(write)
+	if err != nil {
+		return err
 	}
 
-	err := ctx.Err()
+	err = ctx.Err()
 	if err != nil {
 		return err
 	}
@@ -485,41 +717,65 @@ func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
 	if walletID != nil && wallet == nil && c.wallets[*walletID] != nil {
 		// A caller can supply an ID still being created. Reject a write
 		// that saw the new row from a transaction without its writer gate.
-		return fmt.Errorf("admit utxo write for wallet %d: %w",
+		return fmt.Errorf("admit cached write for wallet %d: %w",
 			*walletID, ErrWalletNotFound)
 	}
 
 	err = commit()
-	if errors.Is(err, dbruntime.ErrAmbiguousTxCommit) {
-		c.err = ErrUtxoCacheUnavailable
-	}
+	switch {
+	case errors.Is(err, dbruntime.ErrAmbiguousTxCommit):
+		c.markUnknown(walletID, wallet, write, update)
 
-	if err == nil {
-		if walletID == nil {
-			c.wallets[update.NewWalletID] = &walletUtxoView{
-				writer: semaphore.NewWeighted(1),
-			}
-		} else if wallet != nil {
-			wallet.apply(update)
-		}
+	case err != nil:
+		// A definite rollback leaves every view unchanged.
+
+	case walletID == nil:
+		c.wallets[update.NewWalletID] = newWalletView(update)
+
+	case wallet != nil:
+		wallet.apply(update)
 	}
 
 	return err
 }
 
+// markUnknown disables the facts a write may have changed when its commit
+// outcome is unknown. Each stays disabled until the Store is reopened.
+func (c *Cache) markUnknown(walletID *uint32, wallet *walletView,
+	write CacheWrite, update CacheUpdate) {
+
+	if write == UtxoWrite {
+		c.utxoErr = ErrUtxoCacheUnavailable
+	}
+
+	if !update.changesAccounts() {
+		return
+	}
+
+	switch {
+	case walletID == nil:
+		c.accountsStale = true
+
+	case wallet != nil:
+		wallet.accountsStale = true
+		wallet.accounts = nil
+	}
+}
+
 // apply reconciles facts already persisted by the committing transaction.
-func (v *walletUtxoView) apply(update UtxoUpdate) {
+func (v *walletView) apply(update CacheUpdate) {
+	v.applyAccounts(update)
+
 	if update.Rows != nil {
 		v.rows = update.Rows
 		v.points = update.points
 		v.tip = update.Tip
+		v.balances = update.balances
 
 		return
 	}
 
-	if update.Tip.Valid {
-		v.tip = update.Tip
-	}
+	v.advanceTip(update.Tip)
 
 	// A physical lease may concern a credit hidden by an eligible claimant.
 	// Its persisted lease will be loaded if a later graph change exposes it.
@@ -553,11 +809,37 @@ func (v *walletUtxoView) apply(update UtxoUpdate) {
 	}
 }
 
-// Close invalidates the read view and releases its rows before SQL teardown.
-func (c *UtxoCache) Close() {
+// advanceTip applies a tip-only change. Account totals are recomputed only
+// when a confirmed credit lies above the lower of the two tips, since no other
+// credit can change between unconfirmed and confirmed. This keeps the scan,
+// which runs under the commit lock, out of tip-only writes that cannot change
+// a balance.
+func (v *walletView) advanceTip(tip sql.NullInt64) {
+	if !tip.Valid || tip == v.tip {
+		return
+	}
+
+	previous := v.tip
+	v.tip = tip
+
+	highest := v.balances.highest
+	if !highest.Valid {
+		return
+	}
+
+	if previous.Valid && highest.Int64 <= min(previous.Int64, tip.Int64) {
+		return
+	}
+
+	v.balances = totalAccountBalances(v.rows, v.tip)
+}
+
+// Close fails later reads and writes and releases the views before SQL
+// teardown.
+func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.err = dbruntime.ErrStoreUnhealthy
+	c.closed = true
 	c.wallets = nil
 }

@@ -378,3 +378,95 @@ func TestUtxoReadsReturnQueryErrorsWhenClosed(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "balance")
 }
+
+// TestUtxoViewRejectsCorruptRawAddressChild verifies that a raw imported
+// address with a corrupt derived-address child row pointing at an account
+// cannot reach that account's balance. Balances come from the committed UTXO
+// view, and the write that would reload the view over the corrupt ownership
+// fails instead of counting the credit.
+func TestUtxoViewRejectsCorruptRawAddressChild(t *testing.T) {
+	// The sqlite corruption helper temporarily drops a trigger, so this test
+	// must not run in parallel with other database integration tests.
+	store := NewTestStore(t)
+	queries := store.Queries()
+	walletID := newWatchOnlyWallet(t, store, "account-balance-corrupt-raw")
+	scope := db.KeyScopeBIP0084
+	accountName := fundedAccountName
+
+	createDerivedAccount(t, store, walletID, scope, accountName)
+
+	scopeID := GetKeyScopeID(t, queries, walletID, scope)
+	accountID := GetAccountID(t, queries, scopeID, accountName)
+	badScript := RandomBytes(22)
+	imported, err := store.NewImportedAddress(
+		t.Context(), db.NewImportedAddressParams{
+			WalletID:     walletID,
+			AddressType:  db.WitnessPubKey,
+			PubKey:       RandomBytes(33),
+			ScriptPubKey: badScript,
+		},
+	)
+	require.NoError(t, err)
+
+	tx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 33000, PkScript: badScript}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       tx,
+			Received: time.Unix(1710000400, 0),
+			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
+		},
+	)
+	require.NoError(t, err)
+
+	// Corrupt the fixture only after the credit has committed: Store APIs
+	// cannot create a raw address that also has a derived child row.
+	err = insertCorruptDerivedAddressChildRaw(
+		t, store.DB(), walletID, scopeID, accountID, int64(imported.ID),
+		0, 0,
+	)
+	require.NoError(t, err)
+
+	// A second credit makes the Store reload the wallet's UTXO view inside
+	// the write, which must reject the corrupt ownership and roll back.
+	next := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 44000, PkScript: badScript}},
+	)
+	err = store.CreateTx(
+		t.Context(), db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       next,
+			Received: time.Unix(1710000500, 0),
+			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
+		},
+	)
+	require.ErrorContains(t, err, "raw imported address has path row")
+
+	account, err := store.GetAccount(
+		t.Context(), getAccountQueryByName(walletID, scope, accountName),
+	)
+	require.NoError(t, err)
+	require.Zero(t, account.ConfirmedBalance)
+	require.Zero(t, account.UnconfirmedBalance)
+
+	accounts, err := store.ListAccounts(
+		t.Context(), db.ListAccountsQuery{
+			WalletID: walletID,
+			Scope:    &scope,
+		},
+	)
+	require.NoError(t, err)
+
+	listed := findAccountInList(t, accounts, AccountTestCase{
+		Name:  accountName,
+		Scope: scope,
+	})
+	require.Zero(t, listed.ConfirmedBalance)
+	require.Zero(t, listed.UnconfirmedBalance)
+}

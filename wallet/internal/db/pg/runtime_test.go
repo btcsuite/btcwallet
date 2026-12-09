@@ -301,12 +301,15 @@ func mockUtxoLeaseCommit(t *testing.T, commitErr error) (*Store,
 				yield(db.WalletInfo{ID: reservation.WalletID}, nil)
 			}
 		},
-		func(context.Context, uint32) (db.UtxoUpdate, error) {
-			return db.UtxoUpdate{Rows: []db.UtxoCacheRow{
+		func(context.Context, uint32) (db.CacheUpdate, error) {
+			return db.CacheUpdate{Rows: []db.UtxoCacheRow{
 				{
 					Info: db.UtxoInfo{OutPoint: reservation.OutPoints[0]},
 				},
 			}}, nil
+		},
+		func(context.Context, uint32) ([]db.AccountInfo, error) {
+			return nil, nil
 		},
 	))
 

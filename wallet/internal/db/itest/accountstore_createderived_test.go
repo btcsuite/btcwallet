@@ -1152,6 +1152,35 @@ func TestCreateDerivedAccountsBatchSuccess(t *testing.T) {
 
 		scopeID := GetKeyScopeID(t, store.Queries(), walletID, scope1017)
 		requireScopeBatchState(t, store.DB(), scopeID, 256, 256, 256)
+
+		// Assert: account reads return the committed batch.
+		listed, err := store.ListAccounts(
+			t.Context(), db.ListAccountsQuery{
+				WalletID:    walletID,
+				Scope:       &scope1017,
+				SkipBalance: true,
+			},
+		)
+		require.NoError(t, err)
+		require.Len(t, listed, len(got))
+
+		for i := range got {
+			require.Equal(t, got[i].AccountName, listed[i].AccountName)
+			require.Equal(t, got[i].AccountNumber, listed[i].AccountNumber)
+		}
+
+		last := uint32(255)
+		account, err := store.GetAccount(
+			t.Context(), db.GetAccountQuery{
+				WalletID:      walletID,
+				Scope:         scope1017,
+				AccountNumber: &last,
+				SkipBalance:   true,
+			},
+		)
+		require.NoError(t, err)
+		require.Equal(t, "act:255", account.AccountName)
+		require.Equal(t, got[255].PublicKey, account.PublicKey)
 	})
 
 	t.Run("partial provisioning preserves existing", func(t *testing.T) {

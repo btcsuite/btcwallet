@@ -20,28 +20,30 @@ func (s *Store) CreateImportedAccount(ctx context.Context,
 
 	var info *db.AccountInfo
 
-	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		var err error
+	err := s.execAccountRefresh(ctx, params.WalletID,
+		func(qtx *sqlc.Queries) error {
+			var err error
 
-		info, err = db.CreateImportedAccountWithOps(
-			ctx, params, createImportedAccountOps{q: qtx},
-		)
-		if err != nil {
-			return err
-		}
+			info, err = db.CreateImportedAccountWithOps(
+				ctx, params, createImportedAccountOps{q: qtx},
+			)
+			if err != nil {
+				return err
+			}
 
-		// Check after insertion so occupied names retain precedence.
-		err = checkAccountIdentity(ctx, qtx, params.WalletID, info)
-		if err != nil {
-			return err
-		}
+			// Check after insertion so occupied names retain precedence.
+			err = checkAccountIdentity(ctx, qtx, params.WalletID, info)
+			if err != nil {
+				return err
+			}
 
-		if params.DryRun {
-			return errDryRunRollback
-		}
+			if params.DryRun {
+				return errDryRunRollback
+			}
 
-		return nil
-	})
+			return nil
+		},
+	)
 	if err != nil {
 		if params.DryRun && errors.Is(err, errDryRunRollback) {
 			return info, nil

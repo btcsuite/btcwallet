@@ -61,10 +61,12 @@ type runtimeCache interface {
 }
 
 // storeRuntimeCache reads wallet records directly from db.Store and caches
-// only the immutable results of parsing public-key bytes.
+// only the immutable results of parsing public-key bytes. Account reads on the
+// native SQL Stores need no cache here: those Stores keep each wallet's
+// accounts in memory and update them with the commit of every account write.
 //
-// TODO(yy): replace this pass-through with a real cache once the bounded
-// invalidation story is designed.
+// TODO(yy): replace the remaining pass-through reads with a real cache once
+// their bounded invalidation story is designed.
 type storeRuntimeCache struct {
 	// store is the durable persistence layer the cache reads through.
 	store db.Store
@@ -134,9 +136,8 @@ func (c *storeRuntimeCache) parseAddressPubKey(
 	return pubKey, nil
 }
 
-// GetAccount delegates to the underlying db.Store.
-//
-// NOTE: pass-through today. See storeRuntimeCache's TODO(yy).
+// GetAccount delegates to the underlying db.Store, which caches account
+// reads for the native SQL backends.
 //
 // TODO(yy): drop the wrapcheck exemption once the cache layer wraps
 // store errors with its own typed errors.
@@ -162,9 +163,8 @@ func (c *storeRuntimeCache) GetAccountSecret(ctx context.Context,
 	return c.store.GetAccountSecret(ctx, query)
 }
 
-// ListAccounts delegates to the underlying db.Store.
-//
-// NOTE: pass-through today. See storeRuntimeCache's TODO(yy).
+// ListAccounts delegates to the underlying db.Store, which caches account
+// reads for the native SQL backends.
 //
 // TODO(yy): drop the wrapcheck exemption once the cache layer wraps
 // store errors with its own typed errors.

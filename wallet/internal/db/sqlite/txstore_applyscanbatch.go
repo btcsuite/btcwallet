@@ -39,7 +39,9 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		return err
 	}
 
-	write := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+	write := func(qtx *sqlc.Queries,
+		counters *db.AccountCounters) (db.CacheUpdate, error) {
+
 		// Blocks and owners verified here are reused by every
 		// transaction in the batch. The cache assumes this transaction
 		// never deletes or rewrites block and address rows, so rollback
@@ -48,12 +50,12 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 
 		err := readGraphPresence(ctx, qtx, cache, params.WalletID)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
-		err = s.extendScanHorizons(ctx, qtx, params)
+		err = s.extendScanHorizons(ctx, qtx, params, counters)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		// Connect the discovered synced blocks first so their rows exist
@@ -66,7 +68,7 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 			params.WalletID, params.SyncedBlocks,
 		)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		// Make in-batch parents available to each child's input validation,
@@ -77,7 +79,7 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		for i := range txs {
 			err = applyBatchTransaction(ctx, qtx, cache, txs[i])
 			if err != nil {
-				return db.UtxoUpdate{}, fmt.Errorf("create tx %d: %w", i, err)
+				return db.CacheUpdate{}, fmt.Errorf("create tx %d: %w", i, err)
 			}
 		}
 
@@ -90,24 +92,37 @@ func (s *Store) ApplyScanBatch(ctx context.Context,
 		if len(params.SyncedBlocks) != 0 {
 			tip := params.SyncedBlocks[len(params.SyncedBlocks)-1]
 
-			return db.UtxoUpdate{Tip: sql.NullInt64{
+			return db.CacheUpdate{Tip: sql.NullInt64{
 				Int64: int64(tip.Height),
 				Valid: true,
 			}}, nil
 		}
 
-		return db.UtxoUpdate{}, nil
+		return db.CacheUpdate{}, nil
 	}
 
-	return s.execUtxoWrite(ctx, &params.WalletID, write)
+	// Horizon extension advances account counters; publish them with the
+	// batch's UTXO changes.
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
+		var counters db.AccountCounters
+
+		update, err := write(qtx, &counters)
+		update.Counters = counters
+
+		return update, err
+	}
+
+	return s.execUtxoWrite(ctx, &params.WalletID, prepare)
 }
 
 // extendScanHorizons derives and persists the addresses every reported
 // horizon of the batch requires.
 func (s *Store) extendScanHorizons(ctx context.Context, qtx *sqlc.Queries,
-	params db.ScanBatchParams) error {
+	params db.ScanBatchParams, counters *db.AccountCounters) error {
 
-	ops := scanHorizonOps{qtx: qtx, walletID: params.WalletID}
+	ops := scanHorizonOps{
+		qtx: qtx, walletID: params.WalletID, counters: counters,
+	}
 	for i := range params.Horizons {
 		err := db.ExtendScanHorizon(
 			ctx, ops, s.deriveAddress, params.Horizons[i],
@@ -165,6 +180,9 @@ func (o syncedBlocksOps) ListBlocksInRange(ctx context.Context,
 type scanHorizonOps struct {
 	qtx      *sqlc.Queries
 	walletID uint32
+
+	// counters collects the branch counters the batch advances.
+	counters *db.AccountCounters
 }
 
 // A compile-time assertion that scanHorizonOps satisfies the shared interface.
@@ -285,7 +303,7 @@ func (o scanHorizonOps) AdvanceNextIndex(ctx context.Context, accountID int64,
 			return fmt.Errorf("advance internal index: %w", err)
 		}
 
-		return nil
+		return o.counters.Record(accountID, true, int64(nextIndex))
 	}
 
 	err := o.qtx.AdvanceNextExternalIndex(
@@ -298,7 +316,7 @@ func (o scanHorizonOps) AdvanceNextIndex(ctx context.Context, accountID int64,
 		return fmt.Errorf("advance external index: %w", err)
 	}
 
-	return nil
+	return o.counters.Record(accountID, false, int64(nextIndex))
 }
 
 // horizonAccountByID resolves the horizon's owning account by stable account

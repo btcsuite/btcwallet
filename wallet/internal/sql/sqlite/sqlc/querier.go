@@ -10,29 +10,6 @@ import (
 )
 
 type Querier interface {
-	// AccountBalance returns the confirmed/unconfirmed balance for one account,
-	// summed from the wallet's well-formed derived-address UTXO set at read time.
-	//
-	// Performance:
-	// - Confirmed transactions are always eligible and never conflict-affected,
-	//   so the recursive eligibility and conflict views run once per statement
-	//   over the wallet's unconfirmed transactions for credit creators, and per
-	//   claimant only for unmined claimants.
-	// - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
-	//   referenced once; a second reference would scan and evaluate it again.
-	AccountBalance(ctx context.Context, arg AccountBalanceParams) (AccountBalanceRow, error)
-	// AccountBalancesByIDs returns the confirmed/unconfirmed balance for each
-	// account in account_ids, a JSON array of account row IDs, that has
-	// well-formed funded UTXOs, grouped by account_id.
-	//
-	// Performance:
-	// - Confirmed transactions are always eligible and never conflict-affected,
-	//   so the recursive eligibility and conflict views run once per statement
-	//   over the wallet's unconfirmed transactions for credit creators, and per
-	//   claimant only for unmined claimants.
-	// - SQLite inlines a CTE at each reference, so unconfirmed_eligible is
-	//   referenced once; a second reference would scan and evaluate it again.
-	AccountBalancesByIDs(ctx context.Context, arg AccountBalancesByIDsParams) ([]AccountBalancesByIDsRow, error)
 	// Acquires or renews a lease for an outpoint and returns the resulting
 	// expiration time.
 	//
@@ -374,15 +351,9 @@ type Querier interface {
 	ListAccountAddressDetailsPage(ctx context.Context, arg ListAccountAddressDetailsPageParams) ([]ListAccountAddressDetailsPageRow, error)
 	// Lists all accounts in a scope. Accounts without BIP44 numbers appear last.
 	ListAccountsByScope(ctx context.Context, scopeID int64) ([]ListAccountsByScopeRow, error)
-	// Lists all accounts for a wallet.
-	// Scan callers opt in so ordinary account listing keeps key-only accounts.
-	ListAccountsByWallet(ctx context.Context, arg ListAccountsByWalletParams) ([]ListAccountsByWalletRow, error)
-	// Lists all accounts for a wallet filtered by account name.
-	// Scan callers opt in so ordinary account listing keeps key-only accounts.
-	ListAccountsByWalletAndName(ctx context.Context, arg ListAccountsByWalletAndNameParams) ([]ListAccountsByWalletAndNameRow, error)
-	// Lists all accounts for a wallet and scope tuple.
-	// Scan callers opt in so ordinary account listing keeps key-only accounts.
-	ListAccountsByWalletScope(ctx context.Context, arg ListAccountsByWalletScopeParams) ([]ListAccountsByWalletScopeRow, error)
+	// Lists all accounts for a wallet in list order. Callers apply any list
+	// filters in memory.
+	ListAccountsByWallet(ctx context.Context, walletID int64) ([]ListAccountsByWalletRow, error)
 	// Lists all currently active leases for a wallet.
 	//
 	// How:

@@ -34,16 +34,19 @@ func (s *Store) NewDerivedAddresses(ctx context.Context,
 		exhausted bool
 	)
 
-	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries, counters *db.AccountCounters) error {
 		var err error
 
 		addresses, exhausted, err = db.NewDerivedAddressesWithOps(
-			ctx, params, count, newDerivedAddressOps{q: qtx},
+			ctx, params, count,
+			newDerivedAddressOps{q: qtx, counters: counters},
 			s.deriveAddress,
 		)
 
 		return err
-	})
+	}
+
+	err := s.execCounterWrite(ctx, params.WalletID, write)
 	if err != nil {
 		return nil, err
 	}
@@ -89,15 +92,18 @@ func (s *Store) OldestUnusedOrNewAddress(ctx context.Context,
 
 	var exhausted bool
 
-	err = s.execWrite(ctx, func(qtx *sqlc.Queries) error {
+	write := func(qtx *sqlc.Queries, counters *db.AccountCounters) error {
 		var err error
 
 		oldest, exhausted, err = db.OldestUnusedOrNewDerivedAddressWithOps(
-			ctx, params, newDerivedAddressOps{q: qtx}, s.deriveAddress,
+			ctx, params, newDerivedAddressOps{q: qtx, counters: counters},
+			s.deriveAddress,
 		)
 
 		return err
-	})
+	}
+
+	err = s.execCounterWrite(ctx, params.WalletID, write)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +119,10 @@ func (s *Store) OldestUnusedOrNewAddress(ctx context.Context,
 // NewDerivedAddress workflow.
 type newDerivedAddressOps struct {
 	q *sqlc.Queries
+
+	// counters collects the branch counters a write advances. Reads leave
+	// it nil.
+	counters *db.AccountCounters
 }
 
 // Verify newDerivedAddressOps implements db.UnusedDerivedAddressOps.
@@ -245,11 +255,22 @@ func (o newDerivedAddressOps) OldestUnusedAddress(ctx context.Context,
 func (o newDerivedAddressOps) NextIndex(ctx context.Context, accountID int64,
 	change bool) (int64, error) {
 
+	var (
+		index int64
+		err   error
+	)
+
 	if change {
-		return o.q.GetAndIncrementNextInternalIndex(ctx, accountID)
+		index, err = o.q.GetAndIncrementNextInternalIndex(ctx, accountID)
+	} else {
+		index, err = o.q.GetAndIncrementNextExternalIndex(ctx, accountID)
 	}
 
-	return o.q.GetAndIncrementNextExternalIndex(ctx, accountID)
+	if err != nil {
+		return 0, err
+	}
+
+	return index, o.counters.Record(accountID, change, index+1)
 }
 
 // CreateDerivedAddress implements db.NewDerivedAddressOps.

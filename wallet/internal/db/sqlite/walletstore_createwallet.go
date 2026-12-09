@@ -27,19 +27,28 @@ func (s *Store) CreateWallet(ctx context.Context,
 	var info *db.WalletInfo
 
 	err = s.execUtxoWrite(ctx, nil,
-		func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+		func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
 			var err error
 
 			info, err = db.CreateWalletWithOps(
 				ctx, params, createWalletOps{q: qtx},
 			)
 			if err != nil {
-				return db.UtxoUpdate{}, err
+				return db.CacheUpdate{}, err
 			}
 
 			// A new wallet has no outputs or synced tip. Publish its
-			// empty view when the creation transaction commits.
-			return db.UtxoUpdate{NewWalletID: info.ID}, nil
+			// view with its initial accounts when the creation
+			// transaction commits.
+			accounts, err := loadAccountView(ctx, qtx, info.ID)
+			if err != nil {
+				return db.CacheUpdate{}, err
+			}
+
+			return db.CacheUpdate{
+				NewWalletID: info.ID,
+				Accounts:    accounts,
+			}, nil
 		},
 	)
 	if err != nil {

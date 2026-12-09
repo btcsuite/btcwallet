@@ -34,24 +34,24 @@ func (s *Store) ListUTXOs(ctx context.Context,
 // loadUtxoView reads the point-visible outputs and their tip through the same
 // native transaction when a writer replaces the view.
 func (s *Store) loadUtxoView(ctx context.Context, q *sqlc.Queries,
-	walletID uint32) (db.UtxoUpdate, error) {
+	walletID uint32) (db.CacheUpdate, error) {
 
 	wallet, err := q.GetWalletByID(ctx, int64(walletID))
 	if errors.Is(err, sql.ErrNoRows) {
 		// Some Store writes are valid no-ops for a missing wallet.
-		return db.UtxoUpdate{}, nil
+		return db.CacheUpdate{}, nil
 	}
 
 	if err != nil {
-		return db.UtxoUpdate{}, fmt.Errorf("load utxo view tip: %w", err)
+		return db.CacheUpdate{}, fmt.Errorf("load utxo view tip: %w", err)
 	}
 
 	rows, err := q.LoadUtxoCacheRows(ctx, int64(walletID))
 	if err != nil {
-		return db.UtxoUpdate{}, fmt.Errorf("load utxo view rows: %w", err)
+		return db.CacheUpdate{}, fmt.Errorf("load utxo view rows: %w", err)
 	}
 
-	update := db.UtxoUpdate{
+	update := db.CacheUpdate{
 		Rows: make([]db.UtxoCacheRow, len(rows)),
 		Tip:  wallet.SyncedHeight,
 	}
@@ -62,7 +62,7 @@ func (s *Store) loadUtxoView(ctx context.Context, q *sqlc.Queries,
 			row.ReceivedTime, row.IsCoinbase, row.BlockHeight,
 		)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		shape := db.UtxoAddressShape{
@@ -88,7 +88,7 @@ func (s *Store) loadUtxoView(ctx context.Context, q *sqlc.Queries,
 			row.RawIsWatchOnly,
 		)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		update.Rows[i] = output

@@ -20,17 +20,17 @@ func (query GetAccountQuery) Validate() error {
 }
 
 // GetAccountOps is the backend adapter the shared GetAccount workflow uses.
+// kvdb is its only backend: the SQL Stores answer account reads from their
+// cache.
 //
 // The shared account-read algorithm is intentionally ordered:
 //   - validate the public query before any backend step runs
-//   - load the AccountInfo in one backend selector step; backend-native account
-//     identity is populated in the returned AccountInfo for later extraction
-//   - extract backend-native account row ID for optional balance attachment
+//   - load the AccountInfo in one backend selector step
 //   - attach the account balance unless the query opted out
 //
 // The adapter methods map directly to those stages so the shared helper keeps
-// sequencing and invariants while each backend keeps sqlc query types, kvdb
-// manager lookups, row conversions, and balance-query shapes local.
+// sequencing and invariants while the backend keeps its manager lookups, row
+// conversions, and balance reads local.
 type GetAccountOps interface {
 	// GetAccountByNumber returns the normalized public account view for the
 	// account selected by account number.
@@ -43,9 +43,9 @@ type GetAccountOps interface {
 		error)
 
 	// AttachAccountBalance fills balance fields on info for the loaded account.
-	// The accountID is the SQL account row ID extracted from the loaded
-	// AccountInfo; kvdb adapters may ignore it and use their own adapter-local
-	// cached account identity instead.
+	// The accountID is the row ID carried by the loaded AccountInfo; kvdb
+	// leaves it at zero and uses its adapter-local account identity
+	// instead.
 	AttachAccountBalance(ctx context.Context, query GetAccountQuery,
 		accountID int64, info *AccountInfo) (*AccountInfo, error)
 }
@@ -53,11 +53,10 @@ type GetAccountOps interface {
 // GetAccountWithOps runs the backend-independent account-read workflow once the
 // caller has opened a backend-specific read transaction.
 //
-// The helper owns the ordered sequencing, so postgres, sqlite, and kvdb all
-// validate before any backend step, load exactly one selector path into a
-// normalized AccountInfo through backend-local conversions, extract the account
-// row ID from the loaded AccountInfo, reject numeric lookups of numberless
-// imports, and attach balances after the account has been loaded.
+// The helper owns the ordered sequencing: validate before any backend step,
+// load exactly one selector path into a normalized AccountInfo through
+// backend-local conversions, reject numeric lookups of numberless imports,
+// and attach balances after the account has been loaded.
 func GetAccountWithOps(ctx context.Context, query GetAccountQuery,
 	ops GetAccountOps) (*AccountInfo, error) {
 
