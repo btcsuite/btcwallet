@@ -1626,20 +1626,34 @@ func TestDecorateInputsErrDecorationFailed(t *testing.T) {
 	require.ErrorIs(t, err, errDb)
 }
 
-// TestFundPsbtImportedAccountSchema verifies strict and hybrid BIP49 change
-// from numberless XPub accounts uses the account's branch type without
-// inventing an origin. The input has a known origin; Task 482 owns funding
-// imported inputs whose origin is unknown.
+// TestFundPsbtImportedAccountSchema verifies BIP49 change from imported
+// XPub accounts preserves script facts alongside complete-only BIP32 origins
+// across numberless and partial inputs.
 func TestFundPsbtImportedAccountSchema(t *testing.T) {
 	t.Parallel()
 
-	// Both cases share a scope but require different internal scripts. The
-	// redeem-script oracle also checks the known facts of nested change.
+	// Arrange shared public change keys and origin values so each case can
+	// supply exact expected PSBT derivations without branching in the loop.
+	accountPubKey := storeDerivationAccountPubKey(t)
+	_, _, nestedPubKey := expectedStoreAddress(
+		t, accountPubKey, db.NestedWitnessPubKey, 1, 0,
+	)
+
+	var (
+		accountFive uint32 = 5
+		zeroFP      uint32
+	)
+
+	// Both nested and native cases share this flow while verifying distinct
+	// combinations of internal script facts and optional root origins.
 	tests := []struct {
-		name        string
-		addrType    db.AddressType
-		scriptClass txscript.ScriptClass
-		redeemClass txscript.ScriptClass
+		name              string
+		addrType          db.AddressType
+		accountNumber     *uint32
+		masterFingerprint *uint32
+		scriptClass       txscript.ScriptClass
+		redeemClass       txscript.ScriptClass
+		wantDerivations   []*psbt.Bip32Derivation
 	}{
 		{
 			name:        "preserve strict change",
@@ -1653,6 +1667,32 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 			scriptClass: txscript.WitnessV0PubKeyHashTy,
 			redeemClass: txscript.NonStandardTy,
 		},
+		{
+			name:              "complete origin nested change",
+			addrType:          db.NestedWitnessPubKey,
+			accountNumber:     &accountFive,
+			masterFingerprint: &zeroFP,
+			scriptClass:       txscript.ScriptHashTy,
+			redeemClass:       txscript.WitnessV0PubKeyHashTy,
+			wantDerivations: []*psbt.Bip32Derivation{{
+				PubKey:               nestedPubKey,
+				MasterKeyFingerprint: 0,
+				Bip32Path: []uint32{
+					49 + hdkeychain.HardenedKeyStart,
+					0 + hdkeychain.HardenedKeyStart,
+					5 + hdkeychain.HardenedKeyStart,
+					1,
+					0,
+				},
+			}},
+		},
+		{
+			name:          "partial origin nested change omits derivation",
+			addrType:      db.NestedWitnessPubKey,
+			accountNumber: &accountFive,
+			scriptClass:   txscript.ScriptHashTy,
+			redeemClass:   txscript.WitnessV0PubKeyHashTy,
+		},
 	}
 
 	for _, test := range tests {
@@ -1660,9 +1700,9 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 			t.Parallel()
 
 			// Arrange: Use a mature known-origin input so input decoration
-			// remains outside this regression. The explicit BIP49 change
-			// account has no account number, while its public child key
-			// still establishes the nested or native script facts.
+			// remains outside this regression. The imported change account
+			// selects its optional number/fingerprint and branch address type
+			// from the test case.
 			w, deps := createStartedSQLWalletWithMocks(t)
 			deps.syncer.On("syncState").Return(syncStateSynced).Once()
 
@@ -1701,10 +1741,10 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 
 			accountName := "schema change"
 			scope := waddrmgr.KeyScopeBIP0049Plus
-			// Leave origin and identity fields at zero: this account is
-			// known only by name/scope and the selected branch schema.
 			account := new(db.AccountInfo)
 			account.AccountName = accountName
+			account.AccountNumber = test.accountNumber
+			account.MasterKeyFingerprint = test.masterFingerprint
 			account.IsImported = true
 			account.KeyScope = db.KeyScope(scope)
 			account.AddrSchema = db.ScopeAddrSchema{
@@ -1733,12 +1773,13 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 				"watchAddrs", w.lifetimeCtx,
 				[]address.Address{changeAddr},
 			).Return(nil).Once()
-			// HD coordinates and a public key establish script facts;
-			// the zero account-number pointer keeps the root origin absent.
+
 			changeInfo := new(db.AddressInfo)
 			changeInfo.AddrType = test.addrType
 			changeInfo.HasDerivationPath = true
 			changeInfo.KeyScope = db.KeyScope(scope)
+			changeInfo.AccountNumber = test.accountNumber
+			changeInfo.MasterKeyFingerprint = test.masterFingerprint
 			changeInfo.Branch = 1
 			changeInfo.ScriptPubKey = changeScript
 			changeInfo.PubKey = changeKey
@@ -1764,7 +1805,8 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 			expectFundingLease(w, deps, []wire.OutPoint{validUTXO}, nil)
 
 			// Act: Fund the selected input through the public API and
-			// direct its remaining value to the numberless account.
+			// direct its remaining value to the configured imported
+			// change account.
 			result, err := w.FundPsbt(t.Context(),
 				&FundIntent{
 					Packet:  packet,
@@ -1778,10 +1820,10 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 				},
 			)
 
-			// Assert: Check the allocated change's script and nested
-			// redeem facts without a fabricated root origin. The input
-			// retains its known UTXO/origin; shared fixture cleanup verifies
-			// each mock consumes only the required funding calls.
+			// Assert: Verify the allocated change output preserves its
+			// script/redeem facts alongside complete-only PSBT
+			// derivations matching the test case. The input retains
+			// its known UTXO/origin.
 			require.NoError(t, err)
 
 			funded, changeIndex := result.Packet, result.ChangeIndex
@@ -1795,7 +1837,9 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 			output := funded.Outputs[changeIndex]
 			require.Equal(t, test.redeemClass,
 				txscript.GetScriptClass(output.RedeemScript))
-			require.Empty(t, output.Bip32Derivation)
+			require.Equal(
+				t, test.wantDerivations, output.Bip32Derivation,
+			)
 			require.Empty(t, output.TaprootBip32Derivation)
 			require.Equal(t, input, funded.Inputs[0].WitnessUtxo)
 			require.Len(t, funded.Inputs[0].Bip32Derivation, 1)
@@ -6679,11 +6723,13 @@ func TestFundPsbtImportedInputOrigins(t *testing.T) {
 	taprootOrigin := testWalletTaprootDerivation()
 	taprootOrigin[0].XOnlyPubKey = stored.PubKey[1:]
 	taprootOrigin[0].LeafHashes = [][]byte{}
+	numberedChild := uint32(7)
 
 	tests := []struct {
 		name          string
 		reads         int
 		addrType      db.AddressType
+		accountNumber *uint32
 		origin        []*psbt.Bip32Derivation
 		taprootOrigin []*psbt.TaprootBip32Derivation
 		internalKey   []byte
@@ -6694,6 +6740,13 @@ func TestFundPsbtImportedInputOrigins(t *testing.T) {
 			reads:    1,
 			addrType: db.WitnessPubKey,
 			parent:   true,
+		},
+		{
+			name:          "omit numbered origin without fingerprint",
+			reads:         1,
+			addrType:      db.WitnessPubKey,
+			accountNumber: &numberedChild,
+			parent:        true,
 		},
 		{
 			name:     "retain matching native origin",
@@ -6728,7 +6781,7 @@ func TestFundPsbtImportedInputOrigins(t *testing.T) {
 			inputAddr, stored := storeChild(
 				t, accountPubKey, test.addrType, false, 0,
 			)
-			stored.AccountNumber = nil
+			stored.AccountNumber = test.accountNumber
 			stored.MasterKeyFingerprint = nil
 			utxo := expectFundingSourcesForAddress(
 				t, w, mocks, validUTXO, inputAddr,

@@ -277,6 +277,7 @@ func TestManagerCreateSuccess(t *testing.T) {
 // together for the single public Manager policy-test loop.
 type createWalletPolicyCase struct {
 	name       string
+	backend    DBBackend
 	params     CreateWalletParams
 	wantErr    error
 	wantErrMsg string
@@ -498,6 +499,7 @@ func TestCreateWalletParamsPolicy(t *testing.T) {
 				requestChan: make(chan createWalletReq),
 				backend:     backend,
 				config: ManagerConfig{
+					Backend:     tc.backend,
 					ChainSource: &bwmock.Chain{},
 					ChainParams: chainParams,
 				},
@@ -650,7 +652,8 @@ func genesisKeyPolicyCases(t *testing.T,
 			wantErr: ErrAccountIdentityCollision,
 		},
 		{
-			name: "shell declared account number conflict",
+			name:    "shell declared account number conflict",
+			backend: DBBackendKVDB,
 			params: CreateWalletParams{
 				Mode:      ModeShell,
 				WatchOnly: true,
@@ -1343,10 +1346,10 @@ func TestManagerCreateRejectsInvalidInitialAccounts(t *testing.T) {
 func TestManagerCreatePreservesInitialAccountIdentity(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Distinct BIP49 keys share a scope with strict and hybrid
-	// schemas. Keep the original key for a disjoint Taproot alias, while
-	// inferred scopes avoid numbered slots in all three accounts. Omit the
-	// first fingerprint and supply zero on its peer to retain both origins.
+	// Arrange: Distinct BIP49 keys share inferred account slot 0 on SQL under
+	// strict and hybrid schemas while coexisting with distinct names. Keep the
+	// original key for a disjoint Taproot alias, omit the first fingerprint,
+	// and supply zero on its peer to retain both origins.
 	key, _ := importAccountTestKey(t, 44)
 	otherKey, _ := importAccountTestKey(t, 84)
 	upubVersion := binary.BigEndian.AppendUint32(
@@ -1397,6 +1400,7 @@ func TestManagerCreatePreservesInitialAccountIdentity(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, waddrmgr.KeyScopeBIP0049AddrSchema, strict.AddrSchema)
+	require.Equal(t, AccountNumber(0), *strict.AccountNumber)
 	require.Nil(t, strict.MasterKeyFingerprint)
 
 	hybrid, err := w.GetAccount(
@@ -1404,6 +1408,7 @@ func TestManagerCreatePreservesInitialAccountIdentity(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, waddrmgr.ScopeAddrMap[bip49Scope], hybrid.AddrSchema)
+	require.Equal(t, AccountNumber(0), *hybrid.AccountNumber)
 	require.Equal(t, &fingerprint, hybrid.MasterKeyFingerprint)
 }
 

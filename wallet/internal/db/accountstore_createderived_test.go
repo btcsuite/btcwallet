@@ -1128,6 +1128,7 @@ func TestCreateDerivedAccountsWithOpsSuccess(t *testing.T) {
 	}
 	witnessSchema := ScopeAddrMap[KeyScopeBIP0084]
 	acct0 := uint32(0)
+	acct1 := uint32(1)
 	origTime := time.Unix(99, 0)
 	a0 := BatchDerivedAccount{
 		Name:          "default",
@@ -1178,6 +1179,14 @@ func TestCreateDerivedAccountsWithOpsSuccess(t *testing.T) {
 					ConfirmedBalance:   500,
 					UnconfirmedBalance: 50,
 					CreatedAt:          origTime,
+				},
+				{
+					AccountNumber: &acct1,
+					AccountName:   "imported-one",
+					IsImported:    true,
+					KeyScope:      scope1017,
+					AddrSchema:    witnessSchema,
+					PublicKey:     testAccountXPub(t, 99),
 				},
 			},
 			create:       []BatchDerivedAccount{a1},
@@ -1325,14 +1334,14 @@ func TestCreateDerivedAccountsWithOpsError(t *testing.T) {
 			wantDeriveCalls: 0,
 		},
 		{
-			name:     "number conflict with imported account",
+			name:     "name conflict with numbered import",
 			existing: existingScope,
 			params: testBatchParams(true, BatchDerivedAccount{
 				Name:          "imported-two",
 				AccountNumber: 2,
 			}),
 			deriveData:      newSpendableDerivedAccountData(),
-			wantErr:         ErrAccountNumberConflict,
+			wantErr:         ErrAccountNameConflict,
 			wantDeriveCalls: 0,
 		},
 		{

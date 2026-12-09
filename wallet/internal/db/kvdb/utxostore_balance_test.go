@@ -719,6 +719,7 @@ func TestBalanceExcludesWatchOnlyAccountFromNumericAccountFilter(t *testing.T) {
 	declaredAcct := createImportedXpubAccount(
 		t, store, scope, "declared-xpub-balance", 0xBF, 7,
 	)
+	declaredName := "declared-xpub-balance"
 
 	creditAccountAddressAtHeight(
 		t, store.db, mgr, txStore, scope, 0, btcutil.Amount(100),
@@ -733,8 +734,8 @@ func TestBalanceExcludesWatchOnlyAccountFromNumericAccountFilter(t *testing.T) {
 		btcutil.Amount(500), balanceTestTipHeight, false,
 	)
 
-	// Act: Query each numeric selector and the numberless import's name
-	// through Balance, exercising the public selection contract.
+	// Act: Query numeric selectors, the unscoped import by name, and the
+	// declared import both by number and by name.
 	importedBalance, err := store.Balance(
 		t.Context(), db.BalanceParams{
 			Scope:   &dbScope,
@@ -766,11 +767,19 @@ func TestBalanceExcludesWatchOnlyAccountFromNumericAccountFilter(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
+	declaredNamedBalance, err := store.Balance(
+		t.Context(), db.BalanceParams{
+			Scope: &dbScope,
+			Name:  &declaredName,
+		},
+	)
+	require.NoError(t, err)
 
-	// Assert: Known numbers select their own funds, while an internal number
-	// cannot make a numberless import numerically addressable.
+	// Assert: Numeric filters match only derived accounts and exclude both
+	// unscoped and declared imported accounts, which remain queryable by name.
 	require.Zero(t, importedBalance.Total)
 	require.Equal(t, btcutil.Amount(100), derivedBalance.Total)
 	require.Equal(t, btcutil.Amount(300), namedBalance.Total)
-	require.Equal(t, btcutil.Amount(500), declaredBalance.Total)
+	require.Zero(t, declaredBalance.Total)
+	require.Equal(t, btcutil.Amount(500), declaredNamedBalance.Total)
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +28,15 @@ func TestCreateImportedAccountParamsValidate(t *testing.T) {
 	err := (&CreateImportedAccountParams{
 		Name:      "imported-xpub",
 		PublicKey: []byte{1},
+	}).Validate()
+	require.NoError(t, err)
+
+	maxImported := uint32(hdkeychain.HardenedKeyStart - 1)
+	err = (&CreateImportedAccountParams{
+		Name:          "imported-max",
+		Scope:         KeyScopeBIP0084,
+		AccountNumber: &maxImported,
+		PublicKey:     []byte{1},
 	}).Validate()
 	require.NoError(t, err)
 
@@ -57,9 +67,9 @@ func TestCreateImportedAccountNumberedParamsValidate(t *testing.T) {
 		schema *ScopeAddrSchema
 	}{
 		{
-			name:   "reserved account number",
+			name:   "hardened account number",
 			scope:  KeyScopeBIP0084,
-			number: MaxAccountNumber + 1,
+			number: hdkeychain.HardenedKeyStart,
 		},
 		{
 			name: "hardened purpose",

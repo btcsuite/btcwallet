@@ -2365,15 +2365,31 @@ func TestNewDerivedAddressDerivesByAccountNumber(t *testing.T) {
 	accountName := "account-number-17"
 	CreateAccountWithNumber(t, queries, scopeID, accountNumber, accountName)
 
-	info, err := store.NewDerivedAddress(
-		t.Context(), db.NewDerivedAddressParams{
-			WalletID:    walletID,
-			Scope:       db.KeyScopeBIP0084,
-			AccountName: accountName,
+	// Also seed a coexisting imported account sharing account number 17 to
+	// confirm numeric address derivation stays derived-only.
+	coexistingNumber := accountNumber
+	_, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			WalletID:      walletID,
+			Name:          "imported-coexisting-17",
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &coexistingNumber,
+			PublicKey:     RandomBytes(32),
 		},
 	)
 	require.NoError(t, err)
 
+	info, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			WalletID:      walletID,
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &coexistingNumber,
+		},
+	)
+	require.NoError(t, err)
+
+	require.False(t, info.IsImported)
+	require.Equal(t, accountName, info.AccountName)
 	require.NotEqual(t, info.AccountID, info.AccountNumber)
 	require.Equal(t, accountNumber, accountNumberNotNil(t, info.AccountNumber))
 	require.Equal(t, accountNumber, derivedAccountNumber)

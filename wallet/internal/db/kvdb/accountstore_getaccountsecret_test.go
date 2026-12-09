@@ -61,6 +61,20 @@ func TestGetAccountSecretNotFound(t *testing.T) {
 		},
 	)
 	require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+	// Imported accounts must also be rejected by numeric GetAccountSecret so
+	// internal watch-only slots never masquerade as derived secret numbers.
+	importedSlot := createImportedXpubAccount(
+		t, store, waddrmgr.KeyScopeBIP0084, "imported-secret-guard",
+		0xAC,
+	)
+	_, err = store.GetAccountSecret(t.Context(),
+		db.GetAccountSecretQuery{
+			Scope:         bip84Scope,
+			AccountNumber: importedSlot,
+		},
+	)
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
 }
 
 // TestGetAccountSecretCanceledCtx verifies that a canceled context aborts the

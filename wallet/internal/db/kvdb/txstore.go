@@ -2152,12 +2152,16 @@ func classifyLegacyHorizonBranch(branch uint32) (bool, error) {
 }
 
 // resolveLegacyHorizonAccount resolves the waddrmgr account number a scan
-// horizon targets. KVDB does not expose a separate account row ID, so the
-// legacy path uses the account name when present to distinguish imported xpub
-// accounts whose Account field can be masked to 0. The numeric account is a
-// fallback for legacy callers that do not include a name.
+// horizon targets. When AccountID is present, KVDB returns that scoped
+// native slot directly so concurrent renames cannot redirect an in-flight scan.
+// Otherwise it falls back to AccountName for older callers without AccountID,
+// and finally to the numeric Account.
 func resolveLegacyHorizonAccount(ns walletdb.ReadWriteBucket,
 	scopedMgr waddrmgr.AccountStore, horizon db.ScanHorizon) (uint32, error) {
+
+	if horizon.AccountID != nil {
+		return *horizon.AccountID, nil
+	}
 
 	if horizon.AccountName == "" {
 		return horizon.Account, nil

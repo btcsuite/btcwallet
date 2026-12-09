@@ -79,7 +79,6 @@ func (s *Store) loadUtxoView(ctx context.Context, q *sqlc.Queries,
 			Info:      info,
 			Published: row.IsPublished,
 			Confirmed: row.BlockHeight.Valid,
-			Account:   row.AccountNumber,
 			HasLease:  row.HasLease,
 			ExpiresAt: row.ExpiresAt,
 		}

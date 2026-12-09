@@ -144,19 +144,18 @@ type AddressInfo struct {
 	// PubKey is set for managed pubkey addresses.
 	PubKey *btcec.PublicKey
 
-	// Derivation is set when the account path and root fingerprint are known,
-	// so a complete BIP32 origin can be reported without guessing metadata.
+	// Derivation is set when the account path is known. Complete BIP32
+	// origin callers must additionally verify MasterKeyFingerprint != nil.
 	Derivation *AddressDerivation
-
-	// ChildPath locates an imported XPub's child when its complete BIP32
-	// origin is unavailable. When Derivation is set, it carries the child
-	// coordinates instead.
-	ChildPath *AddressChildPath
 
 	// Balance sums the address's listed unspent outputs, excluding
 	// outputs affected by conflicting transactions. It is zero when
 	// the caller omits balance calculation.
 	Balance btcutil.Amount
+
+	// accountImported records whether the owning account holds external or
+	// watch-only key material even when the child derives along an HD path.
+	accountImported bool
 }
 
 // AddressDerivation captures the wallet derivation metadata for one address.
@@ -173,24 +172,9 @@ type AddressDerivation struct {
 	// Index is the child index within the branch.
 	Index uint32
 
-	// MasterKeyFingerprint is the root fingerprint used by
-	// hardware-wallet-aware flows.
-	MasterKeyFingerprint uint32
-}
-
-// AddressChildPath locates an HD child relative to its named wallet account.
-// It omits root origin metadata that public derivation from the XPub does not
-// require.
-type AddressChildPath struct {
-	// KeyScope and AccountName select the owning account.
-	KeyScope    waddrmgr.KeyScope
-	AccountName string
-
-	// Branch selects the receiving or change chain.
-	Branch uint32
-
-	// Index selects the child within Branch.
-	Index uint32
+	// MasterKeyFingerprint is the optional root fingerprint used by
+	// hardware-wallet-aware flows. Nil indicates an omitted fingerprint.
+	MasterKeyFingerprint *MasterFingerprint
 }
 
 // KeyOrigin records a known fingerprint and derived or declared account path.
@@ -360,6 +344,8 @@ func addressInfoFromManagedAddress(
 		return info, nil
 	}
 
+	fingerprint := MasterFingerprint(derivationPath.MasterKeyFingerprint)
+
 	// A managed address that exposes DerivationInfo is wallet-seed derived
 	// and always has a real BIP44 account number, so it is safe to expose
 	// as a public derivation path.
@@ -368,7 +354,7 @@ func addressInfoFromManagedAddress(
 		Account:              derivationPath.Account,
 		Branch:               derivationPath.Branch,
 		Index:                derivationPath.Index,
-		MasterKeyFingerprint: derivationPath.MasterKeyFingerprint,
+		MasterKeyFingerprint: &fingerprint,
 	}
 
 	return info, nil
@@ -403,13 +389,14 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 	internal := storeAddr.HasDerivationPath && storeAddr.Branch == 1
 
 	info := AddressInfo{
-		Addr:       addr,
-		AddrType:   addrType,
-		Imported:   !storeAddr.HasDerivationPath,
-		Internal:   internal,
-		Compressed: storeAddressPubKeyCompressed(storeAddr.PubKey),
-		Used:       storeAddr.IsUsed,
-		Balance:    storeAddr.Balance,
+		Addr:            addr,
+		AddrType:        addrType,
+		Imported:        !storeAddr.HasDerivationPath,
+		Internal:        internal,
+		Compressed:      storeAddressPubKeyCompressed(storeAddr.PubKey),
+		Used:            storeAddr.IsUsed,
+		Balance:         storeAddr.Balance,
+		accountImported: storeAddr.HasDerivationPath && storeAddr.IsImported,
 	}
 
 	if len(storeAddr.PubKey) == 0 {
@@ -423,28 +410,24 @@ func addressInfoFromStoreAddress(storeAddr *db.AddressInfo,
 
 	info.PubKey = pubKey
 
-	// An imported HD child can be derived from its named account XPub even
-	// when the wallet cannot report a complete origin. Raw keys have no path.
-	keyScope := waddrmgr.KeyScope(storeAddr.KeyScope)
-	if storeAddr.AccountNumber == nil || storeAddr.MasterKeyFingerprint == nil {
-		if storeAddr.IsImported && storeAddr.HasDerivationPath {
-			info.ChildPath = &AddressChildPath{
-				KeyScope:    keyScope,
-				AccountName: storeAddr.AccountName,
-				Branch:      storeAddr.Branch,
-				Index:       storeAddr.Index,
-			}
-		}
-
+	// Raw keys and numberless imported XPub accounts have no BIP44 account
+	// index, so leave Derivation nil.
+	if !storeAddr.HasDerivationPath || storeAddr.AccountNumber == nil {
 		return info, nil
 	}
 
+	var masterFingerprint *MasterFingerprint
+	if storeAddr.MasterKeyFingerprint != nil {
+		fp := MasterFingerprint(*storeAddr.MasterKeyFingerprint)
+		masterFingerprint = &fp
+	}
+
 	info.Derivation = &AddressDerivation{
-		KeyScope:             keyScope,
+		KeyScope:             waddrmgr.KeyScope(storeAddr.KeyScope),
 		Account:              *storeAddr.AccountNumber,
 		Branch:               storeAddr.Branch,
 		Index:                storeAddr.Index,
-		MasterKeyFingerprint: *storeAddr.MasterKeyFingerprint,
+		MasterKeyFingerprint: masterFingerprint,
 	}
 
 	return info, nil
@@ -866,11 +849,13 @@ func (w *Wallet) handleAllocateNextKey(r allocateNextKeyReq) {
 
 	// Attach only known root-account metadata; a missing origin does not
 	// discard the imported child's committed branch or index.
-	if path := info.Derivation; path != nil {
+	if path := info.Derivation; path != nil &&
+		path.MasterKeyFingerprint != nil {
+
 		key.Origin = &KeyOrigin{
 			KeyScope:             path.KeyScope,
 			Account:              path.Account,
-			MasterKeyFingerprint: path.MasterKeyFingerprint,
+			MasterKeyFingerprint: uint32(*path.MasterKeyFingerprint),
 		}
 	}
 
@@ -2012,21 +1997,35 @@ func derivationForAddressInfo(addressInfo AddressInfo) (
 			ErrDerivationPathNotFound, addressInfo.Addr)
 	}
 
-	// Rebuild the BIP-32 path from the wallet-owned derivation metadata.
-	if addressInfo.Derivation == nil {
+	// Rebuild the BIP-32 path from complete wallet-owned derivation
+	// metadata (requiring a persisted root fingerprint).
+	if addressInfo.Derivation == nil ||
+		addressInfo.Derivation.MasterKeyFingerprint == nil {
+
 		return nil, fmt.Errorf("%w: derivation info not found for %v",
 			ErrDerivationPathNotFound, addressInfo.Addr)
 	}
 
-	keyScope := addressInfo.Derivation.KeyScope
-	if keyScope == (waddrmgr.KeyScope{}) {
+	if addressInfo.Derivation.KeyScope == (waddrmgr.KeyScope{}) {
 		return nil, fmt.Errorf("%w: derivation scope not found for %v",
 			ErrDerivationPathNotFound, addressInfo.Addr)
 	}
 
-	derivationInfo := &psbt.Bip32Derivation{
-		PubKey:               addressInfo.PubKey.SerializeCompressed(),
-		MasterKeyFingerprint: addressInfo.Derivation.MasterKeyFingerprint,
+	return bip32DerivationFromAddressInfo(addressInfo), nil
+}
+
+// bip32DerivationFromAddressInfo encodes an owned address with a populated
+// Derivation and MasterKeyFingerprint into a PSBT Bip32Derivation entry.
+func bip32DerivationFromAddressInfo(
+	addressInfo AddressInfo) *psbt.Bip32Derivation {
+
+	keyScope := addressInfo.Derivation.KeyScope
+
+	return &psbt.Bip32Derivation{
+		PubKey: addressInfo.PubKey.SerializeCompressed(),
+		MasterKeyFingerprint: uint32(
+			*addressInfo.Derivation.MasterKeyFingerprint,
+		),
 		Bip32Path: []uint32{
 			keyScope.Purpose + hdkeychain.HardenedKeyStart,
 			keyScope.Coin + hdkeychain.HardenedKeyStart,
@@ -2036,6 +2035,4 @@ func derivationForAddressInfo(addressInfo AddressInfo) (
 			addressInfo.Derivation.Index,
 		},
 	}
-
-	return derivationInfo, nil
 }

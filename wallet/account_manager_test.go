@@ -2988,6 +2988,7 @@ func TestImportAccountDeclaredScope(t *testing.T) {
 
 	tests := []struct {
 		name        string
+		childOffset uint32
 		scope       waddrmgr.KeyScope
 		schema      *waddrmgr.ScopeAddrSchema
 		want        db.ScopeAddrSchema
@@ -2998,6 +2999,12 @@ func TestImportAccountDeclaredScope(t *testing.T) {
 			name:  "canonical default",
 			scope: waddrmgr.KeyScopeBIP0049Plus,
 			want:  db.ScopeAddrMap[db.KeyScopeBIP0049Plus],
+		},
+		{
+			name:        "max 31-bit imported child",
+			childOffset: hdkeychain.HardenedKeyStart - 1,
+			scope:       waddrmgr.KeyScopeBIP0084,
+			want:        db.ScopeAddrMap[db.KeyScopeBIP0084],
 		},
 		{
 			name: "custom schema",
@@ -3018,12 +3025,25 @@ func TestImportAccountDeclaredScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Arrange: use an account-zero XPub with generic version bytes
-			// and require the declared schema and SQL chain policy in one call.
-			w, deps := createStartedWalletWithMocks(t)
+			// Arrange: build an account XPub at the requested child
+			// index and require declared schema and chain policy.
+			w, deps := createStartedSQLWalletWithMocks(t)
+
 			key, _ := importAccountTestKey(t, 44)
+			if tc.childOffset != 0 {
+				pub, err := key.ECPubKey()
+				require.NoError(t, err)
+
+				key = hdkeychain.NewExtendedKey(
+					key.Version(), pub.SerializeCompressed(),
+					key.ChainCode(), []byte{1, 2, 3, 4}, 3,
+					hdkeychain.HardenedKeyStart+tc.childOffset,
+					false,
+				)
+			}
+
 			inputFingerprint := MasterFingerprint(tc.fp)
-			number := uint32(0)
+			number := tc.childOffset
 
 			expectAccountNameAvailable(deps, tc.scope, testAccountName)
 			deps.store.On("CreateImportedAccount", mock.Anything,
@@ -3061,7 +3081,7 @@ func TestImportAccountDeclaredScope(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, info.IsImported)
 			require.Equal(t, tc.noChainSync, info.NoChainSync)
-			require.Equal(t, AccountNumber(0), *info.AccountNumber)
+			require.Equal(t, AccountNumber(number), *info.AccountNumber)
 			require.Equal(t, tc.scope, info.KeyScope)
 			require.Equal(
 				t, MasterFingerprint(tc.fp), *info.MasterKeyFingerprint,
@@ -3590,4 +3610,46 @@ func TestNewBatchAccountsCancellationPreservesCommitError(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled)
 	require.NotErrorIs(t, err, dbruntime.ErrAmbiguousTxCommit)
 	require.Nil(t, <-infosCh)
+}
+
+// TestImportAccountInferredSQLRetainsNumber verifies SQL wallets retain the
+// depth-3 XPub account number even when Scope is omitted and inferred from
+// version bytes.
+func TestImportAccountInferredSQLRetainsNumber(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Set up a SQL-backed mock wallet with a BIP84-versioned child-0
+	// XPub imported without an explicit Scope.
+	w, deps := createStartedSQLWalletWithMocks(t)
+	key, _ := importAccountTestKey(t, 84)
+	schema := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	accountZero := uint32(0)
+
+	expectAccountNameAvailable(deps, waddrmgr.KeyScopeBIP0084, testAccountName)
+	deps.store.On("CreateImportedAccount", mock.Anything,
+		db.CreateImportedAccountParams{
+			Name:          testAccountName,
+			Scope:         db.KeyScopeBIP0084,
+			AccountNumber: &accountZero,
+			PublicKey:     []byte(key.String()),
+			AddrSchema:    &schema,
+		}).Return(&db.AccountInfo{
+		AccountName:   testAccountName,
+		AccountNumber: &accountZero,
+		IsImported:    true,
+		KeyScope:      db.KeyScopeBIP0084,
+		AddrSchema:    schema,
+	}, nil).Once()
+
+	// Act: Import using inferred scope resolution.
+	info, err := w.ImportAccount(t.Context(), ImportAccountParams{
+		Name:     testAccountName,
+		XPub:     key,
+		AddrType: waddrmgr.WitnessPubKey,
+	}, false)
+
+	// Assert: SQL persistence receives and returns AccountNumber 0.
+	require.NoError(t, err)
+	require.NotNil(t, info.AccountNumber)
+	require.Equal(t, AccountNumber(0), *info.AccountNumber)
 }

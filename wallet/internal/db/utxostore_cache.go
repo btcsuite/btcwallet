@@ -73,6 +73,13 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 		return fmt.Errorf("key scope: %w", ErrInvalidListAddressesQuery)
 	}
 
+	// Imported XPub children share the HD derived address shape, so numeric
+	// filtering must check both address shape and owning account provenance
+	// to avoid mapping external origins onto local derived slots.
+	if shape.IsDerived && shape.AccountIsDerived.Bool {
+		r.Account = shape.AccountNumber
+	}
+
 	r.Info.Spendable = shape.SpendabilityOverride()
 	if rawWatchOnly {
 		spendable := false

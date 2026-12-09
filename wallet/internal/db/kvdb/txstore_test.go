@@ -4365,6 +4365,136 @@ func TestApplyScanBatchHorizonMissingNameErrors(t *testing.T) {
 	))
 }
 
+// TestApplyScanBatchHorizonTracksRenamedAccountByID verifies that a horizon
+// carrying AccountID still extends and credits the original KVDB account even
+// after the account is renamed and another account reuses its old name.
+func TestApplyScanBatchHorizonTracksRenamedAccountByID(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Import an XPub account, capture its AccountID and unstored
+	// child payment script, rename it, and reuse its old name on a second
+	// derived account before committing the scan batch.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	mgr := newSpendableAddrMgr(t, dbConn)
+	t.Cleanup(func() {
+		_ = mgr.Lock()
+		mgr.Close()
+	})
+
+	scope := waddrmgr.KeyScopeBIP0084
+	scopedMgr, err := mgr.FetchScopedKeyManager(scope)
+	require.NoError(t, err)
+
+	store := NewStore(dbConn, newTxStore(t, dbConn), mgr)
+
+	targetName := "target"
+	targetSlot := importWatchOnlyXpubAccount(
+		t, dbConn, mgr, scope, targetName,
+	)
+
+	info, err := store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:       db.KeyScope(scope),
+		Name:        &targetName,
+		SkipBalance: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, info.AccountID)
+	require.Equal(t, targetSlot, *info.AccountID)
+
+	const childIndex = 4
+
+	var payAddr address.Address
+
+	err = walletdb.View(dbConn, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgr.NamespaceKey)
+
+		managedAddr, deriveErr := scopedMgr.DeriveFromKeyPath(
+			ns, waddrmgr.DerivationPath{
+				InternalAccount: targetSlot,
+				Index:           childIndex,
+			},
+		)
+		if deriveErr != nil {
+			return deriveErr
+		}
+
+		payAddr = managedAddr.Address()
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	script, err := txscript.PayToAddrScript(payAddr)
+	require.NoError(t, err)
+
+	err = store.RenameAccount(t.Context(), db.RenameAccountParams{
+		Scope:   db.KeyScope(scope),
+		OldName: targetName,
+		NewName: "renamed",
+	})
+	require.NoError(t, err)
+
+	otherSlot := createLegacyAccount(
+		t, dbConn, mgr, scope, targetName,
+	).AccountNumber
+	require.Zero(t, externalKeyCount(t, dbConn, scopedMgr, targetSlot))
+	require.Zero(t, externalKeyCount(t, dbConn, scopedMgr, otherSlot))
+
+	msg := wire.NewMsgTx(1)
+	msg.AddTxIn(wire.NewTxIn(
+		&wire.OutPoint{
+			Hash: chainhash.Hash{93},
+		}, nil, nil,
+	))
+	msg.AddTxOut(wire.NewTxOut(10_000, script))
+
+	now := time.Unix(1710005200, 0)
+
+	// Act: Commit the stale-name horizon alongside the confirmed payment
+	// paying an unstored child of the renamed account.
+	err = store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+		Horizons: []db.ScanHorizon{
+			{
+				Scope:       db.KeyScope(scope),
+				AccountID:   info.AccountID,
+				Account:     targetSlot,
+				AccountName: info.AccountName,
+				Branch:      waddrmgr.ExternalBranch,
+				Index:       childIndex,
+			},
+		},
+		Transactions: []db.CreateTxParams{
+			{
+				Tx:       msg,
+				Received: now,
+				Block: &db.Block{
+					Hash:      chainhash.Hash{94},
+					Height:    1,
+					Timestamp: now,
+				},
+				Status: db.TxStatusPublished,
+				CreditCandidates: map[uint32][]address.Address{
+					0: {payAddr},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// Assert: Only the renamed target slot extends its branch and credits
+	// the confirmed UTXO, leaving the name-reusing account untouched.
+	utxos, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{})
+	require.NoError(t, err)
+	require.Equal(t, uint32(childIndex+1), externalKeyCount(
+		t, dbConn, scopedMgr, targetSlot,
+	))
+	require.Zero(t, externalKeyCount(t, dbConn, scopedMgr, otherSlot))
+	require.Len(t, utxos, 1)
+	require.Equal(t, msg.TxHash(), utxos[0].OutPoint.Hash)
+}
+
 // TestDeleteUnminedTxRemovesBranch verifies that kvdb.Store removes one unmined
 // transaction together with the descendant that depends on it.
 func TestDeleteUnminedTxRemovesBranch(t *testing.T) {

@@ -266,8 +266,9 @@ WHERE
     AND (
         sqlc.narg('account_number')::BIGINT IS NULL
         OR (
-            -- Select imported accounts too when their account number matches.
-            acc.account_number = sqlc.narg('account_number')::BIGINT
+            -- Restrict numeric balance lookups to wallet-derived accounts.
+            acc.is_derived = TRUE
+            AND acc.account_number = sqlc.narg('account_number')::BIGINT
         )
     )
     AND (

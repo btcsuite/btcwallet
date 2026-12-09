@@ -58,6 +58,106 @@ func TestGetAccount(t *testing.T) {
 	}
 }
 
+// TestDerivedOnlyNumericAccountSelectors verifies that GetAccount,
+// GetAccountSecret, and RenameAccount numeric selectors ignore imported
+// accounts on both isolated and coexisting derived slots while preserving
+// named lookups.
+func TestDerivedOnlyNumericAccountSelectors(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed one wallet with derived slot 0, an imported account sharing
+	// slot 0, and an imported-only account at slot 1.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-derived-only-selectors")
+	scope := db.KeyScopeBIP0084
+
+	createDerivedAccount(t, store, walletID, scope, "derived-zero")
+
+	slotZero, slotOne := uint32(0), uint32(1)
+	coexistingName := "coexisting-imported-zero"
+
+	for _, imp := range []struct {
+		name   string
+		num    uint32
+		secret string
+	}{
+		{
+			name:   coexistingName,
+			num:    slotZero,
+			secret: "imported-zero-secret",
+		},
+		{
+			name:   "imported-only-one",
+			num:    slotOne,
+			secret: "imported-one-secret",
+		},
+	} {
+		num := imp.num
+		_, err := store.CreateImportedAccount(
+			t.Context(), db.CreateImportedAccountParams{
+				WalletID:            walletID,
+				Name:                imp.name,
+				Scope:               scope,
+				AccountNumber:       &num,
+				PublicKey:           RandomBytes(32),
+				EncryptedPrivateKey: []byte(imp.secret),
+			},
+		)
+		require.NoError(t, err)
+	}
+
+	// Act: Probe numeric GetAccount, GetAccountSecret, and RenameAccount on
+	// isolated slot 1 and shared slot 0.
+	_, errGetIso := store.GetAccount(
+		t.Context(), getAccountQueryByNumber(walletID, scope, slotOne),
+	)
+	gotZero, errGetZero := store.GetAccount(
+		t.Context(), getAccountQueryByNumber(walletID, scope, slotZero),
+	)
+	_, errSecIso := store.GetAccountSecret(
+		t.Context(), db.GetAccountSecretQuery{
+			WalletID: walletID, Scope: scope,
+			AccountNumber: slotOne,
+		},
+	)
+	secZero, errSecZero := store.GetAccountSecret(
+		t.Context(), db.GetAccountSecretQuery{
+			WalletID: walletID, Scope: scope,
+			AccountNumber: slotZero,
+		},
+	)
+	errRenIso := store.RenameAccount(t.Context(), db.RenameAccountParams{
+		WalletID: walletID, Scope: scope, AccountNumber: &slotOne,
+		NewName: "should-not-rename-imported",
+	})
+	errRenZero := store.RenameAccount(t.Context(), db.RenameAccountParams{
+		WalletID: walletID, Scope: scope, AccountNumber: &slotZero,
+		NewName: "renamed-derived-zero",
+	})
+	namedImp, errNamed := store.GetAccount(
+		t.Context(), getAccountQueryByName(
+			walletID, scope, coexistingName,
+		),
+	)
+
+	// Assert: Numeric lookups reject isolated slot 1, hit only derived slot 0,
+	// and leave the coexisting import intact under its original name.
+	require.ErrorIs(t, errGetIso, db.ErrAccountNotFound)
+	require.NoError(t, errGetZero)
+	require.False(t, gotZero.IsImported)
+	require.Equal(t, "derived-zero", gotZero.AccountName)
+	require.ErrorIs(t, errSecIso, db.ErrAccountNotFound)
+	require.NoError(t, errSecZero)
+	require.NotEqual(
+		t, []byte("imported-zero-secret"), secZero.EncryptedPrivateKey,
+	)
+	require.ErrorIs(t, errRenIso, db.ErrAccountNotFound)
+	require.NoError(t, errRenZero)
+	require.NoError(t, errNamed)
+	require.True(t, namedImp.IsImported)
+	require.Equal(t, coexistingName, namedImp.AccountName)
+}
+
 // TestGetAccountWatchOnlyMapping verifies that GetAccount preserves
 // representative watch-only flags on read.
 func TestGetAccountWatchOnlyMapping(t *testing.T) {

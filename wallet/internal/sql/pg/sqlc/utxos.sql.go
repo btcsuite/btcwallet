@@ -80,8 +80,9 @@ WHERE
     AND (
         $5::BIGINT IS NULL
         OR (
-            -- Select imported accounts too when their account number matches.
-            acc.account_number = $5::BIGINT
+            -- Restrict numeric balance lookups to wallet-derived accounts.
+            acc.is_derived = TRUE
+            AND acc.account_number = $5::BIGINT
         )
     )
     AND (

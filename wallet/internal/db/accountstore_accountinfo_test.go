@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/stretchr/testify/require"
 )
@@ -233,4 +234,92 @@ func TestScopeAddrSchemaToWaddrmgr(t *testing.T) {
 	)
 	require.ErrorIs(t, err, ErrInvalidParam)
 	require.ErrorContains(t, err, "internal:")
+}
+
+// makeOriginAccountRow builds a minimal AccountInfoRow for origin bounds tests.
+func makeOriginAccountRow(accountNumber int64,
+	isDerived bool) AccountInfoRow[int16] {
+
+	return AccountInfoRow[int16]{
+		RowID:          9,
+		AccountNumber:  sql.NullInt64{Int64: accountNumber, Valid: true},
+		AccountName:    "origin-test",
+		IsDerived:      isDerived,
+		CreatedAt:      time.Unix(123, 0).UTC(),
+		Purpose:        84,
+		CoinType:       0,
+		InternalTypeID: int16(WitnessPubKey),
+		ExternalTypeID: int16(WitnessPubKey),
+	}
+}
+
+// TestValidateOriginAccountNumberImportedRange verifies imported SQL account
+// rows and derived child lookups admit the full 31-bit unhardened account
+// range while remaining bounded below HardenedKeyStart.
+func TestValidateOriginAccountNumberImportedRange(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build an imported account row at the maximum unhardened BIP32
+	// child number (0x7fffffff / 2147483647), which exceeds MaxAccountNumber.
+	maxImported := int64(hdkeychain.HardenedKeyStart - 1)
+	row := makeOriginAccountRow(maxImported, false)
+
+	// Act: Decode the account row and extract the derived-address account
+	// number under the imported-origin ceiling.
+	info, errRow := AccountRowToInfo(row)
+	gotChild, errChild := DerivedAddressAccountNumber(
+		row.AccountNumber, false,
+	)
+
+	// Assert: Both decoders preserve the maximum imported account number.
+	require.NoError(t, errRow)
+	require.NoError(t, errChild)
+	require.NotNil(t, info.AccountNumber)
+	require.Equal(t, uint32(maxImported), *info.AccountNumber)
+	require.Equal(t, uint32(maxImported), gotChild)
+}
+
+// TestValidateOriginAccountNumberCeilingErrors verifies derived rows still
+// enforce MaxAccountNumber and imported rows still reject numbers at or above
+// HardenedKeyStart.
+func TestValidateOriginAccountNumberCeilingErrors(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		accountNumber int64
+		isDerived     bool
+	}{
+		{
+			name:          "derived rejects reserved imported slot",
+			accountNumber: int64(hdkeychain.HardenedKeyStart - 1),
+			isDerived:     true,
+		},
+		{
+			name:          "imported rejects hardened boundary",
+			accountNumber: int64(hdkeychain.HardenedKeyStart),
+			isDerived:     false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build a normalized account row exercising the
+			// origin ceiling under test.
+			row := makeOriginAccountRow(tc.accountNumber, tc.isDerived)
+
+			// Act: Decode via both the account row converter and
+			// DerivedAddressAccountNumber.
+			_, errRow := AccountRowToInfo(row)
+			_, errChild := DerivedAddressAccountNumber(
+				row.AccountNumber, tc.isDerived,
+			)
+
+			// Assert: Both reject the out-of-range account number.
+			require.ErrorIs(t, errRow, ErrMaxAccountNumberReached)
+			require.ErrorIs(t, errChild, ErrMaxAccountNumberReached)
+		})
+	}
 }

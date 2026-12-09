@@ -89,6 +89,15 @@ func (s *Store) buildAccountSecret(ns walletdb.ReadBucket,
 		return nil, translateAccountErr(err, db.ErrAccountNotFound)
 	}
 
+	isImported, err := scopedMgr.IsImportedAccount(ns, query.AccountNumber)
+	if err != nil {
+		return nil, translateAccountErr(err, db.ErrAccountNotFound)
+	}
+
+	if isImported {
+		return nil, db.ErrAccountNotFound
+	}
+
 	reader, ok := scopedMgr.(accountSecretReader)
 	if !ok {
 		return nil, errScopedAccountSecretUnsupported

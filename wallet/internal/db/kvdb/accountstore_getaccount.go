@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/walletdb"
@@ -73,7 +74,16 @@ func (o *accountGetOps) GetAccountByNumber(_ context.Context,
 		return nil, err
 	}
 
-	return o.loadAccountByNumber(acctNum)
+	info, err := o.loadAccountByNumber(acctNum)
+	if err != nil {
+		return nil, err
+	}
+
+	if info.IsImported {
+		return nil, db.ErrAccountNotFound
+	}
+
+	return info, nil
 }
 
 // GetAccountByName implements db.GetAccountOps.
@@ -198,36 +208,41 @@ func effectiveAddrSchema(scopeSchema waddrmgr.ScopeAddrSchema,
 	return schema, nil
 }
 
-// resolveMasterFingerprintForAccount returns the master-key fingerprint
-// for the account at props.AccountNumber. For imported accounts the value
-// lives on the waddrmgr watch-only row in props.MasterKeyFingerprint. For
-// derived accounts waddrmgr's default-account row has no fingerprint
-// column, so kvdb stores it in a side bucket; legacy derived rows have
-// no side-bucket entry and the wallet layer fills in the cached value
-// at the public boundary.
+// resolveMasterFingerprintForAccount returns the master-key fingerprint for
+// the account at props.AccountNumber. Derived accounts read side-bucket
+// metadata and leave unannotated legacy rows nil for the wallet-layer override,
+// while imported XPub accounts delegate to resolveImportedMasterFingerprint so
+// explicit zero stays present, non-zero legacy native rows stay preserved, and
+// unannotated native zero stays nil.
 func resolveMasterFingerprintForAccount(ns walletdb.ReadBucket,
 	scope waddrmgr.KeyScope,
 	props *waddrmgr.AccountProperties,
 	accountIsImported bool) (*uint32, error) {
 
-	persisted, ok, err := getAccountMasterFingerprint(
-		ns, scope, props.AccountNumber,
+	var (
+		fp  uint32
+		ok  bool
+		err error
 	)
-	if err != nil {
-		return nil, fmt.Errorf("read master fingerprint: %w", err)
+	if !accountIsImported {
+		fp, ok, err = getAccountMasterFingerprint(
+			ns, scope, props.AccountNumber,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("read master fingerprint: %w", err)
+		}
+	} else if props.AccountPubKey != nil {
+		fp, ok, err = resolveImportedMasterFingerprint(
+			ns, scope, props.AccountNumber,
+			props.MasterKeyFingerprint,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if ok {
-		return &persisted, nil
-	}
-
-	// Imported XPub accounts persist the importer-supplied fingerprint on
-	// their waddrmgr row. The keyless imported-address pseudo-account has no
-	// fingerprint, so keep it absent.
-	if accountIsImported && props.AccountPubKey != nil {
-		fingerprint := props.MasterKeyFingerprint
-
-		return &fingerprint, nil
+		return &fp, nil
 	}
 
 	return nil, nil //nolint:nilnil // Absence triggers the wallet fallback.
@@ -257,6 +272,37 @@ func committedAccountProperties(ns walletdb.ReadBucket,
 	}
 
 	return props, nil
+}
+
+// resolveKVDBAccountNumber resolves the exported BIP44 account number for a
+// kvdb account, recovering depth-3 hardened XPub origins when side metadata is
+// absent.
+func resolveKVDBAccountNumber(accountIsImported bool, knownNumber *uint32,
+	props *waddrmgr.AccountProperties) *uint32 {
+
+	if !accountIsImported {
+		return &props.AccountNumber
+	}
+
+	if knownNumber != nil {
+		return knownNumber
+	}
+
+	return importedAccountOriginNumber(props.AccountPubKey)
+}
+
+// importedAccountOriginNumber extracts the BIP44 hardened account index from a
+// depth-3 imported extended public key.
+func importedAccountOriginNumber(key *hdkeychain.ExtendedKey) *uint32 {
+	if key == nil || key.Depth() != 3 ||
+		key.ChildIndex() < hdkeychain.HardenedKeyStart {
+
+		return nil
+	}
+
+	num := key.ChildIndex() - hdkeychain.HardenedKeyStart
+
+	return &num
 }
 
 // loadAccountInfo materializes a db.AccountInfo from waddrmgr's
@@ -330,11 +376,9 @@ func buildAccountInfo(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
-	// Imported keys expose a number only when declaration metadata retained it.
-	accountNumberForContract := knownNumber
-	if !accountIsImported {
-		accountNumberForContract = &props.AccountNumber
-	}
+	accountNumberForContract := resolveKVDBAccountNumber(
+		accountIsImported, knownNumber, props,
+	)
 
 	addrSchema, err := effectiveAddrSchema(
 		scopedMgr.AddrSchema(), props.AddrSchema,

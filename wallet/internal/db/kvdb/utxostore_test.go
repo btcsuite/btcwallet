@@ -1323,6 +1323,7 @@ func TestListUTXOsExcludesWatchOnlyAccountFromNumericAccountFilter(
 	declaredAcct := createImportedXpubAccount(
 		t, store, scope, "declared-xpub-list", 0xBF, 7,
 	)
+	declaredName := "declared-xpub-list"
 
 	derivedPoint := creditAccountAddressAtHeight(
 		t, store.db, mgr, txStore, scope, 0, btcutil.Amount(1000),
@@ -1337,8 +1338,8 @@ func TestListUTXOsExcludesWatchOnlyAccountFromNumericAccountFilter(
 		btcutil.Amount(3000), balanceTestTipHeight, false,
 	)
 
-	// Act: List each account by number and the numberless import by name,
-	// using the same public query that callers use to find owned outputs.
+	// Act: List each numeric selector, the unscoped import by name, and the
+	// declared import by both number and name.
 	importedUTXOs, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{
 		WalletID: 0,
 		Scope:    &dbScope,
@@ -1366,9 +1367,15 @@ func TestListUTXOsExcludesWatchOnlyAccountFromNumericAccountFilter(
 		Account:  &declaredAcct,
 	})
 	require.NoError(t, err)
+	declaredNamedUTXOs, err := store.ListUTXOs(t.Context(), db.ListUtxosQuery{
+		WalletID:    0,
+		Scope:       &dbScope,
+		AccountName: &declaredName,
+	})
+	require.NoError(t, err)
 
-	// Assert: Numeric selection isolates both known accounts and excludes
-	// the numberless import, which retains its named watch-only result.
+	// Assert: Numeric selection is derived-only across both unscoped and
+	// declared imports, while name filters retain watch-only UTXOs.
 	require.Empty(t, importedUTXOs)
 	require.Len(t, derivedUTXOs, 1)
 	require.Equal(t, derivedPoint, derivedUTXOs[0].OutPoint)
@@ -1376,8 +1383,9 @@ func TestListUTXOsExcludesWatchOnlyAccountFromNumericAccountFilter(
 	require.Equal(t, importedPoint, namedUTXOs[0].OutPoint)
 	require.NotNil(t, namedUTXOs[0].Spendable)
 	require.False(t, *namedUTXOs[0].Spendable)
-	require.Len(t, declaredUTXOs, 1)
-	require.Equal(t, declaredPoint, declaredUTXOs[0].OutPoint)
+	require.Empty(t, declaredUTXOs)
+	require.Len(t, declaredNamedUTXOs, 1)
+	require.Equal(t, declaredPoint, declaredNamedUTXOs[0].OutPoint)
 }
 
 // TestUTXOSpendabilityIgnoresLockState verifies that output custody follows the

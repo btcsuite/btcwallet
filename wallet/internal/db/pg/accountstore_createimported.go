@@ -119,17 +119,6 @@ func (o createImportedAccountOps) CreateImportedAccount(ctx context.Context,
 		return 0, err
 	}
 
-	// Reuse the existing allocator only for supplied numbers, so imports and
-	// wallet-derived accounts advance the same cursor in this transaction.
-	if req.AccountNumber != nil {
-		_, err = (createDerivedAccountOps(o)).AllocateAccountNumber(
-			ctx, req.ScopeID, req.AccountNumber,
-		)
-		if err != nil {
-			return 0, fmt.Errorf("advance account number: %w", err)
-		}
-	}
-
 	return row.ID, nil
 }
 

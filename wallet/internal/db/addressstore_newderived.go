@@ -169,7 +169,7 @@ func derivedAddressAccount(ctx context.Context, params NewDerivedAddressParams,
 	// Derivation always uses the account XPub. Preserve a known number for
 	// returned path metadata, including caller-supplied account keys.
 	accountNumValue, errAccount := DerivedAddressAccountNumber(
-		account.AccountNumber,
+		account.AccountNumber, account.IsDerived,
 	)
 
 	accountNumber, err := resolveAccountNumber(

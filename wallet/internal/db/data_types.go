@@ -613,11 +613,13 @@ type CreateImportedAccountParams struct {
 	Scope KeyScope
 
 	// AccountNumber retains the known BIP44 index for a numbered import.
-	// Nil preserves a numberless import on every backend.
+	// On SQL, nil preserves a numberless import; on KVDB, nil preserves a
+	// numberless import unless a depth-3 hardened XPub recovers its BIP44
+	// index on read.
 	AccountNumber *uint32
 
-	// MasterFingerprint retains optional origin metadata on SQL: nil is
-	// absent, and a supplied zero is valid. Legacy kvdb defaults nil to zero.
+	// MasterFingerprint retains optional origin metadata on SQL and KVDB:
+	// nil is absent, and a supplied zero is valid.
 	MasterFingerprint *uint32
 
 	// PublicKey is the extended public key for the account.
@@ -1348,8 +1350,8 @@ type ScanHorizon struct {
 	// and numberless imported accounts cannot be identified by account number.
 	AccountID *uint32
 
-	// Account is the recovery key: targeted scans use the known BIP44
-	// number, while full SQL scans use store-local identity. Resolve ownership
+	// Account is the recovery key derived from the account's store-local
+	// AccountID for both full and targeted scans. Resolve ownership
 	// through AccountID and derive from account metadata, not this key.
 	Account uint32
 

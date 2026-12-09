@@ -625,13 +625,10 @@ func (s *Store) walkBalanceUTXOs(addrmgrNs, txmgrNs walletdb.ReadBucket,
 	for i := range unspent {
 		output := &unspent[i]
 
-		accepted, err := s.balanceOutputAccepted(
+		accepted := s.balanceOutputAccepted(
 			addrmgrNs, output, scopeFilter, params, nameAcct,
 			syncBlock.Height, chainParams, conflicted,
 		)
-		if err != nil {
-			return 0, 0, err
-		}
 
 		if accepted {
 			total, locked = addBalanceOutput(total, locked, output)
@@ -651,33 +648,26 @@ func (s *Store) balanceOutputAccepted(addrmgrNs walletdb.ReadBucket,
 	output *wtxmgr.Credit, scopeFilter *waddrmgr.KeyScope,
 	params db.BalanceParams, nameAcct *uint32, syncHeight int32,
 	chainParams *chaincfg.Params,
-	conflicted map[chainhash.Hash]struct{}) (bool, error) {
+	conflicted map[chainhash.Hash]struct{}) bool {
 
 	// Competing branches cannot contribute independent safe funds. Use the
 	// same read-transaction snapshot as discovery before inspecting ownership.
 	if _, excluded := conflicted[output.Hash]; excluded {
-		return false, nil
+		return false
 	}
 
 	owner, ok := s.classifyBalanceUTXO(
 		addrmgrNs, output, chainParams,
 	)
 	if !ok {
-		return false, nil
+		return false
 	}
 
-	allowed, err := balanceFilterAllows(
-		addrmgrNs, scopeFilter, owner, params, nameAcct,
-	)
-	if err != nil {
-		return false, err
+	if !balanceFilterAllows(scopeFilter, owner, params, nameAcct) {
+		return false
 	}
 
-	if !allowed {
-		return false, nil
-	}
-
-	return confsAllowed(output, syncHeight, params), nil
+	return confsAllowed(output, syncHeight, params)
 }
 
 // addBalanceOutput adds an accepted output to the total balance and, when the
@@ -754,25 +744,24 @@ func (s *Store) classifyBalanceUTXO(addrmgrNs walletdb.ReadBucket,
 // regardless of origin. A numeric params.Account filter, by contrast, requires
 // a known path number (see numericAccountMatches). Account and Name are
 // mutually exclusive, so at most one of the two account filters applies.
-func balanceFilterAllows(addrmgrNs walletdb.ReadBucket,
-	scopeFilter *waddrmgr.KeyScope, owner resolvedOwner,
-	params db.BalanceParams, nameAcct *uint32) (bool, error) {
+func balanceFilterAllows(scopeFilter *waddrmgr.KeyScope, owner resolvedOwner,
+	params db.BalanceParams, nameAcct *uint32) bool {
 
 	if scopeFilter != nil && *scopeFilter != owner.acctStore.Scope() {
-		return false, nil
+		return false
 	}
 
 	// A Name filter resolves to a concrete account number and matches it
 	// exactly; imported accounts are reachable this way by design.
 	if nameAcct != nil {
-		return owner.acctNum == *nameAcct, nil
+		return owner.acctNum == *nameAcct
 	}
 
 	if params.Account == nil {
-		return true, nil
+		return true
 	}
 
-	return numericAccountMatches(addrmgrNs, owner, *params.Account)
+	return numericAccountMatches(owner, *params.Account)
 }
 
 // confsAllowed reports whether an unspent output's confirmation depth
@@ -1182,12 +1171,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 		return nil, false, nil
 	}
 
-	accountOK, err := accountMatchesQuery(addrmgrNs, query, owner)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if !accountOK {
+	if !accountMatchesQuery(query, owner) {
 		return nil, false, nil
 	}
 
@@ -1231,20 +1215,18 @@ func utxoMatchesConfirmations(txHeight int32, currentHeight int32,
 // Account and Scope filters in the query. The AccountName filter is applied
 // separately after enrichment because resolving the name requires an
 // additional account-properties read.
-func accountMatchesQuery(addrmgrNs walletdb.ReadBucket,
-	query db.ListUtxosQuery, owner resolvedOwner) (bool, error) {
-
+func accountMatchesQuery(query db.ListUtxosQuery, owner resolvedOwner) bool {
 	if query.Scope != nil &&
 		db.KeyScope(owner.acctStore.Scope()) != *query.Scope {
 
-		return false, nil
+		return false
 	}
 
 	if query.Account == nil {
-		return true, nil
+		return true
 	}
 
-	return numericAccountMatches(addrmgrNs, owner, *query.Account)
+	return numericAccountMatches(owner, *query.Account)
 }
 
 // accountIsImported reports the owning account's key source. Number presence
@@ -1269,28 +1251,8 @@ func accountIsImported(addrmgrNs walletdb.ReadBucket,
 	return imported, nil
 }
 
-// numericAccountMatches applies the known-number contract to either key source
-// using the account origin already captured on owner. Numberless and raw
-// imports remain selectable only by name; a stored declared number prevents
-// legacy internal IDs from accidentally becoming path numbers.
-func numericAccountMatches(ns walletdb.ReadBucket, owner resolvedOwner,
-	wantAcct uint32) (bool, error) {
-
-	// The raw pseudo-account has no account key or declared path metadata,
-	// whereas an imported xpub account may store an explicit declared
-	// account number in side metadata.
-	if owner.accountImported &&
-		owner.acctNum != waddrmgr.ImportedAddrAccount {
-
-		_, number, err := readAccountCreatedAt(
-			ns, owner.acctStore.Scope(), owner.acctNum,
-		)
-		if err != nil {
-			return false, fmt.Errorf("read account number: %w", err)
-		}
-
-		return number != nil && *number == wantAcct, nil
-	}
-
-	return !owner.accountImported && owner.acctNum == wantAcct, nil
+// numericAccountMatches restricts numeric account filters strictly to derived
+// accounts, matching SQL's derived-only numeric isolation.
+func numericAccountMatches(owner resolvedOwner, wantAcct uint32) bool {
+	return !owner.accountImported && owner.acctNum == wantAcct
 }

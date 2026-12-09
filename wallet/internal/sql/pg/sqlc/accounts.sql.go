@@ -408,8 +408,8 @@ SELECT
     $1 AS account_name,
     FALSE AS is_derived,
     $2 AS no_chain_sync,
-    -- A declared scope completes the XPub's encoded account path; NULL
-    -- preserves imports whose full path is unknown.
+    -- Optional BIP44 account index encoded by the XPub's hardened child;
+    -- NULL remains accepted by the Store for numberless imports.
     $3 AS account_number,
     $4 AS public_key,
     $5 AS master_fingerprint,
@@ -438,7 +438,8 @@ type CreateImportedAccountRow struct {
 }
 
 // Creates a new imported xpub account under the given scope. Imported xpub
-// accounts retain a known account number when their scope is declared.
+// accounts retain their depth-three BIP44 account number as non-unique
+// derivation metadata (`is_derived = FALSE`) without advancing cursors.
 // The synchronization policy is bound verbatim as immutable account metadata;
 // recording it here deliberately performs no chain operation.
 func (q *Queries) CreateImportedAccount(ctx context.Context, arg CreateImportedAccountParams) (CreateImportedAccountRow, error) {
@@ -553,7 +554,7 @@ SELECT
 FROM accounts AS a
 INNER JOIN key_scopes AS ks ON a.scope_id = ks.id
 INNER JOIN wallets AS w ON a.wallet_id = w.id
-WHERE a.scope_id = $1 AND a.account_number = $2
+WHERE a.scope_id = $1 AND a.is_derived = TRUE AND a.account_number = $2
 `
 
 type GetAccountByScopeAndNumberParams struct {
@@ -714,6 +715,7 @@ WHERE
     ks.wallet_id = $1
     AND ks.purpose = $2
     AND ks.coin_type = $3
+    AND a.is_derived = TRUE
     AND a.account_number = $4
 `
 
@@ -917,6 +919,7 @@ WHERE
     a.wallet_id = $1
     AND ks.purpose = $2
     AND ks.coin_type = $3
+    AND a.is_derived = TRUE
     AND a.account_number = $4
 `
 
@@ -1428,6 +1431,7 @@ WHERE
             AND key_scopes.purpose = $3
             AND key_scopes.coin_type = $4
     )
+    AND is_derived = TRUE
     AND account_number = $5
 `
 

@@ -20,8 +20,8 @@ import (
 // here so the db.AccountInfo.MasterKeyFingerprint contract is
 // satisfied without changing waddrmgr's bucket layout.
 //
-// Imported (watch-only) accounts persist the fingerprint in waddrmgr's
-// accountWatchOnly row; this side bucket is derived-only.
+// Imported (watch-only) accounts also persist caller-supplied fingerprints
+// here so explicit zero stays distinct from omitted or legacy-zero values.
 var accountMasterFingerprintBucketKey = []byte("account-master-fingerprint")
 
 // masterFingerprintValueLen is the on-disk byte width of a master-
@@ -66,13 +66,11 @@ func putAccountMasterFingerprint(ns walletdb.ReadWriteBucket,
 	return nil
 }
 
-// getAccountMasterFingerprint returns the master fingerprint for an
-// account. If no entry exists for (scope, account) the helper returns
-// (0, false, nil) meaning "no side-bucket entry". Callers MUST treat
-// a false ok as "fall back to whatever waddrmgr has" — for legacy
-// derived rows that value is 0 (waddrmgr's default-account row has no
-// fingerprint column), so the wallet-layer override remains the
-// compatibility path for legacy data.
+// getAccountMasterFingerprint returns raw side-bucket storage presence for an
+// account. If no entry exists for (scope, account) it returns (0, false, nil);
+// derived callers fall back to native/wallet-layer defaults, while imported
+// account and child readers must use resolveImportedMasterFingerprint so
+// explicit zero stays distinct from unannotated native zero.
 func getAccountMasterFingerprint(ns walletdb.ReadBucket,
 	scope waddrmgr.KeyScope,
 	account uint32) (uint32, bool, error) {
@@ -98,4 +96,29 @@ func getAccountMasterFingerprint(ns walletdb.ReadBucket,
 	}
 
 	return binary.BigEndian.Uint32(raw), true, nil
+}
+
+// resolveImportedMasterFingerprint resolves the optional master fingerprint
+// for an imported account and its HD children. It prefers persisted
+// side-bucket metadata so explicit zero remains distinct from omitted values,
+// preserves non-zero native fingerprints on legacy rows, and treats
+// unannotated native zero as absent.
+func resolveImportedMasterFingerprint(ns walletdb.ReadBucket,
+	scope waddrmgr.KeyScope, account uint32,
+	nativeFingerprint uint32) (uint32, bool, error) {
+
+	persisted, ok, err := getAccountMasterFingerprint(ns, scope, account)
+	if err != nil {
+		return 0, false, fmt.Errorf("read imported fingerprint: %w", err)
+	}
+
+	if ok {
+		return persisted, true, nil
+	}
+
+	if nativeFingerprint != 0 {
+		return nativeFingerprint, true, nil
+	}
+
+	return 0, false, nil
 }

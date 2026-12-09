@@ -221,10 +221,10 @@ func convertAddressID(id int64) (uint32, error) {
 // convertAccountMetadata converts account-level row data into wallet-facing
 // fields on AddressInfo.
 func convertAccountMetadata(accountNumber sql.NullInt64,
-	masterFingerprint sql.NullInt64, purpose int64, coinType int64) (*uint32,
-	*uint32, KeyScope, error) {
+	masterFingerprint sql.NullInt64, purpose int64, coinType int64,
+	isDerived bool) (*uint32, *uint32, KeyScope, error) {
 
-	account, err := optionalAccountNumber(accountNumber)
+	account, err := optionalAccountNumber(accountNumber, isDerived)
 	if err != nil {
 		return nil, nil, KeyScope{}, err
 	}
@@ -277,7 +277,7 @@ func convertAddressAccountMetadata[TypeID any](
 	accountNumber, masterFingerprint, keyScope, err :=
 		convertAccountMetadata(
 			row.AccountNumber, row.MasterFingerprint, row.Purpose.Int64,
-			row.CoinType.Int64,
+			row.CoinType.Int64, row.AccountIsDerived.Bool,
 		)
 	if err != nil {
 		return nil, "", nil, KeyScope{}, err
@@ -331,7 +331,7 @@ func ApplyAddressAccountMetadata(info *AddressInfo,
 	isImported bool) error {
 
 	accountNum, fingerprint, keyScope, err := convertAccountMetadata(
-		accountNumber, masterFingerprint, purpose, coinType,
+		accountNumber, masterFingerprint, purpose, coinType, !isImported,
 	)
 	if err != nil {
 		return err

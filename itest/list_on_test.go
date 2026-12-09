@@ -386,6 +386,10 @@ var allTestCases = []*testCase{
 		TestFunc: testControllerRescanBounds,
 	},
 	{
+		Name:     "controller rescan imported coexisting zero",
+		TestFunc: testControllerRescanImportedCoexistingZero,
+	},
+	{
 		Name:     "wallet sync rollback",
 		TestFunc: testWalletSyncRollback,
 	},

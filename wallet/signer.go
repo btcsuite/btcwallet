@@ -987,10 +987,13 @@ func (w *Wallet) computeUnlockingScript(ctx context.Context,
 	return w.unlockingScriptInVault(ctx, params, addressInfo)
 }
 
-// canUseAddressInfoDerivation reports whether address metadata contains enough
-// derivation information to derive a private key without a legacy address row.
+// canUseAddressInfoDerivation reports whether address metadata belongs to a
+// locally derived account with enough path information to derive a private key
+// without a legacy address row.
 func canUseAddressInfoDerivation(addressInfo AddressInfo) bool {
-	if addressInfo.Imported || addressInfo.Derivation == nil {
+	if addressInfo.Imported || addressInfo.accountImported ||
+		addressInfo.Derivation == nil {
+
 		return false
 	}
 
@@ -1016,12 +1019,17 @@ func (w *Wallet) privKeyForAddressInfo(ctx context.Context,
 	internalAccount := derivation.Account
 	hardenedAccount := internalAccount + hdkeychain.HardenedKeyStart
 
+	var masterFingerprint uint32
+	if derivation.MasterKeyFingerprint != nil {
+		masterFingerprint = uint32(*derivation.MasterKeyFingerprint)
+	}
+
 	derivationPath := waddrmgr.DerivationPath{
 		InternalAccount:      internalAccount,
 		Account:              hardenedAccount,
 		Branch:               derivation.Branch,
 		Index:                derivation.Index,
-		MasterKeyFingerprint: derivation.MasterKeyFingerprint,
+		MasterKeyFingerprint: masterFingerprint,
 	}
 
 	return w.resolveDerivedPrivKeyFromStore(
@@ -1468,7 +1476,7 @@ func (w *Wallet) handleComputeRawSig(r rawSigReq) {
 }
 
 // DerivePrivKey derives a private key from a full BIP-32 derivation
-// path.
+// path. BIP32Path matches wallet-derived accounts only across all backends.
 //
 // DANGER: This method exports sensitive key material. Once admitted, the call
 // waits for key delivery despite cancellation. The caller owns the independent
