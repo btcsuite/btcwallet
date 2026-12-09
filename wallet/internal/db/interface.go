@@ -551,6 +551,12 @@ type TxStore interface {
 	// spends stay valid: an unmined spend is untouched and a confirmed one is
 	// detached like other transactions. DisconnectBlock orphans a coinbase
 	// whose block is disconnected.
+	//
+	// SQL stores return ErrBlockMismatch and change nothing when the wallet
+	// records a different block at params.Block's height: that block is
+	// stale, and the rescan above params.Block would never disconnect it.
+	// Legacy KVDB checks only heights where it records mined wallet
+	// transactions.
 	RewindWallet(ctx context.Context, params RewindWalletParams) error
 
 	// GetTx retrieves a transaction record by its hash. It takes a context

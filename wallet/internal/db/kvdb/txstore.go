@@ -1495,29 +1495,18 @@ func (s *Store) RewindWallet(_ context.Context,
 
 		preRewindTip = s.addrStore.SyncedTo()
 
-		// Birthday checkpoints can have no stored predecessor. Reuse the
-		// sparse rollback snapshot and clear the marker only within this
-		// update, restoring its original block and verified state below.
-		target := &rollbackTarget{}
-
-		err := s.computeRollbackBirthdayBlockTarget(
-			addrmgrNs, rollbackHeight, target,
+		// Reject a rewind target that replaces a block the tx store
+		// still records. The rescan starts above the target and would
+		// never meet that stale block, so its history would stay
+		// confirmed.
+		err := s.checkSyncedBlockHistory(
+			txmgrNs, []db.Block{params.Block},
 		)
 		if err != nil {
 			return err
 		}
 
-		err = s.deleteRollbackBirthdayBlock(tx, target)
-		if err != nil {
-			return err
-		}
-
-		err = s.addrStore.SetSyncedTo(addrmgrNs, &block)
-		if err != nil {
-			return fmt.Errorf("set synced to: %w", err)
-		}
-
-		err = s.restoreCurrentBirthdayBlock(tx, target)
+		err = s.rewindSyncedTo(tx, addrmgrNs, &block, rollbackHeight)
 		if err != nil {
 			return err
 		}
@@ -1531,6 +1520,37 @@ func (s *Store) RewindWallet(_ context.Context,
 	}
 
 	return nil
+}
+
+// rewindSyncedTo moves the synced tip back to block inside a manual rewind,
+// keeping the birthday block and its verified state as they were.
+func (s *Store) rewindSyncedTo(tx walletdb.ReadWriteTx,
+	addrmgrNs walletdb.ReadWriteBucket, block *waddrmgr.BlockStamp,
+	rollbackHeight int32) error {
+
+	// Birthday checkpoints can have no stored predecessor. Reuse the
+	// sparse rollback snapshot and clear the marker only within this
+	// update, restoring its original block and verified state below.
+	target := &rollbackTarget{}
+
+	err := s.computeRollbackBirthdayBlockTarget(
+		addrmgrNs, rollbackHeight, target,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = s.deleteRollbackBirthdayBlock(tx, target)
+	if err != nil {
+		return err
+	}
+
+	err = s.addrStore.SetSyncedTo(addrmgrNs, block)
+	if err != nil {
+		return fmt.Errorf("set synced to: %w", err)
+	}
+
+	return s.restoreCurrentBirthdayBlock(tx, target)
 }
 
 // detachRewoundTxns moves the confirmed transactions at and above height to
