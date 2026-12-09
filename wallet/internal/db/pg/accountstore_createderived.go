@@ -172,10 +172,5 @@ func (o createDerivedAccountOps) CreateDerivedAccount(ctx context.Context,
 func (o createDerivedAccountOps) ListWalletAccounts(ctx context.Context,
 	walletID uint32) ([]db.AccountInfo, error) {
 
-	return accountListQueries(o).ListAll(
-		ctx, db.ListAccountsQuery{
-			WalletID:    walletID,
-			SkipBalance: true,
-		},
-	)
+	return accountListQueries(o).ListAll(ctx, walletID)
 }

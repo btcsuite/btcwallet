@@ -24,12 +24,6 @@ func New(db DBTX) *Queries {
 func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	q := Queries{db: db}
 	var err error
-	if q.accountBalanceStmt, err = db.PrepareContext(ctx, AccountBalance); err != nil {
-		return nil, fmt.Errorf("error preparing query AccountBalance: %w", err)
-	}
-	if q.accountBalancesByIDsStmt, err = db.PrepareContext(ctx, AccountBalancesByIDs); err != nil {
-		return nil, fmt.Errorf("error preparing query AccountBalancesByIDs: %w", err)
-	}
 	if q.acquireUtxoLeaseStmt, err = db.PrepareContext(ctx, AcquireUtxoLease); err != nil {
 		return nil, fmt.Errorf("error preparing query AcquireUtxoLease: %w", err)
 	}
@@ -237,12 +231,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listAccountsByWalletStmt, err = db.PrepareContext(ctx, ListAccountsByWallet); err != nil {
 		return nil, fmt.Errorf("error preparing query ListAccountsByWallet: %w", err)
 	}
-	if q.listAccountsByWalletAndNameStmt, err = db.PrepareContext(ctx, ListAccountsByWalletAndName); err != nil {
-		return nil, fmt.Errorf("error preparing query ListAccountsByWalletAndName: %w", err)
-	}
-	if q.listAccountsByWalletScopeStmt, err = db.PrepareContext(ctx, ListAccountsByWalletScope); err != nil {
-		return nil, fmt.Errorf("error preparing query ListAccountsByWalletScope: %w", err)
-	}
 	if q.listActiveUtxoLeasesStmt, err = db.PrepareContext(ctx, ListActiveUtxoLeases); err != nil {
 		return nil, fmt.Errorf("error preparing query ListActiveUtxoLeases: %w", err)
 	}
@@ -347,16 +335,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 
 func (q *Queries) Close() error {
 	var err error
-	if q.accountBalanceStmt != nil {
-		if cerr := q.accountBalanceStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing accountBalanceStmt: %w", cerr)
-		}
-	}
-	if q.accountBalancesByIDsStmt != nil {
-		if cerr := q.accountBalancesByIDsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing accountBalancesByIDsStmt: %w", cerr)
-		}
-	}
 	if q.acquireUtxoLeaseStmt != nil {
 		if cerr := q.acquireUtxoLeaseStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing acquireUtxoLeaseStmt: %w", cerr)
@@ -702,16 +680,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listAccountsByWalletStmt: %w", cerr)
 		}
 	}
-	if q.listAccountsByWalletAndNameStmt != nil {
-		if cerr := q.listAccountsByWalletAndNameStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listAccountsByWalletAndNameStmt: %w", cerr)
-		}
-	}
-	if q.listAccountsByWalletScopeStmt != nil {
-		if cerr := q.listAccountsByWalletScopeStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listAccountsByWalletScopeStmt: %w", cerr)
-		}
-	}
 	if q.listActiveUtxoLeasesStmt != nil {
 		if cerr := q.listActiveUtxoLeasesStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listActiveUtxoLeasesStmt: %w", cerr)
@@ -916,8 +884,6 @@ func (q *Queries) queryRow(ctx context.Context, stmt *sql.Stmt, query string, ar
 type Queries struct {
 	db                                            DBTX
 	tx                                            *sql.Tx
-	accountBalanceStmt                            *sql.Stmt
-	accountBalancesByIDsStmt                      *sql.Stmt
 	acquireUtxoLeaseStmt                          *sql.Stmt
 	advanceNextAccountNumberStmt                  *sql.Stmt
 	advanceNextExternalIndexStmt                  *sql.Stmt
@@ -987,8 +953,6 @@ type Queries struct {
 	listAccountAddressDetailsPageStmt             *sql.Stmt
 	listAccountsByScopeStmt                       *sql.Stmt
 	listAccountsByWalletStmt                      *sql.Stmt
-	listAccountsByWalletAndNameStmt               *sql.Stmt
-	listAccountsByWalletScopeStmt                 *sql.Stmt
 	listActiveUtxoLeasesStmt                      *sql.Stmt
 	listAddressBalancesByAccountStmt              *sql.Stmt
 	listAddressDetailsByIDsStmt                   *sql.Stmt
@@ -1026,28 +990,26 @@ type Queries struct {
 
 func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 	return &Queries{
-		db:                                            tx,
-		tx:                                            tx,
-		accountBalanceStmt:                            q.accountBalanceStmt,
-		accountBalancesByIDsStmt:                      q.accountBalancesByIDsStmt,
-		acquireUtxoLeaseStmt:                          q.acquireUtxoLeaseStmt,
-		advanceNextAccountNumberStmt:                  q.advanceNextAccountNumberStmt,
-		advanceNextExternalIndexStmt:                  q.advanceNextExternalIndexStmt,
-		advanceNextInternalIndexStmt:                  q.advanceNextInternalIndexStmt,
-		balanceStmt:                                   q.balanceStmt,
-		countDatabaseIdentitiesStmt:                   q.countDatabaseIdentitiesStmt,
-		createAccountSecretStmt:                       q.createAccountSecretStmt,
-		createDerivedAccountStmt:                      q.createDerivedAccountStmt,
-		createDerivedAddressStmt:                      q.createDerivedAddressStmt,
-		createDerivedAddressPathStmt:                  q.createDerivedAddressPathStmt,
-		createImportedAccountStmt:                     q.createImportedAccountStmt,
-		createImportedAddressStmt:                     q.createImportedAddressStmt,
-		createKeyScopeStmt:                            q.createKeyScopeStmt,
-		createWalletStmt:                              q.createWalletStmt,
-		deleteExpiredUtxoLeasesStmt:                   q.deleteExpiredUtxoLeasesStmt,
-		deleteKeyScopeStmt:                            q.deleteKeyScopeStmt,
-		deleteKeyScopeSecretsStmt:                     q.deleteKeyScopeSecretsStmt,
-		deleteUnminedTransactionByHashStmt:            q.deleteUnminedTransactionByHashStmt,
+		db:                                 tx,
+		tx:                                 tx,
+		acquireUtxoLeaseStmt:               q.acquireUtxoLeaseStmt,
+		advanceNextAccountNumberStmt:       q.advanceNextAccountNumberStmt,
+		advanceNextExternalIndexStmt:       q.advanceNextExternalIndexStmt,
+		advanceNextInternalIndexStmt:       q.advanceNextInternalIndexStmt,
+		balanceStmt:                        q.balanceStmt,
+		countDatabaseIdentitiesStmt:        q.countDatabaseIdentitiesStmt,
+		createAccountSecretStmt:            q.createAccountSecretStmt,
+		createDerivedAccountStmt:           q.createDerivedAccountStmt,
+		createDerivedAddressStmt:           q.createDerivedAddressStmt,
+		createDerivedAddressPathStmt:       q.createDerivedAddressPathStmt,
+		createImportedAccountStmt:          q.createImportedAccountStmt,
+		createImportedAddressStmt:          q.createImportedAddressStmt,
+		createKeyScopeStmt:                 q.createKeyScopeStmt,
+		createWalletStmt:                   q.createWalletStmt,
+		deleteExpiredUtxoLeasesStmt:        q.deleteExpiredUtxoLeasesStmt,
+		deleteKeyScopeStmt:                 q.deleteKeyScopeStmt,
+		deleteKeyScopeSecretsStmt:          q.deleteKeyScopeSecretsStmt,
+		deleteUnminedTransactionByHashStmt: q.deleteUnminedTransactionByHashStmt,
 		deleteUnminedTransactionByHashWithInvalidStmt: q.deleteUnminedTransactionByHashWithInvalidStmt,
 		deleteUtxoLeasesSpentByConfirmedTxStmt:        q.deleteUtxoLeasesSpentByConfirmedTxStmt,
 		deleteUtxosByTxIDStmt:                         q.deleteUtxosByTxIDStmt,
@@ -1099,8 +1061,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listAccountAddressDetailsPageStmt:             q.listAccountAddressDetailsPageStmt,
 		listAccountsByScopeStmt:                       q.listAccountsByScopeStmt,
 		listAccountsByWalletStmt:                      q.listAccountsByWalletStmt,
-		listAccountsByWalletAndNameStmt:               q.listAccountsByWalletAndNameStmt,
-		listAccountsByWalletScopeStmt:                 q.listAccountsByWalletScopeStmt,
 		listActiveUtxoLeasesStmt:                      q.listActiveUtxoLeasesStmt,
 		listAddressBalancesByAccountStmt:              q.listAddressBalancesByAccountStmt,
 		listAddressDetailsByIDsStmt:                   q.listAddressDetailsByIDsStmt,

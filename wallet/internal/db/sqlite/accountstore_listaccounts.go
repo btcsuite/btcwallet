@@ -49,9 +49,7 @@ func (s *Store) readAccounts(ctx context.Context,
 func loadAccountView(ctx context.Context, q *sqlc.Queries,
 	walletID uint32) ([]db.AccountInfo, error) {
 
-	accounts, err := accountListQueries{q: q}.ListAll(
-		ctx, db.ListAccountsQuery{WalletID: walletID},
-	)
+	accounts, err := accountListQueries{q: q}.ListAll(ctx, walletID)
 	if err != nil {
 		return nil, fmt.Errorf("load accounts: %w", err)
 	}
@@ -65,19 +63,12 @@ type accountListQueries struct {
 	q *sqlc.Queries
 }
 
-// ListAll lists all accounts for query.WalletID in list order, without
+// ListAll lists all of the wallet's accounts in list order, without
 // balances.
 func (s accountListQueries) ListAll(ctx context.Context,
-	query db.ListAccountsQuery) ([]db.AccountInfo, error) {
+	walletID uint32) ([]db.AccountInfo, error) {
 
-	// Forward the opt-in predicate to SQL so excluded scan accounts never
-	// reach row conversion, while ordinary account listing stays inclusive.
-	rows, err := s.q.ListAccountsByWallet(
-		ctx, sqlc.ListAccountsByWalletParams{
-			WalletID:      int64(query.WalletID),
-			ChainSyncOnly: query.ChainSyncOnly,
-		},
-	)
+	rows, err := s.q.ListAccountsByWallet(ctx, int64(walletID))
 	if err != nil {
 		return nil, err
 	}

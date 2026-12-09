@@ -24,9 +24,7 @@ type accountInfoRow interface {
 		sqlc.GetAccountByScopeAndNumberRow |
 		sqlc.GetAccountByWalletScopeAndNameRow |
 		sqlc.GetAccountByWalletScopeAndNumberRow |
-		sqlc.ListAccountsByWalletRow |
-		sqlc.ListAccountsByWalletScopeRow |
-		sqlc.ListAccountsByWalletAndNameRow
+		sqlc.ListAccountsByWalletRow
 }
 
 // accountRowToInfo converts a SQLite account row to an AccountInfo
@@ -62,9 +60,7 @@ func accountRowToInfo[T accountInfoRow](row T) (*db.AccountInfo,
 func checkAccountIdentity(ctx context.Context, qtx *sqlc.Queries,
 	walletID uint32, candidate *db.AccountInfo) error {
 
-	accounts, err := (accountListQueries{q: qtx}).ListAll(
-		ctx, db.ListAccountsQuery{WalletID: walletID},
-	)
+	accounts, err := (accountListQueries{q: qtx}).ListAll(ctx, walletID)
 	if err != nil {
 		return fmt.Errorf("list account identities: %w", err)
 	}
