@@ -104,9 +104,10 @@ func newKVDBManagerBackend(ctx context.Context, cfg ManagerConfig,
 }
 
 // create initializes and opens the one legacy wallet served by the backend.
+// Manager imports the initial accounts after kvdb genesis commits.
 func (b *kvdbManagerBackend) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey) (
-	*walletData, error) {
+	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
+	_ []db.CreateImportedAccountParams) (*walletData, error) {
 
 	if b.store != nil {
 		return nil, fmt.Errorf("%w: kvdb serves one wallet per "+

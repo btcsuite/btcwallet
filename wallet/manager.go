@@ -113,9 +113,10 @@ type CreateWalletParams struct {
 	// unsupported; use a ModeShell wallet and import account XPubs.
 	RootKey *hdkeychain.ExtendedKey
 
-	// InitialAccounts is optional and names watch-only accounts to import
-	// after the wallet is created. It requires WatchOnly and is only
-	// honored for ModeShell.
+	// InitialAccounts is optional and names watch-only accounts to import.
+	// It requires WatchOnly and is only honored for ModeShell. SQL backends
+	// commit the wallet and all its imports atomically, so a failed import
+	// leaves no wallet; legacy kvdb imports them after the wallet is created.
 	InitialAccounts []ImportAccountParams
 
 	// RecoveryWindow overrides the Manager's discovery lookahead for this
@@ -544,7 +545,7 @@ func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
 	// known candidate's initialization failure terminates the owner below.
 	ctx := context.WithoutCancel(m.lifetimeCtx)
 
-	wallet, err := m.createWallet(ctx, params)
+	wallet, pendingImports, err := m.createWallet(ctx, params)
 	if err != nil {
 		// Expose backend duplicates without changing private preparation.
 		if errors.Is(err, db.ErrWalletExists) {
@@ -556,7 +557,7 @@ func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
 		return nil
 	}
 
-	err = wallet.importInitialAccounts(ctx, params.InitialAccounts)
+	err = wallet.importInitialAccounts(ctx, pendingImports)
 	if err != nil {
 		// Serialize cleanup with Start. Stop may have claimed shutdown;
 		// it joins us and observes closed storage, avoiding double disposal.
@@ -587,33 +588,34 @@ func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
 	return nil
 }
 
-// createWallet validates and prepares a durable candidate. Its caller owns
+// createWallet validates and prepares a durable candidate. It also returns the
+// initial imports the backend left for the caller to persist. Its caller owns
 // initialization and cleanup; preparation errors never expose a partial Wallet.
 func (m *Manager) createWallet(ctx context.Context,
-	params CreateWalletParams) (*Wallet, error) {
+	params CreateWalletParams) (*Wallet, []ImportAccountParams, error) {
 
 	// Validate identity before key derivation or Store work can produce a less
 	// useful error or side effect.
 	err := validateManagedWalletName(params.Name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	err = params.validate(&m.config.ChainParams)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Reject bad import inputs before persistence can turn their errors into
 	// a shutdown of the Manager and its running Wallets.
-	err = m.validateInitialAccounts(params.InitialAccounts)
+	imports, err := m.prepareInitialAccounts(params.InitialAccounts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	rootKey, err := m.deriveRootKey(params)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Validation makes shell roots nil and imported XPrvs the same pointer as
@@ -627,7 +629,7 @@ func (m *Manager) createWallet(ctx context.Context,
 	// no partial Wallet becomes observable between runtime operations.
 	walletCfg, err := m.config.walletConfig(params.Name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// A creation override belongs to this snapshot, leaving siblings and
@@ -636,23 +638,31 @@ func (m *Manager) createWallet(ctx context.Context,
 		walletCfg.RecoveryWindow = *params.RecoveryWindow
 	}
 
-	data, err := m.backend.create(ctx, params, rootKey)
+	data, err := m.backend.create(ctx, params, rootKey, imports)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return newManagedWallet(walletCfg, data, m.stopWalletChan), nil
+	wallet := newManagedWallet(walletCfg, data, m.stopWalletChan)
+	if data.importsCommitted {
+		return wallet, nil, nil
+	}
+
+	return wallet, params.InitialAccounts, nil
 }
 
-// validateInitialAccounts checks resolved scope and script ownership before
+// prepareInitialAccounts checks resolved scope and script ownership before
 // backend access, sharing import validation and the Store's collision rules.
-func (m *Manager) validateInitialAccounts(
-	accounts []ImportAccountParams) error {
+// It returns the Store requests for a backend that commits them at genesis.
+func (m *Manager) prepareInitialAccounts(
+	accounts []ImportAccountParams) ([]db.CreateImportedAccountParams,
+	error) {
 
 	// These request-local indexes enforce occupied account slots and script
 	// ownership while retaining each account's independently resolved schema.
 	numbers := make(map[[3]uint32]struct{})
 	identities := make(map[string][]db.ScopeAddrSchema)
+	prepared := make([]db.CreateImportedAccountParams, 0, len(accounts))
 
 	for _, account := range accounts {
 		params, err := importAccountParams(
@@ -660,7 +670,7 @@ func (m *Manager) validateInitialAccounts(
 			m.config.Backend != DBBackendKVDB,
 		)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrWalletParams, err)
+			return nil, fmt.Errorf("%w: %w", ErrWalletParams, err)
 		}
 
 		// Legacy KVDB enforces unique (scope, account_number) slots;
@@ -674,7 +684,7 @@ func (m *Manager) validateInitialAccounts(
 				*params.AccountNumber,
 			}
 			if _, exists := numbers[slot]; exists {
-				return fmt.Errorf("%w: %w", ErrWalletParams,
+				return nil, fmt.Errorf("%w: %w", ErrWalletParams,
 					ErrAccountAlreadyExists)
 			}
 
@@ -685,7 +695,7 @@ func (m *Manager) validateInitialAccounts(
 		// distinguish scripts derived from the same key and chain code.
 		payload := db.AccountXPubPayload(params.PublicKey)
 		if payload == nil {
-			return fmt.Errorf("%w: %w", ErrWalletParams,
+			return nil, fmt.Errorf("%w: %w", ErrWalletParams,
 				ErrInvalidAccountKey)
 		}
 
@@ -699,7 +709,7 @@ func (m *Manager) validateInitialAccounts(
 			},
 		)
 		if overlaps {
-			return fmt.Errorf("%w: %w", ErrWalletParams,
+			return nil, fmt.Errorf("%w: %w", ErrWalletParams,
 				ErrAccountIdentityCollision)
 		}
 
@@ -707,9 +717,10 @@ func (m *Manager) validateInitialAccounts(
 		identities[identity] = append(
 			identities[identity], *params.AddrSchema,
 		)
+		prepared = append(prepared, params)
 	}
 
-	return nil
+	return prepared, nil
 }
 
 // importInitialAccounts imports a list of watch-only accounts into the wallet.
