@@ -141,6 +141,17 @@ func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
 // writeTxOps keeps native commit classification and cleanup identical for
 // ordinary and cache-maintaining writes.
 func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
+	return s.writeTxOpsWithBegin(func(ctx context.Context) (*sql.Tx, error) {
+		return s.db.BeginTx(ctx, nil)
+	})
+}
+
+// writeTxOpsWithBegin applies SQLite writer serialization and commit policy
+// to both the ordinary BeginTx and cancellable wallet genesis admission.
+func (s *Store) writeTxOpsWithBegin(
+	begin func(context.Context) (*sql.Tx, error),
+) dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
+
 	return dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries]{
 		Begin: func(ctx context.Context) (*sql.Tx, error) {
 			// Serialize in-process writers before BeginTx so queued
@@ -151,7 +162,7 @@ func (s *Store) writeTxOps() dbruntime.WriteTxOps[*sql.Tx, *sqlc.Queries] {
 				return nil, err
 			}
 
-			tx, err := s.db.BeginTx(ctx, nil)
+			tx, err := begin(ctx)
 			if err != nil {
 				s.writeGate.Release(1)
 				return nil, err

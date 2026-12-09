@@ -4,6 +4,9 @@ package itest
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"sync"
 	"testing"
 	"time"
 
@@ -523,9 +526,16 @@ func TestCreateWalletWithInitialImportedAccountsRollback(t *testing.T) {
 	_, err = store.GetWallet(t.Context(), params.Name)
 	require.ErrorIs(t, err, db.ErrWalletNotFound)
 
+	assertNoWalletGenesis(t, store.DB())
+}
+
+// assertNoWalletGenesis checks every SQL table the genesis transaction writes.
+func assertNoWalletGenesis(t *testing.T, conn *sql.DB) {
+	t.Helper()
+
 	var counts [6]int64
 
-	err = store.DB().QueryRowContext(t.Context(), `
+	err := conn.QueryRowContext(t.Context(), `
 		SELECT (SELECT count(*) FROM wallets),
 		       (SELECT count(*) FROM wallet_secrets),
 		       (SELECT count(*) FROM wallet_sync_states),
@@ -538,4 +548,121 @@ func TestCreateWalletWithInitialImportedAccountsRollback(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, [6]int64{}, counts)
+}
+
+// walletCreateClaimContext cancels the caller when the genesis claim samples
+// its error. With afterSample set, the claim sees the caller still live.
+//
+//nolint:containedctx // Wrap the caller to control its Err observation.
+type walletCreateClaimContext struct {
+	context.Context
+
+	cancel      context.CancelFunc
+	afterSample bool
+	once        sync.Once
+}
+
+// Err measures the caller status on the chosen side of cancellation.
+func (c *walletCreateClaimContext) Err() error {
+	if c.afterSample {
+		err := c.Context.Err()
+		c.once.Do(c.cancel)
+
+		return err
+	}
+
+	c.once.Do(c.cancel)
+
+	return c.Context.Err()
+}
+
+// TestCreateWalletCancelBeforeClaim verifies that a caller canceled at the
+// claim leaves no genesis rows after reopening the Store.
+func TestCreateWalletCancelBeforeClaim(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give a shell wallet one initial import. Cancel the caller
+	// before the claim samples it.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	admission, release := db.NewWalletCreateAdmission(
+		&walletCreateClaimContext{Context: caller, cancel: cancel},
+		t.Context(),
+	)
+	defer release()
+
+	params := CreateWatchOnlyWalletParams("cancel-genesis")
+	params.Admission = admission
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{{
+		Name:        "initial",
+		Scope:       db.KeyScopeBIP0084,
+		PublicKey:   genesisImportKeys(t, 1)[0],
+		NoChainSync: true,
+	}}
+
+	// Act: Run the real write, then reopen the Store.
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	require.ErrorIs(t, caller.Err(), context.Canceled)
+	require.NoError(t, store.Close())
+
+	store = reopen()
+
+	// Assert: The caller won, so no genesis table has a row.
+	require.Nil(t, info)
+	require.ErrorIs(t, err, context.Canceled)
+	assertNoWalletGenesis(t, store.DB())
+}
+
+// TestCreateWalletCancelAfterClaim verifies that a caller canceled after the
+// claim still gets the committed wallet and its initial import.
+func TestCreateWalletCancelAfterClaim(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give a shell wallet one initial import. Cancel the caller
+	// just after the claim samples it.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	admission, release := db.NewWalletCreateAdmission(
+		&walletCreateClaimContext{
+			Context: caller, cancel: cancel, afterSample: true,
+		},
+		t.Context(),
+	)
+	defer release()
+
+	params := CreateWatchOnlyWalletParams("cancel-genesis")
+	params.Admission = admission
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{{
+		Name:        "initial",
+		Scope:       db.KeyScopeBIP0084,
+		PublicKey:   genesisImportKeys(t, 1)[0],
+		NoChainSync: true,
+	}}
+
+	// Act: Run the real write, then reopen the Store.
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	require.ErrorIs(t, caller.Err(), context.Canceled)
+	require.NoError(t, store.Close())
+
+	store = reopen()
+
+	// Assert: The claim won, so the wallet and its import committed.
+	require.NoError(t, err)
+
+	reopened, err := store.GetWallet(t.Context(), params.Name)
+	require.NoError(t, err)
+	require.Equal(t, info.ID, reopened.ID)
+
+	accounts, err := store.ListAccounts(t.Context(),
+		db.ListAccountsQuery{WalletID: reopened.ID})
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
 }

@@ -3,12 +3,14 @@
 package itest
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -422,4 +424,43 @@ func txInputOutPoints(t *testing.T, store *sqlite.Store, walletID uint32,
 	require.NoError(t, rows.Err())
 
 	return inputs
+}
+
+// TestCreateWalletCanceledWhileSQLiteWriterHeld verifies that external writer
+// contention remains cancellable even inside SQLite's write admission.
+func TestCreateWalletCanceledWhileSQLiteWriterHeld(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Begin a write directly through the driver, bypassing the
+	// Store's process-local gate just as a second process would.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+	writer, err := store.DB().BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+
+	defer func() { _ = writer.Rollback() }()
+
+	caller, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	admission, release := db.NewWalletCreateAdmission(caller, t.Context())
+	defer release()
+
+	params := CreateWalletParamsFixture("blocked-create")
+	params.Admission = admission
+
+	// Act: Cancel while the original writer still holds the lock.
+	started := time.Now()
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	// Assert: The native five-second busy wait cannot delay cancellation.
+	// Reopen to prove the loser did not durably create any genesis rows.
+	require.Nil(t, info)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, admission.CallerError(), context.DeadlineExceeded)
+	require.Less(t, time.Since(started), 3*time.Second)
+
+	require.NoError(t, writer.Rollback())
+	require.NoError(t, store.Close())
+	store = reopen()
+	assertNoWalletGenesis(t, store.DB())
 }

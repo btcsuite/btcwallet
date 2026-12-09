@@ -342,6 +342,11 @@ type CreateWalletParams struct {
 	// InitialImportedAccounts carries prepared imports that commit with the
 	// wallet. CreateWallet assigns their WalletID; DryRun must be false.
 	InitialImportedAccounts []CreateImportedAccountParams
+
+	// Admission coordinates the caller cancellation cutoff for Manager Create.
+	// When set, pass Admission.Context() to CreateWallet. A direct Store
+	// caller can omit Admission and use ordinary context cancellation.
+	Admission *WalletCreateAdmission
 }
 
 // UpdateWalletParams contains the parameters for updating a wallet's
