@@ -108,6 +108,22 @@ var (
 
 	// Timeout for terminating the postgres container after the test suite.
 	pgTerminateTimeout = 1 * time.Minute
+
+	// Shared admin DB pool reused for creating per-test databases and
+	// initializing the template DB once per container.
+	pgAdminDBOnce sync.Once
+	pgAdminDB     *sql.DB
+	pgAdminDSN    string
+	errPGAdminDB  error
+
+	// Process-scoped pre-migrated template database state. Using a single
+	// template database avoids running ~2s of full SQL migrations for every
+	// NewTestStore call while pgTemplateMu serializes CREATE DATABASE ...
+	// TEMPLATE to prevent PostgreSQL SQLSTATE 55006 source lock conflicts.
+	pgTemplateDBName = "btcwallet_test_template"
+	pgTemplateOnce   sync.Once
+	errPGTemplate    error
+	pgTemplateMu     sync.Mutex
 )
 
 // testParallelism returns the effective test parallelism level. It reads the
@@ -131,6 +147,12 @@ func testParallelism() int {
 // integration test suite completes to avoid leaking docker resources.
 func TestMain(m *testing.M) {
 	code := m.Run()
+
+	// Close the shared admin DB pool before stopping the container so no
+	// idle sockets remain during teardown.
+	if pgAdminDB != nil {
+		_ = pgAdminDB.Close()
+	}
 
 	// Terminate the container after the test suite completes.
 	if pgContainer != nil {
@@ -223,6 +245,9 @@ func GetPostgresContainer(ctx context.Context) (*postgres.PostgresContainer,
 			postgres.WithPassword(cfg.Password),
 			testcontainers.WithCmd(
 				"-c", fmt.Sprintf("max_connections=%d", pgMaxConns),
+				"-c", "fsync=off",
+				"-c", "synchronous_commit=off",
+				"-c", "full_page_writes=off",
 			),
 			testcontainers.WithWaitStrategyAndDeadline(
 				pgInitTimeout, waitForSQL,
@@ -319,7 +344,7 @@ func newReopenableTestStore(t *testing.T,
 
 	t.Helper()
 
-	testConnStr := newPostgresIdentityDSN(t)
+	testConnStr := newPostgresMigratedDSN(t)
 	identity, err := db.NewDatabaseIdentity(&chaincfg.RegressionNetParams, nil)
 	require.NoError(t, err)
 
@@ -351,35 +376,144 @@ func newReopenableTestStore(t *testing.T,
 	return open(), open
 }
 
+// getPGAdminDB returns the process-shared admin connection and base DSN.
+func getPGAdminDB(ctx context.Context) (*sql.DB, string, error) {
+	pgAdminDBOnce.Do(func() {
+		initCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), pgInitTimeout,
+		)
+		defer cancel()
+
+		var container *postgres.PostgresContainer
+
+		container, errPGAdminDB = GetPostgresContainer(initCtx)
+		if errPGAdminDB != nil {
+			return
+		}
+
+		pgAdminDSN, errPGAdminDB = container.ConnectionString(
+			initCtx, "sslmode=disable",
+		)
+		if errPGAdminDB != nil {
+			return
+		}
+
+		pgAdminDB, errPGAdminDB = sql.Open("pgx", pgAdminDSN)
+		if errPGAdminDB != nil {
+			return
+		}
+
+		errPGAdminDB = pgAdminDB.PingContext(initCtx)
+		if errPGAdminDB != nil {
+			_ = pgAdminDB.Close()
+			pgAdminDB = nil
+		}
+	})
+
+	return pgAdminDB, pgAdminDSN, errPGAdminDB
+}
+
+// ensurePostgresTemplate creates and migrates pgTemplateDBName once per
+// container, then closes the Store so parallel tests can clone it cleanly.
+func ensurePostgresTemplate(ctx context.Context) error {
+	pgTemplateOnce.Do(func() {
+		initCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), pgInitTimeout,
+		)
+		defer cancel()
+
+		var (
+			adminDB  *sql.DB
+			adminDSN string
+		)
+
+		adminDB, adminDSN, errPGTemplate = getPGAdminDB(initCtx)
+		if errPGTemplate != nil {
+			return
+		}
+
+		_, errPGTemplate = adminDB.ExecContext(
+			initCtx, "CREATE DATABASE "+pgTemplateDBName,
+		)
+		if errPGTemplate != nil {
+			return
+		}
+
+		var identity db.DatabaseIdentity
+
+		identity, errPGTemplate = db.NewDatabaseIdentity(
+			&chaincfg.RegressionNetParams, nil,
+		)
+		if errPGTemplate != nil {
+			return
+		}
+
+		templateDSN := strings.Replace(
+			adminDSN, "/postgres?", "/"+pgTemplateDBName+"?", 1,
+		)
+
+		store, err := pg.NewStore(initCtx, pg.Config{
+			Dsn:            templateDSN,
+			MaxConnections: 1,
+			Identity:       identity,
+		})
+		if err != nil {
+			errPGTemplate = err
+			return
+		}
+
+		errPGTemplate = store.Close()
+	})
+
+	return errPGTemplate
+}
+
+// createPostgresTestDB creates a per-test PostgreSQL database cloned from
+// pgTemplateDBName when useTemplate is true or empty otherwise, returning its
+// DSN.
+func createPostgresTestDB(t *testing.T, useTemplate bool) string {
+	t.Helper()
+
+	ctx := t.Context()
+	adminDB, connStr, err := getPGAdminDB(ctx)
+	require.NoError(t, err, "failed to get postgres admin DB")
+
+	dbName := sanitizedPgDBName(t)
+	stmt := "CREATE DATABASE " + dbName
+
+	if useTemplate {
+		require.NoError(
+			t, ensurePostgresTemplate(ctx),
+			"failed to initialize postgres template database",
+		)
+
+		stmt += " TEMPLATE " + pgTemplateDBName
+
+		// Serialize CREATE DATABASE ... TEMPLATE so parallel tests do
+		// not hit PostgreSQL's source-database lock (SQLSTATE 55006).
+		pgTemplateMu.Lock()
+		defer pgTemplateMu.Unlock()
+	}
+
+	_, err = adminDB.ExecContext(ctx, stmt)
+	require.NoError(t, err, "failed to create test database")
+
+	return strings.Replace(connStr, "/postgres?", "/"+dbName+"?", 1)
+}
+
 // newPostgresIdentityDSN uses admin SQL to isolate one schema-absent DSN.
 func newPostgresIdentityDSN(t *testing.T) string {
 	t.Helper()
 
-	ctx := t.Context()
-	container, err := GetPostgresContainer(ctx)
-	require.NoError(t, err, "failed to get postgres container")
-	connStr, err := container.ConnectionString(ctx, "sslmode=disable")
-	require.NoError(t, err, "failed to get connection string")
+	return createPostgresTestDB(t, false)
+}
 
-	// Connect to the default database to create our test database.
-	adminDB, err := sql.Open("pgx", connStr)
-	require.NoError(t, err, "failed to open admin connection")
-	require.NotNil(t, adminDB, "admin connection is nil")
+// newPostgresMigratedDSN clones the pre-migrated pgTemplateDBName database for
+// a test.
+func newPostgresMigratedDSN(t *testing.T) string {
+	t.Helper()
 
-	// Create a database name based on the test name.
-	dbName := sanitizedPgDBName(t)
-
-	// Create the test database.
-	createDBStmt := "CREATE DATABASE " + dbName
-	_, err = adminDB.ExecContext(ctx, createDBStmt)
-	require.NoError(t, err, "failed to create test database")
-
-	// Close the connection to avoid leaking an idle connection during tests.
-	// The container is reused across all tests, so we explicitly clean this up.
-	_ = adminDB.Close()
-
-	// Build the connection string for the test database.
-	return strings.Replace(connStr, "/postgres?", "/"+dbName+"?", 1)
+	return createPostgresTestDB(t, true)
 }
 
 // postgresDatabaseIdentityFixture exposes PostgreSQL setup behind the shared
