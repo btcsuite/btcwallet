@@ -308,6 +308,9 @@ func mockUtxoLeaseCommit(t *testing.T, commitErr error) (*Store,
 				},
 			}}, nil
 		},
+		func(context.Context, uint32) ([]db.AccountInfo, error) {
+			return nil, nil
+		},
 	))
 
 	// The write acquires the lease in SQL before its native reply varies.

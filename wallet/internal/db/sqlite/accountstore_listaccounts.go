@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
@@ -182,4 +183,40 @@ func rowIDsJSON(ids []int64) string {
 	buf = append(buf, ']')
 
 	return string(buf)
+}
+
+// readAccounts reads all of a wallet's accounts from SQL, without balances,
+// for the cache's stale-account reads.
+func (s *Store) readAccounts(ctx context.Context,
+	walletID uint32) ([]db.AccountInfo, error) {
+
+	var accounts []db.AccountInfo
+
+	err := s.execRead(ctx, func(q *sqlc.Queries) error {
+		var err error
+
+		accounts, err = loadAccountView(ctx, q, walletID)
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return accounts, nil
+}
+
+// loadAccountView reads all of a wallet's accounts in list order, without
+// balances, for the Store cache.
+func loadAccountView(ctx context.Context, q *sqlc.Queries,
+	walletID uint32) ([]db.AccountInfo, error) {
+
+	accounts, err := accountListQueries{q: q}.ListAll(
+		ctx, db.ListAccountsQuery{WalletID: walletID},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load accounts: %w", err)
+	}
+
+	return accounts, nil
 }
