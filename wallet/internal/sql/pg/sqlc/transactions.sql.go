@@ -433,21 +433,11 @@ SELECT
     u.amount,
     acc.account_name
 FROM utxos AS u
-INNER JOIN transactions AS t ON u.tx_id = t.id
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
+LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    t.wallet_id = $1
-    AND a.wallet_id = $1
-    AND u.tx_id = any($2::BIGINT [])
+WHERE u.tx_id = any($1::BIGINT [])
 ORDER BY u.tx_id, u.output_index
 `
-
-type ListOwnedOutputsByTxIDsParams struct {
-	WalletID int64
-	TxIds    []int64
-}
 
 type ListOwnedOutputsByTxIDsRow struct {
 	TxID        int64
@@ -466,11 +456,14 @@ type ListOwnedOutputsByTxIDsRow struct {
 //     the tx detail read model.
 //   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
 //     NULL for account_name instead of being dropped.
+//   - Has no wallet filter: the caller passes one wallet's tx IDs, BIGSERIAL
+//     never reuses them, and a trigger keeps each UTXO's address in its
+//     creating transaction's wallet.
 //
 // Performance:
 // - Uses the provided tx-id array to bound the scan to the selected rows.
-func (q *Queries) ListOwnedOutputsByTxIDs(ctx context.Context, arg ListOwnedOutputsByTxIDsParams) ([]ListOwnedOutputsByTxIDsRow, error) {
-	rows, err := q.db.Query(ctx, ListOwnedOutputsByTxIDs, arg.WalletID, arg.TxIds)
+func (q *Queries) ListOwnedOutputsByTxIDs(ctx context.Context, txIds []int64) ([]ListOwnedOutputsByTxIDsRow, error) {
+	rows, err := q.db.Query(ctx, ListOwnedOutputsByTxIDs, txIds)
 	if err != nil {
 		return nil, err
 	}

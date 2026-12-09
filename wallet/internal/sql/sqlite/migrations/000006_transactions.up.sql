@@ -7,8 +7,11 @@ CREATE TABLE transactions (
     -- Reference to the wallet that owns this transaction row.
     wallet_id INTEGER NOT NULL REFERENCES wallets (id) ON DELETE RESTRICT,
 
-    -- DB ID of the transaction, primary key (rowid-backed).
-    id INTEGER PRIMARY KEY,
+    -- DB ID of the transaction, primary key (rowid-backed). AUTOINCREMENT
+    -- keeps a deleted row's ID from being reused: multi-statement reads share
+    -- no snapshot, so a reused ID could attach another transaction's edges to
+    -- a row read before the delete.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
 
     -- Transaction hash (txid) (32 bytes). Unique per wallet.
     tx_hash BLOB NOT NULL CHECK (length(tx_hash) = 32),

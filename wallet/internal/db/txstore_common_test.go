@@ -430,6 +430,146 @@ func TestListTxDetailsWithOpsUnminedLast(t *testing.T) {
 	)
 }
 
+// testThreeOutputCoinbase builds a coinbase fixture paying three outputs.
+func testThreeOutputCoinbase() *wire.MsgTx {
+	tx := testCoinbaseMsgTx()
+	tx.AddTxOut(&wire.TxOut{Value: 2, PkScript: []byte{0x51}})
+	tx.AddTxOut(&wire.TxOut{Value: 3, PkScript: []byte{0x51}})
+
+	return tx
+}
+
+// testSpendingMsgTx builds a regular transaction fixture spending prevOuts.
+func testSpendingMsgTx(prevOuts ...wire.OutPoint) *wire.MsgTx {
+	tx := wire.NewMsgTx(wire.TxVersion)
+	for _, prevOut := range prevOuts {
+		tx.AddTxIn(&wire.TxIn{PreviousOutPoint: prevOut})
+	}
+
+	tx.AddTxOut(&wire.TxOut{Value: 4, PkScript: []byte{0x51}})
+
+	return tx
+}
+
+// TestListTxDetailsWithOpsListedParentInputs verifies that the shared
+// ListTxDetails workflow resolves inputs spending a listed row from that
+// row's owned outputs, and loads only the other inputs.
+func TestListTxDetailsWithOpsListedParentInputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: List a coinbase parent and a child that spends two of its
+	// owned outputs, its unowned output, and an outpoint outside the range,
+	// so the loaded input sorts between the resolved ones.
+	parent := testThreeOutputCoinbase()
+	parentHash := parent.TxHash()
+	external := wire.OutPoint{Hash: chainhash.Hash{0x91}, Index: 2}
+	child := testSpendingMsgTx(
+		wire.OutPoint{Hash: parentHash, Index: 1},
+		external,
+		wire.OutPoint{Hash: parentHash, Index: 2},
+		wire.OutPoint{Hash: parentHash, Index: 0},
+	)
+	query := ListTxDetailsQuery{WalletID: 12, StartHeight: 9, EndHeight: 9}
+
+	ops := &mockListTxDetailsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("ListConfirmed", mock.Anything, uint32(12), int32(9), int32(9),
+		false).Return(
+		[]TxDetailBase{
+			testTxDetailBase(
+				t, 91, parent, testBlock(9), TxStatusPublished, "",
+			),
+			testTxDetailBase(
+				t, 92, child, testBlock(9), TxStatusPublished, "",
+			),
+		}, nil,
+	).Once()
+
+	ops.On(
+		"LoadOwnedOutputs", mock.Anything, uint32(12), []int64{91, 92},
+	).Return(
+		map[int64][]TxOwnedOutput{
+			91: {
+				{Index: 0, Amount: 1, AccountName: "a"},
+				{Index: 1, Amount: 2, AccountName: "b"},
+			},
+		}, nil,
+	).Once()
+
+	ops.On("LoadOwnedInputs", mock.Anything, uint32(12), []TxInputOutpoint{{
+		TxID:            92,
+		InputIndex:      1,
+		PrevTxHash:      external.Hash,
+		PrevOutputIndex: external.Index,
+	}}).Return(
+		map[int64][]TxOwnedInput{
+			92: {{Index: 1, Amount: 7, AccountName: "c"}},
+		}, nil,
+	).Once()
+
+	// Act: Run the shared list-detail workflow.
+	details, err := ListTxDetailsWithOps(context.Background(), query, ops)
+
+	// Assert: The child carries both kinds of owned input in input order.
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+	require.Empty(t, details[0].OwnedInputs)
+	require.Equal(t, []TxOwnedInput{
+		{Index: 0, Amount: 2, AccountName: "b"},
+		{Index: 1, Amount: 7, AccountName: "c"},
+		{Index: 3, Amount: 1, AccountName: "a"},
+	}, details[1].OwnedInputs)
+}
+
+// TestListTxDetailsWithOpsAllParentsListed verifies that the shared
+// ListTxDetails workflow skips the owned-input load when every input spends
+// a listed row.
+func TestListTxDetailsWithOpsAllParentsListed(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: List a coinbase parent and a child that spends only it. The
+	// mock has no LoadOwnedInputs expectation, so a call fails the test.
+	parent := testThreeOutputCoinbase()
+	child := testSpendingMsgTx(wire.OutPoint{Hash: parent.TxHash(), Index: 2})
+	query := ListTxDetailsQuery{WalletID: 14, StartHeight: 9, EndHeight: 9}
+
+	ops := &mockListTxDetailsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("ListConfirmed", mock.Anything, uint32(14), int32(9), int32(9),
+		false).Return(
+		[]TxDetailBase{
+			testTxDetailBase(
+				t, 93, parent, testBlock(9), TxStatusPublished, "",
+			),
+			testTxDetailBase(
+				t, 94, child, testBlock(9), TxStatusPublished, "",
+			),
+		}, nil,
+	).Once()
+
+	ops.On(
+		"LoadOwnedOutputs", mock.Anything, uint32(14), []int64{93, 94},
+	).Return(
+		map[int64][]TxOwnedOutput{93: {{Index: 2, Amount: 3}}}, nil,
+	).Once()
+
+	// Act: Run the shared list-detail workflow.
+	details, err := ListTxDetailsWithOps(context.Background(), query, ops)
+
+	// Assert: The child's input comes from the parent's owned output.
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+	require.Equal(t,
+		[]TxOwnedInput{{Index: 0, Amount: 3}}, details[1].OwnedInputs,
+	)
+}
+
 // TestListTxDetailsWithOpsEmptyResult verifies that the shared ListTxDetails
 // workflow returns a non-nil empty result when no rows match the range.
 func TestListTxDetailsWithOpsEmptyResult(t *testing.T) {

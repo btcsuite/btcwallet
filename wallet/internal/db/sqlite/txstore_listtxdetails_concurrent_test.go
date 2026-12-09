@@ -184,6 +184,76 @@ func TestListTxDetailsKeepsOutputsOfTxReadTwice(t *testing.T) {
 	}
 }
 
+// TestListTxDetailsSkipsEdgesOfTxRecordedMidRead verifies that rows deleted
+// between the row read and the edge reads do not pick up the owned edges of a
+// transaction recorded after them.
+//
+// The reads share no snapshot, so this relies on SQLite never reusing a
+// deleted transaction's row ID.
+func TestListTxDetailsSkipsEdgesOfTxRecordedMidRead(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record an unmined parent crediting the wallet and a child
+	// spending it. Right after ListTxDetails reads their rows, delete both
+	// and record a new transaction crediting the wallet.
+	store, walletID, pkScript := newOwnedOutputTestStore(t)
+
+	parent := newOwnedOutputTestTx(4, 7_000, pkScript)
+	recordOwnedOutputTestTx(t, store, walletID, parent, nil)
+
+	child := wire.NewMsgTx(2)
+	child.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
+		Hash: parent.TxHash(),
+	}})
+	child.AddTxOut(&wire.TxOut{Value: 6_000, PkScript: []byte{0x51}})
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       child,
+		Received: time.Unix(1710000900, 0),
+		Status:   db.TxStatusPublished,
+	}))
+	childID := ownedOutputTestTxID(t, store, walletID, child.TxHash())
+
+	newTx := newOwnedOutputTestTx(5, 99_000, pkScript)
+
+	ops := newRowsHookOps(store, func() {
+		require.NoError(t, store.DeleteUnminedTx(
+			t.Context(), db.DeleteUnminedTxParams{
+				WalletID: walletID,
+				Txid:     parent.TxHash(),
+			},
+		))
+		recordOwnedOutputTestTx(t, store, walletID, newTx, nil)
+		require.Greater(
+			t, ownedOutputTestTxID(t, store, walletID, newTx.TxHash()),
+			childID,
+		)
+	})
+
+	// Act: List the wallet's unmined range.
+	details, err := db.ListTxDetailsWithOps(
+		t.Context(), db.ListTxDetailsQuery{
+			WalletID:    walletID,
+			StartHeight: -1,
+			EndHeight:   -1,
+		}, ops,
+	)
+
+	// Assert: The stale rows carry no owned edges: their own were deleted
+	// with them, and the new transaction's credit is not theirs.
+	require.NoError(t, err)
+	require.Len(t, details, 2)
+
+	for _, detail := range details {
+		require.Contains(
+			t, []chainhash.Hash{parent.TxHash(), child.TxHash()},
+			detail.Hash,
+		)
+		require.Empty(t, detail.OwnedOutputs)
+		require.Empty(t, detail.OwnedInputs)
+	}
+}
+
 // newRowsHookOps wraps the store's ListTxDetails ops with afterRows.
 func newRowsHookOps(store *Store, afterRows func()) *rowsHookOps {
 	return &rowsHookOps{
@@ -303,4 +373,22 @@ func recordOwnedOutputTestTx(t *testing.T, store *Store, walletID uint32,
 		Status:   db.TxStatusPublished,
 		Credits:  map[uint32]address.Address{0: nil},
 	}))
+}
+
+// ownedOutputTestTxID returns the row ID of the wallet's transaction.
+func ownedOutputTestTxID(t *testing.T, store *Store, walletID uint32,
+	txHash chainhash.Hash) int64 {
+
+	t.Helper()
+
+	var id int64
+
+	err := store.db.QueryRowContext(
+		t.Context(),
+		"SELECT id FROM transactions WHERE wallet_id = ? AND tx_hash = ?",
+		walletID, txHash[:],
+	).Scan(&id)
+	require.NoError(t, err)
+
+	return id
 }

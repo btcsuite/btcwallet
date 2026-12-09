@@ -580,10 +580,12 @@ func (w *Wallet) calculateValueAndFeeFromStore(details *TxDetail,
 func (w *Wallet) populateOutputs(details *TxDetail, msgTx *wire.MsgTx,
 	ownedOutputs []db.TxOwnedOutput) {
 
-	isOurAddress := make(map[uint32]bool)
+	isOurAddress := make(map[uint32]bool, len(ownedOutputs))
 	for _, credit := range ownedOutputs {
 		isOurAddress[credit.Index] = true
 	}
+
+	details.Outputs = make([]Output, 0, len(msgTx.TxOut))
 
 	for i, txOut := range msgTx.TxOut {
 		sc, outAddresses, _, err := txscript.ExtractPkScriptAddrs(
@@ -619,10 +621,12 @@ func (w *Wallet) populateOutputs(details *TxDetail, msgTx *wire.MsgTx,
 func (w *Wallet) populatePrevOuts(details *TxDetail, msgTx *wire.MsgTx,
 	ownedInputs []db.TxOwnedInput) {
 
-	isOurOutput := make(map[uint32]bool)
+	isOurOutput := make(map[uint32]bool, len(ownedInputs))
 	for _, debit := range ownedInputs {
 		isOurOutput[debit.Index] = true
 	}
+
+	details.PrevOuts = make([]PrevOut, 0, len(msgTx.TxIn))
 
 	for i, txIn := range msgTx.TxIn {
 		idx, ok := safeIntToUint32(i)
