@@ -338,6 +338,10 @@ type CreateWalletParams struct {
 	// package never handles plaintext keys or HD derivation. Valid only
 	// for spendable wallets.
 	InitialAccounts []InitialDerivedAccount
+
+	// InitialImportedAccounts carries prepared imports that commit with the
+	// wallet. CreateWallet assigns their WalletID; DryRun must be false.
+	InitialImportedAccounts []CreateImportedAccountParams
 }
 
 // UpdateWalletParams contains the parameters for updating a wallet's
