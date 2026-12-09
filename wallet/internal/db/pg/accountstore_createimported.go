@@ -55,6 +55,40 @@ func (s *Store) CreateImportedAccount(ctx context.Context,
 	return info, nil
 }
 
+// CreateImportedAccounts atomically validates and inserts all imported
+// accounts in a single PostgreSQL write tx.
+func (s *Store) CreateImportedAccounts(ctx context.Context,
+	params []db.CreateImportedAccountParams) ([]db.AccountInfo, error) {
+
+	if len(params) == 0 {
+		return nil, nil
+	}
+
+	err := db.ValidateImportedAccountsBatch(params)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []db.AccountInfo
+
+	err = s.execAccountRefresh(ctx, params[0].WalletID,
+		func(qtx *sqlc.Queries) error {
+			var txErr error
+
+			results, txErr = db.CreateImportedAccountsWithOps(
+				ctx, params, createImportedAccountOps{q: qtx},
+			)
+
+			return txErr
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
 // createImportedAccountOps adapts PostgreSQL sqlc queries to the shared
 // CreateImportedAccount workflow.
 type createImportedAccountOps struct {
@@ -143,6 +177,13 @@ func (o createImportedAccountOps) GetAccountInfoByID(ctx context.Context,
 	accountID int64) (*db.AccountInfo, error) {
 
 	return getAccountProps(ctx, o.q, accountID)
+}
+
+// ListWalletAccounts implements db.CreateImportedAccountsOps.
+func (o createImportedAccountOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]db.AccountInfo, error) {
+
+	return accountListQueries(o).ListAll(ctx, walletID)
 }
 
 // getWalletWatchOnly returns the current watch-only mode for the wallet.

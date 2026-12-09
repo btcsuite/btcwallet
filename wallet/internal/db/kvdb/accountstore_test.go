@@ -19,6 +19,7 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -3324,5 +3325,279 @@ func TestCreateDerivedAccountsEdgeErrors(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, "act:1", read.AccountName)
+	})
+}
+
+// newWatchOnlyAccountStoreFixture initializes a kvdb Store with a watch-only
+// shell wallet and a committed empty BIP0084 scope for batch import tests.
+func newWatchOnlyAccountStoreFixture(t *testing.T) (*Store,
+	*waddrmgr.Manager, waddrmgr.AccountStore) {
+
+	t.Helper()
+
+	dbConn, cleanup := newTestDB(t)
+
+	var (
+		mgr         *waddrmgr.Manager
+		scopedBIP84 waddrmgr.AccountStore
+	)
+
+	err := walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		ns, err := tx.CreateTopLevelBucket(waddrmgr.NamespaceKey)
+		require.NoError(t, err)
+		require.NoError(t, waddrmgr.Create(
+			ns, nil, []byte("pub"), nil, &chaincfg.SimNetParams,
+			&waddrmgr.FastScryptOptions, time.Time{},
+		))
+
+		mgr, err = waddrmgr.Open(
+			ns, []byte("pub"), &chaincfg.SimNetParams,
+		)
+		require.NoError(t, err)
+
+		scopedBIP84, err = mgr.NewScopedKeyManager(
+			ns, waddrmgr.KeyScopeBIP0084,
+			waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084],
+		)
+
+		return err
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { mgr.Close(); cleanup() })
+
+	return NewStore(dbConn, nil, mgr), mgr, scopedBIP84
+}
+
+// batchTestTx wraps walletdb.ReadWriteTx to simulate single-slot overwriting
+// OnCommit semantics in KVDB backends like Postgres and etcd.
+type batchTestTx struct {
+	walletdb.ReadWriteTx
+
+	onCommit func()
+}
+
+// OnCommit overwrites any previously registered commit callback.
+func (t *batchTestTx) OnCommit(cb func()) {
+	if t.onCommit == nil {
+		t.ReadWriteTx.OnCommit(func() {
+			if t.onCommit != nil {
+				t.onCommit()
+			}
+		})
+	}
+
+	t.onCommit = cb
+}
+
+// ReadWriteBucket returns a wrapped bucket bound to t.
+func (t *batchTestTx) ReadWriteBucket(key []byte) walletdb.ReadWriteBucket {
+	bucket := t.ReadWriteTx.ReadWriteBucket(key)
+	if bucket == nil {
+		return nil
+	}
+
+	return &batchTestBucket{ReadWriteBucket: bucket, tx: t}
+}
+
+// batchTestBucket exposes batchTestTx through Tx().
+type batchTestBucket struct {
+	walletdb.ReadWriteBucket
+
+	tx *batchTestTx
+}
+
+// Tx returns the wrapping batchTestTx.
+func (b *batchTestBucket) Tx() walletdb.ReadWriteTx {
+	return b.tx
+}
+
+// updateSpyDB wraps walletdb.DB with overwriting batchTestTx semantics and
+// records Update calls via mock.Mock.
+type updateSpyDB struct {
+	walletdb.DB
+
+	mock.Mock
+}
+
+// Update forwards to DB inside batchTestTx, records the outcome, and returns
+// the mocked error.
+func (m *updateSpyDB) Update(f func(walletdb.ReadWriteTx) error,
+	reset func()) error {
+
+	err := m.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		return f(&batchTestTx{ReadWriteTx: tx})
+	}, reset)
+	args := m.Called(err)
+
+	return args.Error(0)
+}
+
+// TestCreateImportedAccountsSuccess verifies watch-only shell creation imports
+// 257 accounts across BIP0084, BIP0086, and 1017 in one overwriting write tx.
+func TestCreateImportedAccountsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: wrap store DB expecting one Update and prepare 257 accounts
+	// spanning committed BIP0084 plus fresh BIP0086 and scope 1017.
+	baseStore, mgr, _ := newWatchOnlyAccountStoreFixture(t)
+	spyDB := &updateSpyDB{
+		DB: baseStore.db,
+	}
+	spyDB.On("Update", nil).Return(nil).Once()
+	store := NewStore(spyDB, nil, mgr)
+
+	schema84 := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	schema86 := db.ScopeAddrMap[db.KeyScopeBIP0086]
+	scope1017 := db.KeyScope{Purpose: 1017}
+	num0, fp := uint32(0), uint32(0x11223344)
+
+	master, err := hdkeychain.NewMaster(bytes.Repeat([]byte{0x10}, 32),
+		&chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+
+	xpubRoot, err := master.Neuter()
+	require.NoError(t, err)
+
+	taprootKey, err := xpubRoot.Derive(255)
+	require.NoError(t, err)
+
+	batch := make([]db.CreateImportedAccountParams, 2, 257)
+	batch[0] = db.CreateImportedAccountParams{
+		Scope: db.KeyScopeBIP0084, Name: "default", AccountNumber: &num0,
+		AddrSchema: &schema84, MasterFingerprint: &fp,
+		PublicKey: []byte(xpubRoot.String()),
+	}
+	batch[1] = db.CreateImportedAccountParams{
+		Scope: db.KeyScopeBIP0086, Name: "taproot", AccountNumber: &num0,
+		AddrSchema: &schema86, PublicKey: []byte(taprootKey.String()),
+	}
+
+	for i := range uint32(255) {
+		xpub, deriveErr := xpubRoot.Derive(i)
+		require.NoError(t, deriveErr)
+
+		batch = append(batch, db.CreateImportedAccountParams{
+			Scope: scope1017, Name: fmt.Sprintf("ln-%d", i),
+			AccountNumber: &i, AddrSchema: &schema84,
+			NoChainSync: true, PublicKey: []byte(xpub.String()),
+		})
+	}
+
+	// Act: import all 257 accounts and list committed accounts afterward.
+	got, err := store.CreateImportedAccounts(t.Context(), batch)
+	listed, listErr := store.ListAccounts(
+		t.Context(), db.ListAccountsQuery{SkipBalance: true},
+	)
+
+	// Assert: Update ran once, 257 accounts committed, and metadata matches.
+	require.NoError(t, err)
+	require.NoError(t, listErr)
+	require.Len(t, got, 257)
+	require.Len(t, listed, 257)
+	spyDB.AssertExpectations(t)
+
+	byName := make(map[string]db.AccountInfo, len(listed))
+	for _, acct := range listed {
+		byName[acct.AccountName] = acct
+	}
+
+	require.Equal(t, db.KeyScopeBIP0084, byName["default"].KeyScope)
+	require.Equal(t, &fp, byName["default"].MasterKeyFingerprint)
+	require.Equal(t, db.KeyScopeBIP0086, byName["taproot"].KeyScope)
+
+	lnLast := byName["ln-254"]
+	require.Equal(t, scope1017, lnLast.KeyScope)
+	require.True(t, lnLast.IsImported)
+	require.True(t, lnLast.IsWatchOnly)
+	require.Equal(t, schema84, lnLast.AddrSchema)
+}
+
+// assertKVDBRollbackEmpty verifies cached slot state and persisted accounts
+// remain empty after batch rollback.
+func assertKVDBRollbackEmpty(t *testing.T, store *Store,
+	scoped waddrmgr.AccountStore, slot uint32) {
+
+	t.Helper()
+
+	var cacheErr error
+
+	require.NoError(t, walletdb.View(store.db, func(tx walletdb.ReadTx) error {
+		_, cacheErr = scoped.AccountProperties(
+			tx.ReadBucket(waddrmgr.NamespaceKey), slot,
+		)
+
+		return nil
+	}))
+	require.True(t, waddrmgr.IsError(cacheErr, waddrmgr.ErrAccountNotFound))
+
+	listed, err := store.ListAccounts(
+		t.Context(), db.ListAccountsQuery{SkipBalance: true},
+	)
+	require.NoError(t, err)
+	require.Empty(t, listed)
+}
+
+// TestCreateImportedAccountsRollbackError verifies mid-batch conflicts and
+// terminal commit failures roll back all writes, scopes, and caches.
+func TestCreateImportedAccountsRollbackError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: define shared BIP0084 and scope-1017 entries for rollback
+	// verification on both mid-batch collisions and commit failures.
+	schema84 := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	scope1017 := db.KeyScope{Purpose: 1017}
+	num0 := uint32(0)
+
+	pre84 := db.CreateImportedAccountParams{
+		Scope: db.KeyScopeBIP0084, Name: "pre-84",
+		AccountNumber: &num0, AddrSchema: &schema84,
+		PublicKey: deriveExternalDepth3PubKey(t, 0x30, 0),
+	}
+
+	t.Run("mid-batch conflict invalidates cache", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: open store and reuse an XPub inside fresh scope 1017.
+		store, mgr, scopedBIP84 := newWatchOnlyAccountStoreFixture(t)
+		first := pre84
+		first.Scope, first.Name = scope1017, "first"
+		first.PublicKey = deriveExternalDepth3PubKey(t, 0x31, 0)
+		dup := first
+		dup.Name = "second"
+		num1 := uint32(1)
+		dup.AccountNumber = &num1
+
+		// Act: attempt colliding batch across BIP0084 and scope 1017.
+		batch := []db.CreateImportedAccountParams{pre84, first, dup}
+		got, err := store.CreateImportedAccounts(t.Context(), batch)
+
+		// Assert: collision fails, cache evicts, and 1017 stays closed.
+		require.ErrorIs(t, err, db.ErrAccountIdentityCollision)
+		require.Nil(t, got)
+		assertKVDBRollbackEmpty(t, store, scopedBIP84, num0)
+
+		_, err = mgr.FetchScopedKeyManager(waddrmgr.KeyScope(scope1017))
+		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound))
+	})
+
+	t.Run("commit failure invalidates cache", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: inject a terminal tx.Commit failure via commitFailDB.
+		baseStore, mgr, scopedBIP84 := newWatchOnlyAccountStoreFixture(t)
+		store := NewStore(&commitFailDB{
+			DB: baseStore.db, failNext: true,
+		}, nil, mgr)
+
+		// Act: run batch import failing on tx.Commit.
+		got, err := store.CreateImportedAccounts(t.Context(),
+			[]db.CreateImportedAccountParams{pre84},
+		)
+
+		// Assert: commit error propagates and slot 0 is evicted.
+		require.ErrorIs(t, err, errInjectedCommit)
+		require.Nil(t, got)
+		assertKVDBRollbackEmpty(t, baseStore, scopedBIP84, num0)
 	})
 }

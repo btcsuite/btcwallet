@@ -180,6 +180,15 @@ func CreateImportedAccountWithOps(ctx context.Context,
 
 	// Persist the account override even when EnsureKeyScope reused a scope
 	// with different branch types; scope creation alone cannot retain it.
+	return insertImportedAccountWithOps(ctx, ops, scopeID, params)
+}
+
+// insertImportedAccountWithOps writes one imported account row, persists any
+// optional encrypted secret, and reloads the normalized AccountInfo.
+func insertImportedAccountWithOps(ctx context.Context,
+	ops CreateImportedAccountOps, scopeID int64,
+	params CreateImportedAccountParams) (*AccountInfo, error) {
+
 	insertReq := CreateImportedAccountInsertRequest{
 		ScopeID:           scopeID,
 		AccountNumber:     params.AccountNumber,
@@ -210,4 +219,137 @@ func CreateImportedAccountWithOps(ctx context.Context,
 	}
 
 	return accountInfo, nil
+}
+
+// CreateImportedAccountsOps adds wallet-wide account listing to
+// CreateImportedAccountOps for single-tx batch imported account creation.
+type CreateImportedAccountsOps interface {
+	CreateImportedAccountOps
+
+	// ListWalletAccounts returns committed accounts for identity checks
+	// inside the active write tx without loading balances.
+	ListWalletAccounts(ctx context.Context, walletID uint32) ([]AccountInfo,
+		error)
+}
+
+// ValidateImportedAccountsBatch validates batch invariants (no dry runs,
+// uniform wallet ID, and per-item field validation) before opening a Store
+// write tx. Callers must pass a non-empty slice; Store entry points
+// short-circuit empty batches before calling this helper.
+func ValidateImportedAccountsBatch(params []CreateImportedAccountParams) error {
+	walletID := params[0].WalletID
+	for _, item := range params {
+		if item.DryRun {
+			return fmt.Errorf("batch dry run: %w", ErrInvalidParam)
+		}
+
+		if item.WalletID != walletID {
+			return fmt.Errorf("wallet ID mismatch: %w",
+				ErrInvalidParam)
+		}
+
+		err := item.Validate()
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// CreateImportedAccountsWithOps locks, ensures each unique key scope once,
+// inserts all imported accounts and optional secrets, and checks wallet-wide
+// XPub identity uniqueness in one backend write tx. Callers must pass a
+// non-empty slice validated with ValidateImportedAccountsBatch before opening
+// the transaction.
+func CreateImportedAccountsWithOps(ctx context.Context,
+	params []CreateImportedAccountParams,
+	ops CreateImportedAccountsOps) ([]AccountInfo, error) {
+
+	// Acquire backend wallet lock once before reading existing accounts or
+	// mutating scopes, then check watch-only compatibility for every item.
+	existing, err := prepareBatchImportWallet(ctx, ops, params)
+	if err != nil {
+		return nil, err
+	}
+
+	scopeIDs := make(map[KeyScope]int64)
+	results := make([]AccountInfo, 0, len(params))
+
+	for _, item := range params {
+		scopeID, err := ensureBatchScopeID(ctx, ops, scopeIDs, item)
+		if err != nil {
+			return nil, err
+		}
+
+		accountInfo, err := insertImportedAccountWithOps(
+			ctx, ops, scopeID, item,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		results = append(results, *accountInfo)
+	}
+
+	// Verify XPub identity uniqueness after inserts so database unique
+	// constraints on occupied names retain precedence.
+	err = CheckAccountIdentities(results, existing)
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
+// prepareBatchImportWallet acquires the backend wallet lock, validates
+// watch-only rules across the batch, and loads existing wallet accounts.
+func prepareBatchImportWallet(ctx context.Context,
+	ops CreateImportedAccountsOps,
+	params []CreateImportedAccountParams) ([]AccountInfo, error) {
+
+	walletID := params[0].WalletID
+
+	walletIsWatchOnly, err := ops.PrepareWalletForAccountCreation(
+		ctx, walletID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("wallet watch only: %w", err)
+	}
+
+	for _, item := range params {
+		err = item.ValidateWatchOnly(walletIsWatchOnly)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	existing, err := ops.ListWalletAccounts(ctx, walletID)
+	if err != nil {
+		return nil, fmt.Errorf("list wallet accounts: %w", err)
+	}
+
+	return existing, nil
+}
+
+// ensureBatchScopeID returns the cached key-scope ID or creates it once for
+// the given batch item.
+func ensureBatchScopeID(ctx context.Context, ops CreateImportedAccountsOps,
+	scopeIDs map[KeyScope]int64,
+	item CreateImportedAccountParams) (int64, error) {
+
+	if scopeID, ok := scopeIDs[item.Scope]; ok {
+		return scopeID, nil
+	}
+
+	scopeID, err := ops.EnsureKeyScope(
+		ctx, item.WalletID, item.Scope, item.AddrSchema,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("ensure scope: %w", err)
+	}
+
+	scopeIDs[item.Scope] = scopeID
+
+	return scopeID, nil
 }

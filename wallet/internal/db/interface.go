@@ -310,6 +310,13 @@ type AccountStore interface {
 	CreateImportedAccount(ctx context.Context,
 		params CreateImportedAccountParams) (*AccountInfo, error)
 
+	// CreateImportedAccounts atomically validates and inserts all
+	// imported accounts in a single Store write tx, rolling back every
+	// created scope, row, and secret on error. DryRun entries are
+	// rejected with ErrInvalidParam.
+	CreateImportedAccounts(ctx context.Context,
+		params []CreateImportedAccountParams) ([]AccountInfo, error)
+
 	// GetAccount retrieves information about a specific account,
 	// identified by its name or account number within a given key scope.
 	// It returns an AccountInfo struct containing the account's properties

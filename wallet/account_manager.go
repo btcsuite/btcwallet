@@ -1553,22 +1553,6 @@ func (w *Wallet) handleImportAccount(req importAccountReq) {
 	}
 }
 
-// importAccountInternal is the internal implementation of ImportAccount,
-// allowing Manager.Create to bypass admission and retain internal error
-// identities; only the public entry point applies the wallet error contract.
-func (w *Wallet) importAccountInternal(ctx context.Context,
-	account ImportAccountParams, dryRun bool) (*AccountInfo, error) {
-
-	params, err := importAccountParams(
-		account, w.id, w.cfg.ChainParams, dryRun, w.addrStore == nil,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return w.persistImportedAccount(ctx, params)
-}
-
 // importAccountParams validates the same account input for public imports and
 // Manager preflight. SQL retains the XPub depth-3 account number even when
 // Scope is inferred; deprecated KVDB omits inferred numbers and enforces

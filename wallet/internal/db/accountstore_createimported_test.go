@@ -504,6 +504,8 @@ type mockCreateImportedAccountOps struct {
 
 var _ CreateImportedAccountOps = (*mockCreateImportedAccountOps)(nil)
 
+var _ CreateImportedAccountsOps = (*mockCreateImportedAccountOps)(nil)
+
 // PrepareWalletForAccountCreation implements CreateImportedAccountOps.
 func (m *mockCreateImportedAccountOps) PrepareWalletForAccountCreation(
 	ctx context.Context,
@@ -572,6 +574,20 @@ func (m *mockCreateImportedAccountOps) GetAccountInfoByID(ctx context.Context,
 	return info, args.Error(1)
 }
 
+// ListWalletAccounts implements CreateImportedAccountsOps.
+func (m *mockCreateImportedAccountOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]AccountInfo, error) {
+
+	args := m.Called(ctx, walletID)
+
+	accounts, ok := args.Get(0).([]AccountInfo)
+	if !ok && args.Get(0) != nil {
+		return nil, mockTypeError("ListWalletAccounts result")
+	}
+
+	return accounts, args.Error(1)
+}
+
 // TestCreateImportedAccountParamsValidateWatchOnly verifies the symmetric
 // watch-only invariant rejects mismatched mode imports in both directions.
 func TestCreateImportedAccountParamsValidateWatchOnly(t *testing.T) {
@@ -624,4 +640,134 @@ func TestCreateImportedAccountParamsValidateWatchOnly(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// TestValidateImportedAccountsBatchError verifies batch validation rejects
+// dry runs, mixed wallet IDs, and malformed entries across the batch.
+func TestValidateImportedAccountsBatchError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: derive three failing batches from a valid item, keeping the
+	// first item valid in multi-entry cases to test full-slice checks.
+	dryRunItem := testCreateImportedAccountParams()
+	dryRunItem.DryRun = true
+	otherWalletItem := testCreateImportedAccountParams()
+	otherWalletItem.WalletID = 99
+	missingNameItem := testCreateImportedAccountParams()
+	missingNameItem.Name = ""
+
+	tests := []struct {
+		name    string
+		params  []CreateImportedAccountParams
+		wantErr error
+	}{
+		{
+			name: "batch dry run rejected",
+			params: []CreateImportedAccountParams{
+				dryRunItem,
+			},
+			wantErr: ErrInvalidParam,
+		},
+		{
+			name: "batch wallet mismatch rejected",
+			params: []CreateImportedAccountParams{
+				testCreateImportedAccountParams(),
+				otherWalletItem,
+			},
+			wantErr: ErrInvalidParam,
+		},
+		{
+			name: "batch second item missing name rejected",
+			params: []CreateImportedAccountParams{
+				testCreateImportedAccountParams(),
+				missingNameItem,
+			},
+			wantErr: ErrMissingAccountName,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: use the pre-built batch whose valid first
+			// entry exposes wallet-ID and delegated per-item name
+			// checks on subsequent entries.
+
+			// Act: call ValidateImportedAccountsBatch directly to
+			// run batch admission checks before any write tx opens.
+			err := ValidateImportedAccountsBatch(tc.params)
+
+			// Assert: verify ErrInvalidParam for dry-run or mixed
+			// wallet ID vs ErrMissingAccountName from item checks.
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestCreateImportedAccountsWithOpsSuccess verifies single-tx batch creation
+// locks once, lists once, caches same-scope lookups, and preserves order.
+func TestCreateImportedAccountsWithOpsSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure two same-scope accounts and strict once-only
+	// mock expectations proving scope caching and single lock/list calls.
+	scope1017 := KeyScope{Purpose: 1017}
+	schema84 := ScopeAddrMap[KeyScopeBIP0084]
+	xpubA, xpubB := testAccountXPub(t, 0x11), testAccountXPub(t, 0x22)
+	paramA := CreateImportedAccountParams{
+		WalletID: 7, Name: "acct-a", Scope: scope1017,
+		AddrSchema: &schema84, PublicKey: xpubA,
+	}
+	paramB := paramA
+	paramB.Name, paramB.PublicKey = "acct-b", xpubB
+
+	infoA := &AccountInfo{
+		AccountName: paramA.Name, KeyScope: scope1017,
+		AddrSchema: schema84, PublicKey: xpubA,
+		IsImported: true, IsWatchOnly: true,
+	}
+	infoB := *infoA
+	infoB.AccountName, infoB.PublicKey = paramB.Name, xpubB
+
+	reqA := CreateImportedAccountInsertRequest{
+		ScopeID: 20, Name: paramA.Name, PublicKey: xpubA,
+		AddrSchema: &schema84,
+	}
+	reqB := reqA
+	reqB.Name, reqB.PublicKey = paramB.Name, xpubB
+
+	ops := &mockCreateImportedAccountOps{}
+	ops.On(
+		"PrepareWalletForAccountCreation", mock.Anything, uint32(7),
+	).Return(true, nil).Once()
+	ops.On(
+		"ListWalletAccounts", mock.Anything, uint32(7),
+	).Return([]AccountInfo{}, nil).Once()
+	ops.On(
+		"EnsureKeyScope", mock.Anything, uint32(7), scope1017,
+		&schema84,
+	).Return(int64(20), nil).Once()
+	ops.On("CreateImportedAccount", mock.Anything, reqA).Return(
+		int64(101), nil,
+	).Once()
+	ops.On("GetAccountInfoByID", mock.Anything, int64(101)).Return(
+		infoA, nil,
+	).Once()
+	ops.On("CreateImportedAccount", mock.Anything, reqB).Return(
+		int64(102), nil,
+	).Once()
+	ops.On("GetAccountInfoByID", mock.Anything, int64(102)).Return(
+		&infoB, nil,
+	).Once()
+
+	// Act: execute single-tx batch creation with the mocked ops adapter.
+	got, err := CreateImportedAccountsWithOps(
+		t.Context(), []CreateImportedAccountParams{paramA, paramB}, ops,
+	)
+
+	// Assert: accounts return in order and every mock expectation passed.
+	require.NoError(t, err)
+	require.Equal(t, []AccountInfo{*infoA, infoB}, got)
+	ops.AssertExpectations(t)
 }

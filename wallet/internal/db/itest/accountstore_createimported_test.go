@@ -814,3 +814,139 @@ func TestCreateImportedAccountNumberedCursor(t *testing.T) {
 	require.False(t, next.IsImported)
 	require.Equal(t, slotOne, *next.AccountNumber)
 }
+
+// TestCreateImportedAccountsBatchSuccess verifies SQLite and PostgreSQL
+// atomically import multiple accounts across scopes in one write tx.
+func TestCreateImportedAccountsBatchSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: initialize a wallet and prepare two accounts spanning
+	// BIP0084 (with secret) and custom scope 1017 (watch-only).
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-batch-import-success")
+	schema84 := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	scope1017 := db.KeyScope{Purpose: 1017}
+	num0, fp, wantSecret := uint32(0), uint32(0x12345678), RandomBytes(32)
+
+	master, err := hdkeychain.NewMaster(
+		bytes.Repeat([]byte{0x51}, 32), &chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+
+	xpub84, err := master.Neuter()
+	require.NoError(t, err)
+
+	xpub1017, err := xpub84.Derive(1)
+	require.NoError(t, err)
+
+	xpub84Bytes := []byte(xpub84.String())
+	xpub1017Bytes := []byte(xpub1017.String())
+
+	// Act: run batch import, list accounts, and query the secret row.
+	got, err := store.CreateImportedAccounts(t.Context(),
+		[]db.CreateImportedAccountParams{
+			{
+				WalletID: walletID, Scope: db.KeyScopeBIP0084,
+				Name: "acct-84", AccountNumber: &num0,
+				AddrSchema: &schema84, MasterFingerprint: &fp,
+				PublicKey:           xpub84Bytes,
+				EncryptedPrivateKey: wantSecret,
+			},
+			{
+				WalletID: walletID, Scope: scope1017,
+				Name: "ln-0", AccountNumber: &num0,
+				AddrSchema: &schema84, NoChainSync: true,
+				PublicKey: xpub1017Bytes,
+			},
+		},
+	)
+	listed, listErr := store.ListAccounts(t.Context(), db.ListAccountsQuery{
+		WalletID: walletID, SkipBalance: true,
+	})
+
+	var (
+		secretCount int64
+		secretAcct  uint32
+		secretBytes []byte
+	)
+
+	secretErr := store.DB().QueryRowContext(t.Context(), `
+		SELECT (SELECT count(*) FROM account_secrets),
+		       account_id, encrypted_private_key
+		FROM account_secrets LIMIT 1`,
+	).Scan(&secretCount, &secretAcct, &secretBytes)
+
+	// Assert: both committed accounts and the encrypted secret match.
+	require.NoError(t, err)
+	require.NoError(t, listErr)
+	require.NoError(t, secretErr)
+	require.Len(t, got, 2)
+	require.Len(t, listed, 2)
+	require.NotNil(t, listed[0].AccountID)
+	require.Equal(t, db.KeyScopeBIP0084, listed[0].KeyScope)
+	require.Equal(t, "acct-84", listed[0].AccountName)
+	require.Equal(t, &fp, listed[0].MasterKeyFingerprint)
+	require.Equal(t, schema84, listed[0].AddrSchema)
+	require.Equal(t, xpub84Bytes, listed[0].PublicKey)
+	require.False(t, listed[0].NoChainSync)
+	require.Equal(t, scope1017, listed[1].KeyScope)
+	require.Equal(t, "ln-0", listed[1].AccountName)
+	require.Equal(t, schema84, listed[1].AddrSchema)
+	require.Equal(t, xpub1017Bytes, listed[1].PublicKey)
+	require.True(t, listed[1].NoChainSync)
+	require.Equal(t, int64(1), secretCount)
+	require.Equal(t, *listed[0].AccountID, secretAcct)
+	require.Equal(t, wantSecret, secretBytes)
+}
+
+// TestCreateImportedAccountsBatchRollbackError verifies an intra-batch XPub
+// collision rolls back all accounts, secrets, and key scopes atomically.
+func TestCreateImportedAccountsBatchRollbackError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare a colliding batch with an encrypted secret first.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-batch-import-rollback")
+
+	master, err := hdkeychain.NewMaster(
+		bytes.Repeat([]byte{0x61}, 32), &chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+
+	xpub, err := master.Neuter()
+	require.NoError(t, err)
+
+	dupXPub := []byte(xpub.String())
+	schema84 := db.ScopeAddrMap[db.KeyScopeBIP0084]
+
+	// Act: attempt the colliding batch import and count committed rows.
+	got, err := store.CreateImportedAccounts(t.Context(),
+		[]db.CreateImportedAccountParams{
+			{
+				WalletID: walletID, Scope: db.KeyScopeBIP0084,
+				Name: "first-import", PublicKey: dupXPub,
+				EncryptedPrivateKey: RandomBytes(32),
+			},
+			{
+				WalletID:   walletID,
+				Scope:      db.KeyScope{Purpose: 1017},
+				Name:       "colliding-import",
+				AddrSchema: &schema84, PublicKey: dupXPub,
+			},
+		},
+	)
+
+	var counts [3]int64
+
+	countErr := store.DB().QueryRowContext(t.Context(), `
+		SELECT (SELECT count(*) FROM accounts),
+		       (SELECT count(*) FROM account_secrets),
+		       (SELECT count(*) FROM key_scopes)`,
+	).Scan(&counts[0], &counts[1], &counts[2])
+
+	// Assert: identity collision fails and leaves all three tables empty.
+	require.ErrorIs(t, err, db.ErrAccountIdentityCollision)
+	require.Nil(t, got)
+	require.NoError(t, countErr)
+	require.Equal(t, [3]int64{}, counts)
+}
