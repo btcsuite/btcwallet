@@ -15,24 +15,27 @@ with the pinned startup resources. All 98 configurations measure source
 Each comparison uses **legacy kvdb rescan** as the baseline. Every maintained
 configuration reaches sync readiness faster than legacy on all 14 datasets.
 
-- **Coinbase-only control.** For the small and medium wallets, maintained kvdb
-  is 3.63–12.06× faster and PostgreSQL and SQLite are 20.30–41.65× faster.
-  For the large wallet, PostgreSQL and SQLite are 12.93–40.11× faster and
-  maintained kvdb is 1.63–1.76× faster (4.4–4.7 seconds against 7.7), with
-  about 1.5× more allocations than legacy.
-- **Small wallet.** Compact filters are 45.74–114.35× faster from 0%-hit
-  through 1%-hit and 15.12–18.36× faster at 10%-hit. Full-block sync is
-  2.52–3.25× faster across the four rates.
-- **Medium wallet.** Compact filters are 11.06–68.89× faster across the
-  populated rates. Full-block sync is 2.62–3.36× faster.
-- **Large wallet.** At 0%-hit, compact filters are 8.82–28.30× faster and
-  full-block sync 2.85–3.24× faster. At 1%-hit (trimmed background, 103
-  seconds for legacy) compact filters are 2.11–21.35× faster and full-block
-  sync 1.57–5.32× faster. At 10%-hit (62 seconds for legacy) compact filters
-  are 3.93–9.09× faster and full-block sync 2.15–3.37× faster.
+- **Empty blocks.** These 1,000 blocks hold only their coinbase, an
+  extreme case that shows the per-block cost when there is nothing to
+  scan; real chains rarely look like this. For the small and medium
+  wallets, maintained kvdb is 3.63–12.06× faster and PostgreSQL and SQLite
+  are 20.30–41.65× faster. For the large wallet, PostgreSQL and SQLite are
+  12.93–40.11× faster and maintained kvdb is 1.63–1.76× faster (4.4–4.7
+  seconds against 7.7), with about 1.5× more allocations than legacy.
+- **Small wallet.** Cfilter mode sync is 45.74–114.35× faster from 0%-hit
+  through 1%-hit and 15.12–18.36× faster at 10%-hit. Full-block mode sync
+  is 2.52–3.25× faster across the four rates.
+- **Medium wallet.** Cfilter mode sync is 11.06–68.89× faster across the
+  populated rates. Full-block mode sync is 2.62–3.36× faster.
+- **Large wallet.** At 0%-hit, cfilter mode sync is 8.82–28.30× faster and
+  full-block mode sync 2.85–3.24× faster. At 1%-hit (trimmed background,
+  103 seconds for legacy) cfilter mode sync is 2.11–21.35× faster and
+  full-block mode sync 1.57–5.32× faster. At 10%-hit (62 seconds for
+  legacy) cfilter mode sync is 3.93–9.09× faster and full-block mode sync
+  2.15–3.37× faster.
 - **Large-wallet cost.** Maintained kvdb is the slowest maintained backend
-  at large 1%-hit: 65.5 seconds with full blocks and 48.8 with compact
-  filters, against 19.4–28.2 and 4.8–13.1 for the SQL backends. At large
+  at large 1%-hit: 65.5 seconds in full-block mode and 48.8 in cfilter
+  mode, against 19.4–28.2 and 4.8–13.1 for the SQL backends. At large
   10%-hit it is within 10% of PostgreSQL in both modes, while SQLite is
   fastest. Both datasets schedule 20,400 modeled transactions, of which
   20,200 are relevant to the wallet.
@@ -40,18 +43,22 @@ configuration reaches sync readiness faster than legacy on all 14 datasets.
 ## Contents
 
 - [Small node results](#small-node-results)
-  - [Full-block results](#small-node-full-block-results)
-  - [CFilter results](#small-node-cfilter-results)
+  - [Full-block mode results](#small-node-full-block-mode-results)
+  - [Cfilter mode results](#small-node-cfilter-mode-results)
 - [Medium node results](#medium-node-results)
-  - [Full-block results](#medium-node-full-block-results)
-  - [CFilter results](#medium-node-cfilter-results)
+  - [Full-block mode results](#medium-node-full-block-mode-results)
+  - [Cfilter mode results](#medium-node-cfilter-mode-results)
 - [Large node results](#large-node-results)
-  - [Full-block results](#large-node-full-block-results)
-  - [CFilter results](#large-node-cfilter-results)
+  - [Full-block mode results](#large-node-full-block-mode-results)
+  - [Cfilter mode results](#large-node-cfilter-mode-results)
 - [Block-weight limits](#block-weight-limits)
 
 ## Benchmark Results
 
+- Every configuration syncs all 1,000 blocks. Full-block mode
+  (`SyncMethodFullBlocks`) fetches and scans every block. Cfilter mode
+  (`SyncMethodCFilters`) checks each block's compact filter and fetches
+  only the blocks that match. Legacy kvdb rescan scans every block.
 - `s/op` is the time in seconds for one startup to reach sync readiness.
 - Allocated `MB/op` reports cumulative Go heap allocations during that
   startup in decimal megabytes (1 MB = 1,000,000 bytes).
@@ -61,11 +68,11 @@ configuration reaches sync readiness faster than legacy on all 14 datasets.
 
 ### Small node results
 
-The small node covers the coinbase-only control and all four hit rates.
+The small node covers empty blocks and all four hit rates.
 
-#### Small node full-block results
+#### Small node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -110,9 +117,9 @@ The small node covers the coinbase-only control and all four hit rates.
 | PostgreSQL | 17.016 | 🟢 2.67 | 18,634.27 | 🟢 1.43 | 48,347,742 | 🟢 5.25 |
 | SQLite | 15.548 | 🟢 2.92 | 18,647.18 | 🟢 1.43 | 48,400,205 | 🟢 5.24 |
 
-#### Small node CFilter results
+#### Small node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -162,9 +169,9 @@ The small node covers the coinbase-only control and all four hit rates.
 For the trimmed 0.1%-hit background, see
 [Block-weight limits](#block-weight-limits).
 
-#### Medium node full-block results
+#### Medium node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -209,9 +216,9 @@ For the trimmed 0.1%-hit background, see
 | PostgreSQL | 17.732 | 🟢 2.73 | 18,690.19 | 🟢 1.43 | 48,818,872 | 🟢 5.24 |
 | SQLite | 15.665 | 🟢 3.09 | 18,550.71 | 🟢 1.44 | 49,131,677 | 🟢 5.20 |
 
-#### Medium node CFilter results
+#### Medium node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -261,9 +268,9 @@ For the trimmed 0.1%-hit background, see
 For the 0.1%-hit exclusion and the trimmed 1%-hit background, see
 [Block-weight limits](#block-weight-limits).
 
-#### Large node full-block results
+#### Large node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -299,9 +306,9 @@ For the 0.1%-hit exclusion and the trimmed 1%-hit background, see
 | PostgreSQL | 28.850 | 🟢 2.15 | 19,032.92 | 🟢 1.68 | 53,526,462 | 🟢 6.24 |
 | SQLite | 18.455 | 🟢 3.37 | 19,262.98 | 🟢 1.66 | 56,428,538 | 🟢 5.92 |
 
-#### Large node CFilter results
+#### Large node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -365,7 +372,7 @@ payments.
   cleanup. Saved chain and wallet baselines passed the inventory check.
 - Runs were serial, one dataset at a time. The order of the seven
   configurations rotates by one position for each dataset.
-- For each control (coinbase-only or populated 0%-hit), all three wallet
+- For each control (empty blocks or populated 0%-hit), all three wallet
   sizes mine identical blocks and reach the same target hash. The runner
   prepares and restores each case's target in a separate directory keyed
   by case ID.
