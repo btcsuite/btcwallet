@@ -5,61 +5,60 @@ Bitcoin Core regtest. The hit rate is the share of those blocks that contain
 wallet transactions. Each result is one unprofiled `1x` startup.
 
 Collected on an Apple M4 Pro host (OrbStack, Docker 29.8.2, `linux/arm64`)
-with the pinned startup resources. Measured sources:
-
-- `14f7e3a785d401966d180d8c99d83076118bd561`: the small node, and medium and
-  large 10%-hit.
-- `b73f6d2ef6420fec1fc73943204a478717d899c6`, which only adds case
-  definitions: medium and large coinbase-only and 0%-hit, and medium 1%-hit.
-- `2dfea5470419ce729ef9f2a1919b4002ce574e11`, which only adds trimmed
-  background to fixture mining: large 1%-hit.
-- `b13f6cd824d3870ec392bbe2baeddb8c64f5d1bd`, which only adds a
-  case definition: medium 0.1%-hit.
+with the pinned startup resources. All 98 configurations measure source
+`7f0bcd538958d84d1834aafd30d4bff022cb8f1a`.
 
 [Startup datasets and run instructions](https://github.com/btcsuite/btcwallet/pull/1573).
 
 ## Summary
 
-Each comparison uses **legacy kvdb rescan** as the baseline.
+Each comparison uses **legacy kvdb rescan** as the baseline. Every maintained
+configuration reaches sync readiness faster than legacy on all 14 datasets.
 
-- **Coinbase-only control.** Every maintained backend is faster for the small
-  and medium wallets (1.79–40.29×). For the large wallet, PostgreSQL and
-  SQLite are 5.74–15.63× faster, and maintained kvdb is about 10.6× slower
-  (87 seconds against 8.2).
-- **Small wallet.** Compact filters are 34.56–86.16× faster from 0%-hit
-  through 1%-hit and 6.58–9.25× faster at 10%-hit. Full-block sync is up to
-  1.25× faster across the four rates; PostgreSQL at 0.1%-hit is level with
-  legacy (0.2% slower).
-- **Medium wallet.** Compact filters are 5.22–55.92× faster across the
-  populated rates. Full-block sync ranges from 1.09× slower to 1.33× faster.
-- **Large wallet.** At 0%-hit, PostgreSQL and SQLite compact filters are
-  16.91–18.82× faster and full-block sync is 1.26–1.28× faster, while
-  maintained kvdb is 1.64–2.36× slower. Legacy rescan is fastest once wallet
-  history appears: at 1%-hit (trimmed background, 105 seconds) compact
-  filters are 1.35–3.34× slower and full-block sync 1.74–3.72× slower, and at
-  10%-hit (65 seconds) compact filters are 1.61–5.42× slower and full-block
-  sync 2.18–5.95× slower.
-- **Large-wallet cost.** The SQL backends are slower than legacy on the two
-  large datasets with wallet history. SQL sync times are similar at 1%-hit
-  and 10%-hit. Both schedule 20,400 modeled transactions, of which 20,200
-  are relevant to the wallet. Maintained kvdb takes about 87 seconds on the
-  large coinbase-only control.
+- **Empty blocks.** These 1,000 blocks hold only their coinbase, an
+  extreme case that shows the per-block cost when there is nothing to
+  scan; real chains rarely look like this. For the small and medium
+  wallets, maintained kvdb is 3.63–12.06× faster and PostgreSQL and SQLite
+  are 20.30–41.65× faster. For the large wallet, PostgreSQL and SQLite are
+  12.93–40.11× faster and maintained kvdb is 1.63–1.76× faster (4.4–4.7
+  seconds against 7.7), with about 1.5× more allocations than legacy.
+- **Small wallet.** Cfilter mode sync is 45.74–114.35× faster from 0%-hit
+  through 1%-hit and 15.12–18.36× faster at 10%-hit. Full-block mode sync
+  is 2.52–3.25× faster across the four rates.
+- **Medium wallet.** Cfilter mode sync is 11.06–68.89× faster across the
+  populated rates. Full-block mode sync is 2.62–3.36× faster.
+- **Large wallet.** At 0%-hit, cfilter mode sync is 8.82–28.30× faster and
+  full-block mode sync 2.85–3.24× faster. At 1%-hit (trimmed background,
+  103 seconds for legacy) cfilter mode sync is 2.11–21.35× faster and
+  full-block mode sync 1.57–5.32× faster. At 10%-hit (62 seconds for
+  legacy) cfilter mode sync is 3.93–9.09× faster and full-block mode sync
+  2.15–3.37× faster.
+- **Large-wallet cost.** Maintained kvdb is the slowest maintained backend
+  at large 1%-hit: 65.5 seconds in full-block mode and 48.8 in cfilter
+  mode, against 19.4–28.2 and 4.8–13.1 for the SQL backends. At large
+  10%-hit it is within 10% of PostgreSQL in both modes, while SQLite is
+  fastest. Both datasets schedule 20,400 modeled transactions, of which
+  20,200 are relevant to the wallet.
 
 ## Contents
 
 - [Small node results](#small-node-results)
-  - [Full-block results](#small-node-full-block-results)
-  - [CFilter results](#small-node-cfilter-results)
+  - [Full-block mode results](#small-node-full-block-mode-results)
+  - [Cfilter mode results](#small-node-cfilter-mode-results)
 - [Medium node results](#medium-node-results)
-  - [Full-block results](#medium-node-full-block-results)
-  - [CFilter results](#medium-node-cfilter-results)
+  - [Full-block mode results](#medium-node-full-block-mode-results)
+  - [Cfilter mode results](#medium-node-cfilter-mode-results)
 - [Large node results](#large-node-results)
-  - [Full-block results](#large-node-full-block-results)
-  - [CFilter results](#large-node-cfilter-results)
+  - [Full-block mode results](#large-node-full-block-mode-results)
+  - [Cfilter mode results](#large-node-cfilter-mode-results)
 - [Block-weight limits](#block-weight-limits)
 
 ## Benchmark Results
 
+- Every configuration syncs all 1,000 blocks. Full-block mode
+  (`SyncMethodFullBlocks`) fetches and scans every block. Cfilter mode
+  (`SyncMethodCFilters`) checks each block's compact filter and fetches
+  only the blocks that match. Legacy kvdb rescan scans every block.
 - `s/op` is the time in seconds for one startup to reach sync readiness.
 - Allocated `MB/op` reports cumulative Go heap allocations during that
   startup in decimal megabytes (1 MB = 1,000,000 bytes).
@@ -69,281 +68,281 @@ Each comparison uses **legacy kvdb rescan** as the baseline.
 
 ### Small node results
 
-The small node covers the coinbase-only control and all four hit rates.
+The small node covers empty blocks and all four hit rates.
 
-#### Small node full-block results
+#### Small node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 2.351 | ⚪ 1.00 | 110.06 | ⚪ 1.00 | 754,100 | ⚪ 1.00 |
-| Maintained kvdb | 0.176 | 🟢 13.35 | 25.94 | 🟢 4.24 | 257,357 | 🟢 2.93 |
-| PostgreSQL | 0.351 | 🟢 6.69 | 41.44 | 🟢 2.66 | 332,692 | 🟢 2.27 |
-| SQLite | 0.061 | 🟢 38.58 | 22.39 | 🟢 4.92 | 198,177 | 🟢 3.81 |
+| Legacy kvdb rescan | 1.497 | ⚪ 1.00 | 71.19 | ⚪ 1.00 | 479,055 | ⚪ 1.00 |
+| Maintained kvdb | 0.131 | 🟢 11.43 | 19.58 | 🟢 3.64 | 185,451 | 🟢 2.58 |
+| PostgreSQL | 0.050 | 🟢 30.02 | 15.78 | 🟢 4.51 | 89,436 | 🟢 5.36 |
+| SQLite | 0.036 | 🟢 41.65 | 16.70 | 🟢 4.26 | 110,826 | 🟢 4.32 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 48.498 | ⚪ 1.00 | 26,521.79 | ⚪ 1.00 | 252,830,845 | ⚪ 1.00 |
-| Maintained kvdb | 38.899 | 🟢 1.25 | 22,333.26 | 🟢 1.19 | 140,143,014 | 🟢 1.80 |
-| PostgreSQL | 41.025 | 🟢 1.18 | 21,847.55 | 🟢 1.21 | 136,291,330 | 🟢 1.86 |
-| SQLite | 41.413 | 🟢 1.17 | 22,188.43 | 🟢 1.20 | 140,475,563 | 🟢 1.80 |
+| Legacy kvdb rescan | 47.032 | ⚪ 1.00 | 26,593.38 | ⚪ 1.00 | 253,756,231 | ⚪ 1.00 |
+| Maintained kvdb | 18.686 | 🟢 2.52 | 18,637.08 | 🟢 1.43 | 48,401,561 | 🟢 5.24 |
+| PostgreSQL | 17.820 | 🟢 2.64 | 18,349.08 | 🟢 1.45 | 48,305,570 | 🟢 5.25 |
+| SQLite | 14.462 | 🟢 3.25 | 18,490.34 | 🟢 1.44 | 48,326,943 | 🟢 5.25 |
 
 ##### 0.1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 50.242 | ⚪ 1.00 | 26,558.24 | ⚪ 1.00 | 253,415,868 | ⚪ 1.00 |
-| Maintained kvdb | 44.681 | 🟢 1.12 | 22,446.44 | 🟢 1.18 | 141,236,133 | 🟢 1.79 |
-| PostgreSQL | 50.353 | 🔴 1.00 | 22,040.41 | 🟢 1.20 | 137,804,415 | 🟢 1.84 |
-| SQLite | 48.605 | 🟢 1.03 | 22,543.45 | 🟢 1.18 | 143,996,013 | 🟢 1.76 |
+| Legacy kvdb rescan | 45.417 | ⚪ 1.00 | 26,626.61 | ⚪ 1.00 | 254,330,577 | ⚪ 1.00 |
+| Maintained kvdb | 14.720 | 🟢 3.09 | 18,678.10 | 🟢 1.43 | 49,001,495 | 🟢 5.19 |
+| PostgreSQL | 17.447 | 🟢 2.60 | 18,634.21 | 🟢 1.43 | 48,347,617 | 🟢 5.26 |
+| SQLite | 15.016 | 🟢 3.02 | 18,576.45 | 🟢 1.43 | 48,398,790 | 🟢 5.25 |
 
 ##### 1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 50.716 | ⚪ 1.00 | 26,534.92 | ⚪ 1.00 | 252,972,642 | ⚪ 1.00 |
-| Maintained kvdb | 47.332 | 🟢 1.07 | 22,534.31 | 🟢 1.18 | 141,570,628 | 🟢 1.79 |
-| PostgreSQL | 46.901 | 🟢 1.08 | 21,935.12 | 🟢 1.21 | 136,745,202 | 🟢 1.85 |
-| SQLite | 40.886 | 🟢 1.24 | 22,314.84 | 🟢 1.19 | 141,475,958 | 🟢 1.79 |
+| Legacy kvdb rescan | 44.929 | ⚪ 1.00 | 26,598.42 | ⚪ 1.00 | 253,861,486 | ⚪ 1.00 |
+| Maintained kvdb | 15.718 | 🟢 2.86 | 18,649.14 | 🟢 1.43 | 48,520,245 | 🟢 5.23 |
+| PostgreSQL | 16.962 | 🟢 2.65 | 18,644.56 | 🟢 1.43 | 48,347,636 | 🟢 5.25 |
+| SQLite | 14.828 | 🟢 3.03 | 18,643.60 | 🟢 1.43 | 48,399,482 | 🟢 5.25 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 52.422 | ⚪ 1.00 | 26,538.69 | ⚪ 1.00 | 252,938,996 | ⚪ 1.00 |
-| Maintained kvdb | 43.593 | 🟢 1.20 | 22,289.63 | 🟢 1.19 | 139,708,145 | 🟢 1.81 |
-| PostgreSQL | 45.618 | 🟢 1.15 | 22,064.04 | 🟢 1.20 | 138,035,918 | 🟢 1.83 |
-| SQLite | 43.133 | 🟢 1.22 | 22,240.62 | 🟢 1.19 | 140,964,354 | 🟢 1.79 |
+| Legacy kvdb rescan | 45.360 | ⚪ 1.00 | 26,605.47 | ⚪ 1.00 | 253,838,344 | ⚪ 1.00 |
+| Maintained kvdb | 14.253 | 🟢 3.18 | 18,653.09 | 🟢 1.43 | 48,471,543 | 🟢 5.24 |
+| PostgreSQL | 17.016 | 🟢 2.67 | 18,634.27 | 🟢 1.43 | 48,347,742 | 🟢 5.25 |
+| SQLite | 15.548 | 🟢 2.92 | 18,647.18 | 🟢 1.43 | 48,400,205 | 🟢 5.24 |
 
-#### Small node CFilter results
+#### Small node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 2.351 | ⚪ 1.00 | 110.06 | ⚪ 1.00 | 754,100 | ⚪ 1.00 |
-| Maintained kvdb | 0.177 | 🟢 13.32 | 25.92 | 🟢 4.25 | 275,757 | 🟢 2.73 |
-| PostgreSQL | 0.326 | 🟢 7.20 | 39.06 | 🟢 2.82 | 366,218 | 🟢 2.06 |
-| SQLite | 0.058 | 🟢 40.29 | 17.63 | 🟢 6.24 | 213,757 | 🟢 3.53 |
+| Legacy kvdb rescan | 1.497 | ⚪ 1.00 | 71.19 | ⚪ 1.00 | 479,055 | ⚪ 1.00 |
+| Maintained kvdb | 0.124 | 🟢 12.06 | 20.77 | 🟢 3.43 | 216,108 | 🟢 2.22 |
+| PostgreSQL | 0.049 | 🟢 30.35 | 12.79 | 🟢 5.57 | 120,097 | 🟢 3.99 |
+| SQLite | 0.040 | 🟢 37.54 | 13.69 | 🟢 5.20 | 141,488 | 🟢 3.39 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 48.498 | ⚪ 1.00 | 26,521.79 | ⚪ 1.00 | 252,830,845 | ⚪ 1.00 |
-| Maintained kvdb | 0.985 | 🟢 49.22 | 339.40 | 🟢 78.14 | 680,608 | 🟢 371.48 |
-| PostgreSQL | 0.805 | 🟢 60.22 | 324.96 | 🟢 81.62 | 511,150 | 🟢 494.63 |
-| SQLite | 0.563 | 🟢 86.16 | 312.12 | 🟢 84.97 | 443,138 | 🟢 570.55 |
+| Legacy kvdb rescan | 47.032 | ⚪ 1.00 | 26,593.38 | ⚪ 1.00 | 253,756,231 | ⚪ 1.00 |
+| Maintained kvdb | 0.625 | 🟢 75.28 | 281.86 | 🟢 94.35 | 220,173 | 🟢 1152.53 |
+| PostgreSQL | 0.524 | 🟢 89.77 | 273.78 | 🟢 97.14 | 123,885 | 🟢 2048.32 |
+| SQLite | 0.411 | 🟢 114.35 | 274.52 | 🟢 96.87 | 145,043 | 🟢 1749.52 |
 
 ##### 0.1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 50.242 | ⚪ 1.00 | 26,558.24 | ⚪ 1.00 | 253,415,868 | ⚪ 1.00 |
-| Maintained kvdb | 0.948 | 🟢 53.02 | 407.55 | 🟢 65.17 | 1,470,803 | 🟢 172.30 |
-| PostgreSQL | 1.297 | 🟢 38.74 | 398.20 | 🟢 66.70 | 1,084,187 | 🟢 233.74 |
-| SQLite | 0.680 | 🟢 73.91 | 358.04 | 🟢 74.18 | 818,033 | 🟢 309.79 |
+| Legacy kvdb rescan | 45.417 | ⚪ 1.00 | 26,626.61 | ⚪ 1.00 | 254,330,577 | ⚪ 1.00 |
+| Maintained kvdb | 0.600 | 🟢 75.72 | 340.85 | 🟢 78.12 | 869,926 | 🟢 292.36 |
+| PostgreSQL | 0.816 | 🟢 55.67 | 303.99 | 🟢 87.59 | 216,098 | 🟢 1176.92 |
+| SQLite | 0.467 | 🟢 97.33 | 305.92 | 🟢 87.04 | 267,195 | 🟢 951.85 |
 
 ##### 1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 50.716 | ⚪ 1.00 | 26,534.92 | ⚪ 1.00 | 252,972,642 | ⚪ 1.00 |
-| Maintained kvdb | 1.217 | 🟢 41.67 | 540.57 | 🟢 49.09 | 2,000,949 | 🟢 126.43 |
-| PostgreSQL | 1.467 | 🟢 34.56 | 563.24 | 🟢 47.11 | 2,119,962 | 🟢 119.33 |
-| SQLite | 1.198 | 🟢 42.35 | 555.33 | 🟢 47.78 | 2,211,674 | 🟢 114.38 |
+| Legacy kvdb rescan | 44.929 | ⚪ 1.00 | 26,598.42 | ⚪ 1.00 | 253,861,486 | ⚪ 1.00 |
+| Maintained kvdb | 0.962 | 🟢 46.70 | 496.24 | 🟢 53.60 | 869,087 | 🟢 292.10 |
+| PostgreSQL | 0.982 | 🟢 45.74 | 488.24 | 🟢 54.48 | 696,578 | 🟢 364.44 |
+| SQLite | 0.679 | 🟢 66.16 | 490.13 | 🟢 54.27 | 747,521 | 🟢 339.60 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 52.422 | ⚪ 1.00 | 26,538.69 | ⚪ 1.00 | 252,938,996 | ⚪ 1.00 |
-| Maintained kvdb | 7.967 | 🟢 6.58 | 2,747.64 | 🟢 9.66 | 16,165,904 | 🟢 15.65 |
-| PostgreSQL | 5.669 | 🟢 9.25 | 2,523.09 | 🟢 10.52 | 14,296,394 | 🟢 17.69 |
-| SQLite | 6.754 | 🟢 7.76 | 2,617.61 | 🟢 10.14 | 15,516,641 | 🟢 16.30 |
+| Legacy kvdb rescan | 45.360 | ⚪ 1.00 | 26,605.47 | ⚪ 1.00 | 253,838,344 | ⚪ 1.00 |
+| Maintained kvdb | 2.470 | 🟢 18.36 | 2,054.48 | 🟢 12.95 | 5,144,452 | 🟢 49.34 |
+| PostgreSQL | 2.553 | 🟢 17.77 | 2,049.38 | 🟢 12.98 | 5,020,456 | 🟢 50.56 |
+| SQLite | 3.000 | 🟢 15.12 | 2,051.55 | 🟢 12.97 | 5,071,836 | 🟢 50.05 |
 
 ### Medium node results
 
 For the trimmed 0.1%-hit background, see
 [Block-weight limits](#block-weight-limits).
 
-#### Medium node full-block results
+#### Medium node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 2.542 | ⚪ 1.00 | 143.26 | ⚪ 1.00 | 1,204,176 | ⚪ 1.00 |
-| Maintained kvdb | 1.387 | 🟢 1.83 | 129.79 | 🟢 1.10 | 2,208,418 | 🔴 1.83 |
-| PostgreSQL | 0.334 | 🟢 7.60 | 55.10 | 🟢 2.60 | 444,197 | 🟢 2.71 |
-| SQLite | 0.086 | 🟢 29.45 | 31.00 | 🟢 4.62 | 287,997 | 🟢 4.18 |
+| Legacy kvdb rescan | 2.024 | ⚪ 1.00 | 104.25 | ⚪ 1.00 | 922,465 | ⚪ 1.00 |
+| Maintained kvdb | 0.508 | 🟢 3.99 | 48.98 | 🟢 2.13 | 854,267 | 🟢 1.08 |
+| PostgreSQL | 0.064 | 🟢 31.72 | 24.59 | 🟢 4.24 | 175,186 | 🟢 5.27 |
+| SQLite | 0.051 | 🟢 40.04 | 25.04 | 🟢 4.16 | 191,101 | 🟢 4.83 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 47.403 | ⚪ 1.00 | 26,553.00 | ⚪ 1.00 | 253,270,731 | ⚪ 1.00 |
-| Maintained kvdb | 44.279 | 🟢 1.07 | 22,684.81 | 🟢 1.17 | 144,596,095 | 🟢 1.75 |
-| PostgreSQL | 49.329 | 🔴 1.04 | 22,105.11 | 🟢 1.20 | 138,475,369 | 🟢 1.83 |
-| SQLite | 41.582 | 🟢 1.14 | 22,588.44 | 🟢 1.18 | 144,522,809 | 🟢 1.75 |
+| Legacy kvdb rescan | 45.249 | ⚪ 1.00 | 26,613.12 | ⚪ 1.00 | 254,195,329 | ⚪ 1.00 |
+| Maintained kvdb | 14.743 | 🟢 3.07 | 18,382.28 | 🟢 1.45 | 49,069,956 | 🟢 5.18 |
+| PostgreSQL | 16.286 | 🟢 2.78 | 18,649.00 | 🟢 1.43 | 48,391,312 | 🟢 5.25 |
+| SQLite | 13.728 | 🟢 3.30 | 18,565.42 | 🟢 1.43 | 48,407,214 | 🟢 5.25 |
 
 ##### 0.1%-hit (trimmed background)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 53.378 | ⚪ 1.00 | 29,827.31 | ⚪ 1.00 | 308,128,745 | ⚪ 1.00 |
-| Maintained kvdb | 56.355 | 🔴 1.06 | 26,001.16 | 🟢 1.15 | 198,408,865 | 🟢 1.55 |
-| PostgreSQL | 57.949 | 🔴 1.09 | 22,834.05 | 🟢 1.31 | 143,598,664 | 🟢 2.15 |
-| SQLite | 52.360 | 🟢 1.02 | 23,228.30 | 🟢 1.28 | 150,045,503 | 🟢 2.05 |
+| Legacy kvdb rescan | 48.891 | ⚪ 1.00 | 29,891.66 | ⚪ 1.00 | 309,032,452 | ⚪ 1.00 |
+| Maintained kvdb | 18.663 | 🟢 2.62 | 21,834.79 | 🟢 1.37 | 104,101,244 | 🟢 2.97 |
+| PostgreSQL | 18.205 | 🟢 2.69 | 18,617.20 | 🟢 1.61 | 48,818,807 | 🟢 6.33 |
+| SQLite | 14.539 | 🟢 3.36 | 18,477.55 | 🟢 1.62 | 49,130,745 | 🟢 6.29 |
 
 ##### 1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 48.694 | ⚪ 1.00 | 26,971.83 | ⚪ 1.00 | 260,186,085 | ⚪ 1.00 |
-| Maintained kvdb | 43.528 | 🟢 1.12 | 23,088.76 | 🟢 1.17 | 149,674,331 | 🟢 1.74 |
-| PostgreSQL | 52.250 | 🔴 1.07 | 22,547.76 | 🟢 1.20 | 141,228,636 | 🟢 1.84 |
-| SQLite | 50.485 | 🔴 1.04 | 22,735.10 | 🟢 1.19 | 145,286,291 | 🟢 1.79 |
+| Legacy kvdb rescan | 46.460 | ⚪ 1.00 | 27,029.81 | ⚪ 1.00 | 261,037,001 | ⚪ 1.00 |
+| Maintained kvdb | 15.142 | 🟢 3.07 | 18,976.24 | 🟢 1.42 | 55,073,278 | 🟢 4.74 |
+| PostgreSQL | 17.058 | 🟢 2.72 | 18,609.57 | 🟢 1.45 | 48,818,411 | 🟢 5.35 |
+| SQLite | 14.447 | 🟢 3.22 | 18,701.02 | 🟢 1.45 | 49,130,178 | 🟢 5.31 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 54.098 | ⚪ 1.00 | 26,705.84 | ⚪ 1.00 | 254,873,576 | ⚪ 1.00 |
-| Maintained kvdb | 40.895 | 🟢 1.32 | 22,833.81 | 🟢 1.17 | 144,923,654 | 🟢 1.76 |
-| PostgreSQL | 47.074 | 🟢 1.15 | 22,560.31 | 🟢 1.18 | 141,148,176 | 🟢 1.81 |
-| SQLite | 40.773 | 🟢 1.33 | 22,513.90 | 🟢 1.19 | 142,652,747 | 🟢 1.79 |
+| Legacy kvdb rescan | 48.409 | ⚪ 1.00 | 26,750.03 | ⚪ 1.00 | 255,594,299 | ⚪ 1.00 |
+| Maintained kvdb | 15.250 | 🟢 3.17 | 18,530.56 | 🟢 1.44 | 50,269,529 | 🟢 5.08 |
+| PostgreSQL | 17.732 | 🟢 2.73 | 18,690.19 | 🟢 1.43 | 48,818,872 | 🟢 5.24 |
+| SQLite | 15.665 | 🟢 3.09 | 18,550.71 | 🟢 1.44 | 49,131,677 | 🟢 5.20 |
 
-#### Medium node CFilter results
+#### Medium node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 2.542 | ⚪ 1.00 | 143.26 | ⚪ 1.00 | 1,204,176 | ⚪ 1.00 |
-| Maintained kvdb | 1.418 | 🟢 1.79 | 132.07 | 🟢 1.08 | 2,242,327 | 🔴 1.86 |
-| PostgreSQL | 0.353 | 🟢 7.20 | 56.04 | 🟢 2.56 | 466,636 | 🟢 2.58 |
-| SQLite | 0.122 | 🟢 20.83 | 33.63 | 🟢 4.26 | 328,150 | 🟢 3.67 |
+| Legacy kvdb rescan | 2.024 | ⚪ 1.00 | 104.25 | ⚪ 1.00 | 922,465 | ⚪ 1.00 |
+| Maintained kvdb | 0.558 | 🟢 3.63 | 51.30 | 🟢 2.03 | 890,774 | 🟢 1.04 |
+| PostgreSQL | 0.100 | 🟢 20.30 | 26.92 | 🟢 3.87 | 211,693 | 🟢 4.36 |
+| SQLite | 0.086 | 🟢 23.51 | 27.37 | 🟢 3.81 | 227,602 | 🟢 4.05 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 47.403 | ⚪ 1.00 | 26,553.00 | ⚪ 1.00 | 253,270,731 | ⚪ 1.00 |
-| Maintained kvdb | 2.332 | 🟢 20.33 | 571.76 | 🟢 46.44 | 3,290,250 | 🟢 76.98 |
-| PostgreSQL | 1.122 | 🟢 42.24 | 465.47 | 🟢 57.05 | 1,336,510 | 🟢 189.50 |
-| SQLite | 0.848 | 🟢 55.92 | 457.19 | 🟢 58.08 | 1,351,531 | 🟢 187.40 |
+| Legacy kvdb rescan | 45.249 | ⚪ 1.00 | 26,613.12 | ⚪ 1.00 | 254,195,329 | ⚪ 1.00 |
+| Maintained kvdb | 1.087 | 🟢 41.61 | 370.22 | 🟢 71.89 | 990,449 | 🟢 256.65 |
+| PostgreSQL | 0.772 | 🟢 58.59 | 339.48 | 🟢 78.39 | 311,849 | 🟢 815.12 |
+| SQLite | 0.657 | 🟢 68.89 | 339.71 | 🟢 78.34 | 327,360 | 🟢 776.50 |
 
 ##### 0.1%-hit (trimmed background)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 53.378 | ⚪ 1.00 | 29,827.31 | ⚪ 1.00 | 308,128,745 | ⚪ 1.00 |
-| Maintained kvdb | 6.092 | 🟢 8.76 | 3,933.49 | 🟢 7.58 | 58,735,770 | 🟢 5.25 |
-| PostgreSQL | 6.473 | 🟢 8.25 | 939.43 | 🟢 31.75 | 5,445,502 | 🟢 56.58 |
-| SQLite | 4.521 | 🟢 11.81 | 603.80 | 🟢 49.40 | 3,232,367 | 🟢 95.33 |
+| Legacy kvdb rescan | 48.891 | ⚪ 1.00 | 29,891.66 | ⚪ 1.00 | 309,032,452 | ⚪ 1.00 |
+| Maintained kvdb | 4.422 | 🟢 11.06 | 3,733.46 | 🟢 8.01 | 56,181,465 | 🟢 5.50 |
+| PostgreSQL | 1.737 | 🟢 28.15 | 444.86 | 🟢 67.19 | 887,497 | 🟢 348.21 |
+| SQLite | 0.992 | 🟢 49.29 | 454.81 | 🟢 65.72 | 1,197,176 | 🟢 258.13 |
 
 ##### 1%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 48.694 | ⚪ 1.00 | 26,971.83 | ⚪ 1.00 | 260,186,085 | ⚪ 1.00 |
-| Maintained kvdb | 3.669 | 🟢 13.27 | 1,230.24 | 🟢 21.92 | 11,103,397 | 🟢 23.43 |
-| PostgreSQL | 6.577 | 🟢 7.40 | 1,210.49 | 🟢 22.28 | 7,212,255 | 🟢 36.08 |
-| SQLite | 4.836 | 🟢 10.07 | 829.12 | 🟢 32.53 | 4,578,093 | 🟢 56.83 |
+| Legacy kvdb rescan | 46.460 | ⚪ 1.00 | 27,029.81 | ⚪ 1.00 | 261,037,001 | ⚪ 1.00 |
+| Maintained kvdb | 1.944 | 🟢 23.90 | 956.53 | 🟢 28.26 | 7,574,669 | 🟢 34.46 |
+| PostgreSQL | 1.827 | 🟢 25.42 | 596.01 | 🟢 45.35 | 1,332,089 | 🟢 195.96 |
+| SQLite | 1.458 | 🟢 31.86 | 605.96 | 🟢 44.61 | 1,642,299 | 🟢 158.95 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 54.098 | ⚪ 1.00 | 26,705.84 | ⚪ 1.00 | 254,873,576 | ⚪ 1.00 |
-| Maintained kvdb | 6.502 | 🟢 8.32 | 2,827.73 | 🟢 9.44 | 18,165,196 | 🟢 14.03 |
-| PostgreSQL | 10.365 | 🟢 5.22 | 3,072.70 | 🟢 8.69 | 18,800,778 | 🟢 13.56 |
-| SQLite | 7.996 | 🟢 6.77 | 2,685.94 | 🟢 9.94 | 16,275,194 | 🟢 15.66 |
+| Legacy kvdb rescan | 48.409 | ⚪ 1.00 | 26,750.03 | ⚪ 1.00 | 255,594,299 | ⚪ 1.00 |
+| Maintained kvdb | 3.608 | 🟢 13.42 | 2,187.21 | 🟢 12.23 | 6,941,972 | 🟢 36.82 |
+| PostgreSQL | 3.579 | 🟢 13.52 | 2,118.75 | 🟢 12.63 | 5,513,865 | 🟢 46.35 |
+| SQLite | 2.963 | 🟢 16.34 | 2,129.51 | 🟢 12.56 | 5,825,506 | 🟢 43.88 |
 
 ### Large node results
 
 For the 0.1%-hit exclusion and the trimmed 1%-hit background, see
 [Block-weight limits](#block-weight-limits).
 
-#### Large node full-block results
+#### Large node full-block mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 8.195 | ⚪ 1.00 | 491.79 | ⚪ 1.00 | 5,384,215 | ⚪ 1.00 |
-| Maintained kvdb | 86.697 | 🔴 10.58 | 7,666.55 | 🔴 15.59 | 135,995,708 | 🔴 25.26 |
-| PostgreSQL | 0.524 | 🟢 15.63 | 150.14 | 🟢 3.28 | 1,196,036 | 🟢 4.50 |
-| SQLite | 1.050 | 🟢 7.80 | 112.25 | 🟢 4.38 | 1,147,771 | 🟢 4.69 |
+| Legacy kvdb rescan | 7.721 | ⚪ 1.00 | 451.89 | ⚪ 1.00 | 5,108,298 | ⚪ 1.00 |
+| Maintained kvdb | 4.378 | 🟢 1.76 | 344.66 | 🟢 1.31 | 7,572,860 | 🔴 1.48 |
+| PostgreSQL | 0.216 | 🟢 35.70 | 113.83 | 🟢 3.97 | 1,036,359 | 🟢 4.93 |
+| SQLite | 0.192 | 🟢 40.11 | 109.46 | 🟢 4.13 | 997,485 | 🟢 5.12 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 54.896 | ⚪ 1.00 | 26,875.90 | ⚪ 1.00 | 257,448,208 | ⚪ 1.00 |
-| Maintained kvdb | 129.704 | 🔴 2.36 | 30,044.61 | 🔴 1.12 | 276,905,955 | 🔴 1.08 |
-| PostgreSQL | 43.408 | 🟢 1.26 | 22,030.05 | 🟢 1.22 | 137,740,958 | 🟢 1.87 |
-| SQLite | 42.776 | 🟢 1.28 | 22,545.43 | 🟢 1.19 | 144,128,660 | 🟢 1.79 |
+| Legacy kvdb rescan | 54.951 | ⚪ 1.00 | 26,948.27 | ⚪ 1.00 | 258,349,635 | ⚪ 1.00 |
+| Maintained kvdb | 19.289 | 🟢 2.85 | 18,953.29 | 🟢 1.42 | 55,546,777 | 🟢 4.65 |
+| PostgreSQL | 17.489 | 🟢 3.14 | 18,661.13 | 🟢 1.44 | 49,252,432 | 🟢 5.25 |
+| SQLite | 16.982 | 🟢 3.24 | 18,653.26 | 🟢 1.44 | 49,213,564 | 🟢 5.25 |
 
 ##### 1%-hit (trimmed background)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 104.893 | ⚪ 1.00 | 68,341.31 | ⚪ 1.00 | 932,036,505 | ⚪ 1.00 |
-| Maintained kvdb | 182.587 | 🔴 1.74 | 64,567.79 | 🟢 1.06 | 829,836,582 | 🟢 1.12 |
-| PostgreSQL | 298.359 | 🔴 2.84 | 34,139.93 | 🟢 2.00 | 233,313,848 | 🟢 3.99 |
-| SQLite | 390.516 | 🔴 3.72 | 25,023.29 | 🟢 2.73 | 162,999,534 | 🟢 5.72 |
+| Legacy kvdb rescan | 103.018 | ⚪ 1.00 | 68,404.85 | ⚪ 1.00 | 933,020,436 | ⚪ 1.00 |
+| Maintained kvdb | 65.504 | 🟢 1.57 | 52,012.58 | 🟢 1.32 | 606,228,640 | 🟢 1.54 |
+| PostgreSQL | 28.219 | 🟢 3.65 | 18,963.62 | 🟢 3.61 | 53,527,837 | 🟢 17.43 |
+| SQLite | 19.352 | 🟢 5.32 | 19,263.31 | 🟢 3.55 | 56,428,418 | 🟢 16.53 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 65.004 | ⚪ 1.00 | 32,044.97 | ⚪ 1.00 | 334,107,515 | ⚪ 1.00 |
-| Maintained kvdb | 141.416 | 🔴 2.18 | 35,468.95 | 🔴 1.11 | 340,526,089 | 🔴 1.02 |
-| PostgreSQL | 300.271 | 🔴 4.62 | 35,256.51 | 🔴 1.10 | 241,605,648 | 🟢 1.38 |
-| SQLite | 386.608 | 🔴 5.95 | 24,896.77 | 🟢 1.29 | 160,129,258 | 🟢 2.09 |
+| Legacy kvdb rescan | 62.146 | ⚪ 1.00 | 32,035.27 | ⚪ 1.00 | 334,123,323 | ⚪ 1.00 |
+| Maintained kvdb | 26.884 | 🟢 2.31 | 22,586.33 | 🟢 1.42 | 115,949,038 | 🟢 2.88 |
+| PostgreSQL | 28.850 | 🟢 2.15 | 19,032.92 | 🟢 1.68 | 53,526,462 | 🟢 6.24 |
+| SQLite | 18.455 | 🟢 3.37 | 19,262.98 | 🟢 1.66 | 56,428,538 | 🟢 5.92 |
 
-#### Large node CFilter results
+#### Large node cfilter mode results
 
-##### Coinbase-only control
+##### Empty blocks
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 8.195 | ⚪ 1.00 | 491.79 | ⚪ 1.00 | 5,384,215 | ⚪ 1.00 |
-| Maintained kvdb | 87.461 | 🔴 10.67 | 7,679.99 | 🔴 15.62 | 136,087,271 | 🔴 25.28 |
-| PostgreSQL | 0.929 | 🟢 8.82 | 162.19 | 🟢 3.03 | 1,275,976 | 🟢 4.22 |
-| SQLite | 1.429 | 🟢 5.74 | 125.99 | 🟢 3.90 | 1,240,386 | 🟢 4.34 |
+| Legacy kvdb rescan | 7.721 | ⚪ 1.00 | 451.89 | ⚪ 1.00 | 5,108,298 | ⚪ 1.00 |
+| Maintained kvdb | 4.749 | 🟢 1.63 | 357.94 | 🟢 1.26 | 7,665,005 | 🔴 1.50 |
+| PostgreSQL | 0.597 | 🟢 12.93 | 127.10 | 🟢 3.56 | 1,128,489 | 🟢 4.53 |
+| SQLite | 0.588 | 🟢 13.13 | 122.74 | 🟢 3.68 | 1,089,623 | 🟢 4.69 |
 
 ##### 0%-hit (populated blocks)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 54.896 | ⚪ 1.00 | 26,875.90 | ⚪ 1.00 | 257,448,208 | ⚪ 1.00 |
-| Maintained kvdb | 90.013 | 🔴 1.64 | 8,805.44 | 🟢 3.05 | 141,322,285 | 🟢 1.82 |
-| PostgreSQL | 2.917 | 🟢 18.82 | 1,210.64 | 🟢 22.20 | 5,825,261 | 🟢 44.20 |
-| SQLite | 3.247 | 🟢 16.91 | 1,206.68 | 🟢 22.27 | 6,180,724 | 🟢 41.65 |
+| Legacy kvdb rescan | 54.951 | ⚪ 1.00 | 26,948.27 | ⚪ 1.00 | 258,349,635 | ⚪ 1.00 |
+| Maintained kvdb | 6.228 | 🟢 8.82 | 1,328.97 | 🟢 20.28 | 9,322,622 | 🟢 27.71 |
+| PostgreSQL | 1.942 | 🟢 28.30 | 1,098.23 | 🟢 24.54 | 2,787,310 | 🟢 92.69 |
+| SQLite | 2.204 | 🟢 24.94 | 1,093.86 | 🟢 24.64 | 2,748,435 | 🟢 94.00 |
 
 ##### 1%-hit (trimmed background)
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 104.893 | ⚪ 1.00 | 68,341.31 | ⚪ 1.00 | 932,036,505 | ⚪ 1.00 |
-| Maintained kvdb | 141.134 | 🔴 1.35 | 42,399.40 | 🟢 1.61 | 695,242,953 | 🟢 1.34 |
-| PostgreSQL | 224.280 | 🔴 2.14 | 11,826.18 | 🟢 5.78 | 97,530,141 | 🟢 9.56 |
-| SQLite | 350.044 | 🔴 3.34 | 2,614.59 | 🟢 26.14 | 24,565,033 | 🟢 37.94 |
+| Legacy kvdb rescan | 103.018 | ⚪ 1.00 | 68,404.85 | ⚪ 1.00 | 933,020,436 | ⚪ 1.00 |
+| Maintained kvdb | 48.751 | 🟢 2.11 | 34,628.81 | 🟢 1.98 | 560,649,529 | 🟢 1.66 |
+| PostgreSQL | 13.136 | 🟢 7.84 | 1,731.92 | 🟢 39.50 | 7,704,528 | 🟢 121.10 |
+| SQLite | 4.825 | 🟢 21.35 | 1,814.35 | 🟢 37.70 | 10,605,081 | 🟢 87.98 |
 
 ##### 10%-hit
 
 | Implementation | s/op | Ratio | Allocated MB/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb rescan | 65.004 | ⚪ 1.00 | 32,044.97 | ⚪ 1.00 | 334,107,515 | ⚪ 1.00 |
-| Maintained kvdb | 104.615 | 🔴 1.61 | 15,415.67 | 🟢 2.08 | 219,143,357 | 🟢 1.52 |
-| PostgreSQL | 239.347 | 🔴 3.68 | 14,460.11 | 🟢 2.22 | 114,014,781 | 🟢 2.93 |
-| SQLite | 352.519 | 🔴 5.42 | 4,947.28 | 🟢 6.48 | 38,617,229 | 🟢 8.65 |
+| Legacy kvdb rescan | 62.146 | ⚪ 1.00 | 32,035.27 | ⚪ 1.00 | 334,123,323 | ⚪ 1.00 |
+| Maintained kvdb | 15.794 | 🟢 3.93 | 6,888.87 | 🟢 4.65 | 74,751,962 | 🟢 4.47 |
+| PostgreSQL | 14.702 | 🟢 4.23 | 3,333.05 | 🟢 9.61 | 12,026,107 | 🟢 27.78 |
+| SQLite | 6.834 | 🟢 9.09 | 3,415.96 | 🟢 9.38 | 14,928,596 | 🟢 22.38 |
 
 ## Block-weight limits
 
@@ -371,7 +370,9 @@ payments.
 - Every run matched the target hash and the complete final outpoint and
   value census for its case. Startup timing excludes fixture restore and
   cleanup. Saved chain and wallet baselines passed the inventory check.
-- For each control (coinbase-only or populated 0%-hit), all three wallet
+- Runs were serial, one dataset at a time. The order of the seven
+  configurations rotates by one position for each dataset.
+- For each control (empty blocks or populated 0%-hit), all three wallet
   sizes mine identical blocks and reach the same target hash. The runner
   prepares and restores each case's target in a separate directory keyed
   by case ID.
