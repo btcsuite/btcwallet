@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,14 +138,69 @@ func testSQLiteManager(tb testing.TB) *Manager {
 	return testSQLiteManagerWithChain(tb, createTestChain(tb))
 }
 
+var (
+	sqliteTemplateOnce  sync.Once
+	sqliteTemplateBytes []byte
+	errSQLiteTemplate   error
+)
+
+// getSQLiteTestTemplate returns a pre-migrated SQLite wallet database image
+// created once per process after Manager Stop closes the sole connection pool.
+func getSQLiteTestTemplate() ([]byte, error) {
+	sqliteTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "wallet-sqlite-template-")
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		dbPath := filepath.Join(dir, "template.sqlite")
+		ctx := context.Background()
+
+		mgr, err := NewManager(ctx, ManagerConfig{
+			Backend:     DBBackendSQLite,
+			DataSource:  dbPath,
+			ChainParams: chainParams,
+		})
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		_, err = mgr.Start(ctx)
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		err = mgr.Stop()
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		sqliteTemplateBytes, errSQLiteTemplate = os.ReadFile(dbPath)
+	})
+
+	return sqliteTemplateBytes, errSQLiteTemplate
+}
+
 // testSQLiteManagerWithChain opens a started SQLite Manager like
 // testSQLiteManager, but over the supplied chain source.
 func testSQLiteManagerWithChain(tb testing.TB, chain *bwmock.Chain) *Manager {
 	tb.Helper()
 
+	templateBytes, err := getSQLiteTestTemplate()
+	require.NoError(tb, err)
+
+	dbPath := filepath.Join(tb.TempDir(), "runtime.sqlite")
+	require.NoError(tb, os.WriteFile(dbPath, templateBytes, 0o600))
+
 	m, err := NewManager(context.Background(), ManagerConfig{
 		Backend:     DBBackendSQLite,
-		DataSource:  filepath.Join(tb.TempDir(), "runtime.sqlite"),
+		DataSource:  dbPath,
 		ChainParams: chainParams,
 		ChainSource: chain,
 	})
