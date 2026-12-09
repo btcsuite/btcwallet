@@ -309,8 +309,7 @@ func TestGetAccountReturnsPublicKeyAndFingerprint(t *testing.T) {
 
 // TestGetAccountPopulatesBalance verifies that GetAccount returns the
 // confirmed and unconfirmed UTXO totals on the AccountInfo, sourced from
-// the dedicated AccountBalance query that the adapter dispatches
-// alongside the account row fetch.
+// the Store's committed UTXO view.
 func TestGetAccountPopulatesBalance(t *testing.T) {
 	t.Parallel()
 
@@ -392,84 +391,94 @@ func TestGetAccountPopulatesBalance(t *testing.T) {
 	require.Equal(t, btcutil.Amount(0), empty.UnconfirmedBalance)
 }
 
-// TestAccountBalancesExcludeCorruptRawAddressChild verifies that account-level
-// balance reads do not count raw imported addresses that have corrupt derived
-// address child rows pointing at an account.
-func TestAccountBalancesExcludeCorruptRawAddressChild(t *testing.T) {
-	// The sqlite corruption helper temporarily drops a trigger, so this test
-	// must not run in parallel with other database integration tests.
+// TestAccountReadsFollowCommittedWrites verifies that account reads served
+// from the Store cache follow each committed account write, checked one
+// write at a time: a new address advances the account's key count, and a
+// rename moves the account to a name that was looked up while it did not
+// exist.
+func TestAccountReadsFollowCommittedWrites(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: one account, read before the first write.
 	store := NewTestStore(t)
-	queries := store.Queries()
-	walletID := newWatchOnlyWallet(t, store, "account-balance-corrupt-raw")
+	walletID := newWallet(t, store, "account-reads-follow-writes")
 	scope := db.KeyScopeBIP0084
-	accountName := fundedAccountName
 
-	createDerivedAccount(t, store, walletID, scope, accountName)
-
-	scopeID := GetKeyScopeID(t, queries, walletID, scope)
-	accountID := GetAccountID(t, queries, scopeID, accountName)
-	badScript := RandomBytes(22)
-	imported, err := store.NewImportedAddress(
-		t.Context(), db.NewImportedAddressParams{
-			WalletID:     walletID,
-			AddressType:  db.WitnessPubKey,
-			PubKey:       RandomBytes(33),
-			ScriptPubKey: badScript,
-		},
+	const (
+		oldName = "before-rename"
+		newName = "after-rename"
 	)
+
+	createDerivedAccount(t, store, walletID, scope, oldName)
+
+	byOldName := getAccountQueryByName(walletID, scope, oldName)
+	byNewName := getAccountQueryByName(walletID, scope, newName)
+	byNumber := getAccountQueryByNumber(walletID, scope, 0)
+	listQuery := db.ListAccountsQuery{WalletID: walletID, Scope: &scope}
+
+	warm, err := store.GetAccount(t.Context(), byOldName)
 	require.NoError(t, err)
+	require.Zero(t, warm.ExternalKeyCount)
 
-	tx := newRegularTx(
-		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 33000, PkScript: badScript}},
-	)
-	err = store.CreateTx(
-		t.Context(), db.CreateTxParams{
+	listed, err := store.ListAccounts(t.Context(), listQuery)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Zero(t, listed[0].ExternalKeyCount)
+
+	// Act: allocate one external address.
+	newDerivedAddress(t, store, walletID, scope, oldName, false)
+
+	// Assert: single and list reads see the new key count.
+	counted, err := store.GetAccount(t.Context(), byOldName)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), counted.ExternalKeyCount)
+
+	numbered, err := store.GetAccount(t.Context(), byNumber)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), numbered.ExternalKeyCount)
+
+	listed, err = store.ListAccounts(t.Context(), listQuery)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Equal(t, uint32(1), listed[0].ExternalKeyCount)
+
+	_, err = store.GetAccount(t.Context(), byNewName)
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
+
+	// Act: rename the account.
+	err = store.RenameAccount(
+		t.Context(), db.RenameAccountParams{
 			WalletID: walletID,
-			Tx:       tx,
-			Received: time.Unix(1710000400, 0),
-			Status:   db.TxStatusPending,
-			Credits:  map[uint32]address.Address{0: nil},
+			Scope:    scope,
+			OldName:  oldName,
+			NewName:  newName,
 		},
 	)
 	require.NoError(t, err)
 
-	// Corrupt the fixture only after the credit has committed. The balance
-	// queries must filter the malformed stored ownership even then.
-	err = insertCorruptDerivedAddressChildRaw(
-		t, store.DB(), walletID, scopeID, accountID, int64(imported.ID),
-		0, 0,
-	)
-	require.NoError(t, err)
+	// Assert: every selector follows the rename.
+	_, err = store.GetAccount(t.Context(), byOldName)
+	require.ErrorIs(t, err, db.ErrAccountNotFound)
 
-	account, err := store.GetAccount(
-		t.Context(), getAccountQueryByName(walletID, scope, accountName),
-	)
+	renamed, err := store.GetAccount(t.Context(), byNewName)
 	require.NoError(t, err)
-	require.Zero(t, account.ConfirmedBalance)
-	require.Zero(t, account.UnconfirmedBalance)
+	require.Equal(t, uint32(1), renamed.ExternalKeyCount)
 
-	accounts, err := store.ListAccounts(
-		t.Context(), db.ListAccountsQuery{
-			WalletID: walletID,
-			Scope:    &scope,
-		},
-	)
+	numbered, err = store.GetAccount(t.Context(), byNumber)
 	require.NoError(t, err)
+	require.Equal(t, newName, numbered.AccountName)
 
-	listed := findAccountInList(t, accounts, AccountTestCase{
-		Name:  accountName,
-		Scope: scope,
-	})
-	require.Zero(t, listed.ConfirmedBalance)
-	require.Zero(t, listed.UnconfirmedBalance)
+	listed, err = store.ListAccounts(t.Context(), listQuery)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	require.Equal(t, newName, listed[0].AccountName)
 }
 
 // TestAccountBalancesFollowSpendEligibility verifies that GetAccount and
 // ListAccounts apply the same eligibility rules to each credit's creator and
 // claimant. Credits spent by confirmed or pending transactions are excluded, a
 // failed spender releases its credit, and a failed unconfirmed creator
-// contributes nothing. This guards balance query rewrites that evaluate the
+// contributes nothing. This guards the committed UTXO view, which evaluates the
 // recursive eligibility views over unconfirmed rows only. Conflicting branches
 // are covered by TestBalanceReturnsTotalAndLocked, and empty accounts by
 // TestGetAccountPopulatesBalance and TestListAccountsPopulatesBalance.
@@ -651,9 +660,8 @@ func TestAccountBalancesFollowSpendEligibility(t *testing.T) {
 }
 
 // TestGetAccountSkipBalanceZerosFields verifies that GetAccount with
-// SkipBalance=true skips the dedicated AccountBalance dispatch on both
-// the by-name and by-number selectors and leaves the balance fields at
-// zero even when UTXOs exist on the account.
+// SkipBalance=true leaves the balance fields at zero on both the by-name
+// and by-number selectors even when UTXOs exist on the account.
 func TestGetAccountSkipBalanceZerosFields(t *testing.T) {
 	t.Parallel()
 

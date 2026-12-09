@@ -14,13 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestListAccountsChainSyncOnly verifies the opt-in SQL filter excludes
-// NoChainSync accounts for each selector while default listing stays inclusive.
+// TestListAccountsChainSyncOnly verifies the opt-in ChainSyncOnly filter
+// excludes NoChainSync accounts for each list selector while default listing
+// stays inclusive.
 func TestListAccountsChainSyncOnly(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: exercise each existing SQL selector with the same persisted
-	// policy pair so filtering cannot accidentally apply to only one query.
+	// Arrange: exercise each list selector with the same persisted policy
+	// pair so filtering cannot accidentally apply to only one of them.
 	scope := db.KeyScopeBIP0084
 	ordinaryName, excludedName := "ordinary", "key-only"
 	tests := []struct {
@@ -136,8 +137,7 @@ func TestListAccountsReturnsPublicKey(t *testing.T) {
 
 // TestListAccountsPopulatesBalance verifies that ListAccounts returns
 // confirmed/unconfirmed totals on every returned AccountInfo, sourced
-// from the AccountBalances batch query dispatched alongside the row
-// fetch.
+// from the Store's committed UTXO view.
 func TestListAccountsPopulatesBalance(t *testing.T) {
 	t.Parallel()
 
@@ -245,9 +245,9 @@ func TestListAccountsPopulatesBalance(t *testing.T) {
 }
 
 // TestListAccountsSkipBalanceZerosFields verifies that ListAccounts with
-// SkipBalance=true skips the AccountBalances dispatch on each of the
-// three list selectors (scope-filtered, name-filtered, unfiltered) and
-// returns zero balance fields even when UTXOs exist.
+// SkipBalance=true returns zero balance fields on each of the three list
+// selectors (scope-filtered, name-filtered, unfiltered) even when UTXOs
+// exist.
 func TestListAccountsSkipBalanceZerosFields(t *testing.T) {
 	t.Parallel()
 
