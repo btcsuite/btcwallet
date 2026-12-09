@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,12 @@ type NeutrinoClient struct {
 	scanning   bool
 	finished   bool
 	isRescan   bool
+
+	// stoppingRescan tracks an active rescan joined on restart.
+	stoppingRescan rescanner
+
+	// stoppedRescans holds canceled rescans until WaitForShutdown joins them.
+	stoppedRescans []rescanner
 
 	// The clientMtx synchronizes access to the state variables of the client.
 	//
@@ -139,11 +146,38 @@ func (s *NeutrinoClient) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop replicates the RPC client's Stop method.
-//
-// TODO(mstreet3): The Stop method does not cancel the long-running rescan
-// goroutine.  This is a memory leak.  Stop should shutdown the rescan goroutine
-// and reset the scanning state of the NeutrinoClient to false.
+// cancelActiveRescanLocked cancels any active rescan. Caller must hold
+// clientMtx. s.rescanQuit stays closed and non-nil until replaced so block
+// callbacks selecting on it without clientMtx unblock race-free.
+func (s *NeutrinoClient) cancelActiveRescanLocked() rescanner {
+	if !s.scanning {
+		return nil
+	}
+
+	rescan := s.rescan
+	close(s.rescanQuit)
+	s.scanning = false
+	s.rescan = nil
+	s.rescanErr = nil
+
+	return rescan
+}
+
+// lockIfActive acquires clientMtx and returns true when runQuit still matches
+// the active started run (or stayed nil for pre-Start callers). Otherwise it
+// releases clientMtx before returning false so callers abort without leaking.
+func (s *NeutrinoClient) lockIfActive(runQuit chan struct{}) bool {
+	s.clientMtx.Lock()
+
+	active := s.quit == runQuit && (runQuit == nil || s.started)
+	if !active {
+		s.clientMtx.Unlock()
+	}
+
+	return active
+}
+
+// Stop shuts down the handler and cancels any active or restarting rescan.
 func (s *NeutrinoClient) Stop() {
 	s.clientMtx.Lock()
 	defer s.clientMtx.Unlock()
@@ -152,11 +186,39 @@ func (s *NeutrinoClient) Stop() {
 	}
 	close(s.quit)
 	s.started = false
+	if rescan := s.cancelActiveRescanLocked(); rescan != nil {
+		s.stoppedRescans = append(s.stoppedRescans, rescan)
+	}
+
+	if s.stoppingRescan != nil {
+		s.stoppedRescans = append(s.stoppedRescans, s.stoppingRescan)
+	}
 }
 
-// WaitForShutdown replicates the RPC client's WaitForShutdown method.
+// WaitForShutdown waits until the handler and canceled rescans exit.
 func (s *NeutrinoClient) WaitForShutdown() {
 	s.wg.Wait()
+
+	// Snapshot pending rescans before clearing so concurrent callers also
+	// wait until every canceled rescan finishes exiting.
+	s.clientMtx.Lock()
+	rescans := slices.Clone(s.stoppedRescans)
+	s.clientMtx.Unlock()
+
+	for _, rescan := range rescans {
+		rescan.WaitForShutdown()
+	}
+
+	if len(rescans) == 0 {
+		return
+	}
+
+	// Prune only this joined batch so later Stop additions remain tracked.
+	contains := func(r rescanner) bool { return slices.Contains(rescans, r) }
+
+	s.clientMtx.Lock()
+	s.stoppedRescans = slices.DeleteFunc(s.stoppedRescans, contains)
+	s.clientMtx.Unlock()
 }
 
 // GetBlock replicates the RPC client's GetBlock command.
@@ -432,6 +494,22 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) 
 	return nil, err
 }
 
+// joinPreviousRescan cancels any active rescan and waits for it with clientMtx
+// unlocked, tracking stoppingRescan so concurrent Stop can join it. Caller
+// must hold clientMtx on entry and exit; returns true iff runQuit is active.
+func (s *NeutrinoClient) joinPreviousRescan(runQuit chan struct{}) bool {
+	oldRescan := s.cancelActiveRescanLocked()
+	if oldRescan != nil {
+		s.stoppingRescan = oldRescan
+		s.clientMtx.Unlock()
+		oldRescan.WaitForShutdown()
+		s.clientMtx.Lock()
+		s.stoppingRescan = nil
+	}
+
+	return s.quit == runQuit && s.started
+}
+
 // Rescan replicates the RPC client's Rescan command. Calling Rescan activates
 // unbounded legacy Notifications() buffering for this run; drain
 // Notifications() per its contract.
@@ -452,20 +530,19 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 			"is not started")
 	}
 
+	runQuit := s.quit
+	runEnqueue := s.enqueueNotification
+
 	// Enable unbounded legacy buffering before rescan emits notifications.
 	s.legacyNotificationsActive.Store(true)
-	if s.scanning {
-		// Restart the rescan by killing the existing rescan.
-		close(s.rescanQuit)
-		rescan := s.rescan
+
+	// Stop or a concurrent restart superseded runQuit across the join, so
+	// exit silently instead of launching against a newer generation.
+	if !s.joinPreviousRescan(runQuit) {
 		s.clientMtx.Unlock()
-		rescan.WaitForShutdown()
-		s.clientMtx.Lock()
-		s.rescan = nil
-		s.rescanErr = nil
+		return nil
 	}
-	s.rescanQuit = make(chan struct{})
-	s.scanning = true
+
 	s.finished = false
 	s.lastProgressSent = false
 	s.lastFilteredBlockHeader = nil
@@ -486,23 +563,22 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 	// with state that indicates a "fresh" wallet, we'll send a
 	// notification indicating the rescan has "finished".
 	if header.BlockHash() == *startHash {
-		s.clientMtx.Lock()
+		if !s.lockIfActive(runQuit) {
+			return nil
+		}
+
 		s.finished = true
-		rescanQuit := s.rescanQuit
 		s.clientMtx.Unlock()
 
-		// Release the lock while dispatching the notification since
-		// it's possible for the notificationHandler to be waiting to
-		// acquire it before receiving the notification.
+		// Wait only on runEnqueue and runQuit, omitting rescanQuit so a
+		// canceled prior scan's closed channel cannot abort finish.
 		select {
-		case s.enqueueNotification <- &RescanFinished{
+		case runEnqueue <- &RescanFinished{
 			Hash:   startHash,
 			Height: bestBlock.Height,
 			Time:   header.Timestamp,
 		}:
-		case <-s.quit:
-			return nil
-		case <-rescanQuit:
+		case <-runQuit:
 			return nil
 		}
 	}
@@ -520,7 +596,13 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 		})
 	}
 
-	s.clientMtx.Lock()
+	if !s.lockIfActive(runQuit) {
+		return nil
+	}
+
+	// Allocate s.rescanQuit and mark scanning active only after checks pass.
+	s.rescanQuit = make(chan struct{})
+	s.scanning = true
 	newRescan := s.newRescan(
 		neutrino.NotificationHandlers(rpcclient.NotificationHandlers{
 			OnBlockConnected:         s.onBlockConnected,
@@ -561,12 +643,15 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 
 	s.clientMtx.Lock()
 
-	// If we have a rescan running, we just need to add the appropriate
-	// addresses to the watch list.
+	// Snapshot s.rescan under clientMtx so Stop cannot nil it before Update.
 	if s.scanning {
+		rescan := s.rescan
 		s.clientMtx.Unlock()
-		return s.rescan.Update(neutrino.AddAddrs(addrs...))
+
+		return rescan.Update(neutrino.AddAddrs(addrs...))
 	}
+
+	runQuit := s.quit
 
 	// Release clientMtx around the chain-service lookup while rescanMtx
 	// serializes rescan startup (matching Rescan). Pinning the tip here
@@ -581,7 +666,10 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 			err)
 	}
 
-	s.clientMtx.Lock()
+	if !s.lockIfActive(runQuit) {
+		return nil
+	}
+
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
 
@@ -669,9 +757,9 @@ func (s *NeutrinoClient) SetStartTime(startTime time.Time) {
 	s.clientMtx.Lock()
 	defer s.clientMtx.Unlock()
 
-	// Activation holds this same mutex before callbacks can read startTime.
-	// Readiness and retry hints must not rewrite an already running scan.
-	if s.scanning {
+	// Activation holds this same mutex before callbacks can read startTime;
+	// keep startTime immutable while any rescan is active or unjoined.
+	if s.scanning || s.stoppingRescan != nil || len(s.stoppedRescans) > 0 {
 		return
 	}
 
