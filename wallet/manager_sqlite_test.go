@@ -31,7 +31,7 @@ func TestChangeAllocationSQLiteNoChainSync(t *testing.T) {
 	// Arrange: create an excluded account in a real SQLite wallet.
 	m := testSQLiteManager(t)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	chainMock, ok := w.cfg.Chain.(*bwmock.Chain)
@@ -88,7 +88,7 @@ func TestChangeWatchFailureSQLiteKeepsChange(t *testing.T) {
 	chainMock := bwmock.NewGenesisChain(t, true)
 	m := testSQLiteManagerWithChain(t, chainMock)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -233,7 +233,7 @@ func createSQLiteWallet(t *testing.T, chain *bwmock.Chain) *Wallet {
 
 	m := testSQLiteManagerWithChain(t, chain)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, w.Unlock(t.Context(), UnlockRequest{
 		Passphrase: params.PrivatePassphrase, Timeout: -1,
@@ -342,7 +342,7 @@ func TestManagerCreateUsesCommittedWalletRow(t *testing.T) {
 
 	// Act: Create through Manager, including its mandatory runtime startup,
 	// with a birthday row that cannot supply the committed identity.
-	w, err := testSQLManager(t, store).Create(params)
+	w, err := testSQLManager(t, store).Create(t.Context(), params)
 
 	// Assert: Verify the returned Wallet uses the committed row ID and the
 	// required Store call was consumed exactly once.
@@ -393,7 +393,7 @@ func TestManagerCreateShellImportsInSQLGenesis(t *testing.T) {
 	m := testSQLManager(t, store)
 
 	// Act: Create the shell.
-	_, err = m.Create(params)
+	_, err = m.Create(t.Context(), params)
 
 	// Assert: The import went only through genesis.
 	require.NoError(t, err)
@@ -430,9 +430,9 @@ func TestManagerSQLiteShellGenesisRollbackAllowsRetry(t *testing.T) {
 	}
 
 	// Act: Create the shell, then retry it with the name corrected.
-	_, createErr := m.Create(params)
+	_, createErr := m.Create(t.Context(), params)
 	params.InitialAccounts[1].Name = "second"
-	w, retryErr := m.Create(params)
+	w, retryErr := m.Create(t.Context(), params)
 
 	// Assert: The refusal kept neither the wallet name nor a cached Wallet,
 	// so the retry commits the shell with both imports.
@@ -499,7 +499,7 @@ func TestManagerSQLiteCreatePublishes(t *testing.T) {
 	params := sqliteCreateParams(t)
 	m := testSQLiteManager(t)
 
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	repeated, startErr := m.Start(t.Context())
 
 	require.NoError(t, err)
@@ -550,7 +550,7 @@ func TestManagerSQLiteCreatePersistsDefaultsBeforeSync(t *testing.T) {
 
 	// Act: Create the spendable SQLite wallet and capture the durable
 	// accounts visible when the syncer starts.
-	_, err := m.Create(params)
+	_, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	accounts := <-observed
@@ -590,7 +590,7 @@ func TestManagerSQLiteCreateWatchOnlyStartsEmpty(t *testing.T) {
 	}
 
 	// Act: Create the watch-only wallet and read its persisted accounts.
-	shell, err := m.Create(params)
+	shell, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	accounts, err := shell.ListAccounts(t.Context())
@@ -638,7 +638,7 @@ func TestManagerSQLiteCreateWatchOnlyRejectsEmptyPrivatePassphrase(
 	t.Parallel()
 
 	m := testSQLiteManager(t)
-	w, err := m.Create(CreateWalletParams{
+	w, err := m.Create(t.Context(), CreateWalletParams{
 		Name:      testWalletName,
 		Mode:      ModeShell,
 		WatchOnly: true,
@@ -739,7 +739,7 @@ func TestManagerSQLiteReopenDerivesAddress(t *testing.T) {
 	m := testSQLiteManagerWithChain(t, chainMock)
 
 	params := sqliteCreateParams(t)
-	original, err := m.Create(params)
+	original, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, m.Stop())
 

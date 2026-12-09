@@ -97,16 +97,28 @@ or a replacement lookup. A retained Wallet pointer is inert after Manager Stop.
 
 ### 3.3 Create and publication
 
-`Manager.Create(ctx, ...)` is accepted only after Create serialization and a
-Running recheck. It durably creates, assembles, privately starts, and then
-publishes the exact fully started pointer. An incomplete candidate is never
-visible in the active set. The Wallet-set lock protects only publication and
-set mutation; durable creation, assembly, and private startup run without it.
+`Manager.Create(ctx, params)` is accepted only after Create serialization and
+a Running recheck. Caller cancellation remains effective until the backend
+claims the first genesis mutation, after write admission. An unclaimed
+cancellation leaves no durable or cached Wallet. Legacy kvdb acquisition and
+synchronous key derivation may delay observing it. After the claim, Manager
+settles creation under a bounded work context and the caller waits for the
+result. The cooperative work deadline starts at Manager admission and covers
+genesis and private Wallet startup. If startup fails after commit, including
+when the deadline expires, Manager shuts down and closes Store. Manager
+publishes the exact fully started pointer with a runtime lifetime independent
+of the work context. An incomplete candidate is never visible in the active
+set. The Wallet-set lock protects publication and set mutation. Durable
+creation, assembly, and private startup run outside that lock.
 
 After a proven commit and start failure, Create joins the candidate. One
 bounded reconciliation is allowed only when an exact durable reread matches
 the accepted Create, all Store and worker results are determinate, and one
 fresh candidate fully starts. Success publishes that pointer.
+
+An ambiguous SQL genesis commit returns `ErrIndeterminateCommit` and a nil
+Wallet. Manager starts terminal shutdown. A fresh Manager is required after
+the caller has resolved the durable outcome.
 
 Mismatch, indeterminate state, or fresh-start failure fixes that exact error
 and enters or observes Stopping. Create stops and joins all unpublished

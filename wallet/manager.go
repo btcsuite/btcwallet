@@ -449,6 +449,8 @@ func (m *Manager) Stop() error {
 
 // createWalletReq transfers creation and its result to the runtime owner.
 type createWalletReq struct {
+	//nolint:containedctx // Carry the caller through write admission.
+	ctx    context.Context
 	params CreateWalletParams
 	resp   chan createWalletResp
 }
@@ -498,12 +500,33 @@ func validateManagedWalletName(name string) error {
 	return nil
 }
 
+// walletCreateTimeout bounds cooperative Manager-owned creation and startup.
+const walletCreateTimeout = time.Minute
+
 // Create persists, starts and publishes one Wallet while Manager is active.
-// An inactive Manager returns ErrManagerStopped before validating the request.
-// Duplicates return ErrWalletExists without changing the existing Wallet.
+// An inactive Manager rejects admission with ErrManagerStopped.
+// Caller cancellation wins until the backend claims the admitted write,
+// immediately before the first genesis mutation. After the claim, Create
+// waits for the Manager-owned result. The returned Wallet has its own runtime
+// lifetime. Legacy kvdb writer acquisition and key derivation may delay
+// cancellation.
 //
-// TODO(yy): Add caller context with atomic creation in the context follow-up.
-func (m *Manager) Create(params CreateWalletParams) (*Wallet, error) {
+// A one-minute work deadline starts at Manager admission and includes private
+// Wallet startup. A startup failure after commit, including deadline
+// expiration, stops the Manager and closes its Store.
+//
+// ErrIndeterminateCommit means SQL genesis may have committed. Create returns
+// a nil Wallet and stops the Manager. Resolve the durable outcome before
+// retrying with a fresh Manager.
+// Duplicates return ErrWalletExists without changing the existing Wallet.
+func (m *Manager) Create(ctx context.Context, params CreateWalletParams) (
+	*Wallet, error) {
+
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
 	if !m.started.Load() {
 		return nil, ErrManagerStopped
 	}
@@ -511,12 +534,16 @@ func (m *Manager) Create(params CreateWalletParams) (*Wallet, error) {
 	// Cancellation releases callers waiting to send. Once transferred,
 	// creation settles its result before the owner can close storage.
 	req := createWalletReq{
+		ctx:    ctx,
 		params: params,
 		resp:   make(chan createWalletResp, 1),
 	}
 
 	select {
 	case m.requestChan <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+
 	case <-m.lifetimeCtx.Done():
 		return nil, ErrManagerStopped
 	}
@@ -528,26 +555,61 @@ func (m *Manager) Create(params CreateWalletParams) (*Wallet, error) {
 	return result.wallet, result.err
 }
 
+// admitCreate checks whether a queued request can touch the cache and Store.
+// A ready queue send can race Stop or caller cancellation.
+func (m *Manager) admitCreate(ctx context.Context, name string) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if m.lifetimeCtx.Err() != nil {
+		return ErrManagerStopped
+	}
+
+	if name != "" && m.wallets[name] != nil {
+		return fmt.Errorf("wallet %q: %w", name, ErrWalletExists)
+	}
+
+	return nil
+}
+
 // handleCreateWalletReq replies on every path. It returns an error only after
 // terminal candidate cleanup, so the owner exits without accepting more work.
 func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
-	params := req.params
-	if params.Name != "" && m.wallets[params.Name] != nil {
-		req.resp <- createWalletResp{err: fmt.Errorf(
-			"wallet %q: %w", params.Name, ErrWalletExists,
-		)}
+	err := m.admitCreate(req.ctx, req.params.Name)
+	if err != nil {
+		req.resp <- createWalletResp{err: err}
 
 		return nil
 	}
 
-	// Accepted preparation failures return through the response. Only a
-	// known candidate's initialization failure terminates the owner below.
-	ctx := context.WithoutCancel(m.lifetimeCtx)
+	// Stop joins the owner before closing storage. Its admission signal
+	// must not cancel work that the owner has already admitted.
+	ctx, cancel := context.WithTimeout(
+		context.WithoutCancel(m.lifetimeCtx), walletCreateTimeout,
+	)
+	defer cancel()
 
-	wallet, pendingImports, err := m.createWallet(ctx, params)
+	admission, release := db.NewWalletCreateAdmission(req.ctx, ctx)
+	defer release()
+
+	wallet, pendingImports, err := m.createWallet(
+		req.ctx, req.params, admission,
+	)
 	if err != nil {
-		// Expose backend duplicates without changing private preparation.
-		if errors.Is(err, db.ErrWalletExists) {
+		callerErr := admission.CallerError()
+		switch {
+		case errors.Is(err, db.ErrIndeterminateCommit):
+			// Unknown genesis cannot be included in the active Wallet
+			// set. Stop without another write or a readback attempt.
+			err = fmt.Errorf("%w: %s", ErrIndeterminateCommit, err.Error())
+			return m.failCreate(req, nil, err)
+
+		case callerErr != nil:
+			err = callerErr
+
+		case errors.Is(err, db.ErrWalletExists):
 			err = fmt.Errorf("%w: %w", ErrWalletExists, err)
 		}
 
@@ -558,27 +620,12 @@ func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
 
 	err = wallet.importInitialAccounts(ctx, pendingImports)
 	if err != nil {
-		// Serialize cleanup with Start. Stop may have claimed shutdown;
-		// it joins us and observes closed storage, avoiding double disposal.
-		m.Lock()
-		err = errors.Join(err, m.stopWallets([]*Wallet{wallet}))
-		m.Unlock()
-
-		req.resp <- createWalletResp{err: err}
-
-		return err
+		return m.failCreate(req, []*Wallet{wallet}, err)
 	}
 
 	err = wallet.start(ctx)
 	if err != nil {
-		// Failed startup needs the same serialized disposal and reply.
-		m.Lock()
-		err = errors.Join(err, m.stopWallets([]*Wallet{wallet}))
-		m.Unlock()
-
-		req.resp <- createWalletResp{err: err}
-
-		return err
+		return m.failCreate(req, []*Wallet{wallet}, err)
 	}
 
 	m.wallets[wallet.cfg.Name] = wallet
@@ -587,27 +634,28 @@ func (m *Manager) handleCreateWalletReq(req createWalletReq) error {
 	return nil
 }
 
+// failCreate settles terminal cleanup before replying to the admitted Create.
+// Stop joins the owner and observes released storage, avoiding double disposal.
+func (m *Manager) failCreate(req createWalletReq, candidates []*Wallet,
+	err error) error {
+
+	m.Lock()
+	err = errors.Join(err, m.stopWallets(candidates))
+	m.Unlock()
+
+	req.resp <- createWalletResp{err: err}
+
+	return err
+}
+
 // createWallet validates and prepares a durable candidate. It also returns the
 // initial imports the backend left for the caller to persist. Its caller owns
 // initialization and cleanup; preparation errors never expose a partial Wallet.
 func (m *Manager) createWallet(ctx context.Context,
-	params CreateWalletParams) (*Wallet, []ImportAccountParams, error) {
+	params CreateWalletParams, admission *db.WalletCreateAdmission) (
+	*Wallet, []ImportAccountParams, error) {
 
-	// Validate identity before key derivation or Store work can produce a less
-	// useful error or side effect.
-	err := validateManagedWalletName(params.Name)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	err = params.validate(&m.config.ChainParams)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	// Reject bad import inputs before persistence can turn their errors into
-	// a shutdown of the Manager and its running Wallets.
-	imports, err := m.prepareInitialAccounts(params.InitialAccounts)
+	imports, err := m.prepareWalletCreation(ctx, params)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -637,7 +685,14 @@ func (m *Manager) createWallet(ctx context.Context,
 		walletCfg.RecoveryWindow = *params.RecoveryWindow
 	}
 
-	data, err := m.backend.create(ctx, params, rootKey, imports)
+	err = ctx.Err()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	data, err := m.backend.create(
+		params, rootKey, imports, admission,
+	)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -650,10 +705,38 @@ func (m *Manager) createWallet(ctx context.Context,
 	return wallet, params.InitialAccounts, nil
 }
 
+// prepareWalletCreation validates the wallet and its initial imports before
+// deriving the root key or touching the backend.
+func (m *Manager) prepareWalletCreation(ctx context.Context,
+	params CreateWalletParams) ([]db.CreateImportedAccountParams, error) {
+
+	err := validateManagedWalletName(params.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	err = params.validateContext(ctx, &m.config.ChainParams)
+	if err != nil {
+		return nil, err
+	}
+
+	imports, err := m.prepareInitialAccounts(ctx, params.InitialAccounts)
+	if err != nil {
+		return nil, err
+	}
+
+	err = ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	return imports, nil
+}
+
 // prepareInitialAccounts checks resolved scope and script ownership before
 // backend access, sharing import validation and the Store's collision rules.
 // It returns the Store requests for a backend that commits them at genesis.
-func (m *Manager) prepareInitialAccounts(
+func (m *Manager) prepareInitialAccounts(ctx context.Context,
 	accounts []ImportAccountParams) ([]db.CreateImportedAccountParams,
 	error) {
 
@@ -664,6 +747,11 @@ func (m *Manager) prepareInitialAccounts(
 	prepared := make([]db.CreateImportedAccountParams, 0, len(accounts))
 
 	for _, account := range accounts {
+		err := ctx.Err()
+		if err != nil {
+			return nil, err
+		}
+
 		params, err := importAccountParams(
 			account, 0, &m.config.ChainParams, false,
 			m.config.Backend != DBBackendKVDB,
@@ -738,14 +826,21 @@ func (w *Wallet) importInitialAccounts(ctx context.Context,
 	return nil
 }
 
-// validate checks the creation mode and imported-root identity against the
-// Manager network before key preparation or dependency access.
+// validateContext checks the creation mode and imported-root identity against
+// the Manager network before key preparation or dependency access.
 //
 // We skip cyclop because this method performs exhaustive validation of
 // mutually exclusive fields across all creation modes.
 //
 //nolint:cyclop
-func (p *CreateWalletParams) validate(chainParams *chaincfg.Params) error {
+func (p *CreateWalletParams) validateContext(ctx context.Context,
+	chainParams *chaincfg.Params) error {
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
 	// Refuse invalid lookahead before root derivation or Store mutation can
 	// leave an identity that cannot complete startup.
 	if p.RecoveryWindow != nil && *p.RecoveryWindow > MaxRecoveryWindow {
@@ -842,7 +937,7 @@ func (p *CreateWalletParams) validate(chainParams *chaincfg.Params) error {
 				"ModeShell", ErrWalletParams)
 		}
 
-		return validateInitialAccountKeys(p.InitialAccounts)
+		return validateInitialAccountKeys(ctx, p.InitialAccounts)
 
 	case ModeUnknown:
 		fallthrough
@@ -855,8 +950,15 @@ func (p *CreateWalletParams) validate(chainParams *chaincfg.Params) error {
 }
 
 // validateInitialAccountKeys requires public keys for shell account imports.
-func validateInitialAccountKeys(accounts []ImportAccountParams) error {
+func validateInitialAccountKeys(ctx context.Context,
+	accounts []ImportAccountParams) error {
+
 	for i, account := range accounts {
+		err := ctx.Err()
+		if err != nil {
+			return err
+		}
+
 		switch {
 		case account.XPub == nil:
 			return fmt.Errorf("%w: account %d needs XPub", ErrWalletParams, i)

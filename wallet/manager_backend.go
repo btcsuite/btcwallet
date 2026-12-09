@@ -25,9 +25,9 @@ type managerBackend interface {
 	// create persists only identity and initialization data; runtime policy
 	// remains outside the backend and is applied by Manager assembly. A
 	// backend that commits imports with the wallet sets importsCommitted.
-	create(ctx context.Context, params CreateWalletParams,
-		rootKey *hdkeychain.ExtendedKey,
-		imports []db.CreateImportedAccountParams) (*walletData, error)
+	create(params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
+		imports []db.CreateImportedAccountParams,
+		admission *db.WalletCreateAdmission) (*walletData, error)
 
 	// close releases the database and any live managers owned by the backend.
 	close() error
