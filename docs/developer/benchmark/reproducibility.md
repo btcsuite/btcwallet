@@ -112,6 +112,57 @@ and one diagnostic sample for large-node. The
 [listing schedule](#listaddresses-collection) gives the call counts and
 run order.
 
+## Full write collection
+
+Historical reproduction of the published write reports uses a worktree
+checked out at their exact measured revision
+(`9a0d5fe025d0ffd55d9ee266c3a4c2e92c07317d`) against the prebuilt `v1`
+fixture volume (`btcwallet-bench-fixtures-v1`), keeping saved snapshots
+read-only across private restorations. Check that the checkout's SQLite schema
+hash matches the saved snapshot directory before launching; newer commits that
+modify SQLite migrations (such as adding `transactions.id AUTOINCREMENT` on
+`master`) produce a different schema key and trigger fixture regeneration rather
+than reusing the published `v1` SQLite snapshot:
+
+```sh
+bench_schema_key=$(cat wallet/internal/sql/sqlite/bootstrap/*.sql \
+  wallet/internal/sql/sqlite/migrations/*.sql | shasum -a 256 | cut -d ' ' -f 1)
+docker run --rm -v "${BENCH_FIXTURE_VOLUME:-btcwallet-bench-fixtures-v1}:/fixtures:ro" \
+  alpine test -f "/fixtures/lnd-wallet/v1/$bench_schema_key/sqlite/small-node.db"
+```
+
+- **Small-node and medium-node (`db=all`):** `db=all` automatically expands to
+  all eight four-backend rotations (`LKPS KPSL PSLK SLKP PKLS KLSP LSPK SPKL`)
+  for the nine legacy-matched APIs, and all six three-backend permutations
+  (`KPS PSK SKP KSP SPK PKS`) for `allocate-next-key` and
+  `delete-unconfirmed-tx`.
+- **Large-node (scalar backend invocations):** Because `db=all` always expands
+  to 8 or 6 passes regardless of case, `large-node` runs explicit scalar
+  `db=<backend>` invocations across the four-pass prefix (`LKPS KPSL PSLK SLKP`,
+  16 runs per legacy-matched API) or three-pass prefix (`KPS PSK SKP`, 9 runs
+  for maintained-only APIs), placing each backend in every position once:
+
+```sh
+for round in "legacy kvdb postgres sqlite" "kvdb postgres sqlite legacy" \
+             "postgres sqlite legacy kvdb" "sqlite legacy kvdb postgres"; do
+  for backend in $round; do
+    BENCH_FIXTURE_VOLUME=btcwallet-bench-fixtures-v1 \
+      make bench method=broadcast db="$backend" case=large-node duration=20x
+  done
+done
+```
+
+- **Sampling counts:** Reset-free `label-tx` uses the default `3s` target.
+  All ten callback-bearing write APIs (`broadcast`, `new-address`,
+  `allocate-next-key`, `lease-output`, `release-output`, `create-transaction`,
+  `fund-psbt`, `delete-unconfirmed-tx`, `new-account`, `import-account`) run
+  with fixed `duration=20x` across all backends (1 untimed warmup plus 20
+  measured calls per sample) so untimed `fsync` resets and KVDB account scans
+  stay bounded near baseline.
+- **Run manifest verification:** Each invocation records wall-clock start/end
+  and elapsed seconds, rotation order, actual `N`, printed `HEAD` SHA, and
+  pre/post fixture volume checksums before aggregating unrounded medians.
+
 ## Run and repeat
 
 Run from the repository root with Docker available, including its socket for
@@ -129,10 +180,15 @@ BENCH_PACKAGE=./wallet BENCH_CASE='^$' \
   make bench method=compile-only db=kvdb case=smoke
 ```
 
-Installed consumers can use `list-unspent`, `get-utxo`, `list-addresses`,
+Installed read consumers can use `list-unspent`, `get-utxo`, `list-addresses`,
 `get-address-info`, `get-tx`, `list-txns`, `get-account` or `list-accounts`.
-Select `db=legacy|kvdb|sqlite|postgres`. Explicit inputs take precedence and
-select one leaf; collection shortcuts require an installed method selector.
+Installed write consumers can use `broadcast`, `new-address`,
+`allocate-next-key`, `lease-output`, `release-output`, `create-transaction`,
+`fund-psbt`, `label-tx`, `delete-unconfirmed-tx`, `new-account` or
+`import-account`. Select `db=legacy|kvdb|sqlite|postgres` (`allocate-next-key`
+and `delete-unconfirmed-tx` reject `db=legacy`). Explicit inputs take
+precedence and select one leaf; collection shortcuts require an installed
+method selector.
 
 Use one affected backend and the default `smoke` case during development.
 Complete review and obtain run approval before full preparation or measurement.
