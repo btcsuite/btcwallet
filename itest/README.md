@@ -59,10 +59,10 @@ The log directory path is printed when it is created.
 
 ## Release Compatibility Checks
 
-After this workflow is present on `sql-wallet`, cut a release branch such as
-`v0.19-branch` from the maintained commit and push the version bump there. Every
-push to `v0.*-branch`, including later fixes without a version change, starts
-**Release checks** automatically. Ordinary pull requests keep normal CI.
+Cut a release branch from `master` such as `v0.19-branch` from the maintained
+commit and push the version bump there. Every push to `v0.*-branch`, including
+later fixes without a version change, starts **Release checks** automatically.
+Ordinary pull requests keep normal CI.
 
 A release run calls the full normal CI workflow at the same candidate commit:
 static/generated checks, lint, unit/race tests, database integration tests and
@@ -82,6 +82,6 @@ candidate changes, wait for the new push's checks before tagging it. These
 checks do not create tags, build release artifacts or publish releases.
 
 Use Actions' rerun operation to retry the same tested commit. Manual dispatch
-for a selected ref is also available once `release.yml` exists on the default
+for a selected ref is also available because `release.yml` is on the default
 branch, `master`. Automatic release-branch pushes only require the workflow
 on that branch; they do not depend on manual-dispatch registration on master.

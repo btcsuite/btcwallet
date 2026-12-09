@@ -9,9 +9,13 @@ Welcome to the `btcwallet` knowledge base. This file defines the global project
 - If guidance conflicts, prefer the stricter rule and match nearby code.
 
 ## OVERVIEW
-`btcwallet` is a Bitcoin wallet daemon supporting BIP0032 (HD) and BIP0044. It
-  acts as a client to `btcd`, `bitcoin-core` and `neutrino`, and provides both
-  legacy JSON-RPC and gRPC APIs to wallet clients.
+`btcwallet` is an embeddable Go Bitcoin wallet and chain-client library
+  (`wallet.NewManager`, `chain/`) supporting BIP0032 (HD) and default key
+  scopes (BIP0044, modified BIP0049, BIP0084, BIP0086). The Go library supports
+  SQLite, PostgreSQL, and deprecated `kvdb` storage backends alongside `btcd`,
+  `bitcoin-core` (`bitcoind`), and `neutrino` chain clients. The legacy
+  standalone `btcwallet` binary (`wallet.db` bbolt, `btcd` or `--usespv`
+  Neutrino) and its deprecated RPC servers remain in the repository.
 
 ## REPO STRUCTURE & MAP
 | Path                   | Component                 | Description                                                | Sub-Agent Config                |
@@ -35,7 +39,7 @@ Welcome to the `btcwallet` knowledge base. This file defines the global project
 - Clean stale worktree metadata with `git worktree prune`.
 
 ## CRITICAL GOTCHAS & CONSTRAINTS
-- **Go Version:** The workspace root requires Go `1.24.6`. Nested modules keep
+- **Go Version:** The workspace root requires Go `1.27.3`. Nested modules keep
   their own `go.mod` metadata and should be tested in their own module context
   when touched.
 - **Docker-backed Tooling:** Mutating operations (`make fmt`, `make sql`,

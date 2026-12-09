@@ -8,12 +8,14 @@ The synchronization system is designed around a **Controller-Worker-State** patt
 
 ```mermaid
 graph TD
-    User[User / RPC] -->|Calls Start/Rescan/Unlock| Controller
-    
+    App["Go Application"] -->|Calls Start/Stop| Manager
+    App -->|Calls Lock/Unlock/Rescan| Controller
+
     subgraph "Wallet Package"
-        Controller[Controller] -->|Manages| State[Wallet State]
+        Manager[Manager] -->|Starts/Stops| Controller[Controller]
+        Controller -->|Manages| State[Wallet State]
         Controller -->|Sends Req| Syncer[Syncer]
-        
+
         Syncer -->|Maintains| RecoveryState[Recovery State]
         Syncer -->|Reads/Writes| DB[(Wallet DB)]
         Syncer -->|Fetches Data| Chain[Chain Backend]
@@ -22,8 +24,14 @@ graph TD
 
 ### 1.1 Key Components
 
-*   **Controller (`wallet/controller.go`)**: The public face of the wallet. It manages the wallet's lifecycle (`Start`, `Stop`), handles authentication (`Lock`, `Unlock`), and acts as the gatekeeper for state transitions. It does *not* perform blocking chain operations directly.
-*   **Syncer (`wallet/syncer.go`)**: A dedicated background worker responsible for the main synchronization loop. It communicates with the chain backend (e.g., `bitcoind`, `neutrino`), orchestrates batch scanning, and handles blockchain reorganizations (rollbacks).
+*   **Manager (`wallet/manager.go`)**: Owns the public wallet lifecycle
+    (`Start`, `Stop`), starting and stopping managed wallets and closing shared
+    storage.
+*   **Controller (`wallet/controller.go`)**: Exposes wallet state operations
+    such as `Lock`, `Unlock`, and `Rescan` (alongside `ChangePassphrase`,
+    `Info`, `SyncInfo`, `WaitForSync`, and `Resync`), and acts as the
+    gatekeeper for state transitions.
+*   **Syncer (`wallet/wallet_syncer.go`)**: A dedicated background worker responsible for the main synchronization loop. It communicates with the chain backend (e.g., `bitcoind`, `neutrino`), orchestrates batch scanning, and handles blockchain reorganizations (rollbacks).
 *   **RecoveryState (`wallet/recovery.go`)**: A specialized state machine that encapsulates the logic for *what* to scan for. It manages BIP32 derivation horizons, address lookahead windows, and the set of watched outpoints. It is purely logic and memory-based, decoupled from the I/O mechanisms of the Syncer.
 
 ---
