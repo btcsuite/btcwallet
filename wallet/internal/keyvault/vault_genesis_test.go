@@ -2,6 +2,7 @@ package keyvault
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -317,7 +318,7 @@ func createWalletSecretsFast(privatePassphrase []byte,
 	[]db.InitialDerivedAccount, error) {
 
 	return createWalletSecretsWithScrypt(
-		privatePassphrase, hdRootKey, watchOnly,
+		context.Background(), privatePassphrase, hdRootKey, watchOnly,
 		&waddrmgr.FastScryptOptions,
 	)
 }
@@ -332,7 +333,9 @@ func createWalletSecretsFast(privatePassphrase []byte,
 func TestCreateWalletSecretsUsesProductionScrypt(t *testing.T) {
 	t.Parallel()
 
-	secrets, _, err := CreateWalletSecrets([]byte("passphrase"), nil, true)
+	secrets, _, err := CreateWalletSecrets(
+		t.Context(), []byte("passphrase"), nil, true,
+	)
 	require.NoError(t, err)
 
 	var masterKey snacl.SecretKey

@@ -42,7 +42,9 @@ func newSQLECDHFixture(t *testing.T) *sqlECDHFixture {
 	defer root.Zero()
 
 	passphrase := []byte("ecdh fixture")
-	secrets, _, err := keyvault.CreateWalletSecrets(passphrase, root, false)
+	secrets, _, err := keyvault.CreateWalletSecrets(
+		t.Context(), passphrase, root, false,
+	)
 	require.NoError(t, err)
 
 	deps.store.On(

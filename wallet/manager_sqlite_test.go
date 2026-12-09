@@ -479,7 +479,7 @@ func TestSQLiteCreateWalletParamsCreatesSpendableSecrets(t *testing.T) {
 	require.NoError(t, err)
 
 	got, err := sqlCreateWalletParams(
-		params, rootKey, birthdayWithSafetyMargin(params.Birthday),
+		t.Context(), params, rootKey, birthdayWithSafetyMargin(params.Birthday),
 	)
 	require.NoError(t, err)
 
@@ -699,7 +699,7 @@ func TestSQLiteCreateWalletParamsBirthdayVerbatim(t *testing.T) {
 			// Act: build the SQL runtime create params with the
 			// already-resolved birthday.
 			got, err := sqlCreateWalletParams(
-				params, rootKey, tc.birthday,
+				t.Context(), params, rootKey, tc.birthday,
 			)
 			require.NoError(t, err)
 
