@@ -75,23 +75,12 @@ jobs:
       - name: Restore published fixtures
         id: fixtures
         run: |
-          # The release pins the schema versions and the closed shared chain.
-          case "$BACKEND" in
-            sqlite) schema=b0ed0766 ;;
-            postgres) schema=91b31cfb ;;
-          esac
-          release=https://github.com/lightninglabs/btcwallet-bench-fixtures/releases/download/v1
+          # Fail fast against the published v1 manifest before downloading.
           archives=$(mktemp -d)
           trap 'rm -rf "$archives"' EXIT
-          (
-            cd "$archives"
-            for asset in SHA256SUMS "lnd-wallet-v1-$BACKEND-$schema.tar.gz" \
-              "start-to-synced-v1-$BACKEND-$schema.tar.gz" start-to-synced-v1-chain-populated.tar.gz; do
-              curl -fsSLO --retry 5 "$release/$asset"
-            done
-          )
-          scripts/restore_benchmark_fixtures.sh "$archives" \
-            badbff350798a2a852f2499aca25cc576e3208aa079ec2229db75dac1469bd4d \
+          BENCH_FIXTURE_RELEASE_URL=https://github.com/lightninglabs/btcwallet-bench-fixtures/releases/download/v1 \
+            scripts/restore_benchmark_fixtures.sh "$archives" \
+            2a1bed7f91301906d747d2f2c5cdef4236de731419a9240d79bc1305674edc85 \
             "$BACKEND" "$WORKLOAD" .worktrees/benchmark-base "$GITHUB_WORKSPACE" \
             2>&1 | tee "$RUNNER_TEMP/fixture-restore.log"
       - name: Collect paired reads and startup sync
