@@ -8,7 +8,7 @@ require (
 	github.com/btcsuite/btcd/txscript/v2 v2.0.0
 	github.com/btcsuite/btcd/wire/v2 v2.0.0
 	github.com/btcsuite/btcwallet/wallet/txrules v1.3.0
-	github.com/btcsuite/btcwallet/wallet/txsizes v1.3.0
+	github.com/btcsuite/btcwallet/wallet/txsizes v1.4.0
 	github.com/stretchr/testify v1.10.0
 )
 
