@@ -11,11 +11,11 @@ require (
 	github.com/btcsuite/btcd/txscript/v2 v2.0.0
 	github.com/btcsuite/btcd/wire/v2 v2.0.0
 	github.com/btcsuite/btclog v1.0.0
-	github.com/btcsuite/btcwallet/wallet/txauthor v1.4.0
+	github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0
 	github.com/btcsuite/btcwallet/wallet/txrules v1.3.0
-	github.com/btcsuite/btcwallet/wallet/txsizes v1.3.0
+	github.com/btcsuite/btcwallet/wallet/txsizes v1.4.0
 	github.com/btcsuite/btcwallet/walletdb v1.6.0
-	github.com/btcsuite/btcwallet/wtxmgr v1.6.1-0.20261020132555-16cfb4483d1f
+	github.com/btcsuite/btcwallet/wtxmgr v1.7.0
 	github.com/btcsuite/websocket v0.0.0-20150119174127-31079b680792
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0
@@ -150,9 +150,3 @@ go 1.27.3
 // The SQL migration code pulled in through neutrino requires the lightninglabs
 // fork of golang-migrate.
 replace github.com/golang-migrate/migrate/v4 => github.com/lightninglabs/migrate/v4 v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789
-
-replace github.com/btcsuite/btcwallet/wtxmgr => ./wtxmgr
-
-replace github.com/btcsuite/btcwallet/wallet/txsizes => ./wallet/txsizes
-
-replace github.com/btcsuite/btcwallet/wallet/txauthor => ./wallet/txauthor

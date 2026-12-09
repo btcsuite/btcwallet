@@ -34,10 +34,16 @@ github.com/btcsuite/btclog v1.0.0 h1:sEkpKJMmfGiyZjADwEIgB1NSwMyfdD1FB8v6+w1T0Ns
 github.com/btcsuite/btclog v1.0.0/go.mod h1:w7xnGOhwT3lmrS4H3b/D1XAXxvh+tbhUm8xeHN2y3TQ=
 github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b h1:MQ+Q6sDy37V1wP1Yu79A5KqJutolqUGwA99UZWQDWZM=
 github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b/go.mod h1:XItGUfVOxotJL8kkuk2Hj3EVow5KCugXl3wWfQ6K0AE=
+github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0 h1:vAKS4ihfY45msSUkqBx/9pMDvbLz5R0peJvekKt8xyw=
+github.com/btcsuite/btcwallet/wallet/txauthor v1.5.0/go.mod h1:uQ6DTzEsVHpqxh+07QyWvtIOxKoaSR3rVO1wZOjUv20=
 github.com/btcsuite/btcwallet/wallet/txrules v1.3.0 h1:D5aGMwWIxdqek3xEJs4eOdMoh6iga2EI2xSlaXCdnNo=
 github.com/btcsuite/btcwallet/wallet/txrules v1.3.0/go.mod h1:ZzSdn2XrsUDPa193Q/su1sJY+716rlFK2H1mYwbY/18=
+github.com/btcsuite/btcwallet/wallet/txsizes v1.4.0 h1:QdY07upISZuLaLFMFqAGOQOKVEVIzI3sRS9hQTs53MM=
+github.com/btcsuite/btcwallet/wallet/txsizes v1.4.0/go.mod h1:kyAIMBckM8OVDotx1j/8i/ElMeEO3gODUxYg/ibEnsE=
 github.com/btcsuite/btcwallet/walletdb v1.6.0 h1:Yund5XbdqFxNW7+R2Sxs02bMC5fMrmORj4GN8MV55no=
 github.com/btcsuite/btcwallet/walletdb v1.6.0/go.mod h1:q9xif0Csp52GVb3l252BbHCuyiCnuEbrPWu/HAsvaYc=
+github.com/btcsuite/btcwallet/wtxmgr v1.7.0 h1:l8NlLF0bAigq3HqFmWvjy3MA2pTNhVfu1su6NUEWMz4=
+github.com/btcsuite/btcwallet/wtxmgr v1.7.0/go.mod h1:fMeCTjlC3hpUaWq5A5/V1pgbwT8gw1eXDxtix7HA5Po=
 github.com/btcsuite/go-socks v0.0.0-20170105172521-4720035b7bfd h1:R/opQEbFEy9JGkIguV40SvRY1uliPX8ifOvi6ICsFCw=
 github.com/btcsuite/go-socks v0.0.0-20170105172521-4720035b7bfd/go.mod h1:HHNXQzUsZCxOoE+CPiyCTO6x34Zs86zZUiwtpXoGdtg=
 github.com/btcsuite/websocket v0.0.0-20150119174127-31079b680792 h1:R8vQdOQdZ9Y3SkEwmHoWBmX1DNXhXZqlTpq6s4tyJGc=
