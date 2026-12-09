@@ -38,8 +38,17 @@ func (s *Store) CreateWallet(ctx context.Context,
 			}
 
 			// A new wallet has no outputs or synced tip. Publish its
-			// empty view when the creation transaction commits.
-			return db.CacheUpdate{NewWalletID: info.ID}, nil
+			// view with its initial accounts when the creation
+			// transaction commits.
+			accounts, err := loadAccountView(ctx, qtx, info.ID)
+			if err != nil {
+				return db.CacheUpdate{}, err
+			}
+
+			return db.CacheUpdate{
+				NewWalletID: info.ID,
+				Accounts:    accounts,
+			}, nil
 		},
 	)
 	if err != nil {

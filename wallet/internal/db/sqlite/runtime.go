@@ -80,6 +80,47 @@ func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
 	return s.execCacheWrite(ctx, walletID, db.UtxoWrite, prepare)
 }
 
+// execAccountRefresh reloads the wallet's accounts with the same transaction
+// that changed them. A failed write leaves the cached accounts intact.
+func (s *Store) execAccountRefresh(ctx context.Context, walletID uint32,
+	write func(*sqlc.Queries) error) error {
+
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
+		err := write(qtx)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		accounts, err := loadAccountView(ctx, qtx, walletID)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		return db.CacheUpdate{Accounts: accounts}, nil
+	}
+
+	return s.execCacheWrite(ctx, &walletID, db.AccountWrite, prepare)
+}
+
+// execCounterWrite publishes the account branch counters write advances in
+// the same transaction.
+func (s *Store) execCounterWrite(ctx context.Context, walletID uint32,
+	write func(*sqlc.Queries, *db.AccountCounters) error) error {
+
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
+		var counters db.AccountCounters
+
+		err := write(qtx, &counters)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		return db.CacheUpdate{Counters: counters}, nil
+	}
+
+	return s.execCacheWrite(ctx, &walletID, db.CounterWrite, prepare)
+}
+
 // execUtxoRefresh reloads the wallet's view with the same transaction that
 // changed it. A failed mutation or projection leaves the previous view intact.
 func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,

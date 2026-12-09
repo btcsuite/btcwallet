@@ -22,19 +22,21 @@ func (s *Store) CreateDerivedAccount(ctx context.Context,
 
 	var info *db.AccountInfo
 
-	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		var err error
+	err := s.execAccountRefresh(ctx, params.WalletID,
+		func(qtx *sqlc.Queries) error {
+			var err error
 
-		info, err = db.CreateDerivedAccountWithOps(
-			ctx, params, createDerivedAccountOps{q: qtx}, deriveFn,
-		)
-		if err != nil {
-			return err
-		}
+			info, err = db.CreateDerivedAccountWithOps(
+				ctx, params, createDerivedAccountOps{q: qtx}, deriveFn,
+			)
+			if err != nil {
+				return err
+			}
 
-		// Roll back the row, secrets, and allocation on identity refusal.
-		return checkAccountIdentity(ctx, qtx, params.WalletID, info)
-	})
+			// Roll back the row, secrets, and allocation on identity refusal.
+			return checkAccountIdentity(ctx, qtx, params.WalletID, info)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -50,15 +52,17 @@ func (s *Store) CreateDerivedAccounts(ctx context.Context,
 
 	var results []db.AccountInfo
 
-	err := s.execWrite(ctx, func(qtx *sqlc.Queries) error {
-		var err error
+	err := s.execAccountRefresh(ctx, params.WalletID,
+		func(qtx *sqlc.Queries) error {
+			var err error
 
-		results, err = db.CreateDerivedAccountsWithOps(
-			ctx, params, createDerivedAccountOps{q: qtx}, deriveFn,
-		)
+			results, err = db.CreateDerivedAccountsWithOps(
+				ctx, params, createDerivedAccountOps{q: qtx}, deriveFn,
+			)
 
-		return err
-	})
+			return err
+		},
+	)
 	if err != nil {
 		return nil, err
 	}

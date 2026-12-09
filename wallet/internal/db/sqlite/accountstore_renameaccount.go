@@ -19,7 +19,27 @@ func (s *Store) RenameAccount(ctx context.Context,
 		return db.RenameAccountWithOps(ctx, params, renameOps)
 	}
 
-	return s.execUtxoRefresh(ctx, params.WalletID, write)
+	// Cached UTXO rows and accounts both carry the account name.
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
+		err := write(qtx)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		update, err := s.loadUtxoView(ctx, qtx, params.WalletID)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		update.Accounts, err = loadAccountView(ctx, qtx, params.WalletID)
+		if err != nil {
+			return db.CacheUpdate{}, err
+		}
+
+		return update, nil
+	}
+
+	return s.execUtxoWrite(ctx, &params.WalletID, prepare)
 }
 
 // accountRenameOps implements db.RenameAccountOps for SQLite.
