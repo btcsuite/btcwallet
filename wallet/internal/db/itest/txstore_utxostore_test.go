@@ -2236,6 +2236,144 @@ func TestRewindWalletLeavesOtherWalletState(t *testing.T) {
 	require.Equal(t, tipBlock.Height, confirmedB[0].Block.Height)
 }
 
+// TestRewindWalletKeepsCoinbaseSpends verifies a manual rewind below wallet
+// coinbases keeps them confirmed and leaves their spends valid: an unmined
+// spend stays as it is, and a confirmed spend becomes unmined like any other
+// detached transaction. The rewind disconnects no block, so orphaning the
+// coinbases would wrongly invalidate spends the network still accepts.
+func TestRewindWalletKeepsCoinbaseSpends(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: above the rewind point, confirm one wallet coinbase with an
+	// unmined spend and another whose spend is confirmed in a later block.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-rewind-coinbase-spend")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+	queries := store.Queries()
+	rewindBlock := CreateBlockFixture(t, queries, walletID, 320)
+	coinbaseBlock := CreateBlockFixture(t, queries, walletID, 321)
+	minedCoinbaseBlock := CreateBlockFixture(t, queries, walletID, 322)
+	minedSpendBlock := CreateBlockFixture(t, queries, walletID, 323)
+
+	coinbaseTx := newCoinbaseTx(addr.ScriptPubKey)
+	err := store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       coinbaseTx,
+		Received: time.Unix(1710001600, 0),
+		Block:    &coinbaseBlock,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	coinbaseOutput := wire.OutPoint{Hash: coinbaseTx.TxHash(), Index: 0}
+	spendTx := newRegularTx(
+		[]wire.OutPoint{coinbaseOutput},
+		[]*wire.TxOut{{Value: 4000, PkScript: addr.ScriptPubKey}},
+	)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       spendTx,
+		Received: time.Unix(1710001610, 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	// A second address gives the second coinbase its own txid.
+	minedAddr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+	minedCoinbaseTx := newCoinbaseTx(minedAddr.ScriptPubKey)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       minedCoinbaseTx,
+		Received: time.Unix(1710001620, 0),
+		Block:    &minedCoinbaseBlock,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	minedCoinbaseOutput := wire.OutPoint{
+		Hash: minedCoinbaseTx.TxHash(), Index: 0,
+	}
+	minedSpendTx := newRegularTx(
+		[]wire.OutPoint{minedCoinbaseOutput},
+		[]*wire.TxOut{{Value: 4500, PkScript: minedAddr.ScriptPubKey}},
+	)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       minedSpendTx,
+		Received: time.Unix(1710001630, 0),
+		Block:    &minedSpendBlock,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	// Act: rewind the wallet below the coinbase blocks for a rescan.
+	err = store.RewindWallet(t.Context(), db.RewindWalletParams{
+		WalletID: walletID,
+		Block:    rewindBlock,
+	})
+	require.NoError(t, err)
+
+	// Assert: each coinbase keeps its block, each spend is published and
+	// unmined, and each spend still owns its coinbase output.
+	coinbaseInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     coinbaseTx.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusPublished, coinbaseInfo.Status)
+	require.NotNil(t, coinbaseInfo.Block)
+	require.Equal(t, coinbaseBlock.Height, coinbaseInfo.Block.Height)
+
+	spendInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     spendTx.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusPublished, spendInfo.Status)
+	require.Nil(t, spendInfo.Block)
+
+	require.False(t, walletUtxoExists(t, store, walletID, coinbaseOutput))
+	require.True(t, walletUtxoExists(t, store, walletID, wire.OutPoint{
+		Hash: spendTx.TxHash(), Index: 0,
+	}))
+
+	minedCoinbaseInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     minedCoinbaseTx.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusPublished, minedCoinbaseInfo.Status)
+	require.NotNil(t, minedCoinbaseInfo.Block)
+	require.Equal(
+		t, minedCoinbaseBlock.Height, minedCoinbaseInfo.Block.Height,
+	)
+
+	minedSpendInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     minedSpendTx.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusPublished, minedSpendInfo.Status)
+	require.Nil(t, minedSpendInfo.Block)
+
+	require.False(
+		t, walletUtxoExists(t, store, walletID, minedCoinbaseOutput),
+	)
+	require.True(t, walletUtxoExists(t, store, walletID, wire.OutPoint{
+		Hash: minedSpendTx.TxHash(), Index: 0,
+	}))
+}
+
 // TestCreateTxReconfirmsOrphanedCoinbase verifies that CreateTx can restore an
 // orphaned coinbase row to confirmed history when the same coinbase hash later
 // re-enters the best chain.

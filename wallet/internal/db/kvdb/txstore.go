@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -416,6 +418,20 @@ type batchSyncTipRestore struct {
 // transactions and applying the optional sync-tip update.
 func (s *Store) applyLegacyBatchUpdate(tx walletdb.ReadWriteTx,
 	params db.TxBatchParams, syncTipRestore *batchSyncTipRestore) error {
+
+	if params.SyncedTo != nil && s.txStore != nil {
+		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
+		if txmgrNs == nil {
+			return errMissingTxmgrNamespace
+		}
+
+		err := s.checkSyncedBlockHistory(
+			txmgrNs, []db.Block{*params.SyncedTo},
+		)
+		if err != nil {
+			return err
+		}
+	}
 
 	var addrmgrNs walletdb.ReadWriteBucket
 	if batchNeedsAddrStore(params) {
@@ -1441,7 +1457,9 @@ func (s *Store) removeUnminedTxBranch(txid chainhash.Hash,
 }
 
 // RewindWallet atomically rewinds the single kvdb wallet to the requested
-// manual-rescan sync tip and detaches transactions confirmed above it.
+// manual-rescan sync tip and detaches its confirmed transactions above it,
+// like the SQL backends: ordinary transactions become unmined, while coinbases
+// stay confirmed in their original blocks and their spends stay recorded.
 func (s *Store) RewindWallet(_ context.Context,
 	params db.RewindWalletParams) error {
 
@@ -1477,39 +1495,112 @@ func (s *Store) RewindWallet(_ context.Context,
 
 		preRewindTip = s.addrStore.SyncedTo()
 
-		// Birthday checkpoints can have no stored predecessor. Reuse the
-		// sparse rollback snapshot and clear the marker only within this
-		// update, restoring its original block and verified state below.
-		target := &rollbackTarget{}
-
-		err := s.computeRollbackBirthdayBlockTarget(
-			addrmgrNs, rollbackHeight, target,
+		// Reject a rewind target that replaces a block the tx store
+		// still records. The rescan starts above the target and would
+		// never meet that stale block, so its history would stay
+		// confirmed.
+		err := s.checkSyncedBlockHistory(
+			txmgrNs, []db.Block{params.Block},
 		)
 		if err != nil {
 			return err
 		}
 
-		err = s.deleteRollbackBirthdayBlock(tx, target)
+		err = s.rewindSyncedTo(tx, addrmgrNs, &block, rollbackHeight)
 		if err != nil {
 			return err
 		}
 
-		err = s.addrStore.SetSyncedTo(addrmgrNs, &block)
-		if err != nil {
-			return fmt.Errorf("set synced to: %w", err)
-		}
-
-		err = s.restoreCurrentBirthdayBlock(tx, target)
-		if err != nil {
-			return err
-		}
-
-		return s.txStore.Rollback(txmgrNs, rollbackHeight)
+		return s.detachRewoundTxns(txmgrNs, rollbackHeight)
 	})
 	if err != nil {
 		s.addrStore.RestoreSyncedToIfCurrent(preRewindTip, block)
 
 		return fmt.Errorf("kvdb.Store.RewindWallet: %w", err)
+	}
+
+	return nil
+}
+
+// rewindSyncedTo moves the synced tip back to block inside a manual rewind,
+// keeping the birthday block and its verified state as they were.
+func (s *Store) rewindSyncedTo(tx walletdb.ReadWriteTx,
+	addrmgrNs walletdb.ReadWriteBucket, block *waddrmgr.BlockStamp,
+	rollbackHeight int32) error {
+
+	// Birthday checkpoints can have no stored predecessor. Reuse the
+	// sparse rollback snapshot and clear the marker only within this
+	// update, restoring its original block and verified state below.
+	target := &rollbackTarget{}
+
+	err := s.computeRollbackBirthdayBlockTarget(
+		addrmgrNs, rollbackHeight, target,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = s.deleteRollbackBirthdayBlock(tx, target)
+	if err != nil {
+		return err
+	}
+
+	err = s.addrStore.SetSyncedTo(addrmgrNs, block)
+	if err != nil {
+		return fmt.Errorf("set synced to: %w", err)
+	}
+
+	return s.restoreCurrentBirthdayBlock(tx, target)
+}
+
+// detachRewoundTxns moves the confirmed transactions at and above height to
+// the unmined set, keeping coinbases confirmed. A manual rewind disconnects no
+// block, so it replays history like a disconnect whose blocks all stay
+// canonical except for their ordinary transactions: the legacy rollback
+// detaches those, and the replay restores the coinbases and their spends.
+func (s *Store) detachRewoundTxns(ns walletdb.ReadWriteBucket,
+	height int32) error {
+
+	var coinbases, detached []wtxmgr.TxDetails
+
+	err := s.txStore.RangeTransactions(
+		ns, height, math.MaxInt32,
+		func(details []wtxmgr.TxDetails) (bool, error) {
+			// RangeTransactions reuses its slice, so copy each entry.
+			for _, detail := range details {
+				if blockchain.IsCoinBaseTx(&detail.MsgTx) {
+					coinbases = append(coinbases, detail)
+				} else {
+					detached = append(detached, detail)
+				}
+			}
+
+			return false, nil
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("list rewound txns: %w", err)
+	}
+
+	if len(detached) == 0 {
+		return nil
+	}
+
+	// The rollback removes every block from the first detached one up, so
+	// each record there must be replayed as kept or detached; coinbases
+	// below it are untouched and need no replay. Unlike
+	// PartitionBlockHistory, this splits a block: its coinbase is kept and
+	// its other transactions are detached.
+	start := detached[0].Block.Height
+	kept := slices.DeleteFunc(coinbases, func(detail wtxmgr.TxDetails) bool {
+		return detail.Block.Height < start
+	})
+
+	// Modern notifications come from committed batches, so the returned
+	// spentness snapshots are not needed.
+	_, err = s.txStore.RollbackBlockHistory(ns, kept, detached)
+	if err != nil {
+		return fmt.Errorf("detach rewound txns: %w", err)
 	}
 
 	return nil
@@ -1952,12 +2043,20 @@ func (s *Store) ApplyScanBatch(_ context.Context,
 			return errMissingTxmgrNamespace
 		}
 
+		// Reject a stale block before writing anything: a transaction
+		// mined in its replacement would conflict with the stale block
+		// record.
+		err := s.checkSyncedBlockHistory(txmgrNs, params.SyncedBlocks)
+		if err != nil {
+			return err
+		}
+
 		// Horizons are extended first because the transaction batch
 		// below resolves every scan-discovered credit against the
 		// address manager, so a freshly derived address must already be
 		// written to the addrmgr bucket before its crediting transaction
 		// is recorded.
-		err := s.applyLegacyScanHorizons(
+		err = s.applyLegacyScanHorizons(
 			addrmgrNs, params.Horizons, &horizonRollbacks,
 		)
 		if err != nil {
@@ -2173,6 +2272,44 @@ func (s *Store) applyLegacyScanHorizon(ns walletdb.ReadWriteBucket,
 		fromIndex: fromIndex,
 		toIndex:   toIndex,
 	})
+
+	return nil
+}
+
+// checkSyncedBlockHistory reports db.ErrBlockMismatch when a synced block
+// replaces a block the tx store still records at that height. Such a block is
+// stale: a reorg replaced it, but its history was never disconnected, as when
+// a Resync rewinds past a reorg the Wallet has not processed yet. The SQL
+// Stores compare their block rows the same way, so the syncer disconnects the
+// stale block before it commits the replacement. Without recorded history
+// nothing can be stale, so a Store without a tx store skips the check. The
+// caller passes the tx store's namespace bucket.
+func (s *Store) checkSyncedBlockHistory(ns walletdb.ReadBucket,
+	blocks []db.Block) error {
+
+	if s.txStore == nil || len(blocks) == 0 {
+		return nil
+	}
+
+	for i := range blocks {
+		// The tx store records no block above the int32 height domain,
+		// so such a block cannot be stale. The synced-block write
+		// rejects its height later in the batch.
+		height, err := db.Uint32ToInt32(blocks[i].Height)
+		if err != nil {
+			continue
+		}
+
+		stored, err := s.txStore.BlockHash(ns, height)
+		if err != nil {
+			return fmt.Errorf("synced block %d stored hash: %w", i, err)
+		}
+
+		if stored != nil && *stored != blocks[i].Hash {
+			return fmt.Errorf("synced block %d: block %d header hash: %w",
+				i, blocks[i].Height, db.ErrBlockMismatch)
+		}
+	}
 
 	return nil
 }

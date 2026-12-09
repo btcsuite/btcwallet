@@ -366,6 +366,10 @@ var allTestCases = []*testCase{
 		TestFunc: testControllerResyncHistory,
 	},
 	{
+		Name:     "controller resync coinbase spend",
+		TestFunc: testControllerResyncCoinbaseSpend,
+	},
+	{
 		Name:     "controller rescan history",
 		TestFunc: testControllerRescanHistory,
 	},
