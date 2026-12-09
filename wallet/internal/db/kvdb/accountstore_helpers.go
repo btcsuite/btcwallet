@@ -199,36 +199,119 @@ func collectAllAccounts(ns walletdb.ReadBucket,
 }
 
 // checkAccountIdentity reads effective account schemas inside the walletdb
-// write before cache publication, preserving name-conflict precedence.
+// write before cache publication, delegating to kvdbAccountIdentityIndex as
+// the single canonical owner of KVDB name, slot, and XPub admission rules.
 func checkAccountIdentity(ns walletdb.ReadBucket, mgr waddrmgr.AddrStore,
 	candidate db.AccountInfo) error {
 
-	accounts, numbers, err := collectAllAccounts(ns, mgr)
+	idx, err := newKVDBAccountIdentityIndex(ns, mgr)
 	if err != nil {
 		return err
 	}
 
-	// Complete the name check across the collected snapshot before allowing
-	// an identity match in another scope to classify the request.
-	for _, account := range accounts {
-		if account.KeyScope == candidate.KeyScope &&
-			account.AccountName == candidate.AccountName {
+	return idx.check(candidate)
+}
 
-			return db.ErrAccountNameConflict
-		}
+// kvdbAccountNameKey indexes an account name within one key scope.
+type kvdbAccountNameKey struct {
+	scope db.KeyScope
+	name  string
+}
+
+// kvdbAccountSlotKey indexes an internal waddrmgr slot within one key scope.
+type kvdbAccountSlotKey struct {
+	scope  db.KeyScope
+	number uint32
+}
+
+// kvdbAccountIdentityIndex indexes committed and pending KVDB accounts in
+// memory so batch account creation checks name, slot, and XPub identity
+// uniqueness in O(1) per entry instead of rescanning every account per item.
+type kvdbAccountIdentityIndex struct {
+	names map[kvdbAccountNameKey]struct{}
+	slots map[kvdbAccountSlotKey]struct{}
+	xpubs map[string][]db.ScopeAddrSchema
+}
+
+// newKVDBAccountIdentityIndex collects all existing KVDB accounts once and
+// builds an in-memory uniqueness index.
+func newKVDBAccountIdentityIndex(ns walletdb.ReadBucket,
+	mgr waddrmgr.AddrStore) (*kvdbAccountIdentityIndex, error) {
+
+	accounts, numbers, err := collectAllAccounts(ns, mgr)
+	if err != nil {
+		return nil, err
 	}
 
-	// The exact kvdb slot must be free even if its older row is numberless;
-	// otherwise the native writer would replace that account's key.
+	idx := &kvdbAccountIdentityIndex{
+		names: make(map[kvdbAccountNameKey]struct{}, len(accounts)),
+		slots: make(map[kvdbAccountSlotKey]struct{}, len(accounts)),
+		xpubs: make(map[string][]db.ScopeAddrSchema, len(accounts)),
+	}
+	for i, acct := range accounts {
+		idx.add(acct, numbers[i])
+	}
+
+	return idx, nil
+}
+
+// check verifies candidate against all indexed accounts using the same
+// precedence as checkAccountIdentity: name, exact KVDB slot, then XPub
+// identity overlap.
+func (idx *kvdbAccountIdentityIndex) check(candidate db.AccountInfo) error {
+	nameKey := kvdbAccountNameKey{
+		scope: candidate.KeyScope,
+		name:  candidate.AccountName,
+	}
+	if _, exists := idx.names[nameKey]; exists {
+		return db.ErrAccountNameConflict
+	}
+
 	if candidate.AccountNumber != nil {
-		for i, account := range accounts {
-			if account.KeyScope == candidate.KeyScope &&
-				numbers[i] == *candidate.AccountNumber {
-
-				return db.ErrAccountNumberConflict
-			}
+		slotKey := kvdbAccountSlotKey{
+			scope:  candidate.KeyScope,
+			number: *candidate.AccountNumber,
+		}
+		if _, exists := idx.slots[slotKey]; exists {
+			return db.ErrAccountNumberConflict
 		}
 	}
 
-	return db.CheckAccountIdentity(candidate, accounts)
+	// Opaque or non-XPub serialized keys produce an empty payload and
+	// must stay excluded from identity matching so unrelated accounts
+	// cannot collide under one empty map key.
+	payload := string(db.AccountXPubPayload(candidate.PublicKey))
+	if payload == "" {
+		return nil
+	}
+
+	for _, existingSchema := range idx.xpubs[payload] {
+		if db.AccountSchemasOverlap(
+			candidate.AddrSchema, existingSchema,
+		) {
+
+			return db.ErrAccountIdentityCollision
+		}
+	}
+
+	return nil
+}
+
+// add registers a validated or inserted account and its internal waddrmgr
+// slot number into the index for subsequent batch entries.
+func (idx *kvdbAccountIdentityIndex) add(acct db.AccountInfo,
+	internalNumber uint32) {
+
+	idx.names[kvdbAccountNameKey{
+		scope: acct.KeyScope,
+		name:  acct.AccountName,
+	}] = struct{}{}
+	idx.slots[kvdbAccountSlotKey{
+		scope:  acct.KeyScope,
+		number: internalNumber,
+	}] = struct{}{}
+
+	if payload := string(db.AccountXPubPayload(acct.PublicKey)); payload != "" {
+		idx.xpubs[payload] = append(idx.xpubs[payload], acct.AddrSchema)
+	}
 }
