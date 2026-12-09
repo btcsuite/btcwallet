@@ -23,15 +23,15 @@ import (
 // ErrUtxoCacheUnavailable requires reopening the Store after a lost commit.
 var ErrUtxoCacheUnavailable = errors.New("utxo cache unavailable: reopen store")
 
-// UtxoCache stores the complete committed UTXO view for a native SQL Store.
-type UtxoCache struct {
+// Cache stores the complete committed UTXO view for a native SQL Store.
+type Cache struct {
 	mu      sync.RWMutex
-	wallets map[uint32]*walletUtxoView
+	wallets map[uint32]*walletView
 	err     error
 }
 
-// walletUtxoView keeps the same writer gate across view replacements.
-type walletUtxoView struct {
+// walletView keeps the same writer gate across view replacements.
+type walletView struct {
 	writer *semaphore.Weighted
 	rows   []UtxoCacheRow
 	points map[wire.OutPoint]int
@@ -90,10 +90,10 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 }
 
 // Load hydrates the cache before the Store can admit reads and writes.
-func (c *UtxoCache) Load(ctx context.Context,
+func (c *Cache) Load(ctx context.Context,
 	wallets func(context.Context,
 		ListWalletsQuery) iter.Seq2[WalletInfo, error],
-	load func(context.Context, uint32) (UtxoUpdate, error)) error {
+	load func(context.Context, uint32) (CacheUpdate, error)) error {
 
 	// Iterate in bounded pages, keeping the existing Store's wallet ordering.
 	const walletPageSize = 100
@@ -103,7 +103,7 @@ func (c *UtxoCache) Load(ctx context.Context,
 		return err
 	}
 
-	c.wallets = make(map[uint32]*walletUtxoView)
+	c.wallets = make(map[uint32]*walletView)
 	for info, err := range wallets(ctx, ListWalletsQuery{Page: req}) {
 		if err != nil {
 			return err
@@ -115,7 +115,7 @@ func (c *UtxoCache) Load(ctx context.Context,
 		}
 
 		update.prepareRows()
-		c.wallets[info.ID] = &walletUtxoView{
+		c.wallets[info.ID] = &walletView{
 			writer: semaphore.NewWeighted(1),
 			rows:   update.Rows,
 			points: update.points,
@@ -128,7 +128,7 @@ func (c *UtxoCache) Load(ctx context.Context,
 
 // GetUtxo returns a copy of one output, including credits from pending
 // transactions.
-func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
+func (c *Cache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	now time.Time) (*UtxoInfo, error) {
 
 	c.mu.RLock()
@@ -154,7 +154,7 @@ func (c *UtxoCache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 }
 
 // ListUTXOs returns published outputs matching the validated Store query.
-func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
+func (c *Cache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
 	now time.Time) ([]UtxoInfo, error) {
 
 	c.mu.RLock()
@@ -214,8 +214,8 @@ func (c *UtxoCache) ListUTXOs(ctx context.Context, query ListUtxosQuery,
 
 // readView checks cancellation after the read lock, which may wait for a
 // native commit to finish. The caller holds the cache lock.
-func (c *UtxoCache) readView(ctx context.Context, walletID uint32) (
-	*walletUtxoView, error) {
+func (c *Cache) readView(ctx context.Context, walletID uint32) (
+	*walletView, error) {
 
 	err := ctx.Err()
 	if err != nil {
@@ -302,9 +302,9 @@ func (r *UtxoCacheRow) leaseExpired(now time.Time) bool {
 	return r.ExpiresAt.Valid && !r.ExpiresAt.Time.After(now)
 }
 
-// UtxoUpdate carries facts observed inside the native SQL transaction. A
+// CacheUpdate carries facts observed inside the native SQL transaction. A
 // non-nil Rows slice replaces the view, including its possibly absent tip.
-type UtxoUpdate struct {
+type CacheUpdate struct {
 	// NewWalletID identifies a newly committed wallet and its empty view.
 	NewWalletID uint32
 	Rows        []UtxoCacheRow        // Non-nil replaces the cached rows.
@@ -317,7 +317,7 @@ type UtxoUpdate struct {
 
 // prepareRows establishes Store order and indexes the same rows for point
 // reads. The caller still owns this replacement exclusively.
-func (u *UtxoUpdate) prepareRows() {
+func (u *CacheUpdate) prepareRows() {
 	// Metadata-only writes and empty replacements need no point index.
 	if len(u.Rows) == 0 {
 		return
@@ -407,17 +407,17 @@ func (u *UtxoInfo) OutputAddress(net *chaincfg.Params) (address.Address,
 	return addr, err
 }
 
-// WriteWithUtxoCache orders same-wallet writes before they begin and publishes
+// WriteWithCache orders same-wallet writes before they begin and publishes
 // the prepared update under the native commit lock. A nil walletID is used by
 // CreateWallet, whose ID comes from the transaction.
-func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
+func WriteWithCache[Tx, Q any](ctx context.Context, cache *Cache,
 	walletID *uint32, hooks dbruntime.WriteHooks,
 	ops dbruntime.WriteTxOps[Tx, Q],
-	prepare func(Q) (UtxoUpdate, error)) error {
+	prepare func(Q) (CacheUpdate, error)) error {
 
 	cache.mu.RLock()
 
-	var wallet *walletUtxoView
+	var wallet *walletView
 	if walletID != nil {
 		wallet = cache.wallets[*walletID]
 	}
@@ -442,7 +442,7 @@ func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
 	// Reuse the native transaction runner and publish through its commit hook.
 	commit := ops.Commit
 
-	var update UtxoUpdate
+	var update CacheUpdate
 
 	ops.Commit = func(tx Tx) error {
 		// Order the prepared rows before taking the shared commit lock.
@@ -466,8 +466,8 @@ func WriteWithUtxoCache[Tx, Q any](ctx context.Context, cache *UtxoCache,
 
 // commit keeps readers behind both the durable commit and the corresponding
 // memory change. A definite rollback leaves the previous view in place.
-func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
-	wallet *walletUtxoView, update UtxoUpdate, commit func() error) error {
+func (c *Cache) commit(ctx context.Context, walletID *uint32,
+	wallet *walletView, update CacheUpdate, commit func() error) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -496,7 +496,7 @@ func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
 
 	if err == nil {
 		if walletID == nil {
-			c.wallets[update.NewWalletID] = &walletUtxoView{
+			c.wallets[update.NewWalletID] = &walletView{
 				writer: semaphore.NewWeighted(1),
 			}
 		} else if wallet != nil {
@@ -508,7 +508,7 @@ func (c *UtxoCache) commit(ctx context.Context, walletID *uint32,
 }
 
 // apply reconciles facts already persisted by the committing transaction.
-func (v *walletUtxoView) apply(update UtxoUpdate) {
+func (v *walletView) apply(update CacheUpdate) {
 	if update.Rows != nil {
 		v.rows = update.Rows
 		v.points = update.points
@@ -554,7 +554,7 @@ func (v *walletUtxoView) apply(update UtxoUpdate) {
 }
 
 // Close invalidates the read view and releases its rows before SQL teardown.
-func (c *UtxoCache) Close() {
+func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

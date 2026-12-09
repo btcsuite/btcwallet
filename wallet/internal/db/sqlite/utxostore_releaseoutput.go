@@ -19,21 +19,21 @@ import (
 func (s *Store) ReleaseOutput(ctx context.Context,
 	params db.ReleaseOutputParams) error {
 
-	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
 		ops := &releaseOutputOps{qtx: qtx}
 
 		err := db.ReleaseOutputWithOps(ctx, params, ops)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		// The native workflow can succeed without deleting an expired
 		// lease owned by a different lock. Only apply real deletions.
 		if !ops.released {
-			return db.UtxoUpdate{}, nil
+			return db.CacheUpdate{}, nil
 		}
 
-		return db.UtxoUpdate{Released: &params.OutPoint}, nil
+		return db.CacheUpdate{Released: &params.OutPoint}, nil
 	}
 
 	err := s.execUtxoWrite(ctx, &params.WalletID, prepare)

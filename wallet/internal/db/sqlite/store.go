@@ -27,7 +27,7 @@ type Store struct {
 	deriveAddress db.AddressDerivationFunc
 
 	// cache owns the UTXO view for the lifetime of this Store.
-	cache db.UtxoCache
+	cache db.Cache
 
 	// runtimeStats tracks shared runtime counters and unhealthy state.
 	runtimeStats dbruntime.Stats
@@ -125,7 +125,7 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 	// Hydrate before publishing the Store so its first UTXO read can use
 	// the same complete view as subsequent reads.
 	err = store.cache.Load(ctx, store.IterWallets,
-		func(ctx context.Context, id uint32) (db.UtxoUpdate, error) {
+		func(ctx context.Context, id uint32) (db.CacheUpdate, error) {
 			return store.loadUtxoView(ctx, store.queries, id)
 		},
 	)

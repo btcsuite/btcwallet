@@ -22,18 +22,18 @@ func (s *Store) LeaseOutput(ctx context.Context,
 
 	var lease *db.LeasedOutput
 
-	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
 		acquiredLease, err := db.LeaseOutputWithOps(
 			ctx, params, &leaseOutputOps{qtx: qtx},
 		)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		lease = acquiredLease
 
 		// The native lease result carries the persisted deadline.
-		return db.UtxoUpdate{Leases: []db.LeasedOutput{*lease}}, nil
+		return db.CacheUpdate{Leases: []db.LeasedOutput{*lease}}, nil
 	}
 
 	err := s.execUtxoWrite(ctx, &params.WalletID, prepare)

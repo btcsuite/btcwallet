@@ -27,14 +27,14 @@ func (s *Store) UpdateWallet(ctx context.Context,
 		return s.execWrite(ctx, write)
 	}
 
-	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
 		err := write(qtx)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		// A valid sync update already carries the persisted tip.
-		return db.UtxoUpdate{Tip: sql.NullInt64{
+		return db.CacheUpdate{Tip: sql.NullInt64{
 			Int64: int64(params.SyncedTo.Height),
 			Valid: true,
 		}}, nil

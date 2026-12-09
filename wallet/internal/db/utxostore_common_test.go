@@ -914,7 +914,7 @@ func TestUtxoCacheReadsTimedLease(t *testing.T) {
 	// same view so only the reference time can change its lock status.
 	deadline := time.Unix(1710001500, 0)
 	query := GetUtxoQuery{WalletID: 1, OutPoint: testLeaseOutPoint()}
-	update := UtxoUpdate{Rows: []UtxoCacheRow{
+	update := CacheUpdate{Rows: []UtxoCacheRow{
 		{
 			Info:      UtxoInfo{OutPoint: query.OutPoint},
 			HasLease:  true,
@@ -923,7 +923,7 @@ func TestUtxoCacheReadsTimedLease(t *testing.T) {
 	}}
 	update.prepareRows()
 
-	cache := UtxoCache{wallets: map[uint32]*walletUtxoView{query.WalletID: {}}}
+	cache := Cache{wallets: map[uint32]*walletView{query.WalletID: {}}}
 	cache.wallets[query.WalletID].apply(update)
 
 	// Act by reading either side of the expiry boundary without cleanup.
@@ -1057,14 +1057,14 @@ func TestUtxoOutputAddress(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, want)
 
-			update := UtxoUpdate{Rows: make([]UtxoCacheRow, 1)}
+			update := CacheUpdate{Rows: make([]UtxoCacheRow, 1)}
 			update.Rows[0].Info.PkScript = script
 
 			// Act through the same prepared view and point read as a
 			// native Store before binding its returned bytes to regtest.
 			update.prepareRows()
 
-			cache := UtxoCache{wallets: map[uint32]*walletUtxoView{0: {}}}
+			cache := Cache{wallets: map[uint32]*walletView{0: {}}}
 			cache.wallets[0].apply(update)
 			info, err := cache.GetUtxo(
 				t.Context(), GetUtxoQuery{}, time.Now(),

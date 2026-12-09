@@ -68,9 +68,9 @@ func (s *Store) execWrite(ctx context.Context,
 
 // execUtxoWrite binds the cache commit path to the native transaction.
 func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
-	prepare func(*sqlc.Queries) (db.UtxoUpdate, error)) error {
+	prepare func(*sqlc.Queries) (db.CacheUpdate, error)) error {
 
-	return db.WriteWithUtxoCache(
+	return db.WriteWithCache(
 		ctx, &s.cache, walletID, s, s.writeTxOps(ctx), prepare,
 	)
 }
@@ -80,10 +80,10 @@ func (s *Store) execUtxoWrite(ctx context.Context, walletID *uint32,
 func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
 	write func(*sqlc.Queries) error) error {
 
-	prepare := func(qtx *sqlc.Queries) (db.UtxoUpdate, error) {
+	prepare := func(qtx *sqlc.Queries) (db.CacheUpdate, error) {
 		err := write(qtx)
 		if err != nil {
-			return db.UtxoUpdate{}, err
+			return db.CacheUpdate{}, err
 		}
 
 		return s.loadUtxoView(ctx, qtx, walletID)
