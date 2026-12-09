@@ -712,17 +712,35 @@ func (m *Manager) validateInitialAccounts(
 	return nil
 }
 
-// importInitialAccounts imports a list of watch-only accounts into the wallet.
-// This is typically used during wallet initialization in shell mode.
+// importInitialAccounts imports a list of watch-only accounts into the wallet
+// in a single atomic batch store call during shell-mode initialization.
 func (w *Wallet) importInitialAccounts(ctx context.Context,
 	accounts []ImportAccountParams) error {
 
+	if len(accounts) == 0 {
+		return nil
+	}
+
+	// Normalize every import through importAccountParams first so
+	// wallet-level validation and metadata rules fail before issuing the
+	// single atomic store write.
+	batch := make([]db.CreateImportedAccountParams, 0, len(accounts))
 	for _, account := range accounts {
-		_, err := w.importAccountInternal(ctx, account, false)
+		params, err := importAccountParams(
+			account, w.id, w.cfg.ChainParams, false,
+			w.addrStore == nil,
+		)
 		if err != nil {
 			return fmt.Errorf("failed to import account %s: %w",
 				account.Name, err)
 		}
+
+		batch = append(batch, params)
+	}
+
+	_, err := w.store.CreateImportedAccounts(ctx, batch)
+	if err != nil {
+		return fmt.Errorf("failed to import initial accounts: %w", err)
 	}
 
 	return nil
