@@ -205,7 +205,7 @@ func TestAccountNoChainSyncConstraints(t *testing.T) {
 	// Store creation always includes a typed bool and exposes no policy
 	// mutation, so backend fixture helpers use raw SQL to reach the schema
 	// default, NULL rejection, and update trigger that the API cannot exercise.
-	store := NewTestStore(t)
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
 	walletID := newWallet(t, store, "account-no-chain-sync-constraints")
 	scope := db.KeyScopeBIP0084
 	_, err := store.CreateDerivedAccount(
@@ -233,6 +233,9 @@ func TestAccountNoChainSyncConstraints(t *testing.T) {
 	updateErr := updateAccountNoChainSyncRaw(
 		t, store.DB(), accountID, false,
 	)
+
+	// Raw inserts bypass the Store cache; reopen to load them.
+	store = reopen()
 
 	defaulted, defaultReadErr := store.GetAccount(
 		t.Context(), getAccountQueryByName(walletID, scope, "defaulted"),

@@ -461,9 +461,9 @@ func ScopeAddrSchemaToWaddrmgr(
 // BuildAccountInfo creates an AccountInfo with the provided values.
 // confirmedBalance and unconfirmedBalance are populated verbatim from
 // the caller; create paths pass zero (a fresh account has no UTXOs)
-// while the read paths feed real values from the dedicated
-// AccountBalance / AccountBalances queries. noChainSync is copied as stored;
-// this constructor records policy but intentionally performs no chain action.
+// while the read paths feed real values from their balance source.
+// noChainSync is copied as stored; this constructor records policy but
+// intentionally performs no chain action.
 func BuildAccountInfo(accountID *uint32, accountNum *uint32,
 	accountName string,
 	isImported bool, externalKeyCount, internalKeyCount,

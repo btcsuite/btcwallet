@@ -491,9 +491,8 @@ type AccountInfo struct {
 	MasterKeyFingerprint *uint32
 
 	// rowID is the SQL backend's per-account row ID. Populated by
-	// ProcessAccountRows so AttachBalances can pair AccountBalancesByIDs
-	// results back to the originating AccountInfo without threading a
-	// parallel ids slice. Unexported because it is a backend-specific
+	// ProcessAccountRows so the Store cache can pair accounts with their
+	// balances and counters. Unexported because it is a backend-specific
 	// detail; kvdb backends leave it at zero.
 	rowID int64
 }
@@ -667,13 +666,15 @@ type GetAccountQuery struct {
 	// query will be performed using the Name.
 	AccountNumber *uint32
 
-	// SkipBalance, when true, skips the dedicated AccountBalance query
-	// that the adapter normally runs alongside the account read. The
-	// returned AccountInfo reports ConfirmedBalance and UnconfirmedBalance
-	// as zero. Default (false) issues the balance query inside the same
-	// read transaction as the account fetch and populates both fields.
-	// Set this only when balance is unnecessary (e.g. identity-only
-	// lookups, autocomplete UIs, schema audits) to avoid the UTXO scan.
+	// SkipBalance, when true, skips the account balance. The returned
+	// AccountInfo reports ConfirmedBalance and UnconfirmedBalance as zero.
+	// By default the balance comes from the same committed state as the
+	// account fields: SQL Stores read both from their cache, and kvdb
+	// reads both in one transaction. After a lost account commit, SQL
+	// Stores read the fields from SQL and the balance from the cache
+	// separately, so the two can come from different commits. Skipping
+	// the balance also keeps the read working after a lost UTXO commit
+	// disables cached balances.
 	//
 	// For filtered or locked-aware balance reads (min/max confirmations,
 	// coinbase maturity, locked-output exclusion) use Store.Balance with
@@ -719,14 +720,15 @@ type ListAccountsQuery struct {
 	// inclusive, including accounts used only for key derivation.
 	ChainSyncOnly bool
 
-	// SkipBalance, when true, skips the dedicated AccountBalances query
-	// that the adapter normally runs alongside the list fetch. Each
-	// returned AccountInfo reports ConfirmedBalance and
-	// UnconfirmedBalance as zero. Default (false) issues a single batch
-	// balance query inside the same read transaction as the list fetch
-	// and merges the per-account totals into the result by account_id.
-	// Set this only when balance is unnecessary (e.g. identity-only
-	// lookups, autocomplete UIs, schema audits) to avoid the UTXO scan.
+	// SkipBalance, when true, skips account balances. Each returned
+	// AccountInfo reports ConfirmedBalance and UnconfirmedBalance as zero.
+	// By default the balances come from the same committed state as the
+	// listed accounts: SQL Stores read both from their cache, and kvdb
+	// reads both in one transaction. After a lost account commit, SQL
+	// Stores read the accounts from SQL and the balances from the cache
+	// separately, so the two can come from different commits. Skipping
+	// the balances also keeps the read working after a lost UTXO commit
+	// disables cached balances.
 	//
 	// For filtered or locked-aware balance reads (min/max confirmations,
 	// coinbase maturity, locked-output exclusion) use Store.Balance with
