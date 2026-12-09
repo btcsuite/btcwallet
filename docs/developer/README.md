@@ -74,3 +74,20 @@ Formal documentation of significant architectural decisions, their context, and 
 A detailed guide to creating Bitcoin transactions using the `PsbtManager` interface, covering various scenarios and best practices.
 
 **[➡️ Read the PSBT Workflows Guide](./psbt_workflows.md)**
+
+---
+
+## 🔄 Scanning & Sync Architecture
+
+Architecture overview of `Controller`, `Syncer`, `RecoveryState`, orthogonal
+wallet states, and scanning modes.
+
+**[➡️ Read the Scanning & Sync Architecture Guide](./scanning_sync_architecture.md)**
+
+---
+
+## 🗄️ UTXO Data Model
+
+Reference for the SQL wallet's transaction, input, credit, and lease data model.
+
+**[➡️ Read the UTXO Data Model Guide](./utxo_data_model.md)**

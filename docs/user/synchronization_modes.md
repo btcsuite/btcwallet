@@ -1,9 +1,21 @@
-# Synchronization Modes: Compact Filters vs. Full Blocks
+# Synchronization Modes: Auto, Compact Filters, and Full Blocks
 
-When connecting to a chain backend, `btcwallet` offers two distinct synchronization strategies, configured via the `SyncMethod` parameter:
+> **Scope note:** `SyncMethod` is a Go library configuration option on
+> `wallet.ManagerConfig` / `wallet.Config` (available on `master`, not yet in a
+> tagged release). It is not exposed as a standalone `btcwallet` daemon CLI flag.
 
-1.  **`SyncMethodCFilters`**: Uses lightweight Compact Filters (Neutrino) to scan for relevant transactions.
-2.  **`SyncMethodFullBlocks`**: Downloads full blocks (or batches of blocks) to scan locally.
+When connecting to a chain backend, `btcwallet` offers three synchronization
+strategies, configured via the `SyncMethod` parameter:
+
+1.  **`SyncMethodAuto`** (default, zero value): Automatically uses Compact
+    Filters when supported by the backend and the number of watched items
+    (addresses + UTXOs) does not exceed `MaxCFilterItems` (default heuristic
+    100,000), falling back to Full Block scanning otherwise.
+2.  **`SyncMethodCFilters`**: Forces lightweight Compact Filters (BIP 157/158)
+    to scan for relevant transactions; fails if the backend does not support
+    filters.
+3.  **`SyncMethodFullBlocks`**: Forces downloading full blocks (or batches of
+    blocks) to scan locally, bypassing filters entirely.
 
 Choosing the right mode can significantly impact your wallet's startup time, bandwidth usage, and CPU load. This guide explains the differences and provides performance benchmarks to help you decide which mode fits your use case.
 
@@ -18,7 +30,7 @@ Choosing the right mode can significantly impact your wallet's startup time, ban
 ---
 
 ## 1. Compact Filters (CFilter)
-**Default & Recommended for 99% of Users.**
+**Selected automatically by `SyncMethodAuto` when supported and under the watchlist threshold.**
 
 In this mode (`SyncMethodCFilters`), the wallet downloads lightweight **Neutrino Compact Filters** (Golomb-Rice filters) for each block to check if the block contains any relevant transactions.
 *   **Process**: Fetch Filter -> Match Filter -> (Only if Match) Fetch Block.
@@ -62,4 +74,9 @@ We benchmarked both modes against a standard `bitcoind` node over a range of 1,0
 
 ## Conclusion
 
-The new synchronization architecture in `btcwallet` is designed to be adaptive. By default, **`SyncMethodCFilters`** provides a superior experience for typical users, offering massive speedups and bandwidth savings. However, for high-workload scenarios where the wallet effectively indexes a significant portion of the chain, **`SyncMethodFullBlocks`** mode provides a robust, high-throughput alternative that outperforms the legacy implementation.
+The synchronization architecture in `btcwallet` is adaptive by default via
+**`SyncMethodAuto`**, which selects Compact Filters when supported and under
+the watched-item threshold, and falls back to Full Blocks otherwise. For
+high-density workloads where the wallet is active in a large fraction of blocks,
+explicitly setting **`SyncMethodFullBlocks`** avoids double-fetching filters
+and blocks.
