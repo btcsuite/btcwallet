@@ -560,8 +560,9 @@ func (h *HarnessTest) setUpChainClient() {
 
 	// External full-node backends (btcd and bitcoind) attach to a pre-mined
 	// regtest chain. Wait until initial sync reaches the miner tip before
-	// returning; leave Neutrino unsynced so tests exercise real initial
-	// catch-up during wallet startup.
+	// returning; Neutrino's shared ChainService syncs asynchronously from
+	// suite startup without guaranteeing an unsynced subtest, while each
+	// wallet still performs its own sync on startup.
 	if h.Backend.Name() == backendNeutrino {
 		return
 	}
