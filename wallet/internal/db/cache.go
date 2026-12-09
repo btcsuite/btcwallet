@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -32,10 +33,11 @@ type Cache struct {
 
 // walletView keeps the same writer gate across view replacements.
 type walletView struct {
-	writer *semaphore.Weighted
-	rows   []UtxoCacheRow
-	points map[wire.OutPoint]int
-	tip    sql.NullInt64
+	writer   *semaphore.Weighted
+	rows     []UtxoCacheRow
+	points   map[wire.OutPoint]int
+	tip      sql.NullInt64
+	balances accountBalances
 }
 
 // UtxoCacheRow retains the SQL facts used by point and list reads.
@@ -47,6 +49,10 @@ type UtxoCacheRow struct {
 	Account   sql.NullInt64 // Account number for the number filter, if set.
 	HasLease  bool          // A lease row exists for this credit.
 	ExpiresAt sql.NullTime  // Deadline for a lease that can expire.
+
+	// BalanceAccount is the account row whose balance counts this credit.
+	// It is unset for raw imports, which account balances exclude.
+	BalanceAccount sql.NullInt64
 }
 
 // SetAddress resolves the joined scope and custody fields shared by the two
@@ -58,6 +64,10 @@ func (r *UtxoCacheRow) SetAddress(shape UtxoAddressShape, typeID int64,
 	if err != nil {
 		return err
 	}
+
+	// Validation guarantees that only an HD child has an account, and that
+	// its account has the path SQL required, so raw imports stay unset.
+	r.BalanceAccount = shape.AccountID
 
 	r.Info.AddrType, err = IDToAddressType(typeID)
 	if err != nil {
@@ -116,10 +126,11 @@ func (c *Cache) Load(ctx context.Context,
 
 		update.prepareRows()
 		c.wallets[info.ID] = &walletView{
-			writer: semaphore.NewWeighted(1),
-			rows:   update.Rows,
-			points: update.points,
-			tip:    update.Tip,
+			writer:   semaphore.NewWeighted(1),
+			rows:     update.Rows,
+			points:   update.points,
+			tip:      update.Tip,
+			balances: update.balances,
 		}
 	}
 
@@ -151,6 +162,78 @@ func (c *Cache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	}
 
 	return nil, fmt.Errorf("utxo %s: %w", query.OutPoint, ErrUtxoNotFound)
+}
+
+// attachAccountBalances sets each account's balance from the view's totals.
+// A wallet without a view and an account without counted credits both get
+// zero.
+func (v *walletView) attachAccountBalances(infos []AccountInfo) {
+	for i := range infos {
+		var balance accountBalance
+		if v != nil {
+			balance = v.balances.byAccount[infos[i].rowID]
+		}
+
+		infos[i].ConfirmedBalance = balance.confirmed
+		infos[i].UnconfirmedBalance = balance.unconfirmed
+	}
+}
+
+// accountBalance holds one account's totals.
+type accountBalance struct {
+	confirmed   btcutil.Amount
+	unconfirmed btcutil.Amount
+}
+
+// accountBalances holds each account's totals for one set of rows and tip.
+type accountBalances struct {
+	byAccount map[int64]accountBalance
+
+	// highest is the greatest block height among the counted confirmed
+	// credits. A tip change at or above it cannot move a credit between
+	// the confirmed and unconfirmed totals.
+	highest sql.NullInt64
+}
+
+// totalAccountBalances totals each account's credits under the rules of the
+// former SQL aggregate. The view already holds only eligible, unclaimed
+// credits; unmined credits in a conflicting branch are excluded, and a
+// credit is confirmed only at or below the wallet tip.
+func totalAccountBalances(rows []UtxoCacheRow,
+	tip sql.NullInt64) accountBalances {
+
+	totals := accountBalances{byAccount: make(map[int64]accountBalance)}
+	for i := range rows {
+		row := &rows[i]
+		if !row.BalanceAccount.Valid {
+			continue
+		}
+
+		if !row.Confirmed && row.Info.HasConflictingTx {
+			continue
+		}
+
+		id := row.BalanceAccount.Int64
+		balance := totals.byAccount[id]
+		height := int64(row.Info.Height)
+
+		if row.Confirmed {
+			totals.highest = sql.NullInt64{
+				Int64: max(totals.highest.Int64, height),
+				Valid: true,
+			}
+		}
+
+		if row.Confirmed && tip.Valid && height <= tip.Int64 {
+			balance.confirmed += row.Info.Amount
+		} else {
+			balance.unconfirmed += row.Info.Amount
+		}
+
+		totals.byAccount[id] = balance
+	}
+
+	return totals
 }
 
 // ListUTXOs returns published outputs matching the validated Store query.
@@ -313,6 +396,9 @@ type CacheUpdate struct {
 	Leases      []LeasedOutput        // Leases acquired or renewed here.
 	Released    *wire.OutPoint        // Outpoint whose lease was removed.
 	ExpiredBy   time.Time             // Cutoff for dropping expired leases.
+
+	// balances holds account totals prepared from Rows at Tip.
+	balances accountBalances
 }
 
 // prepareRows establishes Store order and indexes the same rows for point
@@ -337,6 +423,9 @@ func (u *CacheUpdate) prepareRows() {
 		info.prepareAddress()
 		u.points[info.OutPoint] = i
 	}
+
+	// Total the replacement rows before taking the shared commit lock.
+	u.balances = totalAccountBalances(u.Rows, u.Tip)
 }
 
 // prepareAddress extracts the first script destination while the replacement
@@ -513,13 +602,12 @@ func (v *walletView) apply(update CacheUpdate) {
 		v.rows = update.Rows
 		v.points = update.points
 		v.tip = update.Tip
+		v.balances = update.balances
 
 		return
 	}
 
-	if update.Tip.Valid {
-		v.tip = update.Tip
-	}
+	v.advanceTip(update.Tip)
 
 	// A physical lease may concern a credit hidden by an eligible claimant.
 	// Its persisted lease will be loaded if a later graph change exposes it.
@@ -551,6 +639,31 @@ func (v *walletView) apply(update CacheUpdate) {
 			}
 		}
 	}
+}
+
+// advanceTip applies a tip-only change. Account totals are recomputed only
+// when a confirmed credit lies above the lower of the two tips, since no other
+// credit can change between unconfirmed and confirmed. This keeps the scan,
+// which runs under the commit lock, out of tip-only writes that cannot change
+// a balance.
+func (v *walletView) advanceTip(tip sql.NullInt64) {
+	if !tip.Valid || tip == v.tip {
+		return
+	}
+
+	previous := v.tip
+	v.tip = tip
+
+	highest := v.balances.highest
+	if !highest.Valid {
+		return
+	}
+
+	if previous.Valid && highest.Int64 <= min(previous.Int64, tip.Int64) {
+		return
+	}
+
+	v.balances = totalAccountBalances(v.rows, v.tip)
 }
 
 // Close invalidates the read view and releases its rows before SQL teardown.
