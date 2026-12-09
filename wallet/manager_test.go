@@ -718,10 +718,10 @@ func (b *managerBackendMock) listWallets(
 
 // create returns the storage result configured by the current test.
 func (b *managerBackendMock) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey) (
-	*walletData, error) {
+	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
+	imports []db.CreateImportedAccountParams) (*walletData, error) {
 
-	args := b.Called(ctx, params, rootKey)
+	args := b.Called(ctx, params, rootKey, imports)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -1441,7 +1441,8 @@ func TestManagerCreateLifecycleSerializesStop(t *testing.T) {
 	backend.On("listWallets", mock.Anything).Return([]*walletData{}, nil).Once()
 
 	params := managerLifecycleCreateParams("created")
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(&walletData{
 			id:    1,
 			name:  params.Name,
@@ -1526,7 +1527,8 @@ func TestManagerCreateLifecycleStartFailureStopsManager(t *testing.T) {
 	backend := &managerBackendMock{}
 	backend.On("listWallets", mock.Anything).
 		Return([]*walletData{}, nil).Once()
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(&walletData{
 			id:    1,
 			name:  params.Name,
@@ -1912,7 +1914,8 @@ func TestManagerCreateBoundsGenesisSecrets(t *testing.T) {
 			var observedPrivate bool
 
 			backend := &managerBackendMock{}
-			backend.On("create", mock.Anything, params, mock.Anything).
+			backend.On("create", mock.Anything, params, mock.Anything,
+				mock.Anything).
 				Return(&walletData{
 					id:    1,
 					name:  params.Name,
@@ -1989,7 +1992,8 @@ func TestManagerCreateBoundsGenesisSecretsOnFailure(t *testing.T) {
 			var observedPrivate bool
 
 			backend := &managerBackendMock{}
-			backend.On("create", mock.Anything, params, mock.Anything).
+			backend.On("create", mock.Anything, params, mock.Anything,
+				mock.Anything).
 				Return(nil, errDBMock).Run(func(args mock.Arguments) {
 				observedRoot, _ = args.Get(2).(*hdkeychain.ExtendedKey)
 				observedPrivate = observedRoot != nil &&
@@ -2107,7 +2111,8 @@ func TestManagerCreateBoundsGenesisSecretsOnPanic(t *testing.T) {
 	var observedRoot *hdkeychain.ExtendedKey
 
 	backend := &managerBackendMock{}
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(nil, nil).Run(func(args mock.Arguments) {
 		var ok bool
 		observedRoot, ok = args.Get(2).(*hdkeychain.ExtendedKey)
@@ -2127,7 +2132,7 @@ func TestManagerCreateBoundsGenesisSecretsOnPanic(t *testing.T) {
 	// Act: Recover in the preparation caller so the root-clearing defer has
 	// unwound before inspecting the captured key; no runtime is involved.
 	require.PanicsWithValue(t, errDBMock, func() {
-		_, _ = manager.createWallet(t.Context(), params)
+		_, _, _ = manager.createWallet(t.Context(), params)
 	})
 
 	// Assert: The captured master no longer exposes private material even
