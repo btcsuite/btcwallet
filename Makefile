@@ -15,11 +15,13 @@ SQL_POSTGRES_DIR := $(SQL_DIR)/pg
 SQL_POSTGRES_MIGRATIONS := $(SQL_POSTGRES_DIR)/migrations
 SQL_POSTGRES_BOOTSTRAP := $(SQL_POSTGRES_DIR)/bootstrap
 SQL_POSTGRES_QUERIES := $(SQL_POSTGRES_DIR)/queries
+SQL_POSTGRES_DIRS := $(SQL_POSTGRES_MIGRATIONS) $(SQL_POSTGRES_BOOTSTRAP) $(SQL_POSTGRES_QUERIES)
 SQL_SQLITE_DIR := $(SQL_DIR)/sqlite
 SQL_SQLITE_MIGRATIONS := $(SQL_SQLITE_DIR)/migrations
 SQL_SQLITE_BOOTSTRAP := $(SQL_SQLITE_DIR)/bootstrap
 SQL_SQLITE_ASSETS := $(SQL_SQLITE_DIR)/assets
 SQL_SQLITE_QUERIES := $(SQL_SQLITE_DIR)/queries
+SQL_SQLITE_DIRS := $(SQL_SQLITE_MIGRATIONS) $(SQL_SQLITE_BOOTSTRAP) $(SQL_SQLITE_ASSETS) $(SQL_SQLITE_QUERIES)
 
 RM := rm -f
 CP := cp
@@ -66,9 +68,20 @@ GIT_COMMON_DIR := $(shell \
   fi)
 GIT_VOLUME := $(if $(GIT_COMMON_DIR),-v "$(GIT_COMMON_DIR):$(GIT_COMMON_DIR):ro",)
 
+DOCKER_GOCACHE ?= /tmp/btcwallet-docker-gocache
+DOCKER_GOMODCACHE ?= /tmp/btcwallet-docker-gomodcache
+DOCKER_GOLANGCI_CACHE ?= /tmp/btcwallet-docker-golangci-cache
+
 DOCKER_TOOLS = docker run \
   --rm \
-  -v $(shell bash -c "mkdir -p /tmp/go-build-cache; echo /tmp/go-build-cache"):/root/.cache/go-build \
+  --user $$(id -u):$$(id -g) \
+  -e HOME=/tmp \
+  -e GOCACHE=/tmp/.cache/go-build \
+  -e GOMODCACHE=/go/pkg/mod \
+  -e GOLANGCI_LINT_CACHE=/tmp/.cache/golangci-lint \
+  -v "$(shell mkdir -p '$(DOCKER_GOCACHE)' && printf '%s' '$(DOCKER_GOCACHE)')":/tmp/.cache/go-build \
+  -v "$(shell mkdir -p '$(DOCKER_GOMODCACHE)' && printf '%s' '$(DOCKER_GOMODCACHE)')":/go/pkg/mod \
+  -v "$(shell mkdir -p '$(DOCKER_GOLANGCI_CACHE)' && printf '%s' '$(DOCKER_GOLANGCI_CACHE)')":/tmp/.cache/golangci-lint \
   -v $$(pwd):/build \
   $(GIT_VOLUME) \
   btcwallet-tools
@@ -237,9 +250,9 @@ docker-tools:
 	docker build -q -t btcwallet-tools -f $(TOOLS_DIR)/Dockerfile .
 
 #? rpc: Compile protobuf definitions
-rpc:
+rpc: docker-tools
 	@$(call print, "Compiling protos.")
-	cd ./rpc; ./gen_protos_docker.sh
+	cd ./rpc; SKIP_TOOLS_BUILD=1 ./gen_protos_docker.sh
 
 #? rpc-check: Make sure protobuf definitions are up to date
 rpc-check: rpc
@@ -311,20 +324,10 @@ sqlc-check: sqlc
 
 #? sql-format: Format SQL migration and query files (like 'make fmt')
 sql-format: sql-size-check
-	@$(call print, "Formatting SQL files (postgres migrations).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
-	@$(call print, "Formatting SQL files (postgres bootstrap DDL).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_BOOTSTRAP)
-	@$(call print, "Formatting SQL files (postgres queries).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_QUERIES)
-	@$(call print, "Formatting SQL files (sqlite migrations).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_MIGRATIONS)
-	@$(call print, "Formatting SQL files (sqlite bootstrap DDL).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_BOOTSTRAP)
-	@$(call print, "Formatting SQL files (sqlite assets).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_ASSETS)
-	@$(call print, "Formatting SQL files (sqlite queries).")
-	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_QUERIES)
+	@$(call print, "Formatting SQL files (postgres).")
+	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_DIRS)
+	@$(call print, "Formatting SQL files (sqlite).")
+	$(SQLFLUFF) format --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_DIRS)
 
 #? sql-check: Verify SQL migration and query files are formatted correctly (like 'make fmt-check')
 sql-format-check: sql-format
@@ -333,37 +336,17 @@ sql-format-check: sql-format
 
 #? sql-lint: Lint SQL migration and query files and fix issues (like 'make lint')
 sql-lint: sql-size-check
-	@$(call print, "Linting SQL files (postgres migrations).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
-	@$(call print, "Linting SQL files (postgres bootstrap DDL).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_BOOTSTRAP)
-	@$(call print, "Linting SQL files (postgres queries).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_QUERIES)
-	@$(call print, "Linting SQL files (sqlite migrations).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_MIGRATIONS)
-	@$(call print, "Linting SQL files (sqlite bootstrap DDL).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_BOOTSTRAP)
-	@$(call print, "Linting SQL files (sqlite assets).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_ASSETS)
-	@$(call print, "Linting SQL files (sqlite queries).")
-	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_QUERIES)
+	@$(call print, "Linting SQL files (postgres).")
+	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_DIRS)
+	@$(call print, "Linting SQL files (sqlite).")
+	$(SQLFLUFF) fix --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_DIRS)
 
 #? sql-lint-check: Lint SQL files and report errors (like 'make lint-check')
 sql-lint-check: sql-size-check
-	@$(call print, "Linting SQL files (postgres migrations).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_MIGRATIONS)
-	@$(call print, "Linting SQL files (postgres bootstrap DDL).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_BOOTSTRAP)
-	@$(call print, "Linting SQL files (postgres queries).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_QUERIES)
-	@$(call print, "Linting SQL files (sqlite migrations).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_MIGRATIONS)
-	@$(call print, "Linting SQL files (sqlite bootstrap DDL).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_BOOTSTRAP)
-	@$(call print, "Linting SQL files (sqlite assets).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_ASSETS)
-	@$(call print, "Linting SQL files (sqlite queries).")
-	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_QUERIES)
+	@$(call print, "Linting SQL files (postgres).")
+	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect postgres $(SQL_POSTGRES_DIRS)
+	@$(call print, "Linting SQL files (sqlite).")
+	$(SQLFLUFF) lint --config /sql/.sqlfluff --dialect sqlite $(SQL_SQLITE_DIRS)
 
 #? sql: Lint, verify, format, and regenerate SQL code for local development
 # First try auto-fixes. If that still fails, rerun lint in check mode so the

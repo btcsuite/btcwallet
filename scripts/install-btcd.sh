@@ -6,11 +6,6 @@
 set -euo pipefail
 
 btcd_version=$1
-GOTOOLCHAIN=auto go install -v github.com/btcsuite/btcd@"$btcd_version"
-
-# Check the PATH binary that the harness will run for the backend or miner.
-version=$(btcd --version)
-echo "$version"
 expected=${btcd_version#v}
 
 # The published stable v0.26.2 tag retains this exact beta report suffix.
@@ -18,4 +13,17 @@ if [ "$btcd_version" = v0.26.2 ]; then
     expected="$expected-beta"
 fi
 
-test "$version" = "btcd version $expected"
+expected_output="btcd version $expected"
+if command -v btcd >/dev/null 2>&1; then
+    if version=$(btcd --version 2>/dev/null) && [ "$version" = "$expected_output" ]; then
+        echo "$version"
+        exit 0
+    fi
+fi
+
+GOTOOLCHAIN=auto go install -v github.com/btcsuite/btcd@"$btcd_version"
+
+# Check the PATH binary that the harness will run for the backend or miner.
+version=$(btcd --version)
+echo "$version"
+test "$version" = "$expected_output"

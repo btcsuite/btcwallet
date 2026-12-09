@@ -7,11 +7,15 @@ set -euo pipefail
 
 core_version=$1
 core_sha256=$2
-archive="$RUNNER_TEMP/bitcoin-${core_version}-x86_64-linux-gnu.tar.gz"
+archive_dir=${BITCOIND_ARCHIVE_DIR:-$RUNNER_TEMP}
+mkdir -p "$archive_dir"
+archive="$archive_dir/bitcoin-${core_version}-x86_64-linux-gnu.tar.gz"
 
-curl --fail --location --retry 3 \
-    "https://bitcoincore.org/bin/bitcoin-core-${core_version}/$(basename "$archive")" \
-    --output "$archive"
+if [ ! -f "$archive" ]; then
+    curl --fail --location --retry 3 \
+        "https://bitcoincore.org/bin/bitcoin-core-${core_version}/$(basename "$archive")" \
+        --output "$archive"
+fi
 echo "$core_sha256  $archive" | sha256sum --check
 tar -xzf "$archive" -C "$RUNNER_TEMP"
 install -m 755 "$RUNNER_TEMP/bitcoin-${core_version}/bin/bitcoind" \
