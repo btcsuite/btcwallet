@@ -42,7 +42,7 @@ LINT_DB_POSTGRES_PKGS = ./wallet/internal/db/pg \
 
 define lint_targets
 	@$(call print, "Linting source.")
-	$(DOCKER_TOOLS) $(GOLANGCI_LINT) $(LINT_FIX)
+	$(DOCKER_TOOLS) $(GOLANGCI_LINT) $(LINT_FIX) --build-tags="bench"
 	@$(call print, "Linting integration tests.")
 	$(DOCKER_TOOLS) $(GOLANGCI_LINT) $(LINT_FIX) \
 		--build-tags="itest $(DEV_TAGS) nolog" ./itest
