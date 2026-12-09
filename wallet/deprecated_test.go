@@ -413,12 +413,19 @@ func TestGetTransactionConfirmations(t *testing.T) {
 // TestDuplicateAddressDerivation tests that duplicate addresses are not
 // derived when multiple goroutines are concurrently requesting new addresses.
 func TestDuplicateAddressDerivation(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct an isolated test wallet and synchronized address
+	// map to record every derived address across concurrent worker batches.
 	w := testWallet(t)
 	var (
 		m           sync.Mutex
 		globalAddrs = make(map[string]address.Address)
 	)
 
+	// Act: Repeatedly launch 10 concurrent workers deriving 10 addresses
+	// each through the legacy NewAddressDeprecated API, verifying per-batch
+	// completion and cross-worker uniqueness inside the shared map.
 	for o := 0; o < 10; o++ {
 		var eg errgroup.Group
 
@@ -455,6 +462,8 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 			})
 		}
 
+		// Assert: Every worker batch finishes without error and without
+		// observing a duplicate derived address.
 		require.NoError(t, eg.Wait())
 	}
 }
