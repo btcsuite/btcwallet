@@ -18,6 +18,11 @@ import (
 func (s *Store) CreateImportedAccount(_ context.Context,
 	params db.CreateImportedAccountParams) (*db.AccountInfo, error) {
 
+	err := params.Validate()
+	if err != nil {
+		return nil, err
+	}
+
 	mgr := s.addrStore
 	walletIsWatchOnly := mgr.WatchOnly()
 
@@ -78,16 +83,347 @@ func (s *Store) CreateImportedAccount(_ context.Context,
 	return info, nil
 }
 
+// preparedKVDBImport holds pre-validated imported-account parameters before
+// acquiring s.writeMu or opening a walletdb write tx.
+type preparedKVDBImport struct {
+	params     db.CreateImportedAccountParams
+	pubKey     *hdkeychain.ExtendedKey
+	addrSchema *waddrmgr.ScopeAddrSchema
+}
+
+// batchOnCommitTx chains multiple OnCommit callbacks into a single underlying
+// tx.OnCommit registration so KVDB backends that overwrite tx.onCommit on each
+// call preserve every scope registration created during one batch tx.
+type batchOnCommitTx struct {
+	walletdb.ReadWriteTx
+
+	callbacks []func()
+}
+
+// OnCommit appends f to the transaction-local callback list and registers one
+// combined callback on the underlying transaction upon first registration.
+func (t *batchOnCommitTx) OnCommit(f func()) {
+	if len(t.callbacks) == 0 {
+		t.ReadWriteTx.OnCommit(func() {
+			for _, cb := range t.callbacks {
+				cb()
+			}
+		})
+	}
+
+	t.callbacks = append(t.callbacks, f)
+}
+
+// batchOnCommitBucket wraps a namespace bucket so calls to ns.Tx() return the
+// callback-chaining batchOnCommitTx.
+type batchOnCommitBucket struct {
+	walletdb.ReadWriteBucket
+
+	tx *batchOnCommitTx
+}
+
+// Tx returns the callback-chaining batch transaction.
+func (b *batchOnCommitBucket) Tx() walletdb.ReadWriteTx {
+	return b.tx
+}
+
+// writtenKVDBAccount records a written account and its owning scoped manager
+// so a rolled-back batch tx clears any populated waddrmgr cache entries.
+type writtenKVDBAccount struct {
+	scopedMgr     waddrmgr.AccountStore
+	accountNumber uint32
+}
+
+// CreateImportedAccounts atomically validates and inserts all imported
+// accounts in a single KVDB write tx, using one upfront account scan and an
+// in-memory identity index to keep batch imports O(N).
+//
+// This KVDB implementation is intended for wallet initialization before the
+// wallet is exposed to concurrent readers. Rows in already-registered scopes
+// become visible as soon as the write tx commits, whereas newly created scopes
+// become visible to ListAccounts only after OnCommit callbacks register them,
+// so a live concurrent reader can briefly observe part of a committed batch.
+func (s *Store) CreateImportedAccounts(ctx context.Context,
+	params []db.CreateImportedAccountParams) ([]db.AccountInfo, error) {
+
+	if len(params) == 0 {
+		return nil, nil
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	err = db.ValidateImportedAccountsBatch(params)
+	if err != nil {
+		return nil, err
+	}
+
+	walletIsWatchOnly := s.addrStore.WatchOnly()
+
+	prepared, err := prepareKVDBImportBatch(params, walletIsWatchOnly)
+	if err != nil {
+		return nil, err
+	}
+
+	// bbolt releases its writer before OnCommit registers new scopes.
+	// Serialize admission through those callbacks with other Store writes.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var results []db.AccountInfo
+
+	written := make([]writtenKVDBAccount, 0, len(prepared))
+
+	// invalidateWritten clears in-memory waddrmgr account caches populated
+	// inside an uncommitted transaction so both transaction retries (via
+	// s.db.Update's reset callback) and rolled-back or commit-failed
+	// updates leave zero stale cache entries.
+	invalidateWritten := func() {
+		for _, entry := range written {
+			entry.scopedMgr.InvalidateAccountCache(
+				entry.accountNumber,
+			)
+		}
+
+		written = written[:0]
+		results = nil
+	}
+
+	err = s.db.Update(func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+		if ns == nil {
+			return db.ErrAccountNotFound
+		}
+
+		// Wrap the namespace bucket so multiple NewScopedKeyManager
+		// calls chain OnCommit callbacks into one underlying
+		// tx.OnCommit registration.
+		batchNS := &batchOnCommitBucket{
+			ReadWriteBucket: ns,
+			tx: &batchOnCommitTx{
+				ReadWriteTx: tx,
+			},
+		}
+
+		identityIndex, err := newKVDBAccountIdentityIndex(
+			batchNS, s.addrStore,
+		)
+		if err != nil {
+			return err
+		}
+
+		results, err = s.putImportedAccountsBatch(
+			batchNS, prepared, walletIsWatchOnly, identityIndex,
+			&written,
+		)
+
+		return err
+	}, invalidateWritten)
+	if err != nil {
+		invalidateWritten()
+
+		// Keep Store capacity errors independent of the native writer.
+		if waddrmgr.IsError(err, waddrmgr.ErrAccountNumTooHigh) {
+			return nil, fmt.Errorf("%w: %w",
+				db.ErrMaxAccountNumberReached, err)
+		}
+
+		return nil, err
+	}
+
+	return results, nil
+}
+
+// prepareKVDBImportBatch pre-validates all batch entries and parses their keys
+// and address schemas before acquiring s.writeMu.
+func prepareKVDBImportBatch(params []db.CreateImportedAccountParams,
+	walletIsWatchOnly bool) ([]preparedKVDBImport, error) {
+
+	prepared := make([]preparedKVDBImport, 0, len(params))
+	for _, item := range params {
+		pubKey, addrSchema, err := validateImportedAccountParams(
+			item, walletIsWatchOnly,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		prepared = append(prepared, preparedKVDBImport{
+			params:     item,
+			pubKey:     pubKey,
+			addrSchema: addrSchema,
+		})
+	}
+
+	return prepared, nil
+}
+
+// putImportedAccountsBatch writes all pre-validated imported accounts inside
+// an active KVDB write tx, reusing newly created transaction-local scoped
+// managers before OnCommit publishes them globally.
+func (s *Store) putImportedAccountsBatch(ns walletdb.ReadWriteBucket,
+	prepared []preparedKVDBImport, walletIsWatchOnly bool,
+	identityIndex *kvdbAccountIdentityIndex,
+	written *[]writtenKVDBAccount) ([]db.AccountInfo, error) {
+
+	pendingScopes := make(map[waddrmgr.KeyScope]waddrmgr.AccountStore)
+	results := make([]db.AccountInfo, 0, len(prepared))
+	createdAt := time.Now().UTC()
+
+	for _, item := range prepared {
+		scope := waddrmgr.KeyScope(item.params.Scope)
+
+		scopedMgr, scopeSchema, err := s.resolveBatchImportScope(
+			pendingScopes, scope, item, walletIsWatchOnly,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		schema, err := effectiveAddrSchema(scopeSchema, item.addrSchema)
+		if err != nil {
+			return nil, err
+		}
+
+		candidate := db.AccountInfo{
+			KeyScope:      item.params.Scope,
+			AccountName:   item.params.Name,
+			AccountNumber: item.params.AccountNumber,
+			PublicKey:     item.params.PublicKey,
+			AddrSchema:    schema,
+		}
+
+		err = identityIndex.check(candidate)
+		if err != nil {
+			return nil, err
+		}
+
+		if scopedMgr == nil {
+			scopedMgr, err = s.createBatchImportScope(
+				ns, scope, scopeSchema, candidate,
+				walletIsWatchOnly, identityIndex,
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			pendingScopes[scope] = scopedMgr
+		}
+
+		accountNumber, err := writeWatchOnlyImportedAccount(
+			ns, scopedMgr, scope, item.params, item.pubKey,
+			item.addrSchema,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Record the written slot immediately so any later metadata,
+		// conflict, commit, or retry failure evicts scopedMgr's cache.
+		*written = append(*written, writtenKVDBAccount{
+			scopedMgr:     scopedMgr,
+			accountNumber: accountNumber,
+		})
+
+		err = putAccountCreatedAt(
+			ns, scope, accountNumber, createdAt,
+			item.params.AccountNumber,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("persist account metadata: %w", err)
+		}
+
+		info, err := loadAccountInfoUncached(
+			ns, scopedMgr, accountNumber, walletIsWatchOnly,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		identityIndex.add(*info, accountNumber)
+		results = append(results, *info)
+	}
+
+	return results, nil
+}
+
+// resolveBatchImportScope returns the transaction-local or committed scoped
+// manager and effective scope schema for one batch item.
+func (s *Store) resolveBatchImportScope(
+	pendingScopes map[waddrmgr.KeyScope]waddrmgr.AccountStore,
+	scope waddrmgr.KeyScope, item preparedKVDBImport,
+	walletIsWatchOnly bool) (waddrmgr.AccountStore,
+	waddrmgr.ScopeAddrSchema, error) {
+
+	if scopedMgr, ok := pendingScopes[scope]; ok {
+		return scopedMgr, scopedMgr.AddrSchema(), nil
+	}
+
+	return s.resolveImportedAccountScope(
+		scope, item.addrSchema, item.params, walletIsWatchOnly,
+	)
+}
+
+// createBatchImportScope initializes a missing key scope inside the current
+// batch tx and indexes any seed-derived default account created by spendable
+// wallets before subsequent batch entries inspect the scope.
+func (s *Store) createBatchImportScope(ns walletdb.ReadWriteBucket,
+	scope waddrmgr.KeyScope, scopeSchema waddrmgr.ScopeAddrSchema,
+	candidate db.AccountInfo, walletIsWatchOnly bool,
+	identityIndex *kvdbAccountIdentityIndex) (waddrmgr.AccountStore, error) {
+
+	scopedMgr, err := s.addrStore.NewScopedKeyManager(
+		ns, scope, scopeSchema,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("new scoped key manager: %w", err)
+	}
+
+	if walletIsWatchOnly {
+		return scopedMgr, nil
+	}
+
+	defAcct, err := loadAccountInfoUncached(
+		ns, scopedMgr, waddrmgr.DefaultAccountNum, false,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("read default account: %w", err)
+	}
+
+	err = db.CheckAccountIdentity(*defAcct, []db.AccountInfo{candidate})
+	if err != nil {
+		return nil, err
+	}
+
+	err = identityIndex.check(*defAcct)
+	if err != nil {
+		return nil, err
+	}
+
+	// Exact-slot imports leave slot 0 intact, so index the full derived
+	// default account. Numberless imports overwrite slot 0 via
+	// NewAccountWatchingOnly while waddrmgr keeps the "default" name
+	// index entry, so reserve only the name without retaining the
+	// displaced XPub.
+	if candidate.AccountNumber != nil {
+		identityIndex.add(*defAcct, waddrmgr.DefaultAccountNum)
+	} else {
+		identityIndex.names[kvdbAccountNameKey{
+			scope: defAcct.KeyScope,
+			name:  defAcct.AccountName,
+		}] = struct{}{}
+	}
+
+	return scopedMgr, nil
+}
+
 // validateImportedAccountParams performs kvdb-specific import validation and
 // returns the parsed key and native schema before opening a write transaction.
 func validateImportedAccountParams(params db.CreateImportedAccountParams,
 	walletIsWatchOnly bool) (*hdkeychain.ExtendedKey,
 	*waddrmgr.ScopeAddrSchema, error) {
-
-	err := params.Validate()
-	if err != nil {
-		return nil, nil, err
-	}
 
 	// Deprecated KVDB reserves MaxAccountNumber+1 for ImportedAddrAccount.
 	if params.AccountNumber != nil &&
@@ -97,7 +433,7 @@ func validateImportedAccountParams(params db.CreateImportedAccountParams,
 			db.ErrMaxAccountNumberReached)
 	}
 
-	err = params.ValidateWatchOnly(walletIsWatchOnly)
+	err := params.ValidateWatchOnly(walletIsWatchOnly)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -256,6 +592,8 @@ func writeWatchOnlyImportedAccount(ns walletdb.ReadWriteBucket,
 		ns, scope, accountNumber, *params.MasterFingerprint,
 	)
 	if err != nil {
+		scopedMgr.InvalidateAccountCache(accountNumber)
+
 		return 0, fmt.Errorf("persist account fingerprint: %w", err)
 	}
 
