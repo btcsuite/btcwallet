@@ -503,8 +503,14 @@ else:
 """)
         docker.chmod(0o755)
         restore = Path(ci.__file__).with_name("restore_benchmark_fixtures.sh")
+        read_archive = f"lnd-wallet-v1-sqlite-{key[:8]}.tar.gz"
         read_member = f"lnd-wallet/v1/{key}/sqlite/small-node.db"
+        startup_archive = f"start-to-synced-v1-sqlite-{key[:8]}.tar.gz"
         startup_member = f"{startup}/{key}/sqlite/small-node.db"
+        other_read_archive = f"lnd-wallet-v1-sqlite-{other_key[:8]}.tar.gz"
+        other_read_member = f"lnd-wallet/v1/{other_key}/sqlite/small-node.db"
+        other_startup_archive = f"start-to-synced-v1-sqlite-{other_key[:8]}.tar.gz"
+        other_startup_member = f"{startup}/{other_key}/sqlite/small-node.db"
         chain_archive = "start-to-synced-v1-chain-populated.tar.gz"
         cases = [
             {
@@ -533,18 +539,31 @@ else:
                 "manifest_suffix": "",
                 "archive_suffix": b"",
                 "chain_member": target,
-                "unlisted_archive": chain_archive,
+                "unlisted_archive": startup_archive,
+                "release_mode": True,
                 "expected": (1, False, False, False),
-                "diagnostic": f"Missing manifest entry for {chain_archive}",
+                "expected_downloads": ["SHA256SUMS"],
+                "diagnostic": f"Missing manifest entry for {startup_archive}",
             },
             {
-                "name": "missing base schema",
+                "name": "missing published schema file",
+                "manifest_suffix": "",
+                "archive_suffix": b"",
+                "read_member": f"lnd-wallet/v1/{key}/sqlite/other.db",
+                "chain_member": target,
+                "expected": (1, False, True, True),
+                "diagnostic": f"Missing sqlite small-node wallet fixture for schema {key}",
+            },
+            {
+                "name": "split published schemas restore both base and candidate",
                 "manifest_suffix": "",
                 "archive_suffix": b"",
                 "chain_member": target,
                 "base": other_base,
-                "expected": (1, True, True, True),
-                "diagnostic": f"Missing sqlite small-node wallet fixture for schema {other_key}",
+                "release_mode": True,
+                "include_other": True,
+                "extra_files": [other_read_member, other_startup_member],
+                "expected": (0, True, True, True),
             },
             {
                 "name": "missing chain",
@@ -556,19 +575,28 @@ else:
         ]
         for index, case in enumerate(cases):
             with self.subTest(case=case["name"]):
-                # Arrange: Build the same three-archive layout. Vary the
-                # manifest, an archive, or a path according to the case.
+                # Arrange: Build the published-layout bundle in a file:// mirror
+                # for release-mode download tests or directly in downloads.
                 downloads = self.root / f"bundle-{index}"
                 downloads.mkdir()
+                release_mode = case.get("release_mode", False)
+                source_dir = self.root / f"release-{index}" if release_mode else downloads
+                if release_mode:
+                    source_dir.mkdir()
                 volume_name = f"benchmark-fixtures-{index}"
-                bundle = (
-                    (f"lnd-wallet-v1-sqlite-{key[:8]}.tar.gz", read_member, tarfile.REGTYPE),
-                    (f"start-to-synced-v1-sqlite-{key[:8]}.tar.gz", startup_member, tarfile.REGTYPE),
+                bundle = [
+                    (read_archive, case.get("read_member", read_member), tarfile.REGTYPE),
+                    (startup_archive, startup_member, tarfile.REGTYPE),
                     (chain_archive, case["chain_member"], tarfile.DIRTYPE),
-                )
+                ]
+                if case.get("include_other"):
+                    bundle.extend([
+                        (other_read_archive, other_read_member, tarfile.REGTYPE),
+                        (other_startup_archive, other_startup_member, tarfile.REGTYPE),
+                    ])
                 records = []
                 for name, member, kind in bundle:
-                    path = downloads / name
+                    path = source_dir / name
                     with tarfile.open(path, "w:gz") as archive:
                         entry = tarfile.TarInfo(member)
                         entry.type = kind
@@ -577,12 +605,14 @@ else:
                         records.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}\n")
                 manifest = "".join(records)
                 digest = hashlib.sha256(manifest.encode()).hexdigest()
-                (downloads / "SHA256SUMS").write_text(manifest + case["manifest_suffix"])
-                chain = downloads / chain_archive
+                (source_dir / "SHA256SUMS").write_text(manifest + case["manifest_suffix"])
+                chain = source_dir / chain_archive
                 chain.write_bytes(chain.read_bytes() + case["archive_suffix"])
                 environment = {**os.environ, "BENCH_FIXTURE_VOLUME": volume_name,
                                "TEST_VOLUME_ROOT": str(volumes),
                                "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"}
+                if release_mode:
+                    environment["BENCH_FIXTURE_RELEASE_URL"] = source_dir.as_uri()
 
                 # Act: Restore the published-layout bundle into the named
                 # volume through the same entrypoint CI uses before collection.
@@ -591,14 +621,22 @@ else:
                     "small-node", str(case.get("base", source)), str(source),
                 ], env=environment, capture_output=True, text=True, check=False)
 
-                # Assert: Checksum errors leave storage untouched. Missing
-                # paths fail after extraction. Check the relevant diagnostic.
+                # Assert: Verify volume contents, split base/head schemas,
+                # download avoidance on missing manifest entries, and errors.
                 volume = volumes / volume_name
                 self.assertEqual(
                     (result.returncode, (volume / read_member).is_file(),
                      (volume / startup_member).is_file(), (volume / target).is_dir()),
                     case["expected"], result.stdout + result.stderr,
                 )
+                for extra_file in case.get("extra_files", []):
+                    self.assertTrue((volume / extra_file).is_file(), extra_file)
+                if "expected_downloads" in case:
+                    self.assertEqual(
+                        sorted(p.name for p in downloads.iterdir()),
+                        case["expected_downloads"],
+                    )
+                self.assertNotIn("no properly formatted checksum lines found", result.stderr)
                 self.assertIn(case.get("diagnostic", ""), result.stderr)
 
 
