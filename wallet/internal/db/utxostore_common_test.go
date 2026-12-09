@@ -937,6 +937,336 @@ func TestUtxoCacheReadsTimedLease(t *testing.T) {
 	require.False(t, atExpiry.IsLocked)
 }
 
+const (
+	// balanceWalletID and balanceAccountID identify the wallet and account
+	// row the UTXO cache balance tests total.
+	balanceWalletID  = 1
+	balanceAccountID = 7
+)
+
+// readAccountBalance returns the balance the cache attaches to the test
+// account.
+func readAccountBalance(t *testing.T, cache *Cache) accountBalance {
+	t.Helper()
+
+	infos := []AccountInfo{{rowID: balanceAccountID}}
+	cache.wallets[balanceWalletID].attachAccountBalances(infos)
+
+	return accountBalance{
+		confirmed:   infos[0].ConfirmedBalance,
+		unconfirmed: infos[0].UnconfirmedBalance,
+	}
+}
+
+// TestUtxoCacheAccountBalancesFollowTip checks that a tip-only write moves a
+// credit mined above the old tip into the confirmed balance, while unmined
+// conflicting credits and credits without account ownership stay excluded.
+func TestUtxoCacheAccountBalancesFollowTip(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one account with a credit mined at height 10, an unmined
+	// credit, an unmined conflicting credit, and a raw-import credit.
+	const (
+		walletID  = balanceWalletID
+		accountID = balanceAccountID
+	)
+
+	account := sql.NullInt64{Int64: accountID, Valid: true}
+	outPoint := func(index uint32) wire.OutPoint {
+		return wire.OutPoint{Hash: testLeaseOutPoint().Hash, Index: index}
+	}
+	update := CacheUpdate{
+		Rows: []UtxoCacheRow{
+			{
+				Info: UtxoInfo{
+					OutPoint: outPoint(0),
+					Amount:   1000,
+					Height:   10,
+				},
+				Confirmed:      true,
+				BalanceAccount: account,
+			},
+			{
+				Info: UtxoInfo{
+					OutPoint: outPoint(1),
+					Amount:   200,
+					Height:   UnminedHeight,
+				},
+				BalanceAccount: account,
+			},
+			{
+				Info: UtxoInfo{
+					OutPoint:         outPoint(2),
+					Amount:           30,
+					Height:           UnminedHeight,
+					HasConflictingTx: true,
+				},
+				BalanceAccount: account,
+			},
+			{
+				Info: UtxoInfo{
+					OutPoint: outPoint(3),
+					Amount:   4,
+					Height:   10,
+				},
+				Confirmed: true,
+			},
+		},
+		Tip: sql.NullInt64{Int64: 9, Valid: true},
+	}
+	update.prepareRows()
+
+	view := &walletView{}
+	view.apply(update)
+	cache := Cache{wallets: map[uint32]*walletView{walletID: view}}
+
+	// Act by reading before and after a tip-only update reaches height 10.
+	before := readAccountBalance(t, &cache)
+
+	view.apply(CacheUpdate{Tip: sql.NullInt64{Int64: 10, Valid: true}})
+
+	after := readAccountBalance(t, &cache)
+
+	// Assert that only the mined credit changes class.
+	require.Equal(
+		t,
+		accountBalance{unconfirmed: 1200},
+		before,
+	)
+	require.Equal(
+		t,
+		accountBalance{confirmed: 1000, unconfirmed: 200},
+		after,
+	)
+}
+
+// TestUtxoCacheAccountBalancesFollowFirstTip checks that a wallet's first
+// tip, published by a tip-only write, confirms the credits mined at or below
+// it. Without a tip every credit is unconfirmed.
+func TestUtxoCacheAccountBalancesFollowFirstTip(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one credit mined at height 3 in a wallet without a tip.
+	const (
+		walletID  = balanceWalletID
+		accountID = balanceAccountID
+	)
+
+	update := CacheUpdate{
+		Rows: []UtxoCacheRow{{
+			Info: UtxoInfo{
+				OutPoint: testLeaseOutPoint(),
+				Amount:   1000,
+				Height:   3,
+			},
+			Confirmed:      true,
+			BalanceAccount: sql.NullInt64{Int64: accountID, Valid: true},
+		}},
+	}
+	update.prepareRows()
+
+	view := &walletView{}
+	view.apply(update)
+	cache := Cache{wallets: map[uint32]*walletView{walletID: view}}
+
+	// Act by reading before and after a tip-only update to height 3.
+	before := readAccountBalance(t, &cache)
+
+	view.apply(CacheUpdate{Tip: sql.NullInt64{Int64: 3, Valid: true}})
+
+	after := readAccountBalance(t, &cache)
+
+	// Assert that the first tip confirms the credit.
+	require.Equal(
+		t,
+		accountBalance{unconfirmed: 1000},
+		before,
+	)
+	require.Equal(
+		t,
+		accountBalance{confirmed: 1000},
+		after,
+	)
+}
+
+// TestUtxoCacheSkipsBalanceScanAboveCredits checks that a tip-only write
+// above every confirmed credit keeps the prepared totals, while a tip that
+// drops below a confirmed credit moves it back to the unconfirmed balance.
+func TestUtxoCacheSkipsBalanceScanAboveCredits(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one credit mined at height 10 under a tip at height 10.
+	const accountID = balanceAccountID
+
+	update := CacheUpdate{
+		Rows: []UtxoCacheRow{{
+			Info: UtxoInfo{
+				OutPoint: testLeaseOutPoint(),
+				Amount:   1000,
+				Height:   10,
+			},
+			Confirmed:      true,
+			BalanceAccount: sql.NullInt64{Int64: accountID, Valid: true},
+		}},
+		Tip: sql.NullInt64{Int64: 10, Valid: true},
+	}
+	update.prepareRows()
+
+	view := &walletView{}
+	view.apply(update)
+
+	// Act: advance the tip past the credit, then mark the totals so a
+	// rescan would be visible, advance again, and finally drop the tip.
+	view.apply(CacheUpdate{Tip: sql.NullInt64{Int64: 11, Valid: true}})
+
+	marked := accountBalance{confirmed: 1}
+	view.balances.byAccount[accountID] = marked
+	view.apply(CacheUpdate{Tip: sql.NullInt64{Int64: 12, Valid: true}})
+	kept := view.balances.byAccount[accountID]
+
+	view.apply(CacheUpdate{Tip: sql.NullInt64{Int64: 9, Valid: true}})
+	dropped := view.balances.byAccount[accountID]
+
+	// Assert: the advance kept the marked totals; the drop recomputed.
+	require.Equal(t, marked, kept)
+	require.Equal(
+		t,
+		accountBalance{unconfirmed: 1000},
+		dropped,
+	)
+}
+
+// TestUtxoCacheRowSetAddressBalanceAccount checks which valid ownership
+// shapes count toward an account balance: every HD child counts for its
+// account, with or without an account number, and a raw import for none.
+func TestUtxoCacheRowSetAddressBalanceAccount(t *testing.T) {
+	t.Parallel()
+
+	account := sql.NullInt64{Int64: 7, Valid: true}
+	path := sql.NullInt64{Int64: 3, Valid: true}
+	number := sql.NullInt64{Int64: 0, Valid: true}
+	purpose := sql.NullInt64{Int64: 86, Valid: true}
+	coin := sql.NullInt64{Int64: 0, Valid: true}
+
+	tests := []struct {
+		name     string
+		shape    UtxoAddressShape
+		purpose  sql.NullInt64
+		coinType sql.NullInt64
+		want     sql.NullInt64
+	}{
+		{
+			name: "raw import",
+		},
+		{
+			name: "child of root-derived account",
+			shape: UtxoAddressShape{
+				IsDerived:        true,
+				DerivedAddressID: path,
+				AccountID:        account,
+				AccountIsDerived: sql.NullBool{Bool: true, Valid: true},
+				AccountNumber:    number,
+			},
+			purpose:  purpose,
+			coinType: coin,
+			want:     account,
+		},
+		{
+			name: "child of numberless imported account",
+			shape: UtxoAddressShape{
+				IsDerived:        true,
+				DerivedAddressID: path,
+				AccountID:        account,
+				AccountIsDerived: sql.NullBool{Valid: true},
+			},
+			purpose:  purpose,
+			coinType: coin,
+			want:     account,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var row UtxoCacheRow
+
+			err := row.SetAddress(
+				tc.shape, int64(TaprootPubKey), tc.purpose, tc.coinType,
+				false,
+			)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, row.BalanceAccount)
+		})
+	}
+}
+
+// TestUtxoCacheRowSetAddressRejectsCorruptOwnership checks that ownership
+// shapes the former SQL balance aggregate skipped are rejected, so a credit
+// with such a shape can never reach an account total.
+func TestUtxoCacheRowSetAddressRejectsCorruptOwnership(t *testing.T) {
+	t.Parallel()
+
+	account := sql.NullInt64{Int64: 7, Valid: true}
+	path := sql.NullInt64{Int64: 3, Valid: true}
+	purpose := sql.NullInt64{Int64: 86, Valid: true}
+	coin := sql.NullInt64{Int64: 0, Valid: true}
+
+	tests := []struct {
+		name    string
+		shape   UtxoAddressShape
+		wantErr error
+	}{
+		{
+			name: "raw import with path row",
+			shape: UtxoAddressShape{
+				DerivedAddressID: path,
+				AccountID:        account,
+			},
+			wantErr: errAddressShapeCorruption,
+		},
+		{
+			name:    "raw import with account",
+			shape:   UtxoAddressShape{AccountID: account},
+			wantErr: errAddressShapeCorruption,
+		},
+		{
+			name: "child without path row",
+			shape: UtxoAddressShape{
+				IsDerived:        true,
+				AccountID:        account,
+				AccountIsDerived: sql.NullBool{Valid: true},
+			},
+			wantErr: errAddressShapeCorruption,
+		},
+		{
+			name: "child of root-derived account without number",
+			shape: UtxoAddressShape{
+				IsDerived:        true,
+				DerivedAddressID: path,
+				AccountID:        account,
+				AccountIsDerived: sql.NullBool{Bool: true, Valid: true},
+			},
+			wantErr: errAccountShapeCorruption,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var row UtxoCacheRow
+
+			err := row.SetAddress(
+				tc.shape, int64(TaprootPubKey), purpose, coin, false,
+			)
+
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
 // TestDecodeSyncedHeight verifies that nullable SQL synced heights map NULL
 // and unrepresentable SQLite uint32 checkpoints to -1 while preserving valid
 // int32 checkpoints.
