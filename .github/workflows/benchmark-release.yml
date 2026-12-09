@@ -1,0 +1,98 @@
+name: Release benchmarks
+
+on:
+  pull_request:
+    # Verify a release before tagging, on the PR that changes its version.
+    types: [opened, reopened, synchronize]
+    paths: [build/version.go]
+
+permissions:
+  contents: read
+
+jobs:
+  version-bump:
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - id: version
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Resolve the same pair as the reusable benchmark job.
+          read -r -a parents <<< "$(git show -s --format=%P HEAD)"
+          if [[ ${#parents[@]} -ne 2 || ${parents[1]:-} != "$PR_HEAD_SHA" ]]; then
+            echo '::error::Unexpected PR test-merge parents'
+            exit 1
+          fi
+
+          # Evaluate the version constants without executing code from the PR.
+          version_dir=$(mktemp -d)
+          trap 'rm -rf "$version_dir"' EXIT
+          cat > "$version_dir/main.go" <<'EOF'
+          package main
+
+          import (
+              "fmt"
+              "go/ast"
+              "go/parser"
+              "go/token"
+              "go/types"
+              "log"
+              "os"
+          )
+
+          // main reads version.go and evaluates only its constant declarations.
+          func main() {
+              files := token.NewFileSet()
+              file, err := parser.ParseFile(files, "version.go", os.Stdin, parser.SkipObjectResolution)
+              if err != nil {
+                  log.Fatal(err)
+              }
+
+              // Version values depend on constants, so imports and functions
+              // from the application need not be loaded by the checker.
+              var declarations []ast.Decl
+              for _, declaration := range file.Decls {
+                  if decl, ok := declaration.(*ast.GenDecl); ok && decl.Tok == token.CONST {
+                      declarations = append(declarations, decl)
+                  }
+              }
+              file.Decls, file.Imports = declarations, nil
+              config := types.Config{}
+              values, err := config.Check("build", files, []*ast.File{file}, nil)
+              if err != nil {
+                  log.Fatal(err)
+              }
+              for _, name := range []string{"appMajor", "appMinor", "appPatch", "appPreRelease"} {
+                  value, ok := values.Scope().Lookup(name).(*types.Const)
+                  if !ok {
+                      log.Fatalf("missing application version constant %s", name)
+                  }
+                  fmt.Println(value.Val().ExactString())
+              }
+          }
+          EOF
+          GOWORK=off GO111MODULE=off go build -o "$version_dir/version" "$version_dir/main.go"
+          before=$(git show "${parents[0]}:build/version.go" | "$version_dir/version")
+          after=$(git show HEAD:build/version.go | "$version_dir/version")
+          changed=false
+          if [[ "$before" != "$after" ]]; then changed=true; fi
+          printf 'changed=%s\n' "$changed" >> "$GITHUB_OUTPUT"
+
+  benchmark:
+    if: needs.version-bump.outputs.changed == 'true'
+    needs: version-bump
+    uses: ./.github/workflows/benchmarks.yml
+    with:
+      workload: medium-node

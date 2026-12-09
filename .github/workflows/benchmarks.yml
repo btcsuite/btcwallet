@@ -1,0 +1,148 @@
+name: SQL benchmarks
+
+on:
+  pull_request:
+    # Reapply the label to request a comparison for a newer PR head.
+    types: [labeled]
+  workflow_call:
+    inputs:
+      workload:
+        type: string
+        required: true
+
+# Fork code runs on ephemeral runners with no PR-writing credential.
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    if: >-
+      inputs.workload == 'medium-node' ||
+      (github.event.action == 'labeled' &&
+       github.event.pull_request.state == 'open' &&
+       github.event.label.name == 'run-benchmark')
+    name: SQL benchmark (${{ matrix.db }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, postgres]
+    # A release comparison and an explicitly labeled PR request are independent.
+    concurrency:
+      group: sql-bench-${{ github.event.pull_request.number }}-${{ inputs.workload || 'small-node' }}-${{ matrix.db }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      BACKEND: ${{ matrix.db }}
+      WORKLOAD: ${{ inputs.workload || 'small-node' }}
+      BENCHMARK_OUT: .lgtm/sql-bench-${{ matrix.db }}
+      BENCH_FIXTURE_VOLUME: btcwallet-bench-fixtures-v1
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Validate the benchmark harness
+        run: |
+          # Install pinned validation and reporting tools outside the checkout.
+          bench_tools="$RUNNER_TEMP/benchmark-tools"
+          python3 -m venv "$bench_tools"
+          "$bench_tools/bin/pip" install ruff==0.17.3
+          GOBIN="$bench_tools/bin" go install \
+            golang.org/x/perf/cmd/benchstat@v0.0.0-20260813145340-fd4a688df892
+          "$bench_tools/bin/ruff" check scripts/benchmark_ci.py scripts/test_benchmark_ci.py
+          PATH="$bench_tools/bin:$PATH" python3 -B -m unittest discover -s scripts -p test_benchmark_ci.py
+          echo "$bench_tools/bin" >> "$GITHUB_PATH"
+      - name: Resolve measured sources
+        run: |
+          # The pinned test merge identifies both measured sources.
+          read -r -a parents <<< "$(git show -s --format=%P HEAD)"
+          if [[ ${#parents[@]} -ne 2 || ${parents[1]:-} != "$PR_HEAD_SHA" ]]; then
+            echo '::error::Unexpected PR test-merge parents'
+            exit 1
+          fi
+          git worktree add --detach .worktrees/benchmark-base "${parents[0]}"
+      - name: Restore published fixtures
+        id: fixtures
+        run: |
+          # The release pins the schema versions and the closed shared chain.
+          case "$BACKEND" in
+            sqlite) schema=b0ed0766 ;;
+            postgres) schema=91b31cfb ;;
+          esac
+          release=https://github.com/lightninglabs/btcwallet-bench-fixtures/releases/download/v1
+          archives=$(mktemp -d)
+          trap 'rm -rf "$archives"' EXIT
+          (
+            cd "$archives"
+            for asset in SHA256SUMS "lnd-wallet-v1-$BACKEND-$schema.tar.gz" \
+              "start-to-synced-v1-$BACKEND-$schema.tar.gz" start-to-synced-v1-chain-populated.tar.gz; do
+              curl -fsSLO --retry 5 "$release/$asset"
+            done
+          )
+          scripts/restore_benchmark_fixtures.sh "$archives" \
+            badbff350798a2a852f2499aca25cc576e3208aa079ec2229db75dac1469bd4d \
+            "$BACKEND" "$WORKLOAD" .worktrees/benchmark-base "$GITHUB_WORKSPACE" \
+            2>&1 | tee "$RUNNER_TEMP/fixture-restore.log"
+      - name: Collect paired reads and startup sync
+        id: collect
+        continue-on-error: true
+        run: |
+          # Both roles use the verified prebuilt volume through the native runner.
+          timeout 25m python3 -B scripts/benchmark_ci.py collect \
+            --head "$GITHUB_WORKSPACE" --base .worktrees/benchmark-base \
+            --backend "$BACKEND" --workload "$WORKLOAD" --out "$BENCHMARK_OUT"
+      - name: Analyze completed or partial evidence
+        id: report
+        if: always() && steps.fixtures.outcome != 'failure'
+        continue-on-error: true
+        run: python3 -B scripts/benchmark_ci.py report --out "$BENCHMARK_OUT" --enforce
+      - name: Summarize measurements
+        if: always()
+        env:
+          FIXTURES: ${{ steps.fixtures.outcome }}
+        run: |
+          # Restore can fail before collection writes any metadata or reports.
+          if [[ "$FIXTURES" == failure ]]; then
+            mkdir -p "$BENCHMARK_OUT"
+            printf '# Fixture setup failed\n\nSee the restore step for details.\n\n' \
+              > "$BENCHMARK_OUT/summary.md"
+            if [[ -f "$RUNNER_TEMP/fixture-restore.log" ]]; then
+              cat "$RUNNER_TEMP/fixture-restore.log" >> "$BENCHMARK_OUT/summary.md"
+            fi
+          fi
+          cat "$BENCHMARK_OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Actions run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sql-bench-${{ matrix.db }}-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: error
+          # Keep raw evidence without uploading binaries or private databases.
+          include-hidden-files: true
+          path: |
+            ${{ env.BENCHMARK_OUT }}/*.log
+            ${{ env.BENCHMARK_OUT }}/metadata.json
+            ${{ env.BENCHMARK_OUT }}/*.txt
+            ${{ env.BENCHMARK_OUT }}/benchstat.*
+            ${{ env.BENCHMARK_OUT }}/summary.md
+      - name: Apply final verdict after retaining artifacts
+        if: always()
+        env:
+          COLLECTION: ${{ steps.collect.outcome }}
+          REPORT: ${{ steps.report.outcome }}
+        run: |
+          # Step-level continuation preserves evidence, not a passing verdict.
+          [[ "$COLLECTION" == success && "$REPORT" == success ]]

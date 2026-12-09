@@ -28,6 +28,14 @@ Best practices for writing clear, effective, and maintainable unit tests.
 
 ---
 
+## Release Process
+
+Release candidate checks, signed tags, and performance benchmarks.
+
+**[Read the Release Process Guide](./release_process.md)**
+
+---
+
 ## 📊 Benchmarks
 
 Wallet benchmark methodology, setup, suite comparisons and measured results.
