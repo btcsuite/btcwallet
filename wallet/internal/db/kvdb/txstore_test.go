@@ -785,6 +785,56 @@ func TestRewindWalletStaleCoinbaseDisconnects(t *testing.T) {
 	require.Equal(t, newHash(103), mgr.SyncedTo().Hash)
 }
 
+// TestRewindWalletRejectsStaleTarget verifies that a manual rewind fails with
+// ErrBlockMismatch, like the SQL backends, when its target replaces a block
+// the tx store still records. The rescan starts above the target and would
+// never meet the stale block, so its transactions would stay confirmed. The
+// rejected rewind writes nothing, and a rewind to the recorded block applies.
+func TestRewindWalletRejectsStaleTarget(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: record a wallet transaction mined in block 103.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	txStore := newTxStore(t, dbConn)
+	mgr := newAddrStore(t, dbConn)
+	t.Cleanup(mgr.Close)
+	store := NewStore(dbConn, txStore, mgr)
+
+	stale := wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 103, Hash: chainhash.Hash{0xA3}},
+		Time:  time.Unix(103, 0),
+	}
+	txHash := recordMinedTx(t, dbConn, txStore, stale)
+	tip := mgr.SyncedTo()
+
+	// Act: rewind to a replacement block at the same height.
+	err := store.RewindWallet(t.Context(), db.RewindWalletParams{
+		Block: db.Block{
+			Hash:      chainhash.Hash{0xB3},
+			Height:    103,
+			Timestamp: time.Unix(103, 0),
+		},
+	})
+
+	// Assert: the tip and the recorded block are unchanged, and the
+	// recorded block itself is still a valid target.
+	require.ErrorIs(t, err, db.ErrBlockMismatch)
+	require.Equal(t, tip, mgr.SyncedTo())
+	requireMinedIn(t, dbConn, txStore, txHash, stale.Block)
+
+	err = store.RewindWallet(t.Context(), db.RewindWalletParams{
+		Block: db.Block{
+			Hash:      stale.Hash,
+			Height:    103,
+			Timestamp: stale.Time,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, stale.Hash, mgr.SyncedTo().Hash)
+}
+
 // TestRewindWalletPreservesSparseBirthday verifies that a manual rewind can
 // reach a birthday checkpoint without a predecessor or changing verification.
 func TestRewindWalletPreservesSparseBirthday(t *testing.T) {
