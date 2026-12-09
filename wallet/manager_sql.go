@@ -59,8 +59,8 @@ func (b *sqlManagerBackend) create(ctx context.Context,
 	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
 	imports []db.CreateImportedAccountParams) (*walletData, error) {
 
-	createParams, err := sqlCreateWalletParams(params, rootKey,
-		birthdayWithSafetyMargin(params.Birthday),
+	createParams, err := sqlCreateWalletParams(
+		ctx, params, rootKey, birthdayWithSafetyMargin(params.Birthday),
 	)
 	if err != nil {
 		return nil, err
@@ -112,7 +112,7 @@ func (b *sqlManagerBackend) close() error {
 }
 
 // sqlCreateWalletParams converts wallet creation inputs into SQL rows.
-func sqlCreateWalletParams(params CreateWalletParams,
+func sqlCreateWalletParams(ctx context.Context, params CreateWalletParams,
 	rootKey *hdkeychain.ExtendedKey, birthday time.Time) (
 	db.CreateWalletParams, error) {
 
@@ -138,7 +138,7 @@ func sqlCreateWalletParams(params CreateWalletParams,
 	}
 
 	secrets, initialAccounts, err := vault.CreateWalletSecrets(
-		params.PrivatePassphrase, rootKey, createParams.IsWatchOnly)
+		ctx, params.PrivatePassphrase, rootKey, createParams.IsWatchOnly)
 	if err != nil {
 		return db.CreateWalletParams{}, fmt.Errorf(
 			"create wallet secrets: %w", err)
