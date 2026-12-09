@@ -192,6 +192,20 @@ func (m *Store) CreateImportedAccount(ctx context.Context,
 	return args.Get(0).(*db.AccountInfo), args.Error(1)
 }
 
+// CreateImportedAccounts implements the db.AccountStore interface.
+func (m *Store) CreateImportedAccounts(ctx context.Context,
+	params []db.CreateImportedAccountParams) ([]db.AccountInfo, error) {
+
+	args := m.Called(ctx, params)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	res, _ := args.Get(0).([]db.AccountInfo)
+
+	return res, args.Error(1)
+}
+
 // GetAccount implements the db.AccountStore interface.
 func (m *Store) GetAccount(ctx context.Context,
 	query db.GetAccountQuery) (*db.AccountInfo, error) {
