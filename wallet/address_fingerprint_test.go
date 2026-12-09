@@ -19,7 +19,7 @@ func verifyDerivedChildReportsRootFingerprint(t *testing.T,
 
 	// Arrange: Create a seed-derived wallet and select its default BIP84
 	// account.
-	w, err := manager.Create(sqliteCreateParams(t))
+	w, err := manager.Create(t.Context(), sqliteCreateParams(t))
 	require.NoError(t, err)
 
 	want := w.masterFingerprint

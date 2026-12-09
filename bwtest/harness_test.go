@@ -229,7 +229,7 @@ func testManagerTeardownAfterFailedCreate(t *testing.T, dbType string,
 	// Act: force Create to fail after the Manager has opened its database,
 	// then run centralized teardown through the same path used by the
 	// integration harness.
-	w, err := manager.Create(wallet.CreateWalletParams{
+	w, err := manager.Create(t.Context(), wallet.CreateWalletParams{
 		Mode:              wallet.ModeGenSeed,
 		PrivatePassphrase: []byte("private"),
 	})

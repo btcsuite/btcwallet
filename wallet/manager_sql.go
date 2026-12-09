@@ -55,9 +55,11 @@ func (b *sqlManagerBackend) listWallets(
 
 // create atomically creates a SQL wallet with its initial imports and returns
 // its committed data.
-func (b *sqlManagerBackend) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
-	imports []db.CreateImportedAccountParams) (*walletData, error) {
+func (b *sqlManagerBackend) create(params CreateWalletParams,
+	rootKey *hdkeychain.ExtendedKey, imports []db.CreateImportedAccountParams,
+	admission *db.WalletCreateAdmission) (*walletData, error) {
+
+	ctx := admission.Context()
 
 	createParams, err := sqlCreateWalletParams(
 		ctx, params, rootKey, birthdayWithSafetyMargin(params.Birthday),
@@ -67,6 +69,7 @@ func (b *sqlManagerBackend) create(ctx context.Context,
 	}
 
 	createParams.InitialImportedAccounts = imports
+	createParams.Admission = admission
 
 	info, err := b.store.CreateWallet(ctx, createParams)
 	if err != nil {
