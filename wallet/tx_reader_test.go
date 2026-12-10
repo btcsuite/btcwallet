@@ -883,3 +883,156 @@ func receiveTxSubscription(t *testing.T, events <-chan *TxEvent) *TxEvent {
 		return nil
 	}
 }
+
+// TestPopulateOutputsOwnership verifies that populateOutputs marks IsOurs
+// accurately for both small unsorted linear scans (<= smallOwnedEdgeLimit)
+// and large unsorted map fallbacks (> smallOwnedEdgeLimit).
+func TestPopulateOutputsOwnership(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build one P2WPKH output script reusable across outputs so
+	// index matching stays independent of script parsing.
+	script := make([]byte, 22)
+	script[0] = txscript.OP_0
+	script[1] = 0x14
+
+	tests := []struct {
+		name         string
+		totalOutputs int
+		owned        []uint32
+		wantOurs     map[int]bool
+	}{
+		{
+			name:         "small unsorted linear scan",
+			totalOutputs: 5,
+			owned:        []uint32{3, 0, 4},
+			wantOurs:     map[int]bool{0: true, 3: true, 4: true},
+		},
+		{
+			name:         "large unsorted map fallback",
+			totalOutputs: 12,
+			owned:        []uint32{11, 2, 9, 0, 7, 4, 10, 1, 6},
+			wantOurs: map[int]bool{
+				0: true, 1: true, 2: true, 4: true, 6: true,
+				7: true, 9: true, 10: true, 11: true,
+			},
+		},
+	}
+
+	w := &Wallet{
+		cfg: Config{
+			ChainParams: &chaincfg.RegressionNetParams,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build a MsgTx with totalOutputs outputs and
+			// matching unsorted db.TxOwnedOutput entries.
+			msgTx := wire.NewMsgTx(wire.TxVersion)
+			for range tc.totalOutputs {
+				msgTx.AddTxOut(&wire.TxOut{
+					Value:    1_000,
+					PkScript: script,
+				})
+			}
+
+			owned := make([]db.TxOwnedOutput, len(tc.owned))
+			for i, idx := range tc.owned {
+				owned[i] = db.TxOwnedOutput{Index: idx}
+			}
+
+			details := &TxDetail{}
+
+			// Act: Map the fixture's sparse, unsorted owned output
+			// indices onto all tx outputs through populateOutputs'
+			// linear-scan or map lookup path.
+			w.populateOutputs(details, msgTx, owned)
+
+			// Assert: Every output index reports the expected IsOurs
+			// value.
+			require.Len(t, details.Outputs, tc.totalOutputs)
+
+			for i, out := range details.Outputs {
+				require.Equal(t, tc.wantOurs[i], out.IsOurs)
+			}
+		})
+	}
+}
+
+// TestPopulatePrevOutsOwnership verifies that populatePrevOuts marks IsOurs
+// accurately for both small unsorted linear scans (<= smallOwnedEdgeLimit)
+// and large unsorted map fallbacks (> smallOwnedEdgeLimit).
+func TestPopulatePrevOutsOwnership(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare table cases for small unsorted linear scans and
+	// large unsorted map fallbacks.
+	tests := []struct {
+		name        string
+		totalInputs int
+		owned       []uint32
+		wantOurs    map[int]bool
+	}{
+		{
+			name:        "small unsorted linear scan",
+			totalInputs: 5,
+			owned:       []uint32{4, 1},
+			wantOurs:    map[int]bool{1: true, 4: true},
+		},
+		{
+			name:        "large unsorted map fallback",
+			totalInputs: 12,
+			owned:       []uint32{10, 3, 8, 0, 6, 1, 11, 5, 7},
+			wantOurs: map[int]bool{
+				0: true, 1: true, 3: true, 5: true, 6: true,
+				7: true, 8: true, 10: true, 11: true,
+			},
+		},
+	}
+
+	w := &Wallet{}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build a MsgTx with distinct input prevouts
+			// and unsorted db.TxOwnedInput entries.
+			msgTx := wire.NewMsgTx(wire.TxVersion)
+			for i := range tc.totalInputs {
+				msgTx.AddTxIn(&wire.TxIn{
+					PreviousOutPoint: wire.OutPoint{
+						Hash:  chainhash.Hash{byte(i + 1)},
+						Index: uint32(i),
+					},
+				})
+			}
+
+			owned := make([]db.TxOwnedInput, len(tc.owned))
+			for i, idx := range tc.owned {
+				owned[i] = db.TxOwnedInput{Index: idx}
+			}
+
+			details := &TxDetail{}
+
+			// Act: Map the fixture's sparse, unsorted owned input
+			// indices onto all tx prevouts through populatePrevOuts'
+			// linear-scan or map lookup path.
+			w.populatePrevOuts(details, msgTx, owned)
+
+			// Assert: Every prevout index preserves its outpoint
+			// and reports the expected IsOurs value.
+			require.Len(t, details.PrevOuts, tc.totalInputs)
+
+			for i, prev := range details.PrevOuts {
+				require.Equal(t, tc.wantOurs[i], prev.IsOurs)
+				require.Equal(
+					t, uint32(i), prev.OutPoint.Index,
+				)
+			}
+		})
+	}
+}

@@ -83,7 +83,7 @@ WHERE t.wallet_id = $1 AND t.tx_hash = $2;
 
 -- name: GetTxDetailByHash :one
 -- Retrieves one transaction row for the detail read, with its optional block
--- metadata and the wallet's synced height.
+-- metadata, wallet's synced height, and wallet-owned output and input edges.
 --
 -- How:
 -- - Looks up the transaction by `(wallet_id, tx_hash)`.
@@ -91,6 +91,11 @@ WHERE t.wallet_id = $1 AND t.tx_hash = $2;
 --   unmined rows.
 -- - LEFT JOINs the wallet's sync state so callers compute confirmations from
 --   the same read. synced_height is NULL until the wallet syncs a block.
+-- - Correlates JSON edge subqueries for owned outputs and (when not coinbase)
+--   owned inputs so misses return without evaluating edge subqueries and hits
+--   fetch everything in one round trip.
+-- - Skips redundant `INNER JOIN addresses`: triggers keep each UTXO's address
+--   and creating transaction in the same wallet.
 SELECT
     t.id,
     t.tx_hash,
@@ -101,7 +106,60 @@ SELECT
     b.block_timestamp,
     t.tx_status,
     t.tx_label,
-    s.synced_height
+    s.synced_height,
+    (
+        coalesce(
+            (
+                SELECT
+                    json_agg(
+                        json_build_object(
+                            'i', u.output_index,
+                            'a', u.amount,
+                            'n', coalesce(acc.account_name, '')
+                        )
+                    )
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da
+                    ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE u.tx_id = t.id
+            )::TEXT,
+            '[]'
+        )
+    )::TEXT AS owned_outputs_json,
+    (
+        CASE
+            WHEN t.is_coinbase THEN '[]'
+            ELSE coalesce(
+                (
+                    SELECT
+                        json_agg(
+                            json_build_object(
+                                'i', i.input_index,
+                                'a', u.amount,
+                                'n', coalesce(acc.account_name, '')
+                            )
+                        )
+                    FROM tx_inputs AS i
+                    INNER JOIN transactions AS p
+                        ON
+                            i.wallet_id = p.wallet_id
+                            AND i.prev_tx_hash = p.tx_hash
+                    INNER JOIN utxos AS u
+                        ON
+                            p.id = u.tx_id
+                            AND i.prev_output_index = u.output_index
+                    LEFT JOIN derived_addresses AS da
+                        ON u.address_id = da.address_id
+                    LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                    WHERE
+                        i.wallet_id = t.wallet_id
+                        AND i.tx_id = t.id
+                )::TEXT,
+                '[]'
+            )
+        END
+    )::TEXT AS owned_inputs_json
 FROM transactions AS t
 LEFT JOIN wallet_blocks AS b
     ON
@@ -263,69 +321,6 @@ WHERE
     AND a.wallet_id = sqlc.arg('wallet_id')
     AND t.tx_hash = any(sqlc.arg('tx_hashes')::BYTEA [])
 ORDER BY t.tx_hash, u.output_index;
-
--- name: ListTxOwnedOutputs :many
--- ListTxOwnedOutputs lists the wallet-owned outputs created by one
--- transaction row.
---
--- How:
--- - Reads utxos by `tx_id` after the caller has selected the wallet-scoped
---   transaction row.
--- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
---   NULL for account_name instead of being dropped.
--- - Filters on the address wallet only: a trigger keeps each UTXO's address
---   and creating transaction in the same wallet.
--- Performance:
--- - Scalar parameters let the plan cache keep one generic plan. With an ID
---   array, the planner re-plans this join on every call.
-SELECT
-    u.output_index,
-    u.amount,
-    acc.account_name
-FROM utxos AS u
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    u.tx_id = sqlc.arg('tx_id')
-    AND a.wallet_id = sqlc.arg('wallet_id')
-ORDER BY u.output_index;
-
--- name: ListTxOwnedInputs :many
--- ListTxOwnedInputs lists the wallet-owned previous outputs spent by one
--- transaction row, in input order.
---
--- How:
--- - Reads the row's recorded prevouts from tx_inputs, resolves each previous
---   transaction hash in the same wallet, then the credit at that index.
--- - Reconstructs debit ownership from recorded credits, including credits
---   whose spenders or creating transactions are no longer eligible.
--- - LEFT JOINs derived_addresses and accounts so raw imported addresses return
---   NULL for account_name instead of being dropped.
--- Performance:
--- - Scalar parameters let the plan cache keep one generic plan. With a hash
---   array, the planner re-plans this join on every call.
-SELECT
-    i.input_index,
-    u.amount,
-    acc.account_name
-FROM tx_inputs AS i
-INNER JOIN transactions AS p
-    ON
-        i.wallet_id = p.wallet_id
-        AND i.prev_tx_hash = p.tx_hash
-INNER JOIN utxos AS u
-    ON
-        p.id = u.tx_id
-        AND i.prev_output_index = u.output_index
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    i.wallet_id = sqlc.arg('wallet_id')
-    AND i.tx_id = sqlc.arg('tx_id')
-    AND a.wallet_id = sqlc.arg('wallet_id')
-ORDER BY i.input_index;
 
 -- name: UpdateTransactionLabelByHash :execrows
 -- Updates only the user-visible transaction label.

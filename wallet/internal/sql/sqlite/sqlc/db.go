@@ -285,12 +285,6 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listTransactionsWithoutBlockStmt, err = db.PrepareContext(ctx, ListTransactionsWithoutBlock); err != nil {
 		return nil, fmt.Errorf("error preparing query ListTransactionsWithoutBlock: %w", err)
 	}
-	if q.listTxOwnedInputsStmt, err = db.PrepareContext(ctx, ListTxOwnedInputs); err != nil {
-		return nil, fmt.Errorf("error preparing query ListTxOwnedInputs: %w", err)
-	}
-	if q.listTxOwnedOutputsStmt, err = db.PrepareContext(ctx, ListTxOwnedOutputs); err != nil {
-		return nil, fmt.Errorf("error preparing query ListTxOwnedOutputs: %w", err)
-	}
 	if q.listUnminedTransactionsStmt, err = db.PrepareContext(ctx, ListUnminedTransactions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListUnminedTransactions: %w", err)
 	}
@@ -770,16 +764,6 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listTransactionsWithoutBlockStmt: %w", cerr)
 		}
 	}
-	if q.listTxOwnedInputsStmt != nil {
-		if cerr := q.listTxOwnedInputsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listTxOwnedInputsStmt: %w", cerr)
-		}
-	}
-	if q.listTxOwnedOutputsStmt != nil {
-		if cerr := q.listTxOwnedOutputsStmt.Close(); cerr != nil {
-			err = fmt.Errorf("error closing listTxOwnedOutputsStmt: %w", cerr)
-		}
-	}
 	if q.listUnminedTransactionsStmt != nil {
 		if cerr := q.listUnminedTransactionsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listUnminedTransactionsStmt: %w", cerr)
@@ -971,8 +955,6 @@ type Queries struct {
 	listReplacementTxIDsByReplacedTxIDStmt        *sql.Stmt
 	listTransactionsByHeightRangeStmt             *sql.Stmt
 	listTransactionsWithoutBlockStmt              *sql.Stmt
-	listTxOwnedInputsStmt                         *sql.Stmt
-	listTxOwnedOutputsStmt                        *sql.Stmt
 	listUnminedTransactionsStmt                   *sql.Stmt
 	listWalletsStmt                               *sql.Stmt
 	loadUtxoCacheRowsStmt                         *sql.Stmt
@@ -1079,8 +1061,6 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listReplacementTxIDsByReplacedTxIDStmt:        q.listReplacementTxIDsByReplacedTxIDStmt,
 		listTransactionsByHeightRangeStmt:             q.listTransactionsByHeightRangeStmt,
 		listTransactionsWithoutBlockStmt:              q.listTransactionsWithoutBlockStmt,
-		listTxOwnedInputsStmt:                         q.listTxOwnedInputsStmt,
-		listTxOwnedOutputsStmt:                        q.listTxOwnedOutputsStmt,
 		listUnminedTransactionsStmt:                   q.listUnminedTransactionsStmt,
 		listWalletsStmt:                               q.listWalletsStmt,
 		loadUtxoCacheRowsStmt:                         q.loadUtxoCacheRowsStmt,

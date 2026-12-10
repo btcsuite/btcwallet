@@ -542,6 +542,15 @@ func (u *UtxoInfo) setOutputScript(script []byte) {
 	}
 }
 
+// SetOutputAddress stores a previously extracted script class and address
+// payload so OutputAddress avoids re-parsing PkScript on read.
+func (u *UtxoInfo) SetOutputAddress(class txscript.ScriptClass,
+	payload []byte) {
+
+	u.addressClass = class
+	u.addressPayload = payload
+}
+
 // OutputAddress returns the first output destination for the caller's network,
 // or nil if the script has none. The returned address belongs to the caller.
 func (u *UtxoInfo) OutputAddress(net *chaincfg.Params) (address.Address,

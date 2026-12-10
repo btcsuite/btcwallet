@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -171,77 +173,122 @@ type TxInputOutpoint struct {
 	PrevOutputIndex uint32
 }
 
-// GetTxDetailOps is the small semantic adapter GetTxDetail needs from one SQL
-// backend.
-//
-// The shared GetTxDetail algorithm is intentionally ordered:
-//   - load the wallet-scoped base transaction row first
-//   - load wallet-owned outputs for that exact row ID next
-//   - load the wallet-owned inputs from that row's recorded prevouts after
-//     that
-//   - build the final TxDetailInfo from the normalized row plus those edge sets
-//
-// Each backend implements those steps with its own sqlc-generated query types,
-// nullable field shapes, and row conversion helpers while GetTxDetailWithOps
-// keeps the visible sequencing in one place.
-type GetTxDetailOps interface {
-	// LoadBase loads the normalized base transaction row for one wallet-scoped
-	// hash lookup.
-	LoadBase(ctx context.Context, query GetTxDetailQuery) (TxDetailBase, error)
+// BuildTxDetailInfo decodes base.RawTx once and combines it with preloaded
+// owned inputs and outputs into the normalized TxDetailInfo view.
+func BuildTxDetailInfo(base TxDetailBase, ownedInputs []TxOwnedInput,
+	ownedOutputs []TxOwnedOutput) (*TxDetailInfo, error) {
 
-	// LoadTxOwnedOutputs loads the wallet-owned outputs created by one tx
-	// row, in output-index order.
-	LoadTxOwnedOutputs(ctx context.Context, walletID uint32,
-		txID int64) ([]TxOwnedOutput, error)
-
-	// LoadTxOwnedInputs loads the wallet-owned previous outputs spent by one
-	// tx row, in input-index order.
-	LoadTxOwnedInputs(ctx context.Context, walletID uint32,
-		txID int64) ([]TxOwnedInput, error)
-}
-
-// GetTxDetailWithOps runs the shared GetTxDetail read workflow.
-//
-// The helper owns the ordering between the base-row load and the owned-edge
-// loads so both SQL backends expose the same detailed transaction shape and the
-// same wallet-scoped not-found behavior.
-func GetTxDetailWithOps(ctx context.Context, query GetTxDetailQuery,
-	ops GetTxDetailOps) (*TxDetailInfo, error) {
-
-	base, err := ops.LoadBase(ctx, query)
+	msgTx, err := deserializeMsgTx(base.RawTx)
 	if err != nil {
-		return nil, fmt.Errorf("load tx detail base: %w", err)
-	}
-
-	msgTxs, err := decodeTxDetailBases([]TxDetailBase{base})
-	if err != nil {
-		return nil, err
-	}
-
-	ownedOutputs, err := ops.LoadTxOwnedOutputs(ctx, query.WalletID, base.ID)
-	if err != nil {
-		return nil, fmt.Errorf("load tx detail outputs: %w", err)
-	}
-
-	// A coinbase has no recorded prevouts, so skip its input query.
-	var ownedInputs []TxOwnedInput
-	if !blockchain.IsCoinBaseTx(msgTxs[0]) {
-		ownedInputs, err = ops.LoadTxOwnedInputs(
-			ctx, query.WalletID, base.ID,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("load tx detail inputs: %w", err)
-		}
+		return nil, fmt.Errorf("decode tx detail: %w", err)
 	}
 
 	detail, err := buildTxDetailInfo(
-		base, msgTxs[0], ownedInputs, ownedOutputs,
+		base, msgTx, ownedInputs, ownedOutputs,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	return &detail, nil
+}
+
+// emptyJSONEdges matches the SQL fallback emitted when a tx has no owned edges.
+const emptyJSONEdges = "[]"
+
+// txOwnedEdgeJSON mirrors one JSON edge element returned by SQL
+// GetTxDetailByHash subqueries.
+type txOwnedEdgeJSON struct {
+	Index       int64  `json:"i"`
+	Amount      int64  `json:"a"`
+	AccountName string `json:"n"`
+}
+
+// DecodeTxOwnedOutputsJSON decodes SQL GetTxDetailByHash owned_outputs_json
+// payloads into TxOwnedOutput values ordered by output index.
+func DecodeTxOwnedOutputsJSON(raw string) ([]TxOwnedOutput, error) {
+	return decodeTxOwnedEdgesJSON(
+		"owned output", raw,
+		func(index uint32, amount btcutil.Amount,
+			account string) TxOwnedOutput {
+
+			return TxOwnedOutput{
+				Index:       index,
+				Amount:      amount,
+				AccountName: account,
+			}
+		},
+		func(out TxOwnedOutput) uint32 {
+			return out.Index
+		},
+	)
+}
+
+// DecodeTxOwnedInputsJSON decodes SQL GetTxDetailByHash owned_inputs_json
+// payloads into TxOwnedInput values ordered by input index.
+func DecodeTxOwnedInputsJSON(raw string) ([]TxOwnedInput, error) {
+	return decodeTxOwnedEdgesJSON(
+		"owned input", raw,
+		func(index uint32, amount btcutil.Amount,
+			account string) TxOwnedInput {
+
+			return TxOwnedInput{
+				Index:       index,
+				Amount:      amount,
+				AccountName: account,
+			}
+		},
+		func(in TxOwnedInput) uint32 {
+			return in.Index
+		},
+	)
+}
+
+// decodeTxOwnedEdgesJSON parses SQL JSON edge arrays, fast-pathing empty
+// arrays without invoking encoding/json and sorting by index when multiple
+// edges are present.
+func decodeTxOwnedEdgesJSON[Edge any](label, raw string,
+	makeEdge func(uint32, btcutil.Amount, string) Edge,
+	indexOf func(Edge) uint32) ([]Edge, error) {
+
+	// Fast-path canonical empty edge arrays without heap-allocating for
+	// JSON decoding.
+	if raw == emptyJSONEdges {
+		return nil, nil
+	}
+
+	var rawEdges []txOwnedEdgeJSON
+
+	err := json.Unmarshal([]byte(raw), &rawEdges)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s json: %w", label, err)
+	}
+
+	if len(rawEdges) == 0 {
+		return nil, nil
+	}
+
+	edges := make([]Edge, 0, len(rawEdges))
+	for _, edge := range rawEdges {
+		index, err := Int64ToUint32(edge.Index)
+		if err != nil {
+			return nil, fmt.Errorf("%s index: %w", label, err)
+		}
+
+		edges = append(edges, makeEdge(
+			index, btcutil.Amount(edge.Amount),
+			AccountNameOrImported(edge.AccountName),
+		))
+	}
+
+	// Normalize multi-edge slices in index order to match query order.
+	if len(edges) > 1 {
+		slices.SortFunc(edges, func(a, b Edge) int {
+			return cmp.Compare(indexOf(a), indexOf(b))
+		})
+	}
+
+	return edges, nil
 }
 
 // normalizedListTxDetailsQuery captures wallet tx-reader range semantics in one

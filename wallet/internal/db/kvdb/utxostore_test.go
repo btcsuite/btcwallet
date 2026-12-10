@@ -446,6 +446,51 @@ func TestGetUtxoRejectsSpentByUnminedTx(t *testing.T) {
 	require.ErrorIs(t, err, db.ErrUtxoNotFound)
 }
 
+// TestGetUtxoExpiredLeaseNotLocked verifies that GetUtxo reports an expired
+// persisted lease as unlocked even when expired leases have not been pruned.
+//
+// wtxmgr reads lease expiry from an unexported clock, so the test writes a
+// lease with an expiry in the past rather than advancing time.
+func TestGetUtxoExpiredLeaseNotLocked(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create an owned BIP84 credit and persist an expired output
+	// lock directly via wtxmgr without calling DeleteExpiredLeases.
+	store, mgr, txStore, cleanup := newCreditedFixture(t)
+	t.Cleanup(cleanup)
+
+	scope := waddrmgr.KeyScopeBIP0084
+	outPoint := creditAccountAddressAtHeight(
+		t, store.db, mgr, txStore, scope, 0, btcutil.Amount(1500), 1,
+		false,
+	)
+
+	err := walletdb.Update(store.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		_, lockErr := txStore.LockOutput(
+			ns, wtxmgr.LockID{1}, outPoint, -time.Hour,
+		)
+
+		return lockErr
+	})
+	require.NoError(t, err)
+
+	// Act: Load the UTXO through GetUtxo while the expired lease row is
+	// still stored in wtxmgr.
+	utxo, err := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{
+			WalletID: 0,
+			OutPoint: outPoint,
+		},
+	)
+
+	// Assert: Verify the UTXO is returned and marked unlocked because
+	// wtxmgr evaluates lease expiration against the current clock.
+	require.NoError(t, err)
+	require.NotNil(t, utxo)
+	require.False(t, utxo.IsLocked)
+}
+
 // TestResolveAccountForCreditChecksAllScriptAddresses verifies bare-multisig
 // UTXO enrichment does not stop at the first extracted script member when that
 // member is not wallet-owned.

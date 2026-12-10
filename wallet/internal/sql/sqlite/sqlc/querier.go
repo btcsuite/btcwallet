@@ -234,7 +234,7 @@ type Querier interface {
 	// - Uses the wallet-scoped unique `(wallet_id, tx_hash)` lookup path.
 	GetTransactionMetaByHash(ctx context.Context, arg GetTransactionMetaByHashParams) (GetTransactionMetaByHashRow, error)
 	// Retrieves one transaction row for the detail read, with its optional block
-	// metadata and the wallet's synced height.
+	// metadata, wallet's synced height, and wallet-owned output and input edges.
 	//
 	// How:
 	// - Looks up the transaction by `(wallet_id, tx_hash)`.
@@ -242,6 +242,10 @@ type Querier interface {
 	//   unmined rows.
 	// - LEFT JOINs the wallet's sync state so callers compute confirmations from
 	//   the same read. synced_height is NULL until the wallet syncs a block.
+	// - Correlates JSON edge subqueries for owned outputs and (when not coinbase)
+	//   owned inputs so one prepared statement replaces three separate reads.
+	// - Skips redundant `INNER JOIN addresses`: triggers keep each UTXO's address
+	//   and creating transaction in the same wallet.
 	GetTxDetailByHash(ctx context.Context, arg GetTxDetailByHashParams) (GetTxDetailByHashRow, error)
 	// Check recorded inputs for invalid known parents or a confirmed competitor.
 	// An unknown parent is allowed; its credit need not be discovered first.
@@ -523,32 +527,6 @@ type Querier interface {
 	// - The block-key join is one index probe per row; a constant-false join
 	//   condition makes SQLite scan every wallet block per row.
 	ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error)
-	// ListTxOwnedInputs lists the wallet-owned previous outputs spent by one
-	// transaction row, in input order.
-	//
-	// How:
-	// - Reads the row's recorded prevouts from tx_inputs, resolves each previous
-	//   transaction hash in the same wallet, then the credit at that index.
-	// - Reconstructs debit ownership from recorded credits, including credits
-	//   whose spenders or creating transactions are no longer eligible.
-	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
-	//   NULL for account_name instead of being dropped.
-	// Performance:
-	// - Each input probes the transaction hash and UTXO outpoint indexes once.
-	ListTxOwnedInputs(ctx context.Context, arg ListTxOwnedInputsParams) ([]ListTxOwnedInputsRow, error)
-	// ListTxOwnedOutputs lists the wallet-owned outputs created by one
-	// transaction row.
-	//
-	// How:
-	// - Reads utxos by `tx_id` after the caller has selected the wallet-scoped
-	//   transaction row.
-	// - LEFT JOINs derived_addresses and accounts so raw imported addresses return
-	//   NULL for account_name instead of being dropped.
-	// - Filters on the address wallet only: a trigger keeps each UTXO's address
-	//   and creating transaction in the same wallet.
-	// Performance:
-	// - Scalar parameters keep one point read on the UTXO outpoint index.
-	ListTxOwnedOutputs(ctx context.Context, arg ListTxOwnedOutputsParams) ([]ListTxOwnedOutputsRow, error)
 	// Lists the wallet transactions that still belong to the active unmined set.
 	//
 	// How:

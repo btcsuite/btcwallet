@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -1961,4 +1962,135 @@ func newOrderedOwnerResolver(t *testing.T, mgr *waddrmgr.Manager,
 	}).Return(nil).Once()
 
 	return resolver
+}
+
+// TestSameEncodedAddress verifies that sameEncodedAddress matches
+// EncodeAddress equality across SegWit, Base58, P2PK/P2PKH, P2A, and
+// cross-network address pairs.
+func TestSameEncodedAddress(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct SegWit, Base58, P2PK, and P2A addresses across
+	// mainnet and regtest networks plus distinct hash payloads.
+	mainNet := &chaincfg.MainNetParams
+	regNet := &chaincfg.RegressionNetParams
+	hash20 := make([]byte, 20)
+	hash20[0] = 0x11
+	other20 := make([]byte, 20)
+	other20[0] = 0x22
+	hash32 := make([]byte, 32)
+	hash32[0] = 0x33
+
+	keyA, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	keyB, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	wpkhMain, err := address.NewAddressWitnessPubKeyHash(hash20, mainNet)
+	require.NoError(t, err)
+	wpkhMainDup, err := address.NewAddressWitnessPubKeyHash(hash20, mainNet)
+	require.NoError(t, err)
+	wpkhReg, err := address.NewAddressWitnessPubKeyHash(hash20, regNet)
+	require.NoError(t, err)
+	wpkhOther, err := address.NewAddressWitnessPubKeyHash(other20, mainNet)
+	require.NoError(t, err)
+	wshMain, err := address.NewAddressWitnessScriptHash(hash32, mainNet)
+	require.NoError(t, err)
+	trMain, err := address.NewAddressTaproot(hash32, mainNet)
+	require.NoError(t, err)
+	pkhMain, err := address.NewAddressPubKeyHash(hash20, mainNet)
+	require.NoError(t, err)
+	p2shMain, err := address.NewAddressScriptHashFromHash(hash20, mainNet)
+	require.NoError(t, err)
+	pkA, err := address.NewAddressPubKey(
+		keyA.PubKey().SerializeCompressed(), mainNet,
+	)
+	require.NoError(t, err)
+	pkB, err := address.NewAddressPubKey(
+		keyB.PubKey().SerializeCompressed(), mainNet,
+	)
+	require.NoError(t, err)
+	p2aMain, err := address.NewAddressPayToAnchor(mainNet)
+	require.NoError(t, err)
+	p2aReg, err := address.NewAddressPayToAnchor(regNet)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		a    address.Address
+		b    address.Address
+		want bool
+	}{
+		{
+			name: "identical wpkh",
+			a:    wpkhMain,
+			b:    wpkhMainDup,
+			want: true,
+		},
+		{
+			name: "different hrp",
+			a:    wpkhMain,
+			b:    wpkhReg,
+			want: false,
+		},
+		{
+			name: "different witness version",
+			a:    wshMain,
+			b:    trMain,
+			want: false,
+		},
+		{
+			name: "different witness program",
+			a:    wpkhMain,
+			b:    wpkhOther,
+			want: false,
+		},
+		{
+			name: "segwit vs base58",
+			a:    wpkhMain,
+			b:    pkhMain,
+			want: false,
+		},
+		{
+			name: "p2pkh vs p2sh same hash",
+			a:    pkhMain,
+			b:    p2shMain,
+			want: false,
+		},
+		{
+			name: "p2pk vs matching p2pkh",
+			a:    pkA,
+			b:    pkA.AddressPubKeyHash(),
+			want: true,
+		},
+		{
+			name: "p2pk vs different p2pkh",
+			a:    pkA,
+			b:    pkB.AddressPubKeyHash(),
+			want: false,
+		},
+		{
+			name: "p2a same vs different network",
+			a:    p2aMain,
+			b:    p2aReg,
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Compare both addresses via sameEncodedAddress
+			// and EncodeAddress.
+			got := sameEncodedAddress(tc.a, tc.b)
+
+			// Assert: Match both expected boolean and EncodeAddress.
+			require.Equal(t, tc.want, got)
+			require.Equal(
+				t, tc.a.EncodeAddress() == tc.b.EncodeAddress(),
+				got,
+			)
+		})
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
@@ -78,8 +79,8 @@ func (s *Store) GetUtxo(_ context.Context,
 }
 
 // getUtxoInView resolves one current wallet-owned UTXO inside an open
-// walletdb read transaction. It gates the outpoint through the current
-// UTXO set first, then emits the enriched wallet-owned row.
+// walletdb read transaction. It gates the outpoint by spentness within its
+// creating transaction, then emits the enriched wallet-owned row.
 func (s *Store) getUtxoInView(tx walletdb.ReadTx,
 	outPoint wire.OutPoint) (*db.UtxoInfo, error) {
 
@@ -88,12 +89,12 @@ func (s *Store) getUtxoInView(tx walletdb.ReadTx,
 		return nil, errMissingTxmgrNamespace
 	}
 
-	credit, leaseSet, err := s.loadCurrentCredit(txmgrNs, outPoint)
+	credit, err := s.loadCurrentCredit(txmgrNs, outPoint)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := s.enrichOwnedCredit(tx, credit, leaseSet)
+	info, err := s.enrichOwnedCredit(tx, credit)
 	if err != nil {
 		return nil, err
 	}
@@ -110,38 +111,48 @@ func (s *Store) getUtxoInView(tx walletdb.ReadTx,
 	return info, nil
 }
 
-// loadCurrentCredit fetches one credit by outpoint and gates it through the
-// current UTXO set, returning db.ErrUtxoNotFound for unknown or non-current
-// (spent-by-unmined) outputs. The active lease set is returned alongside so
-// the caller can mark IsLocked without re-reading the lease bucket.
+// loadCurrentCredit fetches one credit by outpoint and checks its creating
+// transaction's credit records for an unspent entry, returning
+// db.ErrUtxoNotFound for unknown or non-current (spent-by-unmined) outputs.
 func (s *Store) loadCurrentCredit(txmgrNs walletdb.ReadBucket,
-	outPoint wire.OutPoint) (*wtxmgr.Credit, map[wire.OutPoint]struct{},
-	error) {
+	outPoint wire.OutPoint) (*wtxmgr.Credit, error) {
 
 	credit, err := s.txStore.GetUtxo(txmgrNs, outPoint)
 	if err != nil {
 		if errors.Is(err, wtxmgr.ErrUtxoNotFound) {
-			return nil, nil, db.ErrUtxoNotFound
+			return nil, db.ErrUtxoNotFound
 		}
 
-		return nil, nil, fmt.Errorf("get utxo: %w", err)
+		return nil, fmt.Errorf("get utxo: %w", err)
 	}
 
-	current, err := s.currentUTXOSet(txmgrNs)
+	// Only unmined spends against the creating tx can spend an outpoint
+	// returned by wtxmgr.GetUtxo without removing its unspent credit entry.
+	var block *wtxmgr.Block
+	if credit.Height >= 0 {
+		block = &credit.Block
+	}
+
+	details, err := s.txStore.UniqueTxDetails(
+		txmgrNs, &outPoint.Hash, block,
+	)
 	if err != nil {
-		return nil, nil, err
+		return nil, fmt.Errorf("tx details: %w", err)
 	}
 
-	if _, ok := current[outPoint]; !ok {
-		return nil, nil, db.ErrUtxoNotFound
+	for _, rec := range details.Credits {
+		if rec.Index != outPoint.Index {
+			continue
+		}
+
+		if rec.Spent {
+			return nil, db.ErrUtxoNotFound
+		}
+
+		return credit, nil
 	}
 
-	leaseSet, err := s.activeLeaseSet(txmgrNs, current)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return credit, leaseSet, nil
+	return nil, db.ErrUtxoNotFound
 }
 
 // enrichOwnedCredit resolves the owning account for one current credit and
@@ -150,8 +161,7 @@ func (s *Store) loadCurrentCredit(txmgrNs walletdb.ReadBucket,
 // inner-join UTXO rows against owned addresses rather than surfacing an
 // unenriched row.
 func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
-	credit *wtxmgr.Credit,
-	leaseSet map[wire.OutPoint]struct{}) (*db.UtxoInfo, error) {
+	credit *wtxmgr.Credit) (*db.UtxoInfo, error) {
 
 	addrmgrNs := tx.ReadBucket(waddrmgr.NamespaceKey)
 	if addrmgrNs == nil {
@@ -160,8 +170,8 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 
 	chainParams := s.addrStore.ChainParams()
 
-	owner, err := s.resolveAccountForCredit(
-		addrmgrNs, credit, chainParams,
+	owner, class, payload, err := s.resolveAccountAndScript(
+		addrmgrNs, credit.PkScript, chainParams, nil,
 	)
 	if err != nil {
 		if errors.Is(err, errUnownedScript) {
@@ -171,9 +181,14 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 		return nil, err
 	}
 
-	return s.enrichCredit(
-		addrmgrNs, credit, owner, leaseSet, committedAccountNames{},
+	info, err := s.enrichCredit(
+		addrmgrNs, credit, owner, class, payload, nil,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return &info, nil
 }
 
 // ListUTXOs lists current wallet-owned UTXOs through the legacy wtxmgr query
@@ -230,7 +245,7 @@ func (s *Store) ListOutputsToWatch(_ context.Context,
 
 		utxos = make([]db.UtxoInfo, len(credits))
 		for i := range credits {
-			utxos[i] = *utxoInfoBase(&credits[i])
+			utxos[i] = utxoInfoBase(&credits[i])
 		}
 
 		return nil
@@ -909,16 +924,14 @@ func (s *Store) currentUTXOSet(
 }
 
 // utxoInfoBase maps one legacy wtxmgr credit into the bare db UTXO
-// shape, without resolving the wallet-derived enrichment fields. It is
-// used by the enrichment path below as the starting point before
-// account / address-type / lease metadata is layered on.
-func utxoInfoBase(credit *wtxmgr.Credit) *db.UtxoInfo {
+// shape by value, without resolving wallet-derived enrichment fields.
+func utxoInfoBase(credit *wtxmgr.Credit) db.UtxoInfo {
 	height := db.UnminedHeight
 	if credit.Height >= 0 {
 		height = nonNegativeInt32ToUint32(credit.Height)
 	}
 
-	return &db.UtxoInfo{
+	return db.UtxoInfo{
 		OutPoint:     credit.OutPoint,
 		Amount:       credit.Amount,
 		PkScript:     credit.PkScript,
@@ -926,30 +939,6 @@ func utxoInfoBase(credit *wtxmgr.Credit) *db.UtxoInfo {
 		FromCoinBase: credit.FromCoinBase,
 		Height:       height,
 	}
-}
-
-// activeLeaseSet returns the set of currently leased outpoints that
-// intersect the current UTXO set so callers can mark IsLocked on each
-// row without re-reading the lease bucket per UTXO.
-func (s *Store) activeLeaseSet(txmgrNs walletdb.ReadBucket,
-	current map[wire.OutPoint]struct{}) (
-	map[wire.OutPoint]struct{}, error) {
-
-	locked, err := s.txStore.ListLockedOutputs(txmgrNs)
-	if err != nil {
-		return nil, fmt.Errorf("list locked outputs: %w", err)
-	}
-
-	leaseSet := make(map[wire.OutPoint]struct{}, len(locked))
-	for _, lease := range locked {
-		if _, ok := current[lease.Outpoint]; !ok {
-			continue
-		}
-
-		leaseSet[lease.Outpoint] = struct{}{}
-	}
-
-	return leaseSet, nil
 }
 
 // resolveAccountForCredit maps one legacy credit's pkScript to its
@@ -971,59 +960,76 @@ func (s *Store) resolveAccountForScript(addrmgrNs walletdb.ReadBucket,
 	pkScript []byte,
 	chainParams *chaincfg.Params) (resolvedOwner, error) {
 
-	addrs, err := addressesFromPkScript(pkScript, chainParams)
-	if err != nil {
-		if errors.Is(err, errNoAddressInPkScript) {
-			return resolvedOwner{}, errUnownedScript
-		}
+	owner, _, _, err := s.resolveAccountAndScript(
+		addrmgrNs, pkScript, chainParams, nil,
+	)
 
-		return resolvedOwner{}, fmt.Errorf("extract address: %w", err)
+	return owner, err
+}
+
+// resolveAccountAndScript extracts the script class and first destination
+// payload once alongside the resolved owner, using accounts if provided.
+func (s *Store) resolveAccountAndScript(addrmgrNs walletdb.ReadBucket,
+	pkScript []byte, chainParams *chaincfg.Params,
+	accounts *committedAccountCache) (resolvedOwner, txscript.ScriptClass,
+	[]byte, error) {
+
+	class, addrs, _, err := txscript.ExtractPkScriptAddrs(
+		pkScript, chainParams,
+	)
+	if err != nil {
+		return resolvedOwner{}, 0, nil, fmt.Errorf(
+			"extract address: %w", err,
+		)
 	}
+
+	if len(addrs) == 0 {
+		return resolvedOwner{}, 0, nil, errUnownedScript
+	}
+
+	payload := addrs[0].ScriptAddress()
 
 	// Walk every extracted address so bare-multisig scripts still attribute
 	// to the first wallet-owned member when earlier keys are foreign.
 	for _, addr := range addrs {
 		owner, err := resolveOwnedAddress(
-			addrmgrNs, s.addrStore, addr,
+			addrmgrNs, s.addrStore, addr, accounts,
 		)
 		if err != nil {
 			if errors.Is(err, db.ErrAddressNotFound) {
 				continue
 			}
 
-			return resolvedOwner{}, fmt.Errorf(
+			return resolvedOwner{}, 0, nil, fmt.Errorf(
 				"lookup account: %w", err,
 			)
 		}
 
-		return owner, nil
+		return owner, class, payload, nil
 	}
 
-	return resolvedOwner{}, errUnownedScript
+	return resolvedOwner{}, 0, nil, errUnownedScript
 }
 
 // enrichCredit produces an enriched db.UtxoInfo from one legacy credit plus
-// its already-resolved owner. The caller computes the lease set once for the
-// whole listing and shares names across its rows, so neither costs a read per
-// UTXO.
+// its already-resolved owner and pre-extracted output destination.
 func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit, owner resolvedOwner,
-	leaseSet map[wire.OutPoint]struct{},
-	names committedAccountNames) (*db.UtxoInfo, error) {
+	class txscript.ScriptClass, payload []byte,
+	accounts *committedAccountCache) (db.UtxoInfo, error) {
 
 	info := utxoInfoBase(credit)
 
-	accountName, err := names.name(addrmgrNs, owner)
+	accountName, err := accounts.name(addrmgrNs, owner)
 	if err != nil {
-		return nil, fmt.Errorf("account name: %w", err)
+		return db.UtxoInfo{}, fmt.Errorf("account name: %w", err)
 	}
 
 	// Reuse the exact-script managed address and read-locked spendability
-	// captured by resolveAccountForCredit so UTXO metadata stays
-	// consistent with the selected owner without unlocked custody reads.
+	// captured under ForEachAddressOwner's read lock.
 	storeType, err := addresstype.FromWallet(owner.managed.AddrType())
 	if err != nil {
-		return nil, fmt.Errorf("address type: %w", err)
+		return db.UtxoInfo{}, fmt.Errorf("address type: %w", err)
 	}
 
 	info.AccountName = accountName
@@ -1033,10 +1039,9 @@ func (s *Store) enrichCredit(addrmgrNs walletdb.ReadBucket,
 
 	spendable := owner.spendable
 	info.Spendable = &spendable
+	info.IsLocked = credit.Locked
 
-	if _, ok := leaseSet[credit.OutPoint]; ok {
-		info.IsLocked = true
-	}
+	info.SetOutputAddress(class, payload)
 
 	return info, nil
 }
@@ -1047,22 +1052,49 @@ type ownerAccountKey struct {
 	account uint32
 }
 
-// committedAccountNames memoizes the account names one UTXO read resolves
-// from its snapshot. Each name costs a bucket read, so a listing reads every
-// owning account's name once instead of once per UTXO.
-type committedAccountNames map[ownerAccountKey]string
+// committedAccountCache memoizes per-view account names and import origins so
+// listing UTXOs reads each owning account at most once.
+type committedAccountCache struct {
+	names         map[ownerAccountKey]string
+	importedFlags map[ownerAccountKey]bool
+}
 
-// name returns the committed name of the account that owns a UTXO, reading it
-// from the snapshot on first use.
-func (n committedAccountNames) name(ns walletdb.ReadBucket,
+// imported reports whether acctNum originates from key import, memoized
+// per snapshot when c is non-nil.
+func (c *committedAccountCache) imported(ns walletdb.ReadBucket,
+	acctStore waddrmgr.AccountStore, acctNum uint32) (bool, error) {
+
+	if c == nil {
+		return accountIsImported(ns, acctStore, acctNum)
+	}
+
+	key := ownerAccountKey{scope: acctStore.Scope(), account: acctNum}
+	if imported, ok := c.importedFlags[key]; ok {
+		return imported, nil
+	}
+
+	imported, err := accountIsImported(ns, acctStore, acctNum)
+	if err != nil {
+		return false, err
+	}
+
+	c.importedFlags[key] = imported
+
+	return imported, nil
+}
+
+// name returns the committed account name of owner, memoized per snapshot
+// when c is non-nil.
+func (c *committedAccountCache) name(ns walletdb.ReadBucket,
 	owner resolvedOwner) (string, error) {
 
 	key := ownerAccountKey{
-		scope:   owner.acctStore.Scope(),
-		account: owner.acctNum,
+		scope: owner.acctStore.Scope(), account: owner.acctNum,
 	}
-	if name, ok := n[key]; ok {
-		return name, nil
+	if c != nil {
+		if name, ok := c.names[key]; ok {
+			return name, nil
+		}
 	}
 
 	props, err := committedAccountProperties(
@@ -1072,14 +1104,15 @@ func (n committedAccountNames) name(ns walletdb.ReadBucket,
 		return "", err
 	}
 
-	n[key] = props.AccountName
+	if c != nil {
+		c.names[key] = props.AccountName
+	}
 
 	return props.AccountName, nil
 }
 
 // listUTXOsInView performs the legacy UTXO scan using one walletdb view
-// and populates the enriched per-row metadata (AccountName, AddrType,
-// HasScript, IsLocked).
+// and populates the enriched per-row metadata.
 func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 	query db.ListUtxosQuery, utxos *[]db.UtxoInfo) error {
 
@@ -1098,19 +1131,6 @@ func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 		return fmt.Errorf("list unspent outputs: %w", err)
 	}
 
-	// The credits slice already enumerates the current UTXO set, so build
-	// the lease-intersection set directly from it rather than re-scanning
-	// the unspent bucket via currentUTXOSet.
-	current := make(map[wire.OutPoint]struct{}, len(credits))
-	for i := range credits {
-		current[credits[i].OutPoint] = struct{}{}
-	}
-
-	leaseSet, err := s.activeLeaseSet(txmgrNs, current)
-	if err != nil {
-		return err
-	}
-
 	// Keep incompatible change discoverable while identifying it consistently
 	// with balance reads from the same native input facts.
 	conflicted, err := s.unminedConflictSet(txmgrNs, credits)
@@ -1118,14 +1138,21 @@ func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 		return err
 	}
 
+	if len(credits) > 0 && cap(*utxos) < len(credits) {
+		*utxos = make([]db.UtxoInfo, 0, len(credits))
+	}
+
 	currentHeight := s.addrStore.SyncedTo().Height
 	chainParams := s.addrStore.ChainParams()
-	names := committedAccountNames{}
+	accounts := &committedAccountCache{
+		names:         make(map[ownerAccountKey]string),
+		importedFlags: make(map[ownerAccountKey]bool),
+	}
 
 	for i := range credits {
 		enriched, ok, err := s.buildListedUTXO(
-			addrmgrNs, &credits[i], query, leaseSet, currentHeight,
-			chainParams, names,
+			addrmgrNs, &credits[i], query, currentHeight,
+			chainParams, accounts,
 		)
 		if err != nil {
 			return err
@@ -1136,50 +1163,43 @@ func (s *Store) listUTXOsInView(tx walletdb.ReadTx,
 		}
 
 		_, enriched.HasConflictingTx = conflicted[enriched.OutPoint.Hash]
-		*utxos = append(*utxos, *enriched)
+		*utxos = append(*utxos, enriched)
 	}
 
 	return nil
 }
 
 // buildListedUTXO converts one current credit into an enriched db.UtxoInfo,
-// applying the confirmation, owned-address, and account filters along the
-// way. It returns ok=false for a credit that does not pass a filter so the
-// caller can skip it without treating the omission as an error.
+// applying the confirmation, owned-address, and account filters along the way.
 func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 	credit *wtxmgr.Credit, query db.ListUtxosQuery,
-	leaseSet map[wire.OutPoint]struct{}, currentHeight int32,
-	chainParams *chaincfg.Params,
-	names committedAccountNames) (*db.UtxoInfo, bool, error) {
+	currentHeight int32, chainParams *chaincfg.Params,
+	accounts *committedAccountCache) (db.UtxoInfo, bool, error) {
 
 	if !utxoMatchesConfirmations(credit.Height, currentHeight, query) {
-		return nil, false, nil
+		return db.UtxoInfo{}, false, nil
 	}
 
-	owner, err := s.resolveAccountForCredit(
-		addrmgrNs, credit, chainParams,
+	owner, class, payload, err := s.resolveAccountAndScript(
+		addrmgrNs, credit.PkScript, chainParams, accounts,
 	)
 	if err != nil {
 		if !errors.Is(err, errUnownedScript) {
-			return nil, false, err
+			return db.UtxoInfo{}, false, err
 		}
 
-		// A credit whose script does not join to a wallet address is
-		// dropped, matching the SQL backends which inner-join UTXO rows
-		// against owned addresses. Such rows never surface (even with no
-		// account filter).
-		return nil, false, nil
+		return db.UtxoInfo{}, false, nil
 	}
 
 	if !accountMatchesQuery(query, owner) {
-		return nil, false, nil
+		return db.UtxoInfo{}, false, nil
 	}
 
 	enriched, err := s.enrichCredit(
-		addrmgrNs, credit, owner, leaseSet, names,
+		addrmgrNs, credit, owner, class, payload, accounts,
 	)
 	if err != nil {
-		return nil, false, err
+		return db.UtxoInfo{}, false, err
 	}
 
 	// The AccountName filter is applied after enrichment because resolving
@@ -1187,7 +1207,7 @@ func (s *Store) buildListedUTXO(addrmgrNs walletdb.ReadBucket,
 	if query.AccountName != nil &&
 		enriched.AccountName != *query.AccountName {
 
-		return nil, false, nil
+		return db.UtxoInfo{}, false, nil
 	}
 
 	return enriched, true, nil

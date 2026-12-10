@@ -1267,16 +1267,29 @@ func (s *ScopedKeyManager) rowInterfaceToManaged(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 	address address.Address) (ManagedAddress, error) {
 
-	// Attempt to load the raw address information from the database.
-	rowInterface, err := fetchAddress(ns, &s.scope, address.ScriptAddress())
-	if err != nil {
-		if merr, ok := err.(*ManagerError); ok {
+	scriptAddr := address.ScriptAddress()
+	rowInterface, err := fetchAddress(ns, &s.scope, scriptAddr)
+
+	return s.loadAndCacheAddressRow(ns, scriptAddr, rowInterface, err)
+}
+
+// loadAndCacheAddressRow wraps any DB fetch error, converts rowInterface into
+// a ManagedAddress, and inserts it into the LRU cache under the write lock.
+func (s *ScopedKeyManager) loadAndCacheAddressRow(ns walletdb.ReadBucket,
+	scriptAddr []byte, rowInterface any,
+	fetchErr error) (ManagedAddress, error) {
+
+	if fetchErr != nil {
+		var merr *ManagerError
+		if errors.As(fetchErr, &merr) {
 			desc := fmt.Sprintf("failed to fetch address '%s': %v",
-				address.ScriptAddress(), merr.Description)
+				scriptAddr, merr.Description)
 			merr.Description = desc
+
 			return nil, merr
 		}
-		return nil, maybeConvertDbError(err)
+
+		return nil, maybeConvertDbError(fetchErr)
 	}
 
 	// Create a new managed address for the specific type of address based
@@ -1327,24 +1340,7 @@ func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 		addr = pka.AddressPubKeyHash()
 	}
 
-	// Return the address from cache if it's available.
-	//
-	// NOTE: Not using a defer on the lock here since a write lock is
-	// needed if the lookup fails.
-	s.mtx.RLock()
-
-	cachedAddr, err := s.addrs.Get(addrKey(addr.ScriptAddress()))
-	if err == nil {
-		s.mtx.RUnlock()
-		return cachedAddr.addr, nil
-	}
-	s.mtx.RUnlock()
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// Attempt to load the address from the database.
-	return s.loadAndCacheAddress(ns, addr)
+	return s.getOrLoadAddress(ns, nil, addr.ScriptAddress(), nil)
 }
 
 // AddrAccount returns the account to which the given address belongs.
@@ -1357,6 +1353,44 @@ func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	}
 
 	return account, nil
+}
+
+// getOrLoadAddress resolves a managed address from the LRU cache or loads
+// and caches it from scopedBucket when non-nil or via fetchAddress on miss.
+func (s *ScopedKeyManager) getOrLoadAddress(ns walletdb.ReadBucket,
+	scopedBucket walletdb.ReadBucket, scriptAddr,
+	addrHash []byte) (ManagedAddress, error) {
+
+	// Return cached addresses under the shared read lock when present.
+	s.mtx.RLock()
+
+	entry, err := s.addrs.Get(addrKey(scriptAddr))
+
+	s.mtx.RUnlock()
+
+	if err == nil {
+		return entry.addr, nil
+	}
+
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+
+	// Re-check under the write lock in case another reader cached it first.
+	entry, err = s.addrs.Get(addrKey(scriptAddr))
+	if err == nil {
+		return entry.addr, nil
+	}
+
+	var rowInterface any
+	if scopedBucket != nil {
+		rowInterface, err = fetchAddressFromScopedBucket(
+			scopedBucket, addrHash,
+		)
+	} else {
+		rowInterface, err = fetchAddress(ns, &s.scope, scriptAddr)
+	}
+
+	return s.loadAndCacheAddressRow(ns, scriptAddr, rowInterface, err)
 }
 
 // accountAddrType determines the type of address that should be generated for

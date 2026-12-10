@@ -576,14 +576,62 @@ func (w *Wallet) calculateValueAndFeeFromStore(details *TxDetail,
 	)
 }
 
+// smallOwnedEdgeLimit bounds the owned-edge count where populateOutputs and
+// populatePrevOuts scan linearly rather than allocating a lookup map.
+const smallOwnedEdgeLimit = 8
+
+// ownedEdgeIndexMap builds an index-membership map when items exceed
+// smallOwnedEdgeLimit so large multi-edge transactions keep O(1) lookups
+// while typical transactions avoid map heap allocations.
+func ownedEdgeIndexMap[T any](items []T,
+	index func(T) uint32) map[uint32]struct{} {
+
+	if len(items) <= smallOwnedEdgeLimit {
+		return nil
+	}
+
+	edgeMap := make(map[uint32]struct{}, len(items))
+	for _, item := range items {
+		edgeMap[index(item)] = struct{}{}
+	}
+
+	return edgeMap
+}
+
+// isOwnedEdge reports whether idx is present in the prebuilt edge map (when
+// non-nil) or in items via linear scan.
+func isOwnedEdge[T any](items []T, edgeMap map[uint32]struct{}, idx uint32,
+	index func(T) uint32) bool {
+
+	if edgeMap != nil {
+		_, ok := edgeMap[idx]
+		return ok
+	}
+
+	for _, item := range items {
+		if index(item) == idx {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ownedOutputIndex returns the output index of an owned output edge.
+func ownedOutputIndex(out db.TxOwnedOutput) uint32 {
+	return out.Index
+}
+
+// ownedInputIndex returns the input index of an owned input edge.
+func ownedInputIndex(in db.TxOwnedInput) uint32 {
+	return in.Index
+}
+
 // populateOutputs populates outputs for a store-backed TxDetail.
 func (w *Wallet) populateOutputs(details *TxDetail, msgTx *wire.MsgTx,
 	ownedOutputs []db.TxOwnedOutput) {
 
-	isOurAddress := make(map[uint32]bool, len(ownedOutputs))
-	for _, credit := range ownedOutputs {
-		isOurAddress[credit.Index] = true
-	}
+	isOurAddress := ownedEdgeIndexMap(ownedOutputs, ownedOutputIndex)
 
 	details.Outputs = make([]Output, 0, len(msgTx.TxOut))
 
@@ -612,7 +660,10 @@ func (w *Wallet) populateOutputs(details *TxDetail, msgTx *wire.MsgTx,
 			PkScript:  txOut.PkScript,
 			Index:     i,
 			Amount:    btcutil.Amount(txOut.Value),
-			IsOurs:    isOurAddress[idx],
+			IsOurs: isOwnedEdge(
+				ownedOutputs, isOurAddress, idx,
+				ownedOutputIndex,
+			),
 		})
 	}
 }
@@ -621,10 +672,7 @@ func (w *Wallet) populateOutputs(details *TxDetail, msgTx *wire.MsgTx,
 func (w *Wallet) populatePrevOuts(details *TxDetail, msgTx *wire.MsgTx,
 	ownedInputs []db.TxOwnedInput) {
 
-	isOurOutput := make(map[uint32]bool, len(ownedInputs))
-	for _, debit := range ownedInputs {
-		isOurOutput[debit.Index] = true
-	}
+	isOurOutput := ownedEdgeIndexMap(ownedInputs, ownedInputIndex)
 
 	details.PrevOuts = make([]PrevOut, 0, len(msgTx.TxIn))
 
@@ -637,7 +685,9 @@ func (w *Wallet) populatePrevOuts(details *TxDetail, msgTx *wire.MsgTx,
 
 		details.PrevOuts = append(details.PrevOuts, PrevOut{
 			OutPoint: txIn.PreviousOutPoint,
-			IsOurs:   isOurOutput[idx],
+			IsOurs: isOwnedEdge(
+				ownedInputs, isOurOutput, idx, ownedInputIndex,
+			),
 		})
 	}
 }

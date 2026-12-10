@@ -200,7 +200,60 @@ SELECT
     b.block_timestamp,
     t.tx_status,
     t.tx_label,
-    s.synced_height
+    s.synced_height,
+    (
+        coalesce(
+            (
+                SELECT
+                    json_agg(
+                        json_build_object(
+                            'i', u.output_index,
+                            'a', u.amount,
+                            'n', coalesce(acc.account_name, '')
+                        )
+                    )
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da
+                    ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE u.tx_id = t.id
+            )::TEXT,
+            '[]'
+        )
+    )::TEXT AS owned_outputs_json,
+    (
+        CASE
+            WHEN t.is_coinbase THEN '[]'
+            ELSE coalesce(
+                (
+                    SELECT
+                        json_agg(
+                            json_build_object(
+                                'i', i.input_index,
+                                'a', u.amount,
+                                'n', coalesce(acc.account_name, '')
+                            )
+                        )
+                    FROM tx_inputs AS i
+                    INNER JOIN transactions AS p
+                        ON
+                            i.wallet_id = p.wallet_id
+                            AND i.prev_tx_hash = p.tx_hash
+                    INNER JOIN utxos AS u
+                        ON
+                            p.id = u.tx_id
+                            AND i.prev_output_index = u.output_index
+                    LEFT JOIN derived_addresses AS da
+                        ON u.address_id = da.address_id
+                    LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                    WHERE
+                        i.wallet_id = t.wallet_id
+                        AND i.tx_id = t.id
+                )::TEXT,
+                '[]'
+            )
+        END
+    )::TEXT AS owned_inputs_json
 FROM transactions AS t
 LEFT JOIN wallet_blocks AS b
     ON
@@ -216,20 +269,22 @@ type GetTxDetailByHashParams struct {
 }
 
 type GetTxDetailByHashRow struct {
-	ID             int64
-	TxHash         []byte
-	RawTx          []byte
-	ReceivedTime   time.Time
-	BlockHeight    sql.NullInt32
-	BlockHash      []byte
-	BlockTimestamp sql.NullInt64
-	TxStatus       int16
-	TxLabel        string
-	SyncedHeight   sql.NullInt32
+	ID               int64
+	TxHash           []byte
+	RawTx            []byte
+	ReceivedTime     time.Time
+	BlockHeight      sql.NullInt32
+	BlockHash        []byte
+	BlockTimestamp   sql.NullInt64
+	TxStatus         int16
+	TxLabel          string
+	SyncedHeight     sql.NullInt32
+	OwnedOutputsJson string
+	OwnedInputsJson  string
 }
 
 // Retrieves one transaction row for the detail read, with its optional block
-// metadata and the wallet's synced height.
+// metadata, wallet's synced height, and wallet-owned output and input edges.
 //
 // How:
 //   - Looks up the transaction by `(wallet_id, tx_hash)`.
@@ -237,6 +292,11 @@ type GetTxDetailByHashRow struct {
 //     unmined rows.
 //   - LEFT JOINs the wallet's sync state so callers compute confirmations from
 //     the same read. synced_height is NULL until the wallet syncs a block.
+//   - Correlates JSON edge subqueries for owned outputs and (when not coinbase)
+//     owned inputs so misses return without evaluating edge subqueries and hits
+//     fetch everything in one round trip.
+//   - Skips redundant `INNER JOIN addresses`: triggers keep each UTXO's address
+//     and creating transaction in the same wallet.
 func (q *Queries) GetTxDetailByHash(ctx context.Context, arg GetTxDetailByHashParams) (GetTxDetailByHashRow, error) {
 	row := q.db.QueryRow(ctx, GetTxDetailByHash, arg.WalletID, arg.TxHash)
 	var i GetTxDetailByHashRow
@@ -251,6 +311,8 @@ func (q *Queries) GetTxDetailByHash(ctx context.Context, arg GetTxDetailByHashPa
 		&i.TxStatus,
 		&i.TxLabel,
 		&i.SyncedHeight,
+		&i.OwnedOutputsJson,
+		&i.OwnedInputsJson,
 	)
 	return i, err
 }
@@ -639,135 +701,6 @@ func (q *Queries) ListTransactionsWithoutBlock(ctx context.Context, walletID int
 			&i.TxStatus,
 			&i.TxLabel,
 		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const ListTxOwnedInputs = `-- name: ListTxOwnedInputs :many
-SELECT
-    i.input_index,
-    u.amount,
-    acc.account_name
-FROM tx_inputs AS i
-INNER JOIN transactions AS p
-    ON
-        i.wallet_id = p.wallet_id
-        AND i.prev_tx_hash = p.tx_hash
-INNER JOIN utxos AS u
-    ON
-        p.id = u.tx_id
-        AND i.prev_output_index = u.output_index
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    i.wallet_id = $1
-    AND i.tx_id = $2
-    AND a.wallet_id = $1
-ORDER BY i.input_index
-`
-
-type ListTxOwnedInputsParams struct {
-	WalletID int64
-	TxID     int64
-}
-
-type ListTxOwnedInputsRow struct {
-	InputIndex  int64
-	Amount      int64
-	AccountName sql.NullString
-}
-
-// ListTxOwnedInputs lists the wallet-owned previous outputs spent by one
-// transaction row, in input order.
-//
-// How:
-//   - Reads the row's recorded prevouts from tx_inputs, resolves each previous
-//     transaction hash in the same wallet, then the credit at that index.
-//   - Reconstructs debit ownership from recorded credits, including credits
-//     whose spenders or creating transactions are no longer eligible.
-//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
-//     NULL for account_name instead of being dropped.
-//
-// Performance:
-//   - Scalar parameters let the plan cache keep one generic plan. With a hash
-//     array, the planner re-plans this join on every call.
-func (q *Queries) ListTxOwnedInputs(ctx context.Context, arg ListTxOwnedInputsParams) ([]ListTxOwnedInputsRow, error) {
-	rows, err := q.db.Query(ctx, ListTxOwnedInputs, arg.WalletID, arg.TxID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListTxOwnedInputsRow
-	for rows.Next() {
-		var i ListTxOwnedInputsRow
-		if err := rows.Scan(&i.InputIndex, &i.Amount, &i.AccountName); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const ListTxOwnedOutputs = `-- name: ListTxOwnedOutputs :many
-SELECT
-    u.output_index,
-    u.amount,
-    acc.account_name
-FROM utxos AS u
-INNER JOIN addresses AS a ON u.address_id = a.id
-LEFT JOIN derived_addresses AS da ON a.id = da.address_id
-LEFT JOIN accounts AS acc ON da.account_id = acc.id
-WHERE
-    u.tx_id = $1
-    AND a.wallet_id = $2
-ORDER BY u.output_index
-`
-
-type ListTxOwnedOutputsParams struct {
-	TxID     int64
-	WalletID int64
-}
-
-type ListTxOwnedOutputsRow struct {
-	OutputIndex int32
-	Amount      int64
-	AccountName sql.NullString
-}
-
-// ListTxOwnedOutputs lists the wallet-owned outputs created by one
-// transaction row.
-//
-// How:
-//   - Reads utxos by `tx_id` after the caller has selected the wallet-scoped
-//     transaction row.
-//   - LEFT JOINs derived_addresses and accounts so raw imported addresses return
-//     NULL for account_name instead of being dropped.
-//   - Filters on the address wallet only: a trigger keeps each UTXO's address
-//     and creating transaction in the same wallet.
-//
-// Performance:
-//   - Scalar parameters let the plan cache keep one generic plan. With an ID
-//     array, the planner re-plans this join on every call.
-func (q *Queries) ListTxOwnedOutputs(ctx context.Context, arg ListTxOwnedOutputsParams) ([]ListTxOwnedOutputsRow, error) {
-	rows, err := q.db.Query(ctx, ListTxOwnedOutputs, arg.TxID, arg.WalletID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListTxOwnedOutputsRow
-	for rows.Next() {
-		var i ListTxOwnedOutputsRow
-		if err := rows.Scan(&i.OutputIndex, &i.Amount, &i.AccountName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

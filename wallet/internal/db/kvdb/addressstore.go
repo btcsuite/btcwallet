@@ -36,10 +36,6 @@ var (
 	errMissingAddrmgrNamespace = errors.New(
 		"kvdb: missing waddrmgr namespace",
 	)
-
-	// errNoAddressInPkScript is returned when a script contains no standard
-	// address.
-	errNoAddressInPkScript = errors.New("pkScript has no address")
 )
 
 // NewDerivedAddresses creates count derived addresses atomically through the
@@ -480,15 +476,46 @@ func ownedAddressBeats(candExact, candSpendable bool,
 	return candScope.Coin < curScope.Coin
 }
 
-// resolveOwnedAddress selects the persisted owner for addr under
-// ForEachAddressOwner's read lock, preferring exact script format, local
-// signing custody, then lowest (Purpose, Coin) scope.
-func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
-	addr address.Address) (resolvedOwner, error) {
+// segwitAddressParts extracts HRP, witness version, and witness program for
+// concrete SegWit address types so comparisons avoid bech32 encoding.
+func segwitAddressParts(addr address.Address) (string, byte, []byte, bool) {
+	switch a := addr.(type) {
+	case *address.AddressSegWit:
+		return a.Hrp(), a.WitnessVersion(), a.WitnessProgram(), true
+	case *address.AddressWitnessPubKeyHash:
+		return a.Hrp(), a.WitnessVersion(), a.WitnessProgram(), true
+	case *address.AddressWitnessScriptHash:
+		return a.Hrp(), a.WitnessVersion(), a.WitnessProgram(), true
+	case *address.AddressTaproot:
+		return a.Hrp(), a.WitnessVersion(), a.WitnessProgram(), true
+	default:
+		return "", 0, nil, false
+	}
+}
 
-	// Encoded identity distinguishes script formats and normalizes P2PK
-	// addresses to P2PKH, matching waddrmgr's legacy scoped lookup.
-	encoded := addr.EncodeAddress()
+// sameEncodedAddress reports whether two addresses serialize identically while
+// skipping bech32 encoding allocations for SegWit addresses.
+func sameEncodedAddress(a, b address.Address) bool {
+	hrpA, verA, progA, okA := segwitAddressParts(a)
+	hrpB, verB, progB, okB := segwitAddressParts(b)
+
+	if okA && okB {
+		return hrpA == hrpB && verA == verB &&
+			bytes.Equal(progA, progB)
+	}
+
+	// Fall back to EncodeAddress whenever either side is not one of the
+	// SegWit types handled above, preserving exact equality across Base58,
+	// P2PK, P2A, mixed SegWit/P2A representations, and custom types.
+	return a.EncodeAddress() == b.EncodeAddress()
+}
+
+// resolveOwnedAddress selects the persisted owner for addr under
+// ForEachAddressOwner's read lock, optionally memoizing account origin lookups
+// in accounts.
+func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
+	addr address.Address,
+	accounts *committedAccountCache) (resolvedOwner, error) {
 
 	var (
 		owner      resolvedOwner
@@ -499,9 +526,9 @@ func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
 		manager waddrmgr.AccountStore, account uint32,
 		managed waddrmgr.ManagedAddress) error {
 
-		// Capture account origin once here so downstream callers reuse
-		// it without issuing a second account-bucket lookup.
-		accountImported, err := accountIsImported(ns, manager, account)
+		accountImported, err := accounts.imported(
+			ns, manager, account,
+		)
 		if err != nil {
 			return err
 		}
@@ -518,7 +545,7 @@ func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
 
 		// Compare the candidate against the current winner using the
 		// deterministic exactness, custody, and scope ranking.
-		exact := managed.Address().EncodeAddress() == encoded
+		exact := sameEncodedAddress(managed.Address(), addr)
 		if owner.acctStore == nil || ownedAddressBeats(
 			exact, spendable, manager.Scope(),
 			ownerExact, owner.spendable, owner.acctStore.Scope(),
@@ -556,7 +583,7 @@ func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 	resolver waddrmgr.AddrStore,
 	addr address.Address) (*db.AddressInfo, error) {
 
-	owner, err := resolveOwnedAddress(ns, resolver, addr)
+	owner, err := resolveOwnedAddress(ns, resolver, addr, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1622,25 +1649,4 @@ func addressFromScript(pkScript []byte,
 	}
 
 	return addrs[0]
-}
-
-// addressesFromPkScript extracts all standard addresses from one script.
-//
-// This lets the legacy address manager resolve wallet metadata from a
-// script-pubkey-only store lookup.
-func addressesFromPkScript(pkScript []byte,
-	chainParams *chaincfg.Params) ([]address.Address, error) {
-
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, chainParams)
-	if err != nil {
-		return nil, fmt.Errorf("extract addresses from pkScript: %w", err)
-	}
-
-	if len(addrs) == 0 {
-		return nil, fmt.Errorf(
-			"extract addresses from pkScript: %w", errNoAddressInPkScript,
-		)
-	}
-
-	return addrs, nil
 }

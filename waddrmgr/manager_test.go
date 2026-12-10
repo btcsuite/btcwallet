@@ -4006,3 +4006,125 @@ func TestManagedAddressValidateLockedError(t *testing.T) {
 		})
 	}
 }
+
+// TestForEachAddressOwnerFastProbeParity verifies that the hash-indexed
+// fast-probe path in ForEachAddressOwner visits only matching scopes, resolves
+// P2PKH aliases for P2PK queries, loads uncached cold rows from disk, and
+// invokes zero callbacks for unknown addresses.
+func TestForEachAddressOwnerFastProbeParity(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive one BIP84 SegWit address and one BIP44 P2PKH address,
+	// evict the BIP44 entry from the scoped cache so one lookup hits disk,
+	// and construct a P2PK alias plus an unowned address.
+	cleanup, db, mgr := setupManager(t)
+	t.Cleanup(cleanup)
+
+	bip84, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+	bip44, err := mgr.FetchScopedKeyManager(KeyScopeBIP0044)
+	require.NoError(t, err)
+
+	var (
+		bip84Addr ManagedAddress
+		bip44Addr ManagedAddress
+	)
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		a84, nextErr := bip84.NextExternalAddresses(
+			ns, DefaultAccountNum, 1,
+		)
+		if nextErr != nil {
+			return nextErr
+		}
+
+		a44, nextErr := bip44.NextExternalAddresses(
+			ns, DefaultAccountNum, 1,
+		)
+		if nextErr != nil {
+			return nextErr
+		}
+
+		bip84Addr = a84[0]
+		bip44Addr = a44[0]
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	bip44PubKeyAddr, ok := bip44Addr.(ManagedPubKeyAddress)
+	require.True(t, ok)
+
+	p2pkAlias, err := address.NewAddressPubKey(
+		bip44PubKeyAddr.PubKey().SerializeCompressed(),
+		mgr.ChainParams(),
+	)
+	require.NoError(t, err)
+
+	unknownAddr, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), mgr.ChainParams(),
+	)
+	require.NoError(t, err)
+
+	scoped44, ok := bip44.(*ScopedKeyManager)
+	require.True(t, ok)
+
+	scoped44.mtx.Lock()
+	scoped44.addrs.Delete(addrKey(bip44Addr.Address().ScriptAddress()))
+	scoped44.mtx.Unlock()
+
+	type visitResult struct {
+		scope   KeyScope
+		account uint32
+		addr    string
+	}
+
+	collect := func(target address.Address) []visitResult {
+		var visits []visitResult
+
+		viewErr := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+			return mgr.ForEachAddressOwner(ns, target, func(
+				store AccountStore, acct uint32,
+				managed ManagedAddress) error {
+
+				visits = append(visits, visitResult{
+					scope:   store.Scope(),
+					account: acct,
+					addr:    managed.Address().EncodeAddress(),
+				})
+
+				return nil
+			})
+		})
+		require.NoError(t, viewErr)
+
+		return visits
+	}
+
+	// Act: Probe the cached BIP84 address, the evicted BIP44 P2PK alias,
+	// and an unknown address through ForEachAddressOwner.
+	bip84Visits := collect(bip84Addr.Address())
+	p2pkVisits := collect(p2pkAlias)
+	unknownVisits := collect(unknownAddr)
+
+	// Assert: Each query visits only its true owning scope and account.
+	require.Len(t, bip84Visits, 1)
+	require.Equal(t, KeyScopeBIP0084, bip84Visits[0].scope)
+	require.Equal(t, uint32(DefaultAccountNum), bip84Visits[0].account)
+	require.Equal(
+		t, bip84Addr.Address().EncodeAddress(), bip84Visits[0].addr,
+	)
+
+	require.Len(t, p2pkVisits, 1)
+	require.Equal(t, KeyScopeBIP0044, p2pkVisits[0].scope)
+	require.Equal(t, uint32(DefaultAccountNum), p2pkVisits[0].account)
+	require.Equal(
+		t, bip44Addr.Address().EncodeAddress(), p2pkVisits[0].addr,
+	)
+
+	require.Empty(t, unknownVisits)
+}
