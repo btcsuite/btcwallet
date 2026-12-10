@@ -83,7 +83,7 @@ WHERE t.wallet_id = $1 AND t.tx_hash = $2;
 
 -- name: GetTxDetailByHash :one
 -- Retrieves one transaction row for the detail read, with its optional block
--- metadata and the wallet's synced height.
+-- metadata, wallet's synced height, and wallet-owned output and input edges.
 --
 -- How:
 -- - Looks up the transaction by `(wallet_id, tx_hash)`.
@@ -91,6 +91,11 @@ WHERE t.wallet_id = $1 AND t.tx_hash = $2;
 --   unmined rows.
 -- - LEFT JOINs the wallet's sync state so callers compute confirmations from
 --   the same read. synced_height is NULL until the wallet syncs a block.
+-- - Correlates JSON edge subqueries for owned outputs and (when not coinbase)
+--   owned inputs so misses return without evaluating edge subqueries and hits
+--   fetch everything in one round trip.
+-- - Skips redundant `INNER JOIN addresses`: triggers keep each UTXO's address
+--   and creating transaction in the same wallet.
 SELECT
     t.id,
     t.tx_hash,
@@ -101,7 +106,60 @@ SELECT
     b.block_timestamp,
     t.tx_status,
     t.tx_label,
-    s.synced_height
+    s.synced_height,
+    (
+        coalesce(
+            (
+                SELECT
+                    json_agg(
+                        json_build_object(
+                            'i', u.output_index,
+                            'a', u.amount,
+                            'n', coalesce(acc.account_name, '')
+                        )
+                    )
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da
+                    ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE u.tx_id = t.id
+            )::TEXT,
+            '[]'
+        )
+    )::TEXT AS owned_outputs_json,
+    (
+        CASE
+            WHEN t.is_coinbase THEN '[]'
+            ELSE coalesce(
+                (
+                    SELECT
+                        json_agg(
+                            json_build_object(
+                                'i', i.input_index,
+                                'a', u.amount,
+                                'n', coalesce(acc.account_name, '')
+                            )
+                        )
+                    FROM tx_inputs AS i
+                    INNER JOIN transactions AS p
+                        ON
+                            i.wallet_id = p.wallet_id
+                            AND i.prev_tx_hash = p.tx_hash
+                    INNER JOIN utxos AS u
+                        ON
+                            p.id = u.tx_id
+                            AND i.prev_output_index = u.output_index
+                    LEFT JOIN derived_addresses AS da
+                        ON u.address_id = da.address_id
+                    LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                    WHERE
+                        i.wallet_id = t.wallet_id
+                        AND i.tx_id = t.id
+                )::TEXT,
+                '[]'
+            )
+        END
+    )::TEXT AS owned_inputs_json
 FROM transactions AS t
 LEFT JOIN wallet_blocks AS b
     ON
