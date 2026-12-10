@@ -2,19 +2,20 @@
 
 List the full confirmed and unmined wallet tx history (heights `0` to `-1`, no
 account filter).
-Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
+Measured source: `6e5923b021471051f6ef957e3a590712d2da6a9e`, collected on an
+Apple M4 Pro host (OrbStack, Docker 29.8.2, `linux/arm64`).
 [Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
 ## Summary
 
 Speed comparison against the **Legacy kvdb** baseline:
 
-- **small-node:** maintained kvdb is 2.00× faster, PostgreSQL is 1.35× slower,
-  and SQLite is 1.46× slower.
-- **medium-node:** maintained kvdb is 2.25× faster, PostgreSQL is 1.60× faster,
-  and SQLite is 1.77× slower.
-- **large-node:** maintained kvdb is 1.99× faster, PostgreSQL is 2.09× faster,
-  and SQLite is 6.17× slower.
+- **small-node:** maintained kvdb is 1.04× faster, PostgreSQL is 1.39× faster,
+  and SQLite is 1.24× faster.
+- **medium-node:** maintained kvdb is 1.18× slower, PostgreSQL is 2.28× faster,
+  and SQLite is 1.85× faster.
+- **large-node:** maintained kvdb is 1.27× slower, PostgreSQL is 3.32× faster,
+  and SQLite is 2.16× faster.
 
 ## Benchmark Results
 
@@ -27,28 +28,28 @@ Speed comparison against the **Legacy kvdb** baseline:
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 1,724,534 | ⚪ 1.00 | 1,159,655 | ⚪ 1.00 | 26,637 | ⚪ 1.00 |
-| Maintained kvdb | 863,046 | 🟢 2.00 | 790,341 | 🟢 1.47 | 13,652 | 🟢 1.95 |
-| PostgreSQL | 2,324,941 | 🔴 1.35 | 877,685 | 🟢 1.32 | 9,153 | 🟢 2.91 |
-| SQLite | 2,524,689 | 🔴 1.46 | 946,583 | 🟢 1.23 | 11,645 | 🟢 2.29 |
+| Legacy kvdb | 1,206,958 | ⚪ 1.00 | 1,165,344 | ⚪ 1.00 | 27,354 | ⚪ 1.00 |
+| Maintained kvdb | 1,159,083 | 🟢 1.04 | 1,567,330 | 🔴 1.34 | 35,851 | 🔴 1.31 |
+| PostgreSQL | 871,136 | 🟢 1.39 | 718,423 | 🟢 1.62 | 6,942 | 🟢 3.94 |
+| SQLite | 973,202 | 🟢 1.24 | 780,989 | 🟢 1.49 | 9,228 | 🟢 2.96 |
 
 ### medium-node (2,040 txns)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 26,878,922 | ⚪ 1.00 | 16,246,816 | ⚪ 1.00 | 503,854 | ⚪ 1.00 |
-| Maintained kvdb | 11,955,662 | 🟢 2.25 | 9,495,233 | 🟢 1.71 | 249,049 | 🟢 2.02 |
-| PostgreSQL | 16,810,159 | 🟢 1.60 | 9,183,364 | 🟢 1.77 | 94,318 | 🟢 5.34 |
-| SQLite | 47,578,931 | 🔴 1.77 | 10,325,360 | 🟢 1.57 | 120,557 | 🟢 4.18 |
+| Legacy kvdb | 18,483,204 | ⚪ 1.00 | 16,334,368 | ⚪ 1.00 | 514,772 | ⚪ 1.00 |
+| Maintained kvdb | 21,901,787 | 🔴 1.18 | 19,465,890 | 🔴 1.19 | 663,720 | 🔴 1.29 |
+| PostgreSQL | 8,107,172 | 🟢 2.28 | 7,207,211 | 🟢 2.27 | 72,513 | 🟢 7.10 |
+| SQLite | 9,996,879 | 🟢 1.85 | 8,270,838 | 🟢 1.97 | 94,908 | 🟢 5.42 |
 
 ### large-node (20,400 txns)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 370,204,629 | ⚪ 1.00 | 150,409,206 | ⚪ 1.00 | 5,560,999 | ⚪ 1.00 |
-| Maintained kvdb | 185,832,185 | 🟢 1.99 | 104,849,998 | 🟢 1.43 | 2,774,306 | 🟢 2.00 |
-| PostgreSQL | 177,493,021 | 🟢 2.09 | 101,899,209 | 🟢 1.48 | 946,499 | 🟢 5.88 |
-| SQLite | 2,284,506,158 | 🔴 6.17 | 109,760,316 | 🟢 1.37 | 1,211,333 | 🟢 4.59 |
+| Legacy kvdb | 233,804,092 | ⚪ 1.00 | 150,117,723 | ⚪ 1.00 | 5,524,154 | ⚪ 1.00 |
+| Maintained kvdb | 296,762,216 | 🔴 1.27 | 212,652,500 | 🔴 1.42 | 7,250,224 | 🔴 1.31 |
+| PostgreSQL | 70,341,994 | 🟢 3.32 | 76,975,298 | 🟢 1.95 | 728,942 | 🟢 7.58 |
+| SQLite | 107,999,942 | 🟢 2.16 | 83,844,958 | 🟢 1.79 | 952,987 | 🟢 5.80 |
 
 ## Notes
 
@@ -56,6 +57,9 @@ Speed comparison against the **Legacy kvdb** baseline:
   plus a separate unmined list, with account numbers for owned inputs and
   outputs. The modern API returns a flat list of decoded `TxDetail` values
   without account numbers, so legacy ratios include these differences.
-- **Optimization focus:** Compare SQL against maintained kvdb under the modern
-  payload; inspect SQLite's large `IN` parameter lists, row decoding, and
-  result conversion.
+- **Store work:** Maintained kvdb resolves the owning account of each wallet
+  credit and debit inside its store read to support the optional account
+  filter, even when no filter is set and the payload omits account fields.
+- **Optimization focus:** Compare maintained kvdb against legacy kvdb and the
+  SQL backends under the modern payload; inspect owner resolution, row
+  decoding, and result conversion.
