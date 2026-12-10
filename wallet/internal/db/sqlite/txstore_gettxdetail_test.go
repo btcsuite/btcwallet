@@ -53,73 +53,53 @@ func TestTxHashesJSON(t *testing.T) {
 	}
 }
 
-// TestTxOwnedEdgeQueryPlansStartFromRow guards the GetTxDetail edge queries
-// against plans that walk the wallet's addresses or credits before reaching
-// the requested transaction row.
+// TestTxOwnedEdgeQueryPlansStartFromRow guards the unified GetTxDetailByHash
+// query against plans that walk the wallet's addresses or credits before
+// reaching the requested transaction row.
 func TestTxOwnedEdgeQueryPlansStartFromRow(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Use the migrated schema without planner statistics.
+	// Arrange: Use the migrated schema without planner statistics and
+	// prepare EXPLAIN QUERY PLAN for GetTxDetailByHash.
 	store, closeStore := newTestStore(t)
 	t.Cleanup(closeStore)
 
-	tests := []struct {
-		name      string
-		query     string
-		args      []any
-		wantFirst string
-	}{
-		{
-			name:  "owned outputs",
-			query: sqlc.ListTxOwnedOutputs,
-			args:  []any{int64(2), int64(1)},
-			wantFirst: "SEARCH u USING INDEX sqlite_autoindex_utxos_1 " +
-				"(tx_id=?)",
-		},
-		{
-			name:  "owned inputs",
-			query: sqlc.ListTxOwnedInputs,
-			args:  []any{int64(1), int64(2)},
-			wantFirst: "SEARCH i USING PRIMARY KEY " +
-				"(wallet_id=? AND tx_id=?)",
-		},
+	// Act: Explain the unified GetTxDetailByHash query for one wallet and
+	// transaction hash.
+	rows, err := store.db.QueryContext(
+		t.Context(), "EXPLAIN QUERY PLAN "+sqlc.GetTxDetailByHash,
+		int64(1), make([]byte, chainhash.HashSize),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rows.Close()) })
+
+	var details []string
+	for rows.Next() {
+		var (
+			id, parent, unused int
+			detail             string
+		)
+
+		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		details = append(details, detail)
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
+	require.NoError(t, rows.Err())
+	require.NotEmpty(t, details)
 
-			// Act: Explain the query for one wallet and one row.
-			rows, err := store.db.QueryContext(
-				t.Context(), "EXPLAIN QUERY PLAN "+test.query,
-				test.args...,
-			)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, rows.Close()) })
+	// Assert: The plan starts with an indexed hash lookup on transactions
+	// and never falls back to a table SCAN in the base query or correlated
+	// edge subqueries.
+	require.Equal(
+		t,
+		"SEARCH t USING INDEX sqlite_autoindex_transactions_2 "+
+			"(wallet_id=? AND tx_hash=?)",
+		details[0],
+	)
 
-			var details []string
-			for rows.Next() {
-				var (
-					id, parent, unused int
-					detail             string
-				)
-
-				require.NoError(t, rows.Scan(
-					&id, &parent, &unused, &detail,
-				))
-				details = append(details, detail)
-			}
-
-			require.NoError(t, rows.Err())
-
-			// Assert: The plan starts from the requested row and every
-			// later step is an index search.
-			require.Equal(t, test.wantFirst, details[0])
-
-			for _, detail := range details {
-				require.True(t, strings.HasPrefix(detail, "SEARCH "),
-					"unexpected plan step: %s", detail)
-			}
-		})
+	for _, detail := range details {
+		require.NotContains(
+			t, detail, "SCAN ", "unexpected scan step: %s", detail,
+		)
 	}
 }

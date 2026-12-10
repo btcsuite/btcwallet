@@ -98,55 +98,38 @@ func TestReverseTxDetailBasesByBlockPreservesBlockLocalOrder(t *testing.T) {
 	require.Equal(t, int64(2), bases[4].ID)
 }
 
-// TestGetTxDetailWithOpsSuccess verifies that the shared GetTxDetail workflow
-// loads the base row first, then the owned edges, before rebuilding the final
-// detail shape.
-func TestGetTxDetailWithOpsSuccess(t *testing.T) {
+// TestBuildTxDetailInfoSuccess verifies that BuildTxDetailInfo decodes RawTx
+// once and combines normalized metadata with preloaded owned edge slices.
+func TestBuildTxDetailInfoSuccess(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Build one detail query, one normalized base row,
-	// and one mock ops adapter that records the shared call order.
+	// Arrange: Build one normalized base row alongside preloaded owned
+	// output and input edges.
 	tx := testRegularMsgTxWithSeed(11)
-	base := testTxDetailBase(t, 41, tx, testBlock(144), TxStatusPublished,
-		"detail-label")
-	query := GetTxDetailQuery{WalletID: 7, Txid: tx.TxHash()}
-	wantOutputs := []TxOwnedOutput{{Index: 1, Amount: 12}}
-	wantInputs := []TxOwnedInput{{Index: 0, Amount: 21}}
-
-	var callOrder []string
-
-	baseHash := query.Txid
-	ops := &mockGetTxDetailOps{}
-	t.Cleanup(func() {
-		ops.AssertExpectations(t)
-	})
-
-	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Run(
-		func(mock.Arguments) {
-			callOrder = append(callOrder, "base")
+	base := testTxDetailBase(
+		t, 41, tx, testBlock(144), TxStatusPublished, "detail-label",
+	)
+	wantOutputs := []TxOwnedOutput{
+		{
+			Index:       1,
+			Amount:      12,
+			AccountName: "default",
 		},
-	).Once()
+	}
+	wantInputs := []TxOwnedInput{
+		{
+			Index:       0,
+			Amount:      21,
+			AccountName: "default",
+		},
+	}
 
-	ops.On(
-		"LoadTxOwnedOutputs", mock.Anything, uint32(7), int64(41),
-	).Return(wantOutputs, nil).Run(func(mock.Arguments) {
-		callOrder = append(callOrder, "outputs")
-	}).Once()
+	// Act: Assemble the full detail view via BuildTxDetailInfo.
+	detail, err := BuildTxDetailInfo(base, wantInputs, wantOutputs)
 
-	ops.On(
-		"LoadTxOwnedInputs", mock.Anything, uint32(7), int64(41),
-	).Return(wantInputs, nil).Run(func(mock.Arguments) {
-		callOrder = append(callOrder, "inputs")
-	}).Once()
-
-	// Act: Run the shared detail workflow.
-	detail, err := GetTxDetailWithOps(context.Background(), query, ops)
-
-	// Assert: The helper preserves the staged ordering and rebuilds the final
-	// detail shape from the normalized base row plus owned edges.
+	// Assert: Returned metadata, decoded MsgTx, and owned edges match.
 	require.NoError(t, err)
-	require.Equal(t, []string{"base", "outputs", "inputs"}, callOrder)
-	require.Equal(t, baseHash, detail.Hash)
+	require.Equal(t, tx.TxHash(), detail.Hash)
 	require.Equal(t, "detail-label", detail.Label)
 	require.Equal(t, time.UTC, detail.Received.Location())
 	require.NotNil(t, detail.MsgTx)
@@ -154,97 +137,6 @@ func TestGetTxDetailWithOpsSuccess(t *testing.T) {
 	require.Equal(t, wantOutputs, detail.OwnedOutputs)
 	require.NotNil(t, detail.Block)
 	require.Equal(t, uint32(144), detail.Block.Height)
-}
-
-// TestGetTxDetailWithOpsLoadOutputsError verifies that the shared GetTxDetail
-// helper stops after an owned-output load failure and wraps that error with the
-// workflow stage context.
-func TestGetTxDetailWithOpsLoadOutputsError(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Return one valid base row and one owned-output load failure.
-	tx := testRegularMsgTxWithSeed(12)
-	query := GetTxDetailQuery{WalletID: 8, Txid: tx.TxHash()}
-	base := testTxDetailBase(t, 55, tx, nil, TxStatusPending, "")
-	ops := &mockGetTxDetailOps{}
-	t.Cleanup(func() {
-		ops.AssertExpectations(t)
-	})
-
-	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
-	ops.On(
-		"LoadTxOwnedOutputs", mock.Anything, uint32(8), int64(55),
-	).Return(nil, errCreateTxTest).Once()
-
-	// Act: Run the shared detail workflow.
-	_, err := GetTxDetailWithOps(context.Background(), query, ops)
-
-	// Assert: The helper reports the stage-local error and does not
-	// continue on to the later input load.
-	require.ErrorIs(t, err, errCreateTxTest)
-	require.ErrorContains(t, err, "load tx detail outputs")
-}
-
-// TestGetTxDetailWithOpsCoinbaseSkipsInputs verifies that the shared
-// GetTxDetail helper does not query owned inputs for a coinbase, which records
-// no prevouts.
-func TestGetTxDetailWithOpsCoinbaseSkipsInputs(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Return one coinbase base row and one owned output. The mock
-	// fails the test if LoadTxOwnedInputs is called.
-	tx := testCoinbaseMsgTx()
-	query := GetTxDetailQuery{WalletID: 10, Txid: tx.TxHash()}
-	base := testTxDetailBase(t, 57, tx, testBlock(145), TxStatusPublished, "")
-	wantOutputs := []TxOwnedOutput{{Index: 0, Amount: 1}}
-	ops := &mockGetTxDetailOps{}
-	t.Cleanup(func() {
-		ops.AssertExpectations(t)
-	})
-
-	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
-	ops.On(
-		"LoadTxOwnedOutputs", mock.Anything, uint32(10), int64(57),
-	).Return(wantOutputs, nil).Once()
-
-	// Act: Run the shared detail workflow.
-	detail, err := GetTxDetailWithOps(context.Background(), query, ops)
-
-	// Assert: The detail keeps its outputs and has no owned inputs.
-	require.NoError(t, err)
-	require.Equal(t, wantOutputs, detail.OwnedOutputs)
-	require.Empty(t, detail.OwnedInputs)
-}
-
-// TestGetTxDetailWithOpsLoadInputsError verifies that the shared GetTxDetail
-// helper wraps an owned-input load failure with the workflow stage context.
-func TestGetTxDetailWithOpsLoadInputsError(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Return one valid base row, no owned outputs and one
-	// owned-input load failure.
-	tx := testRegularMsgTxWithSeed(13)
-	query := GetTxDetailQuery{WalletID: 9, Txid: tx.TxHash()}
-	base := testTxDetailBase(t, 56, tx, nil, TxStatusPending, "")
-	ops := &mockGetTxDetailOps{}
-	t.Cleanup(func() {
-		ops.AssertExpectations(t)
-	})
-
-	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
-	ops.On(
-		"LoadTxOwnedOutputs", mock.Anything, uint32(9), int64(56),
-	).Return(nil, nil).Once()
-	ops.On(
-		"LoadTxOwnedInputs", mock.Anything, uint32(9), int64(56),
-	).Return(nil, errCreateTxTest).Once()
-
-	// Act: Run the shared detail workflow.
-	_, err := GetTxDetailWithOps(context.Background(), query, ops)
-
-	// Assert: The helper reports the stage-local error.
-	require.ErrorIs(t, err, errCreateTxTest)
-	require.ErrorContains(t, err, "load tx detail inputs")
 }
 
 // TestListTxDetailsWithOpsUnminedFirst verifies that the shared ListTxDetails
@@ -664,34 +556,24 @@ func TestListTxDetailsWithOpsRejectsCorruptRawTx(t *testing.T) {
 	require.ErrorContains(t, err, "decode tx detail 111")
 }
 
-// TestGetTxDetailWithOpsRejectsCorruptRawTx verifies that the get workflow
-// reports a stored transaction that does not decode before any owned-edge
-// load.
-func TestGetTxDetailWithOpsRejectsCorruptRawTx(t *testing.T) {
+// TestBuildTxDetailInfoRejectsCorruptRawTx verifies that BuildTxDetailInfo
+// reports a truncated raw transaction cleanly.
+func TestBuildTxDetailInfoRejectsCorruptRawTx(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Return one row whose raw transaction is truncated. The mock
-	// has no owned-edge expectations, so any later load fails the test.
+	// Arrange: Truncate RawTx in one normalized base row.
 	base := testTxDetailBase(
 		t, 112, testRegularMsgTxWithSeed(61), testBlock(9),
 		TxStatusPublished, "",
 	)
 	base.RawTx = base.RawTx[:4]
 
-	query := GetTxDetailQuery{WalletID: 15}
-	ops := &mockGetTxDetailOps{}
-	t.Cleanup(func() {
-		ops.AssertExpectations(t)
-	})
+	// Act: Build the transaction detail from the corrupt payload.
+	_, err := BuildTxDetailInfo(base, nil, nil)
 
-	ops.On("LoadBase", mock.Anything, query).Return(base, nil).Once()
-
-	// Act: Run the shared get-detail workflow.
-	_, err := GetTxDetailWithOps(context.Background(), query, ops)
-
-	// Assert: The decode failure names the row and wraps the cause.
+	// Assert: Decoding fails with an EOF decode error.
 	require.ErrorIs(t, err, io.EOF)
-	require.ErrorContains(t, err, "decode tx detail 112")
+	require.ErrorContains(t, err, "decode tx detail")
 }
 
 // TestSerializeMsgTxNil verifies that serializeMsgTx rejects a missing
@@ -1684,61 +1566,6 @@ func (m *mockCreateTxOps) DeleteSpentLeases(ctx context.Context,
 	args := m.Called(ctx, walletID, txHash)
 
 	return args.Error(0)
-}
-
-// mockGetTxDetailOps is a mock implementation of GetTxDetailOps.
-type mockGetTxDetailOps struct {
-	mock.Mock
-}
-
-var _ GetTxDetailOps = (*mockGetTxDetailOps)(nil)
-
-// LoadBase implements GetTxDetailOps.
-func (m *mockGetTxDetailOps) LoadBase(ctx context.Context,
-	query GetTxDetailQuery) (TxDetailBase, error) {
-
-	args := m.Called(ctx, query)
-
-	base, ok := args.Get(0).(TxDetailBase)
-	if !ok {
-		return TxDetailBase{}, mockTypeError("LoadBase result")
-	}
-
-	return base, args.Error(1)
-}
-
-// LoadTxOwnedOutputs implements GetTxDetailOps.
-func (m *mockGetTxDetailOps) LoadTxOwnedOutputs(ctx context.Context,
-	walletID uint32, txID int64) ([]TxOwnedOutput, error) {
-
-	args := m.Called(ctx, walletID, txID)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-
-	outputs, ok := args.Get(0).([]TxOwnedOutput)
-	if !ok {
-		return nil, mockTypeError("LoadTxOwnedOutputs result")
-	}
-
-	return outputs, args.Error(1)
-}
-
-// LoadTxOwnedInputs implements GetTxDetailOps.
-func (m *mockGetTxDetailOps) LoadTxOwnedInputs(ctx context.Context,
-	walletID uint32, txID int64) ([]TxOwnedInput, error) {
-
-	args := m.Called(ctx, walletID, txID)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-
-	inputs, ok := args.Get(0).([]TxOwnedInput)
-	if !ok {
-		return nil, mockTypeError("LoadTxOwnedInputs result")
-	}
-
-	return inputs, args.Error(1)
 }
 
 // mockListTxDetailsOps is a mock implementation of ListTxDetailsOps.
