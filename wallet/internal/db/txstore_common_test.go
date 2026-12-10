@@ -2969,3 +2969,89 @@ func TestCanPromoteUnminedCreateTxDuplicate(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeTxOwnedEdgesJSONSuccess verifies that the shared JSON edge decoders
+// sort unsorted multi-edge payloads by index and unescape JSON strings.
+func TestDecodeTxOwnedEdgesJSONSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build unsorted multi-edge JSON arrays containing escaped
+	// quotes and backslashes for both outputs and inputs.
+	rawOutputs := `[{"i":3,"a":1500,"n":"default"},` +
+		`{"i":1,"a":2500,"n":"acct \"two\""}]`
+	rawInputs := `[{"i":4,"a":5000,"n":"acct \\ in"},` +
+		`{"i":0,"a":3000,"n":"savings"}]`
+
+	wantOutputs := []TxOwnedOutput{
+		{
+			Index:       1,
+			Amount:      2500,
+			AccountName: `acct "two"`,
+		},
+		{
+			Index:       3,
+			Amount:      1500,
+			AccountName: "default",
+		},
+	}
+	wantInputs := []TxOwnedInput{
+		{
+			Index:       0,
+			Amount:      3000,
+			AccountName: "savings",
+		},
+		{
+			Index:       4,
+			Amount:      5000,
+			AccountName: `acct \ in`,
+		},
+	}
+
+	// Act: Decode unsorted output and input JSON edge payloads.
+	gotOutputs, err := DecodeTxOwnedOutputsJSON(rawOutputs)
+	require.NoError(t, err)
+
+	gotInputs, err := DecodeTxOwnedInputsJSON(rawInputs)
+	require.NoError(t, err)
+
+	// Assert: Multi-edge slices sort in ascending index order with JSON
+	// escapes decoded accurately.
+	require.Equal(t, wantOutputs, gotOutputs)
+	require.Equal(t, wantInputs, gotInputs)
+}
+
+// TestDecodeTxOwnedEdgesJSONError verifies that JSON edge decoders reject
+// malformed JSON and negative edge indices.
+func TestDecodeTxOwnedEdgesJSONError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build malformed JSON and out-of-range index cases.
+	tests := []struct {
+		name      string
+		raw       string
+		errSubstr string
+	}{
+		{
+			name:      "malformed json",
+			raw:       `[{"i":0`,
+			errSubstr: "decode owned output json",
+		},
+		{
+			name:      "negative output index",
+			raw:       `[{"i":-1,"a":1000,"n":"default"}]`,
+			errSubstr: "owned output index",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Decode the invalid JSON payload.
+			_, err := DecodeTxOwnedOutputsJSON(tc.raw)
+
+			// Assert: Decoding returns the contextual failure.
+			require.ErrorContains(t, err, tc.errSubstr)
+		})
+	}
+}
