@@ -1,8 +1,8 @@
 # Synchronization Modes: Auto, Compact Filters, and Full Blocks
 
 > **Scope note:** `SyncMethod` is a Go library configuration option on
-> `wallet.ManagerConfig` / `wallet.Config` (available on `master`, not yet in a
-> tagged release). It is not exposed as a standalone `btcwallet` daemon CLI flag.
+> `wallet.ManagerConfig` / `wallet.Config` (introduced in `v0.19.0`). It is not
+> exposed as a standalone `btcwallet` daemon CLI flag.
 
 When connecting to a chain backend, `btcwallet` offers three synchronization
 strategies, configured via the `SyncMethod` parameter:
@@ -21,24 +21,29 @@ Choosing the right mode can significantly impact your wallet's startup time, ban
 
 ## Summary Recommendation
 
-| Transaction Density | Recommended Mode | Why? |
+| Tx Density / Condition | Recommended Mode | Why? |
 | :--- | :--- | :--- |
-| **Low Frequency** (< 1 hit per 100 blocks) | **`SyncMethodCFilters`** | **~4x Faster.** Optimized for sparse histories by avoiding block data entirely. |
-| **Moderate Frequency** (1 hit per 10-100 blocks) | **`SyncMethodCFilters`** | **~2x Faster.** Still faster than full blocks due to reduced data transfer. |
-| **High Frequency** (> 1 hit per 10 blocks) | **`SyncMethodFullBlocks`** | **High Throughput.** Most efficient when hits are dense, avoiding matching overhead. |
+| **Sparse to Moderate Frequency** (`0%–10%` of blocks hit) | **`SyncMethodCFilters`** (default under **`SyncMethodAuto`**) | **`4.2×–114.4×` faster** than legacy KVDB on SQL backends across populated blocks; avoids fetching unmatched blocks (requires `blockfilterindex=1` on `bitcoind` or default cfilters on `btcd`, and watchlists up to `MaxCFilterItems` = 100,000). |
+| **Very High Frequency** (well above `10%` of blocks hit), filters unavailable, or watchlists > `MaxCFilterItems` | **`SyncMethodFullBlocks`** | Avoids double-fetching filters and blocks when most blocks match, or when the chain backend does not serve BIP 157/158 compact filters. |
 
 ---
 
 ## 1. Compact Filters (CFilter)
 **Selected automatically by `SyncMethodAuto` when supported and under the watchlist threshold.**
 
-In this mode (`SyncMethodCFilters`), the wallet downloads lightweight **Neutrino Compact Filters** (Golomb-Rice filters) for each block to check if the block contains any relevant transactions.
+In this mode (`SyncMethodCFilters`), the wallet downloads lightweight
+**Neutrino Compact Filters** (Golomb-Rice filters) for each block to check if the
+block contains any relevant txns. Enable `blockfilterindex=1` on `bitcoind` and
+keep cfilters enabled on `btcd` (do not set `--nocfilters`). When compact
+filters are unavailable on the node, `SyncMethodAuto` falls back to
+`SyncMethodFullBlocks`, while `SyncMethodCFilters` returns
+`ErrCFiltersUnavailable`.
 *   **Process**: Fetch Filter -> Match Filter -> (Only if Match) Fetch Block.
-*   **Pros**: 
-    *   Extremely fast for "empty" blocks.
-    *   Minimal bandwidth usage (filters are ~15KB vs blocks ~1-4MB).
-*   **Cons**: 
-    *   Slower if every block is a "hit" (requires double round-trips: get filter, then get block).
+*   **Pros**:
+    *   Fastest sync and lowest memory across `0%–10%`-hit populated blocks.
+    *   Minimal bandwidth usage (filters are ~15 KB vs. blocks ~1–4 MB).
+*   **Cons**:
+    *   Double round-trips (filter then block) when most blocks hit; fails if the backend lacks compact filters.
 
 ## 2. Full Blocks
 **Recommended for High-Density Wallets.**
@@ -56,21 +61,32 @@ In this mode (`SyncMethodFullBlocks`), the wallet indiscriminately downloads eve
 
 ## Performance Analysis & UTXO Density
 
-We benchmarked both modes against a standard `bitcoind` node over a range of 1,000 blocks. The performance depends heavily on **UTXO Density**: how often your wallet sends or receives a transaction relative to the number of blocks.
+We benchmarked both modes on SQLite and PostgreSQL across 1,000 populated blocks
+for small, medium, and large wallets (full methodology and per-dataset results in
+[startup sync benchmarks](../developer/benchmark/start_to_synced.md)). Performance
+depends heavily on block hit rate: how often blocks contain wallet txns.
 
-### Benchmark Results (1,000 Blocks)
+### Benchmark Results (1,000 Populated Blocks)
 
-| Wallet Activity (Density) | Real-World Equivalent | `SyncMethodFullBlocks` | `SyncMethodCFilters` | Winner |
+| Wallet Hit Rate | Real-World Equivalent | `SyncMethodFullBlocks` (SQL) | `SyncMethodCFilters` (SQL) | Winner |
 | :--- | :--- | :--- | :--- | :--- |
-| **0.001 (0.1%)** | **1 Tx / Week** | ~1.9x Faster | **~3.8x Faster** | **`SyncMethodCFilters`** |
-| **0.01 (1.0%)** | **1 Tx / 16 Hours** | ~1.5x Faster | **~2.1x Faster** | **`SyncMethodCFilters`** |
-| **0.1 (10%)** | **10 Txs / Hour** | **~1.8x Faster** | Slower | **`SyncMethodFullBlocks`** |
+| **`0%` (populated blocks)** | Idle wallet catching up | `2.6×–3.3×` faster | **`24.9×–114.4×` faster** | **`SyncMethodCFilters`** |
+| **`0.1%` (small & medium)** | ~1 tx / week | `2.6×–3.4×` faster | **`28.2×–97.3×` faster** | **`SyncMethodCFilters`** |
+| **`1.0%`** | ~1–2 txns / day | `2.7×–5.3×` faster | **`7.8×–66.2×` faster** | **`SyncMethodCFilters`** |
+| **`10%`** | ~14 txns / day | `2.2×–3.4×` faster | **`4.2×–17.8×` faster** | **`SyncMethodCFilters`** |
 
-* *Speedups are compared against the legacy synchronization API.*
+* *Speedups are measured against legacy KVDB rescan (`s/op` ratio across SQLite and PostgreSQL; see [startup sync benchmarks](../developer/benchmark/start_to_synced.md) for memory allocations and maintained KVDB numbers).*
 
 ### Interpreting Density
-*   **Low to Moderate Frequency (Density < 0.1)**: This represents the vast majority of wallet usage. If your wallet receives or sends funds a few times a day or less, your transaction history is "sparse" relative to the blockchain (~144 blocks/day). **Use `SyncMethodCFilters`** to save bandwidth and reduce sync time.
-*   **High Frequency (Density > 0.1)**: This represents "dense" wallets that are active in **1 out of every 10 blocks** (or more). For these high-traffic scenarios, the overhead of double-fetching (filter match then block fetch) exceeds the cost of just fetching everything. **Use `SyncMethodFullBlocks`** for maximum throughput.
+*   **Sparse to Moderate Frequency (up through ~10% of blocks hit):** Covers most
+    wallets; **`SyncMethodCFilters`** (selected by default under
+    **`SyncMethodAuto`**) outperforms full block mode across all tested wallet
+    sizes up through `10%`-hit populated blocks, cutting both sync time and memory
+    allocations.
+*   **Very High Frequency (well above 10% of blocks hit), missing filters, or oversized watchlists:**
+    Use **`SyncMethodFullBlocks`** when most blocks contain wallet txns, when
+    compact filters are unavailable on the node, or when watched items exceed
+    `MaxCFilterItems` (100,000).
 
 ## Conclusion
 

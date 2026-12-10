@@ -29,7 +29,7 @@ env:
   GOPATH: /home/runner/work/go
   GOBIN: /home/runner/work/go/bin
   GO111MODULE: 'on'
-  GO_VERSION: 1.25.11
+  GO_VERSION: 1.27.3
 
   # Discovery reads the current pin from main.yml; only the previous tag lives here.
   BTCD_VERSION_PREVIOUS: v0.26.2
