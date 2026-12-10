@@ -29,6 +29,12 @@ legacy kvdb has no address-only mode.
   (14.49 ms) and PostgreSQL is 953× faster (16.70 ms) than maintained kvdb
   (15,913 ms).
 
+Skipping details barely changes maintained kvdb: its address-only listing is
+within 5% of its detailed listing on every dataset (157.7 ms against
+150.7 ms on small-node), because it still reads every full managed address
+record. SQLite and PostgreSQL drop by 4–11× because they read script-only
+pages and skip the balance lookup.
+
 ## Benchmark Results
 
 - **Baseline (`IncludeDetails: true`):** Legacy kvdb (`⚪ 1.00`)
