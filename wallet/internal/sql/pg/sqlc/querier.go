@@ -241,7 +241,7 @@ type Querier interface {
 	// - Uses the wallet-scoped unique `(wallet_id, tx_hash)` lookup path.
 	GetTransactionMetaByHash(ctx context.Context, arg GetTransactionMetaByHashParams) (GetTransactionMetaByHashRow, error)
 	// Retrieves one transaction row for the detail read, with its optional block
-	// metadata and the wallet's synced height.
+	// metadata, wallet's synced height, and wallet-owned output and input edges.
 	//
 	// How:
 	// - Looks up the transaction by `(wallet_id, tx_hash)`.
@@ -249,6 +249,11 @@ type Querier interface {
 	//   unmined rows.
 	// - LEFT JOINs the wallet's sync state so callers compute confirmations from
 	//   the same read. synced_height is NULL until the wallet syncs a block.
+	// - Correlates JSON edge subqueries for owned outputs and (when not coinbase)
+	//   owned inputs so misses return without evaluating edge subqueries and hits
+	//   fetch everything in one round trip.
+	// - Skips redundant `INNER JOIN addresses`: triggers keep each UTXO's address
+	//   and creating transaction in the same wallet.
 	GetTxDetailByHash(ctx context.Context, arg GetTxDetailByHashParams) (GetTxDetailByHashRow, error)
 	// Check recorded inputs for invalid known parents or a confirmed competitor.
 	// An unknown parent is allowed; its credit need not be discovered first.
