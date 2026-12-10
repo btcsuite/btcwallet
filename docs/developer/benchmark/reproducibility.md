@@ -271,6 +271,27 @@ done
 rm "$large_runner"
 ```
 
+The address-only (`IncludeDetails: false`) series measures only the
+maintained backends, because legacy kvdb has no address-only mode. With
+K=maintained kvdb, P=PostgreSQL and S=SQLite, small-node runs one
+three-second pass in each of the six orders
+`KPS PSK SKP KSP SPK PKS`, so each backend occupies every position twice.
+Medium-node runs the first three orders with `duration=5x`, so each backend
+occupies each position once. Large-node runs `KPS` once with `duration=1x`
+through the extended runner above. Select each leaf explicitly:
+
+```sh
+# Maintained kvdb selects 1-After; the SQL backends share ./wallet/bench.
+BENCH_PACKAGE=./wallet \
+  BENCH_CASE='^BenchmarkListAddressesNoDetailsAPI$/^matched$/^<case>$/^1-After$' \
+  make bench method=list-addresses-no-details db=kvdb case=<case> \
+  duration=<duration>
+BENCH_PACKAGE=./wallet/bench \
+  BENCH_CASE='^BenchmarkListAddressesNoDetails$/^<case>$' \
+  make bench method=list-addresses-no-details db=<postgres|sqlite> \
+  case=<case> duration=<duration>
+```
+
 ## Persisted fixture reuse
 
 The volume `btcwallet-bench-fixtures`, mounted at `/fixtures`, saves datasets

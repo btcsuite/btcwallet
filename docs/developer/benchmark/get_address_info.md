@@ -1,20 +1,21 @@
 # GetAddressInfo
 
 Look up metadata for a wallet P2TR address (address type, public key, and
-derivation path).
-Measured source: `506ab9a86980f3ebb6b50f351801a9cb4cf60ca9`.
+derivation path, without the balance lookup).
+Measured source: `6e5923b021471051f6ef957e3a590712d2da6a9e`, collected on an
+Apple M4 Pro host (OrbStack, Docker 29.8.2, `linux/arm64`).
 [Methodology](methodology.md) and [reproducibility](reproducibility.md#full-read-collection).
 
 ## Summary
 
 Large-node speed comparison against the **Legacy kvdb** baseline:
 
-- **Repeated lookup (same address):** maintained kvdb is 10.2× slower, SQLite
-  is 36.5× slower, and PostgreSQL is 77.8× slower.
-- **Distinct lookups (50 unique addresses):** maintained kvdb is 6.79× slower,
-  SQLite is 28.4× slower, and PostgreSQL is 66.4× slower.
-- **Missing keys (50 not-found lookups):** maintained kvdb is 1.44× slower,
-  SQLite is 8.34× slower, and PostgreSQL is 16.6× slower.
+- **Repeated lookup (same address):** maintained kvdb is 4.08× slower, SQLite
+  is 8.29× slower, and PostgreSQL is 55.4× slower.
+- **Distinct lookups (50 unique addresses):** maintained kvdb is 7.60× slower,
+  SQLite is 13.3× slower, and PostgreSQL is 62.7× slower.
+- **Missing keys (50 not-found lookups):** maintained kvdb is 1.11× faster,
+  SQLite is 1.68× slower, and PostgreSQL is 8.76× slower.
 
 ## Benchmark Results
 
@@ -31,28 +32,28 @@ Look up the same confirmed P2TR address repeatedly.
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 2,294 | ⚪ 1.00 | 1,545 | ⚪ 1.00 | 36 | ⚪ 1.00 |
-| Maintained kvdb | 27,520 | 🔴 12.00 | 6,376 | 🔴 4.13 | 126 | 🔴 3.50 |
-| PostgreSQL | 194,084 | 🔴 84.61 | 4,556 | 🔴 2.95 | 56 | 🔴 1.56 |
-| SQLite | 106,288 | 🔴 46.33 | 4,488 | 🔴 2.91 | 96 | 🔴 2.67 |
+| Legacy kvdb | 1,552 | ⚪ 1.00 | 1,564 | ⚪ 1.00 | 39 | ⚪ 1.00 |
+| Maintained kvdb | 5,374 | 🔴 3.46 | 5,408 | 🔴 3.46 | 103 | 🔴 2.64 |
+| PostgreSQL | 119,552 | 🔴 77.01 | 4,640 | 🔴 2.97 | 58 | 🔴 1.49 |
+| SQLite | 17,010 | 🔴 10.96 | 4,583 | 🔴 2.93 | 99 | 🔴 2.54 |
 
 #### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 2,972 | ⚪ 1.00 | 2,393 | ⚪ 1.00 | 55 | ⚪ 1.00 |
-| Maintained kvdb | 30,905 | 🔴 10.40 | 8,288 | 🔴 3.46 | 191 | 🔴 3.46 |
-| PostgreSQL | 243,411 | 🔴 81.92 | 4,566 | 🔴 1.91 | 57 | 🔴 1.04 |
-| SQLite | 122,744 | 🔴 41.31 | 4,503 | 🔴 1.88 | 98 | 🔴 1.78 |
+| Legacy kvdb | 1,757 | ⚪ 1.00 | 2,412 | ⚪ 1.00 | 57 | ⚪ 1.00 |
+| Maintained kvdb | 6,235 | 🔴 3.55 | 5,944 | 🔴 2.46 | 160 | 🔴 2.81 |
+| PostgreSQL | 113,295 | 🔴 64.48 | 4,648 | 🔴 1.93 | 59 | 🔴 1.04 |
+| SQLite | 17,224 | 🔴 9.80 | 4,602 | 🔴 1.91 | 101 | 🔴 1.77 |
 
 #### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 3,300 | ⚪ 1.00 | 1,665 | ⚪ 1.00 | 56 | ⚪ 1.00 |
-| Maintained kvdb | 33,780 | 🔴 10.24 | 7,000 | 🔴 4.21 | 202 | 🔴 3.61 |
-| PostgreSQL | 256,858 | 🔴 77.84 | 4,575 | 🔴 2.75 | 58 | 🔴 1.04 |
-| SQLite | 120,441 | 🔴 36.50 | 4,519 | 🔴 2.71 | 99 | 🔴 1.77 |
+| Legacy kvdb | 2,048 | ⚪ 1.00 | 1,684 | ⚪ 1.00 | 58 | ⚪ 1.00 |
+| Maintained kvdb | 8,349 | 🔴 4.08 | 6,176 | 🔴 3.67 | 172 | 🔴 2.97 |
+| PostgreSQL | 113,540 | 🔴 55.44 | 4,656 | 🔴 2.77 | 60 | 🔴 1.03 |
+| SQLite | 16,980 | 🔴 8.29 | 4,614 | 🔴 2.74 | 102 | 🔴 1.76 |
 
 ### Distinct lookups (50 unique addresses)
 
@@ -62,28 +63,28 @@ Look up 50 distinct confirmed P2TR addresses (one call per address).
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 4,035 | ⚪ 1.00 | 1,513 | ⚪ 1.00 | 35 | ⚪ 1.00 |
-| Maintained kvdb | 29,333 | 🔴 7.27 | 6,385 | 🔴 4.22 | 126 | 🔴 3.60 |
-| PostgreSQL | 272,792 | 🔴 67.61 | 4,489 | 🔴 2.97 | 56 | 🔴 1.60 |
-| SQLite | 116,172 | 🔴 28.79 | 5,266 | 🔴 3.48 | 96 | 🔴 2.74 |
+| Legacy kvdb | 1,271 | ⚪ 1.00 | 1,594 | ⚪ 1.00 | 39 | ⚪ 1.00 |
+| Maintained kvdb | 13,095 | 🔴 10.30 | 5,734 | 🔴 3.60 | 107 | 🔴 2.74 |
+| PostgreSQL | 135,676 | 🔴 106.75 | 4,912 | 🔴 3.08 | 62 | 🔴 1.59 |
+| SQLite | 24,161 | 🔴 19.01 | 5,632 | 🔴 3.53 | 103 | 🔴 2.64 |
 
 #### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 3,845 | ⚪ 1.00 | 2,340 | ⚪ 1.00 | 53 | ⚪ 1.00 |
-| Maintained kvdb | 32,848 | 🔴 8.54 | 8,274 | 🔴 3.54 | 191 | 🔴 3.59 |
-| PostgreSQL | 308,884 | 🔴 80.33 | 4,513 | 🔴 1.93 | 57 | 🔴 1.08 |
-| SQLite | 128,682 | 🔴 33.47 | 5,367 | 🔴 2.29 | 99 | 🔴 1.87 |
+| Legacy kvdb | 1,802 | ⚪ 1.00 | 2,454 | ⚪ 1.00 | 58 | ⚪ 1.00 |
+| Maintained kvdb | 18,902 | 🔴 10.49 | 6,298 | 🔴 2.57 | 164 | 🔴 2.80 |
+| PostgreSQL | 102,642 | 🔴 56.96 | 4,931 | 🔴 2.01 | 64 | 🔴 1.09 |
+| SQLite | 25,410 | 🔴 14.10 | 5,794 | 🔴 2.36 | 106 | 🔴 1.82 |
 
 #### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 5,009 | ⚪ 1.00 | 1,629 | ⚪ 1.00 | 54 | ⚪ 1.00 |
-| Maintained kvdb | 34,010 | 🔴 6.79 | 6,939 | 🔴 4.26 | 200 | 🔴 3.70 |
-| PostgreSQL | 332,574 | 🔴 66.40 | 4,506 | 🔴 2.77 | 58 | 🔴 1.07 |
-| SQLite | 142,151 | 🔴 28.38 | 5,356 | 🔴 3.29 | 99 | 🔴 1.83 |
+| Legacy kvdb | 2,106 | ⚪ 1.00 | 1,643 | ⚪ 1.00 | 56 | ⚪ 1.00 |
+| Maintained kvdb | 16,000 | 🔴 7.60 | 6,507 | 🔴 3.96 | 176 | 🔴 3.12 |
+| PostgreSQL | 132,103 | 🔴 62.71 | 4,928 | 🔴 3.00 | 64 | 🔴 1.13 |
+| SQLite | 27,978 | 🔴 13.28 | 5,798 | 🔴 3.53 | 107 | 🔴 1.89 |
 
 ### Missing keys (50 not-found lookups)
 
@@ -94,28 +95,28 @@ address).
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 9,367 | ⚪ 1.00 | 3,224 | ⚪ 1.00 | 78 | ⚪ 1.00 |
-| Maintained kvdb | 29,586 | 🔴 3.16 | 5,162 | 🔴 1.60 | 99 | 🔴 1.27 |
-| PostgreSQL | 330,496 | 🔴 35.28 | 3,498 | 🔴 1.08 | 36 | 🟢 2.17 |
-| SQLite | 126,270 | 🔴 13.48 | 4,793 | 🔴 1.49 | 84 | 🔴 1.08 |
+| Legacy kvdb | 4,882 | ⚪ 1.00 | 3,264 | ⚪ 1.00 | 83 | ⚪ 1.00 |
+| Maintained kvdb | 6,551 | 🔴 1.34 | 4,034 | 🔴 1.24 | 74 | 🟢 1.12 |
+| PostgreSQL | 72,201 | 🔴 14.79 | 3,368 | 🔴 1.03 | 25 | 🟢 3.32 |
+| SQLite | 14,139 | 🔴 2.90 | 4,970 | 🔴 1.52 | 89 | 🔴 1.07 |
 
 #### medium-node (2,030 ordinary addresses, 8,031 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 11,182 | ⚪ 1.00 | 4,527 | ⚪ 1.00 | 131 | ⚪ 1.00 |
-| Maintained kvdb | 18,502 | 🔴 1.65 | 6,465 | 🔴 1.43 | 152 | 🔴 1.16 |
-| PostgreSQL | 268,593 | 🔴 24.02 | 3,498 | 🟢 1.29 | 36 | 🟢 3.64 |
-| SQLite | 110,764 | 🔴 9.91 | 4,837 | 🔴 1.07 | 84 | 🟢 1.56 |
+| Legacy kvdb | 5,956 | ⚪ 1.00 | 4,568 | ⚪ 1.00 | 136 | ⚪ 1.00 |
+| Maintained kvdb | 7,592 | 🔴 1.27 | 4,401 | 🟢 1.04 | 110 | 🟢 1.24 |
+| PostgreSQL | 76,362 | 🔴 12.82 | 3,369 | 🟢 1.36 | 25 | 🟢 5.44 |
+| SQLite | 15,614 | 🔴 2.62 | 5,144 | 🔴 1.13 | 89 | 🟢 1.53 |
 
 #### large-node (20,300 ordinary addresses, 80,301 total keys)
 
 | Implementation | ns/op | Ratio | B/op | Ratio | allocs/op | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy kvdb | 16,459 | ⚪ 1.00 | 3,824 | ⚪ 1.00 | 138 | ⚪ 1.00 |
-| Maintained kvdb | 23,705 | 🔴 1.44 | 5,762 | 🔴 1.51 | 159 | 🔴 1.15 |
-| PostgreSQL | 272,361 | 🔴 16.55 | 3,498 | 🟢 1.09 | 36 | 🟢 3.83 |
-| SQLite | 137,240 | 🔴 8.34 | 4,861 | 🔴 1.27 | 84 | 🟢 1.64 |
+| Legacy kvdb | 9,828 | ⚪ 1.00 | 3,864 | ⚪ 1.00 | 143 | ⚪ 1.00 |
+| Maintained kvdb | 8,884 | 🟢 1.11 | 4,634 | 🔴 1.20 | 122 | 🟢 1.17 |
+| PostgreSQL | 86,084 | 🔴 8.76 | 3,370 | 🟢 1.15 | 25 | 🟢 5.72 |
+| SQLite | 16,537 | 🔴 1.68 | 5,134 | 🔴 1.33 | 89 | 🟢 1.61 |
 
 ## Notes
 

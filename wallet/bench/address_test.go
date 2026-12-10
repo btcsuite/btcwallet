@@ -71,6 +71,20 @@ func prepareGetAddressInfo(b *testing.B, w *wallet.Wallet,
 // BenchmarkListAddresses selects one native SQL backend on shared node
 // data.
 func BenchmarkListAddresses(b *testing.B) {
+	runListAddressesBenchmark(b, true)
+}
+
+// BenchmarkListAddressesNoDetails benchmarks address-only SQL listings without
+// metadata joins or balance calculations on shared node data.
+func BenchmarkListAddressesNoDetails(b *testing.B) {
+	runListAddressesBenchmark(b, false)
+}
+
+// runListAddressesBenchmark measures ListAddresses across the shared node
+// cases with optional detail and balance loading.
+func runListAddressesBenchmark(b *testing.B, includeDetails bool) {
+	b.Helper()
+
 	RunSQLBenchmark(
 		b,
 		func(b *testing.B, w *wallet.Wallet,
@@ -85,11 +99,15 @@ func BenchmarkListAddresses(b *testing.B) {
 			listQuery := wallet.AddressQuery{
 				AccountName:    "default",
 				AddrType:       &taprootType,
-				IncludeDetails: true,
+				IncludeDetails: includeDetails,
 			}
 
 			return func() error {
-				_, err := w.ListAddresses(ctx, listQuery)
+				result, err := w.ListAddresses(ctx, listQuery)
+
+				// Retain the slice so address-only listings
+				// still measure slice assembly.
+				runtime.KeepAlive(result)
 
 				return err
 			}
