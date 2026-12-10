@@ -169,6 +169,45 @@ func BenchmarkListAddressesAPI(b *testing.B) {
 	})
 }
 
+// BenchmarkListAddressesNoDetailsAPI benchmarks the maintained ListAddresses
+// API without address metadata or balances on the shared node datasets.
+func BenchmarkListAddressesNoDetailsAPI(b *testing.B) {
+	// Skip the legacy baseline because the deprecated wallet has no
+	// script-only equivalent to IncludeDetails=false.
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b,
+			nil,
+			func(b *testing.B, w *Wallet,
+				workload bwtest.NodeBenchmarkWorkload) func() error {
+
+				b.Helper()
+
+				// Resolve request inputs before timing so only
+				// the script-only listing runs in b.Loop.
+				ctx := b.Context()
+				taprootType := waddrmgr.TaprootPubKey
+				listQuery := AddressQuery{
+					AccountName:    "default",
+					AddrType:       &taprootType,
+					IncludeDetails: false,
+				}
+
+				return func() error {
+					result, err := w.ListAddresses(
+						ctx, listQuery,
+					)
+
+					// Retain the returned slice across
+					// compiler dead-code elimination.
+					runtime.KeepAlive(result)
+
+					return err
+				}
+			},
+		)
+	})
+}
+
 // BenchmarkGetAddressInfoAPI benchmarks GetAddressInfo API and its deprecated
 // variant using same key scope and identical test data across multiple
 // dataset sizes. Test names start with dataset size to group API comparisons
