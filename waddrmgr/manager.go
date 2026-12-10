@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
 	"fmt"
 	"slices"
@@ -813,29 +814,47 @@ func (m *Manager) ForEachAddressOwner(ns walletdb.ReadBucket,
 	addr address.Address,
 	fn func(AccountStore, uint32, ManagedAddress) error) error {
 
+	// Normalize P2PK lookups to P2PKH once so every scope probes the same
+	// indexed script hash.
+	if pka, ok := addr.(*address.AddressPubKey); ok {
+		addr = pka.AddressPubKeyHash()
+	}
+
+	scriptAddr := addr.ScriptAddress()
+	addrHash := sha256.Sum256(scriptAddr)
+
 	// Pair with Unlock before a scoped load can change derivation caches.
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
+	scopeRoot := ns.NestedReadBucket(scopeBucketName)
+	if scopeRoot == nil {
+		return nil
+	}
+
 	for _, scoped := range m.scopedManagers {
-		managed, err := scoped.Address(ns, addr)
-		if IsError(err, ErrAddressNotFound) || IsError(err, ErrScopeNotFound) {
+		scopedBucket, account, found, err := probeScopedAccount(
+			scopeRoot, &scoped.scope, addrHash[:],
+		)
+		if err != nil {
+			return err
+		}
+
+		if !found {
+			continue
+		}
+
+		managed, err := scoped.getOrLoadAddress(
+			ns, scopedBucket, scriptAddr, addrHash[:],
+		)
+		if IsError(err, ErrAddressNotFound) ||
+			IsError(err, ErrScopeNotFound) {
+
 			continue
 		}
 
 		if err != nil {
 			return fmt.Errorf("lookup scoped address: %w", err)
-		}
-
-		// A live cache may include a later commit or a rolled-back import.
-		// Resolve membership and origin from this same scoped read view.
-		account, err := scoped.AddrAccount(ns, managed.Address())
-		if IsError(err, ErrAddressNotFound) || IsError(err, ErrScopeNotFound) {
-			continue
-		}
-
-		if err != nil {
-			return fmt.Errorf("lookup scoped address account: %w", err)
 		}
 
 		err = fn(scoped, account, managed)
