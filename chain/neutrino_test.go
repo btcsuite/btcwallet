@@ -857,15 +857,31 @@ func (m *mockRescanChainSource) Subscribe(
 // exact Start invocations and realistic result channels.
 type mockRescan struct {
 	mock.Mock
-	rescanner
 }
 
 // Start records the rescan launch and returns the mocked error channel.
 func (m *mockRescan) Start() <-chan error {
 	args := m.Called()
-	errChan, _ := args.Get(0).(<-chan error)
+
+	errChan, ok := args.Get(0).(<-chan error)
+	if !ok {
+		panic("mockRescan.Start: expected <-chan error")
+	}
 
 	return errChan
+}
+
+// WaitForShutdown records the shutdown join for a stopped or superseded
+// rescan.
+func (m *mockRescan) WaitForShutdown() {
+	m.Called()
+}
+
+// Update records live watch-list updates applied to an active rescan.
+func (m *mockRescan) Update(opts ...neutrino.UpdateOption) error {
+	args := m.Called(opts)
+
+	return args.Error(0)
 }
 
 // TestNeutrinoClientNotifyReceivedStartBlock verifies that NotifyReceived
@@ -965,19 +981,12 @@ func TestNeutrinoClientNotifyReceivedStartBlock(t *testing.T) {
 
 	events := client.SubscribeChainEvents(t.Context())
 
-	// Act: Activate notifications at tip 463, register rescan teardown
-	// immediately after startup succeeds, verify the caller still observes
-	// tip 463, then advance the tip to 464 by releasing the gated lookup.
+	// Act: Activate notifications at tip 463, release the gated lookup on
+	// cleanup before Stop/WaitForShutdown runs, verify the caller still
+	// observes tip 463, then trigger the tip-464 notification.
 	err = client.NotifyReceived(nil)
 	require.NoError(t, err)
-
-	rescanQuit := client.rescanQuit
-	rescan := client.rescan
-	t.Cleanup(func() {
-		release()
-		close(rescanQuit)
-		rescan.WaitForShutdown()
-	})
+	t.Cleanup(release)
 
 	bestHash, bestHeight, err := client.GetBestBlock()
 	require.NoError(t, err)
@@ -1052,4 +1061,367 @@ func TestNeutrinoClientNotifyReceivedBestBlockError(t *testing.T) {
 	require.True(t, client.scanning)
 	service.AssertExpectations(t)
 	rescanMock.AssertExpectations(t)
+}
+
+// newStopTestClient builds a mock NeutrinoClient and joins/asserts on cleanup.
+func newStopTestClient(t *testing.T, height int32,
+	rescans ...*mockRescan) (*NeutrinoClient, *mockChainService,
+	*wire.BlockHeader, *headerfs.BlockStamp, <-chan error) {
+
+	t.Helper()
+
+	hdr := &wire.BlockHeader{Version: 1}
+	tip := &headerfs.BlockStamp{Hash: hdr.BlockHash(), Height: height}
+
+	idx := 0
+	svc := &mockChainService{}
+	c := &NeutrinoClient{
+		CS:          svc,
+		chainParams: &chaincfg.RegressionNetParams,
+		newRescan: func(...neutrino.RescanOption) rescanner {
+			r := rescans[min(idx, len(rescans)-1)]
+			idx++
+
+			return r
+		},
+	}
+
+	t.Cleanup(func() {
+		c.Stop()
+		c.WaitForShutdown()
+		svc.AssertExpectations(t)
+
+		for _, r := range rescans {
+			r.AssertExpectations(t)
+		}
+	})
+
+	return c, svc, hdr, tip, make(chan error, 1)
+}
+
+// startFenced starts client and waits for notificationHandler's startup sync.
+func startFenced(t *testing.T, client *NeutrinoClient) {
+	t.Helper()
+
+	require.NoError(t, client.Start(t.Context()))
+	_, err := client.BlockStamp()
+	require.NoError(t, err)
+}
+
+// runGatedPair releases two goroutines together behind one closed barrier.
+func runGatedPair(t *testing.T, first, second func()) {
+	t.Helper()
+
+	gate := make(chan struct{})
+	d1, d2 := make(chan struct{}), make(chan struct{})
+
+	go func() { defer close(d1); <-gate; first() }()
+	go func() { defer close(d2); <-gate; second() }()
+
+	close(gate)
+	waitClosed(t, d1, "first concurrent call did not finish")
+	waitClosed(t, d2, "second concurrent call did not finish")
+}
+
+// requireRescanCleared asserts active rescan refs are nil and returns finished.
+func requireRescanCleared(t *testing.T, client *NeutrinoClient) bool {
+	t.Helper()
+
+	client.clientMtx.Lock()
+	scanning, finished := client.scanning, client.finished
+	rescan, rescanErr := client.rescan, client.rescanErr
+	client.clientMtx.Unlock()
+
+	require.False(t, scanning)
+	require.Nil(t, rescan)
+	require.Nil(t, rescanErr)
+
+	return finished
+}
+
+// startPausedRescan starts an active historical rescan whose WaitForShutdown
+// signals entered per entry and blocks until release runs (also registered on
+// cleanup before newStopTestClient's WaitForShutdown runs).
+func startPausedRescan(t *testing.T, c *NeutrinoClient,
+	svc *mockChainService, rescan *mockRescan, hdr *wire.BlockHeader,
+	tip *headerfs.BlockStamp, errCh <-chan error,
+	waitCalls int) (<-chan struct{}, func()) {
+
+	t.Helper()
+
+	entered, release := make(chan struct{}, waitCalls), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+
+	svc.On("Start").Return(nil).Once()
+	svc.On("BestBlock").Return(tip, nil).Twice()
+	svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Once()
+	rescan.On("Start").Return(errCh).Once()
+	rescan.On("WaitForShutdown").Run(func(mock.Arguments) {
+		entered <- struct{}{}
+		<-release
+	}).Return().Times(waitCalls)
+
+	startFenced(t, c)
+	require.NoError(t, c.Rescan(&chainhash.Hash{1}, nil, nil))
+
+	return entered, releaseOnce
+}
+
+// TestNeutrinoClientStopCancelsRescan checks Stop/WaitForShutdown vs callbacks.
+func TestNeutrinoClientStopCancelsRescan(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start an active scan whose WaitForShutdown blocks on release.
+	rm := &mockRescan{}
+	c, svc, hdr, tip, errCh := newStopTestClient(t, 10, rm)
+	entered, release := startPausedRescan(t, c, svc, rm, hdr, tip, errCh, 2)
+	svc.On("BestBlock").Return(tip, nil).Once()
+
+	c.clientMtx.Lock()
+	quitChan := c.rescanQuit
+	c.clientMtx.Unlock()
+
+	// Act: Race callbacks against Stop + SetStartTime, then wait for both
+	// concurrent WaitForShutdown callers to enter the mock rescan join.
+	runGatedPair(t, func() {
+		c.onBlockDisconnected(&tip.Hash, tip.Height, time.Unix(1, 0))
+		c.onBlockConnected(&tip.Hash, tip.Height, time.Unix(1, 0))
+	}, func() {
+		c.Stop()
+		c.SetStartTime(time.Unix(2, 0))
+	})
+
+	w1, w2 := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		release()
+		waitClosed(t, w1, "w1 did not exit on cleanup")
+		waitClosed(t, w2, "w2 did not exit on cleanup")
+	})
+
+	go func() { defer close(w1); c.WaitForShutdown() }()
+	go func() { defer close(w2); c.WaitForShutdown() }()
+
+	waitClosed(t, entered, "first WaitForShutdown did not enter join")
+	waitClosed(t, entered, "second WaitForShutdown did not enter join")
+
+	// Assert: Rescan state is cleared, rescanQuit closed, and both callers
+	// stay blocked until release runs, then both exit cleanly.
+	requireRescanCleared(t, c)
+	waitClosed(t, quitChan, "rescan quit channel was not closed by Stop")
+
+	select {
+	case <-w1:
+		require.FailNow(t, "w1 returned early")
+	case <-w2:
+		require.FailNow(t, "w2 returned early")
+	default:
+	}
+
+	release()
+	waitClosed(t, w1, "w1 did not unblock")
+	waitClosed(t, w2, "w2 did not unblock")
+}
+
+// TestNeutrinoClientStopDuringRescanRestart checks restart join & at-tip scans.
+func TestNeutrinoClientStopDuringRescanRestart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stop during restart join", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Hold rescan1's WaitForShutdown during restart.
+		r1, r2 := &mockRescan{}, &mockRescan{}
+		c, svc, hdr, tip, errCh := newStopTestClient(t, 10, r1, r2)
+		entered, release := startPausedRescan(
+			t, c, svc, r1, hdr, tip, errCh, 2,
+		)
+
+		// Act: Trigger replacement Rescan, wait for it to reach the
+		// join, call Stop, and start WaitForShutdown until it joins.
+		var secondErr error
+
+		restartDone := make(chan struct{})
+		t.Cleanup(func() {
+			release()
+			waitClosed(t, restartDone, "restart did not exit")
+		})
+
+		go func() {
+			defer close(restartDone)
+
+			secondErr = c.Rescan(&chainhash.Hash{1}, nil, nil)
+		}()
+
+		waitClosed(t, entered, "restart missed WaitForShutdown")
+		c.Stop()
+
+		waitDone := make(chan struct{})
+		t.Cleanup(func() {
+			release()
+			waitClosed(t, waitDone, "WaitForShutdown did not exit")
+		})
+
+		go func() { defer close(waitDone); c.WaitForShutdown() }()
+
+		waitClosed(t, entered, "WaitForShutdown missed rescan1")
+
+		// Assert: WaitForShutdown stays blocked until release runs, then
+		// both WaitForShutdown and the aborted Rescan finish cleanly.
+		select {
+		case <-waitDone:
+			require.FailNow(t, "WaitForShutdown returned early")
+		default:
+		}
+
+		release()
+		waitClosed(t, waitDone, "WaitForShutdown did not finish")
+		waitClosed(t, restartDone, "aborted Rescan did not finish")
+		require.NoError(t, secondErr)
+	})
+
+	t.Run("at-tip replacement", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Replace an active scan with an at-tip Rescan.
+		r1, r2 := &mockRescan{}, &mockRescan{}
+		c, svc, hdr, tip, errCh := newStopTestClient(t, 20, r1, r2)
+		svc.On("Start").Return(nil).Once()
+		svc.On("BestBlock").Return(tip, nil).Times(3)
+		svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Twice()
+		r1.On("Start").Return(errCh).Once()
+		r1.On("WaitForShutdown").Return().Once()
+		r2.On("Start").Return(errCh).Once()
+		r2.On("WaitForShutdown").Return().Once()
+
+		require.NoError(t, c.Start(t.Context()))
+		legacy := c.Notifications()
+		require.IsType(t, ClientConnected{}, waitLegacyNotification(t, legacy))
+		require.NoError(t, c.Rescan(&chainhash.Hash{9}, nil, nil))
+
+		// Act: Trigger the at-tip replacement scan.
+		require.NoError(t, c.Rescan(&tip.Hash, nil, nil))
+
+		// Assert: RescanFinished arrives and r2 launches cleanly.
+		fin, ok := waitLegacyNotification(t, legacy).(*RescanFinished)
+		require.True(t, ok, "expected *RescanFinished on at-tip")
+		require.Equal(t, &tip.Hash, fin.Hash)
+		require.Equal(t, tip.Height, fin.Height)
+	})
+}
+
+// TestNeutrinoClientStoppedRunCannotLaunchRescanAfterRestart guards Stop+Start.
+func TestNeutrinoClientStoppedRunCannotLaunchRescanAfterRestart(t *testing.T) {
+	t.Parallel()
+
+	probe := &wire.BlockHeader{Version: 1}
+	cases := []struct {
+		name      string
+		startHash chainhash.Hash
+	}{
+		{
+			name:      "historical rescan",
+			startHash: chainhash.Hash{5},
+		},
+		{
+			name:      "at-tip rescan",
+			startHash: probe.BlockHash(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Block gen-1 Rescan in BestBlock until gen 2
+			// starts, registering cleanup release before spawning.
+			rm := &mockRescan{}
+			c, svc, hdr, tip, _ := newStopTestClient(t, 30, rm)
+			entered, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseOnce)
+
+			svc.On("Start").Return(nil).Twice()
+			svc.On("BestBlock").Return(tip, nil).Once()
+			svc.On("BestBlock").Run(func(mock.Arguments) {
+				close(entered)
+				<-release
+			}).Return(tip, nil).Once()
+			svc.On("BestBlock").Return(tip, nil).Once()
+			svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Once()
+			startFenced(t, c)
+
+			// Act: Stop gen-1 mid-BestBlock, start gen 2, release.
+			var rescanErr error
+
+			rescanDone := make(chan struct{})
+			t.Cleanup(func() {
+				releaseOnce()
+				waitClosed(t, rescanDone, "gen-1 rescan missed exit")
+			})
+
+			go func() {
+				defer close(rescanDone)
+
+				rescanErr = c.Rescan(&tc.startHash, nil, nil)
+			}()
+
+			waitClosed(t, entered, "Rescan missed BestBlock")
+			c.Stop()
+			c.WaitForShutdown()
+			startFenced(t, c)
+			gen2Legacy := c.Notifications()
+			ntfn := waitLegacyNotification(t, gen2Legacy)
+			require.IsType(t, ClientConnected{}, ntfn)
+			releaseOnce()
+
+			// Assert: Gen 1 exits cleanly while gen 2 stays idle.
+			waitClosed(t, rescanDone, "gen-1 rescan did not finish")
+			require.NoError(t, rescanErr)
+			require.False(t, requireRescanCleared(t, c))
+
+			select {
+			case ntfn := <-gen2Legacy:
+				require.FailNowf(t, "unexpected gen-2 ntfn", "%T", ntfn)
+			default:
+			}
+		})
+	}
+}
+
+// TestNeutrinoClientStopConcurrentNotifyReceived races Stop vs NotifyReceived.
+func TestNeutrinoClientStopConcurrentNotifyReceived(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Allocate one fresh mockRescan per run with exact Start and
+	// WaitForShutdown cardinalities; register baseline BestBlock calls
+	// before optional concurrent BestBlock/Update calls from racing Notify.
+	const iterations = 10
+
+	rescans := make([]*mockRescan, iterations)
+	for i := range rescans {
+		rescans[i] = &mockRescan{}
+	}
+
+	c, svc, _, tip, errCh := newStopTestClient(t, 40, rescans...)
+	svc.On("Start").Return(nil).Times(iterations)
+	svc.On("BestBlock").Return(tip, nil).Times(2 * iterations)
+	svc.On("BestBlock").Return(tip, nil).Maybe()
+
+	for _, rm := range rescans {
+		rm.On("Start").Return(errCh).Once()
+		rm.On("WaitForShutdown").Return().Once()
+		rm.On("Update", mock.Anything).Return(nil).Maybe()
+	}
+
+	// Act: Start fenced per run before racing NotifyReceived against Stop.
+	for range iterations {
+		startFenced(t, c)
+		require.NoError(t, c.NotifyReceived(nil))
+		runGatedPair(t, func() { _ = c.NotifyReceived(nil) }, c.Stop)
+		c.WaitForShutdown()
+
+		// Assert: Every run clears active rescan state cleanly.
+		requireRescanCleared(t, c)
+	}
 }

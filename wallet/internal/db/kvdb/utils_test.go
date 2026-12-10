@@ -97,3 +97,9 @@ func newTestAddressScript(t *testing.T) (address.Address, []byte) {
 
 	return addr, pkScript
 }
+
+// init configures fast scrypt parameters for kvdb unit tests so repeated
+// waddrmgr setup does not exhaust CPU under -race.
+func init() {
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
+}

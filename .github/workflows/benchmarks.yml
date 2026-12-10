@@ -62,6 +62,7 @@ jobs:
             golang.org/x/perf/cmd/benchstat@v0.0.0-20260813145340-fd4a688df892
           "$bench_tools/bin/ruff" check scripts/benchmark_ci.py scripts/test_benchmark_ci.py
           PATH="$bench_tools/bin:$PATH" python3 -B -m unittest discover -s scripts -p test_benchmark_ci.py
+          go test -tags=bench -count=1 ./wallet/internal/bwtest
           echo "$bench_tools/bin" >> "$GITHUB_PATH"
       - name: Resolve measured sources
         run: |

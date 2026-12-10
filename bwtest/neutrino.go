@@ -2,6 +2,7 @@ package bwtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,15 @@ const neutrinoDBTimeout = 5 * time.Second
 // service connected to the shared miner.
 type NeutrinoBackend struct {
 	minerAddr string
+
+	// dataDir stores synced Neutrino headers and compact filters.
+	dataDir string
+
+	// spvdb is the backing walletdb for the shared ChainService.
+	spvdb walletdb.DB
+
+	// chainService is shared across per-subtest NeutrinoClient instances.
+	chainService *neutrino.ChainService
 }
 
 // NewNeutrinoBackend creates a new NeutrinoBackend.
@@ -46,34 +56,15 @@ func (n *NeutrinoBackend) Name() string {
 	return backendNeutrino
 }
 
-// Start is a no-op for neutrino.
+// Start launches the shared neutrino ChainService connected to the miner.
 func (n *NeutrinoBackend) Start() error {
-	return nil
-}
-
-// Stop is a no-op for neutrino.
-func (n *NeutrinoBackend) Stop() error {
-	return nil
-}
-
-// ConnectMiner records the miner address for later use.
-func (n *NeutrinoBackend) ConnectMiner(minerAddr string) error {
-	n.minerAddr = minerAddr
-	return nil
-}
-
-// NewChainClient creates a new neutrino-backed chain.Interface connected to
-// the shared miner.
-func (n *NeutrinoBackend) NewChainClient(ctx context.Context) (chain.Interface,
-	func(), error) {
-
 	if n.minerAddr == "" {
-		return nil, nil, fmt.Errorf("neutrino: %w", errMissingMinerAddr)
+		return fmt.Errorf("neutrino: %w", errMissingMinerAddr)
 	}
 
 	dataDir, err := os.MkdirTemp("", "btcwallet-neutrino-")
 	if err != nil {
-		return nil, nil, fmt.Errorf("create neutrino temp dir: %w", err)
+		return fmt.Errorf("create neutrino temp dir: %w", err)
 	}
 
 	spvdb, err := walletdb.Create(
@@ -82,7 +73,7 @@ func (n *NeutrinoBackend) NewChainClient(ctx context.Context) (chain.Interface,
 	)
 	if err != nil {
 		_ = os.RemoveAll(dataDir)
-		return nil, nil, fmt.Errorf("create neutrino db: %w", err)
+		return fmt.Errorf("create neutrino db: %w", err)
 	}
 
 	chainService, err := neutrino.NewChainService(neutrino.Config{
@@ -95,30 +86,70 @@ func (n *NeutrinoBackend) NewChainClient(ctx context.Context) (chain.Interface,
 		_ = spvdb.Close()
 		_ = os.RemoveAll(dataDir)
 
-		return nil, nil, fmt.Errorf("create neutrino chain service: %w", err)
+		return fmt.Errorf("create neutrino chain service: %w", err)
 	}
 
-	client := chain.NewNeutrinoClient(harnessNetParams, chainService)
-
-	err = client.Start(ctx)
+	err = chainService.Start(context.Background())
 	if err != nil {
+		_ = chainService.Stop()
 		_ = spvdb.Close()
 		_ = os.RemoveAll(dataDir)
 
+		return fmt.Errorf("start neutrino chain service: %w", err)
+	}
+
+	n.dataDir = dataDir
+	n.spvdb = spvdb
+	n.chainService = chainService
+
+	return nil
+}
+
+// Stop shuts down the shared ChainService, closes spvdb, and removes dataDir.
+func (n *NeutrinoBackend) Stop() error {
+	var stopErr error
+	if n.chainService != nil {
+		stopErr = errors.Join(stopErr, n.chainService.Stop())
+		n.chainService = nil
+	}
+
+	if n.spvdb != nil {
+		stopErr = errors.Join(stopErr, n.spvdb.Close())
+		n.spvdb = nil
+	}
+
+	if n.dataDir != "" {
+		stopErr = errors.Join(stopErr, os.RemoveAll(n.dataDir))
+		n.dataDir = ""
+	}
+
+	return stopErr
+}
+
+// ConnectMiner records the miner address for later use.
+func (n *NeutrinoBackend) ConnectMiner(minerAddr string) error {
+	n.minerAddr = minerAddr
+	return nil
+}
+
+// NewChainClient creates an isolated per-subtest NeutrinoClient instance.
+func (n *NeutrinoBackend) NewChainClient(ctx context.Context) (chain.Interface,
+	func(), error) {
+
+	if n.chainService == nil {
+		return nil, nil, errors.New("neutrino chain service not started")
+	}
+
+	client := chain.NewNeutrinoClient(harnessNetParams, n.chainService)
+
+	err := client.Start(ctx)
+	if err != nil {
 		return nil, nil, fmt.Errorf("start neutrino client: %w", err)
 	}
 
 	cleanup := func() {
 		client.Stop()
 		client.WaitForShutdown()
-
-		// NeutrinoClient.Stop only shuts down the wallet-facing client.
-		// Stop the owned chain service and its goroutines before closing
-		// the filter store they access.
-		_ = chainService.Stop()
-
-		_ = spvdb.Close()
-		_ = os.RemoveAll(dataDir)
 	}
 
 	return client, cleanup, nil

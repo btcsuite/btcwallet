@@ -3,11 +3,14 @@
 package itest
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -18,6 +21,59 @@ import (
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
 	"github.com/stretchr/testify/require"
 )
+
+var (
+	// sqliteTemplateOnce builds one self-contained migrated SQLite database
+	// image once per process so per-test stores clone its bytes directly.
+	sqliteTemplateOnce  sync.Once
+	sqliteTemplateBytes []byte
+	errSQLiteTemplate   error
+)
+
+// getSQLiteTemplateBytes creates and migrates one regression-identity SQLite
+// database once, closes it so SQLite folds the WAL, and reads its bytes.
+func getSQLiteTemplateBytes() ([]byte, error) {
+	sqliteTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "btcwallet-sqlite-template-")
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		dbPath := filepath.Join(dir, "template.db")
+
+		identity, err := db.NewDatabaseIdentity(
+			&chaincfg.RegressionNetParams, nil,
+		)
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		ctx := context.Background()
+
+		store, err := sqlite.NewStore(ctx, sqlite.Config{
+			DBPath:   dbPath,
+			Identity: identity,
+		})
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		err = store.Close()
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		sqliteTemplateBytes, errSQLiteTemplate = os.ReadFile(dbPath)
+	})
+
+	return sqliteTemplateBytes, errSQLiteTemplate
+}
 
 // NewTestStore creates a new SQLite database for testing with migrations
 // applied. Each test gets its own temporary database file.
@@ -49,6 +105,13 @@ func newReopenableTestStore(t *testing.T,
 
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "test.db")
+	templateBytes, err := getSQLiteTemplateBytes()
+	require.NoError(t, err, "failed to prepare sqlite template")
+	require.NoError(
+		t, os.WriteFile(dbPath, templateBytes, 0o600),
+		"failed to clone sqlite template",
+	)
+
 	identity, err := db.NewDatabaseIdentity(&chaincfg.RegressionNetParams, nil)
 	require.NoError(t, err)
 

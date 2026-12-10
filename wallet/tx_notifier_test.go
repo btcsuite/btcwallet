@@ -9,12 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -106,9 +108,15 @@ func TestTxSubscriptionPublicationOwnership(t *testing.T) {
 func TestTxSubscriptionSlowConsumer(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Leave one stream unread while its sibling consumes every
-	// notification. Use the public limit as the single source of queue size.
-	w, client, script := subscriptionWallet(t)
+	// Arrange: Use the mock-store Wallet fixture instead of real SQLite so
+	// filling and overflowing TxSubscriptionQueueLimit exercises fan-out
+	// buffering without 1,002 sequential database write transactions. Pre-
+	// build and serialize every synthetic tx into immutable maps because the
+	// mock Store expects static return pointers updated per sequential call.
+	w, m := createStartedWalletWithMocks(t)
+	addr := mustNewStandalonePubKeyAddr(t)
+	script := mustPayToAddrScript(addr)
+
 	slow, _, err := w.SubscribeTxns(t.Context())
 	require.NoError(t, err)
 
@@ -116,32 +124,98 @@ func TestTxSubscriptionSlowConsumer(t *testing.T) {
 	require.NoError(t, err)
 
 	count := TxSubscriptionQueueLimit + 1
-	client.On("TestMempoolAccept", mock.Anything, float64(0)).
-		Return(nil, chain.ErrUnimplemented).Times(count + 1)
-	client.On("SendRawTransaction", mock.Anything, false).
-		Return(nil, nil).Times(count + 1)
+	txns := make([]*wire.MsgTx, count+1)
+	txByHash := make(map[chainhash.Hash]*wire.MsgTx, count+1)
+
+	rawByHash := make(map[chainhash.Hash][]byte, count+1)
+	for i := range count + 1 {
+		tx := subscriptionTx(script, uint32(i))
+		txns[i] = tx
+		hash := tx.TxHash()
+		txByHash[hash] = tx
+		rawByHash[hash] = serializeTx(t, tx)
+	}
+
+	// Register exact call counts across chain, Store, and syncer mocks;
+	// createStartedWalletWithMocks already verifies all expectations on
+	// test cleanup.
+	txInfo := &db.TxInfo{Status: db.TxStatusPublished}
+	txDetail := &db.TxDetailInfo{Status: db.TxStatusPublished}
+
+	m.chain.On("TestMempoolAccept", mock.Anything, float64(0)).
+		Return(nil, chain.ErrUnimplemented).
+		Times(count + 1)
+	m.store.On(
+		"ResolveOwnedAddresses", mock.Anything,
+		matchResolveOwnedAddressesQuery(w.id, script),
+	).
+		Return(ownedAddrsResult(script), nil).
+		Times(count + 1)
+	m.store.On(
+		"CreateTx", mock.Anything,
+		mock.AnythingOfType("db.CreateTxParams"),
+	).
+		Return(nil).
+		Times(count + 1)
+	m.store.On(
+		"GetTx", mock.Anything, mock.AnythingOfType("db.GetTxQuery"),
+	).
+		Run(func(args mock.Arguments) {
+			// Broadcast processes sequentially, so updating the
+			// shared TxInfo before Return is race-free.
+			query, ok := args.Get(1).(db.GetTxQuery)
+			require.True(t, ok)
+			txInfo.SerializedTx = rawByHash[query.Txid]
+		}).
+		Return(txInfo, nil).
+		Times(count + 1)
+	m.syncer.On(
+		"watchAddrs", context.WithoutCancel(w.lifetimeCtx),
+		[]address.Address{addr},
+	).
+		Return(nil).
+		Times(count + 1)
+	m.chain.On("SendRawTransaction", mock.Anything, false).
+		Return(nil, nil).
+		Times(count + 1)
+	m.syncer.On("syncedTo", mock.Anything).
+		Return(waddrmgr.BlockStamp{}, nil).
+		Times(count + 1)
+	m.store.On(
+		"GetTxDetail", mock.Anything,
+		mock.AnythingOfType("db.GetTxDetailQuery"),
+	).
+		Run(func(args mock.Arguments) {
+			// notifyTx clones the detail synchronously before
+			// offering it to subscriber channels.
+			query, ok := args.Get(1).(db.GetTxDetailQuery)
+			require.True(t, ok)
+			txDetail.Hash = query.Txid
+			txDetail.SerializedTx = rawByHash[query.Txid]
+			txDetail.MsgTx = txByHash[query.Txid]
+		}).
+		Return(txDetail, nil).
+		Times(count + 1)
 
 	// Act: Fill the queue and exceed it by one. Publication returns without
 	// any help from the stalled consumer, and the healthy sibling keeps up.
-	for i := range uint32(count) {
-		tx := subscriptionTx(script, i)
+	for i := range count {
+		tx := txns[i]
 		require.NoError(t, w.Broadcast(t.Context(), tx, ""))
 		require.Equal(t, tx.TxHash(),
 			receiveTxSubscription(t, fast).Detail.Hash)
 	}
 
-	// Assert: The oldest item alone was discarded; every retained item arrives
-	// FIFO, including the newest. Overflow is not a terminal condition.
-	for i := uint32(1); i < uint32(count); i++ {
-		require.Equal(t, subscriptionTx(script, i).TxHash(),
+	// Assert: The oldest item alone was discarded; every retained item
+	// arrives FIFO, including the newest. Overflow is not terminal.
+	for i := 1; i < count; i++ {
+		require.Equal(t, txns[i].TxHash(),
 			receiveTxSubscription(t, slow).Detail.Hash)
 	}
 
 	// A subsequent publication still succeeds, and Stop discards its unread
 	// notifications instead of requiring either consumer to drain them.
-	require.NoError(t, w.Broadcast(
-		t.Context(), subscriptionTx(script, uint32(count)), "",
-	))
+	require.NoError(t, w.Broadcast(t.Context(), txns[count], ""))
 	require.NoError(t, w.stop())
 
 	_, open := <-slow

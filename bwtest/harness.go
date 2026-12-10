@@ -39,6 +39,10 @@ const (
 	// defaultChainReconnectAttempts is the number of times the chain RPC client
 	// will attempt to reconnect before failing.
 	defaultChainReconnectAttempts = 5
+
+	// sqliteTemplateFileMode sets owner read/write permissions for cloned
+	// SQLite test database files.
+	sqliteTemplateFileMode = 0o600
 )
 
 // walletRegistration tracks every wallet owned by one Manager.
@@ -556,8 +560,9 @@ func (h *HarnessTest) setUpChainClient() {
 
 	// External full-node backends (btcd and bitcoind) attach to a pre-mined
 	// regtest chain. Wait until initial sync reaches the miner tip before
-	// returning; leave Neutrino unsynced so tests exercise real initial
-	// catch-up during wallet startup.
+	// returning; Neutrino's shared ChainService syncs asynchronously from
+	// suite startup without guaranteeing an unsynced subtest, while each
+	// wallet still performs its own sync on startup.
 	if h.Backend.Name() == backendNeutrino {
 		return
 	}
@@ -703,15 +708,89 @@ func (c *scanHoldChain) GetBlockHashes(startHeight,
 	return c.Interface.GetBlockHashes(startHeight, endHeight)
 }
 
+var (
+	sqliteTemplateOnce  sync.Once
+	sqliteTemplateBytes []byte
+	errSQLiteTemplate   error
+)
+
+// getSQLiteHarnessTemplate migrates one temporary SQLite wallet database once
+// per process and reads its standalone file after Manager Stop closes its pool.
+func getSQLiteHarnessTemplate() ([]byte, error) {
+	sqliteTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "bwtest-sqlite-template-")
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		dbPath := filepath.Join(dir, wallet.WalletDBName)
+		ctx := context.Background()
+
+		mgr, err := wallet.NewManager(ctx, wallet.ManagerConfig{
+			Backend:     wallet.DBBackendSQLite,
+			DataSource:  dbPath,
+			ChainParams: *harnessNetParams,
+		})
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		_, err = mgr.Start(ctx)
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		err = mgr.Stop()
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			errSQLiteTemplate = err
+			return
+		}
+
+		sqliteTemplateBytes, errSQLiteTemplate = root.ReadFile(
+			wallet.WalletDBName,
+		)
+		errSQLiteTemplate = errors.Join(
+			errSQLiteTemplate, root.Close(),
+		)
+	})
+
+	return sqliteTemplateBytes, errSQLiteTemplate
+}
+
 // setUpWalletDB prepares an isolated wallet data source for the configured
 // test backend.
 func (h *HarnessTest) setUpWalletDB() {
 	h.Helper()
 
 	switch h.dbType {
-	case dbNameKvdb, dbNameSQLite:
+	case dbNameKvdb:
 		dbDir := h.TempDir()
 		h.WalletDBSource = filepath.Join(dbDir, wallet.WalletDBName)
+
+	case dbNameSQLite:
+		templateBytes, err := getSQLiteHarnessTemplate()
+		require.NoError(h, err, "failed to prepare sqlite template")
+
+		dbDir := h.TempDir()
+		h.WalletDBSource = filepath.Join(dbDir, wallet.WalletDBName)
+		require.NoError(
+			h, os.WriteFile(
+				h.WalletDBSource, templateBytes,
+				sqliteTemplateFileMode,
+			),
+			"failed to clone sqlite template",
+		)
 
 	case dbNamePostgres:
 		require.NotNil(h, h.postgresServer, "postgres server not started")

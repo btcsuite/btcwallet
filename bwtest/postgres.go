@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sync"
 	"time"
 
+	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/docker/go-connections/nat"
 	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib" // Register the pgx SQL driver.
@@ -25,6 +27,10 @@ const (
 	// postgresAdminDatabase is the administrative database used by the
 	// harness.
 	postgresAdminDatabase = "postgres"
+
+	// postgresTemplateDatabase is cloned per subtest after applying wallet
+	// identity and schema migrations once per test server.
+	postgresTemplateDatabase = "bwtest_template"
 
 	// postgresTestUsername and postgresTestPassword are credentials scoped
 	// to the disposable PostgreSQL container.
@@ -48,8 +54,16 @@ const (
 // its administrative connection.
 type postgresTestServer struct {
 	container *postgres.PostgresContainer
-	adminDB   *sql.DB
-	adminDSN  string
+
+	adminDB  *sql.DB
+	adminDSN string
+
+	// templateOnce guarantees bwtest_template is initialized once per
+	// server.
+	templateOnce sync.Once
+
+	// templateErr records any error during template database setup.
+	templateErr error
 }
 
 // postgresTestDatabase is one per-subtest database in the shared PostgreSQL
@@ -82,6 +96,11 @@ func newPostgresTestServer(ctx context.Context) (*postgresTestServer, error) {
 		postgres.WithDatabase(postgresAdminDatabase),
 		postgres.WithUsername(postgresTestUsername),
 		postgres.WithPassword(postgresTestPassword),
+		testcontainers.WithCmd(
+			"-c", "fsync=off",
+			"-c", "synchronous_commit=off",
+			"-c", "full_page_writes=off",
+		),
 		testcontainers.WithWaitStrategyAndDeadline(
 			postgresStartupTimeout, waitForSQL,
 		),
@@ -134,9 +153,80 @@ func newPostgresTestServer(ctx context.Context) (*postgresTestServer, error) {
 	return server, nil
 }
 
-// newDatabase creates an isolated database and returns its rewritten DSN.
+// ensureTemplate initializes postgresTemplateDatabase once using public
+// wallet.Manager startup so identity and migrations run once per container.
+func (s *postgresTestServer) ensureTemplate(ctx context.Context) error {
+	s.templateOnce.Do(func() {
+		templateCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), postgresStartupTimeout,
+		)
+		defer cancel()
+
+		_, err := s.adminDB.ExecContext(
+			templateCtx, "CREATE DATABASE "+postgresTemplateDatabase,
+		)
+		if err != nil {
+			s.templateErr = fmt.Errorf(
+				"create postgres template database: %w", err,
+			)
+
+			return
+		}
+
+		templateDSN, err := postgresDatabaseDSN(
+			s.adminDSN, postgresTemplateDatabase,
+		)
+		if err != nil {
+			s.templateErr = err
+
+			return
+		}
+
+		// Start and immediately Stop wallet.Manager once to claim the
+		// chain identity and run schema migrations before closing all
+		// connections so CREATE DATABASE ... TEMPLATE can clone it.
+		mgr, err := wallet.NewManager(templateCtx, wallet.ManagerConfig{
+			Backend:        wallet.DBBackendPostgres,
+			DataSource:     templateDSN,
+			ChainParams:    *harnessNetParams,
+			MaxConnections: 1,
+		})
+		if err != nil {
+			s.templateErr = fmt.Errorf(
+				"create postgres template manager: %w", err,
+			)
+
+			return
+		}
+
+		_, err = mgr.Start(templateCtx)
+		if err != nil {
+			s.templateErr = fmt.Errorf(
+				"start postgres template manager: %w", err,
+			)
+
+			return
+		}
+
+		err = mgr.Stop()
+		if err != nil {
+			s.templateErr = fmt.Errorf(
+				"stop postgres template manager: %w", err,
+			)
+		}
+	})
+
+	return s.templateErr
+}
+
+// newDatabase clones the pre-migrated template database and returns its DSN.
 func (s *postgresTestServer) newDatabase(ctx context.Context,
 	testName string) (*postgresTestDatabase, error) {
+
+	err := s.ensureTemplate(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	database := &postgresTestDatabase{
 		server: s,
@@ -147,8 +237,10 @@ func (s *postgresTestServer) newDatabase(ctx context.Context,
 	createCtx, cancel := context.WithTimeout(ctx, defaultTestTimeout)
 	defer cancel()
 
-	_, err := s.adminDB.ExecContext(
-		createCtx, "CREATE DATABASE "+identifier,
+	_, err = s.adminDB.ExecContext(
+		createCtx,
+		"CREATE DATABASE "+identifier+" TEMPLATE "+
+			postgresTemplateDatabase,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create postgres database %q: %w",

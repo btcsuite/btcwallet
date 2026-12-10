@@ -48,19 +48,37 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (default)
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Build tools image
         uses: ./.github/actions/tools-image
 
+      - name: compile code
+        run: go install -v ./...
+
       - name: Check default values in sample-btcwallet.conf file
-        run: make sample-conf-check
+        run: make -o install sample-conf-check
 
       - name: Check code format
         run: make -o docker-tools fmt-check
@@ -69,10 +87,7 @@ jobs:
         run: make tidy-module-check
 
       - name: Check RPC format
-        run: make rpc-check
-
-      - name: Check generated SQL code is up-to-date
-        run: make -o docker-tools sqlc-check
+        run: make -o docker-tools rpc-check
 
       - name: Check SQL formatting
         run: make sql-format-check
@@ -80,8 +95,8 @@ jobs:
       - name: Check SQL linting
         run: make sql-lint-check
 
-      - name: compile code
-        run: go install -v ./...
+      - name: Check generated SQL code is up-to-date
+        run: make -o docker-tools -o sql-parse sqlc-check
 
       - name: Lint proto files
         run: make protolint
@@ -92,11 +107,34 @@ jobs:
   lint-check:
     name: Lint (golangci-lint)
     runs-on: ubuntu-latest
+    env:
+      DOCKER_GOCACHE: /home/runner/work/lint-cache/go-build
+      DOCKER_GOMODCACHE: /home/runner/work/go/pkg/mod
+      DOCKER_GOLANGCI_CACHE: /home/runner/work/lint-cache/golangci-lint
     steps:
       - name: git checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DOCKER_GOMODCACHE }}
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache golangci-lint
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.DOCKER_GOCACHE }}
+            ${{ env.DOCKER_GOLANGCI_CACHE }}
+          key: golangci-lint-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.sum', '**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('.golangci.yml', 'tools/go.sum', '**/go.sum') }}-
+            golangci-lint-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: Build tools image
         uses: ./.github/actions/tools-image
@@ -172,13 +210,28 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (${{ matrix.unit_type }})
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-${{ matrix.unit_type }}-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ matrix.unit_type }}-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-${{ matrix.unit_type }}-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: run ${{ matrix.unit_type }}
         run: make ${{ matrix.unit_type }}
@@ -208,13 +261,28 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (itest-db-${{ matrix.db }}-${{ matrix.race && 'race' || 'cover' }})
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-itest-db-${{ matrix.db }}-${{ matrix.race && 'race' || 'cover' }}-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-itest-db-${{ matrix.db }}-${{ matrix.race && 'race' || 'cover' }}-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-itest-db-${{ matrix.db }}-${{ matrix.race && 'race' || 'cover' }}-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       - name: run ${{ matrix.db }} itest-db (coverage)
         if: ${{ !matrix.race }}
@@ -253,17 +321,38 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (default)
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       # The harness resolves both daemon executables through this PATH.
       - name: add go bin to PATH
         run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: cache btcd ${{ matrix.btcd_version }}
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/bin/btcd
+          key: btcd-${{ runner.os }}-${{ runner.arch }}-${{ matrix.btcd_version }}-${{ hashFiles('scripts/install-btcd.sh') }}
 
       # Share authenticated installation and the exact backend/miner version guard.
       - name: install and check btcd ${{ matrix.btcd_version }}
@@ -305,17 +394,38 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (default)
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       # Expose the verified miner on the PATH used by the harness.
       - name: add go bin to PATH
         run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: cache btcd ${{ env.BTCD_VERSION_LATEST }}
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/bin/btcd
+          key: btcd-${{ runner.os }}-${{ runner.arch }}-${{ env.BTCD_VERSION_LATEST }}-${{ hashFiles('scripts/install-btcd.sh') }}
 
       # Share authenticated installation and the exact backend/miner version guard.
       - name: install and check btcd ${{ env.BTCD_VERSION_LATEST }}
@@ -360,17 +470,38 @@ jobs:
       - name: git checkout
         uses: actions/checkout@v5
 
-      - name: Clean up runner space
-        uses: ./.github/actions/cleanup-space
-
       - name: setup go ${{ env.GO_VERSION }}
         uses: actions/setup-go@v7
         with:
           go-version: '${{ env.GO_VERSION }}'
+          cache: false
+
+      - name: cache go modules
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ env.GO_VERSION }}-
+
+      - name: cache go build (default)
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/pkg/build
+          key: go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum', 'make/testing_flags.mk') }}-
+            go-build-default-${{ runner.os }}-${{ env.GO_VERSION }}-
 
       # Core and its btcd miner must resolve to the provisioned executables.
       - name: add go bin to PATH
         run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: cache btcd ${{ env.BTCD_VERSION_LATEST }}
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/go/bin/btcd
+          key: btcd-${{ runner.os }}-${{ runner.arch }}-${{ env.BTCD_VERSION_LATEST }}-${{ hashFiles('scripts/install-btcd.sh') }}
 
       # Share authenticated installation and the exact backend/miner version guard.
       - name: install and check btcd ${{ env.BTCD_VERSION_LATEST }}
@@ -378,11 +509,18 @@ jobs:
           BTCD_VERSION: ${{ env.BTCD_VERSION_LATEST }}
         run: scripts/install-btcd.sh "$BTCD_VERSION"
 
+      - name: cache bitcoind ${{ matrix.bitcoind.version }} archive
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/work/bitcoind-cache/bitcoin-${{ matrix.bitcoind.version }}-x86_64-linux-gnu.tar.gz
+          key: bitcoind-${{ runner.os }}-${{ runner.arch }}-${{ matrix.bitcoind.version }}-${{ matrix.bitcoind.sha256 }}-${{ hashFiles('scripts/install-bitcoind.sh') }}
+
       # Verify the pinned archive and installed version before running Core.
       - name: install bitcoind ${{ matrix.bitcoind.version }}
         env:
           CORE_VERSION: ${{ matrix.bitcoind.version }}
           CORE_SHA256: ${{ matrix.bitcoind.sha256 }}
+          BITCOIND_ARCHIVE_DIR: /home/runner/work/bitcoind-cache
         run: scripts/install-bitcoind.sh "$CORE_VERSION" "$CORE_SHA256"
 
       - name: run itest (bitcoind, ${{ matrix.db }})
