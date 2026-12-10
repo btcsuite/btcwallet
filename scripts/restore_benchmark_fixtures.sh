@@ -26,34 +26,79 @@ case "$workload" in
 esac
 
 # Match the native runner's SQL storage key for both checked-out revisions.
+release_url=${BENCH_FIXTURE_RELEASE_URL:-}
 schema_keys=()
+unique_keys=()
 for source in "$5" "$6"; do
     schema_dir="$source/wallet/internal/sql/$schema"
     checksum=$(cat "$schema_dir"/bootstrap/*.sql "$schema_dir"/migrations/*.sql | sha256sum)
-    schema_keys+=("${checksum%% *}")
+    key="${checksum%% *}"
+    schema_keys+=("$key")
+    # Avoid listing the same archive twice when base and head share a schema.
+    seen=0
+    for existing in "${unique_keys[@]+"${unique_keys[@]}"}"; do
+        if [[ "$existing" == "$key" ]]; then
+            seen=1
+            break
+        fi
+    done
+    if [[ "$seen" -eq 0 ]]; then
+        unique_keys+=("$key")
+    fi
 done
-prefix="${schema_keys[1]:0:8}"
-archives=("lnd-wallet-v1-$backend-$prefix.tar.gz"
-          "start-to-synced-v1-$backend-$prefix.tar.gz"
-          "start-to-synced-v1-chain-populated.tar.gz")
 
-# Authenticate the manifest and every required archive before touching storage.
+archives=()
+for key in "${unique_keys[@]}"; do
+    prefix="${key:0:8}"
+    archives+=(
+        "lnd-wallet-v1-$backend-$prefix.tar.gz"
+        "start-to-synced-v1-$backend-$prefix.tar.gz"
+    )
+done
+archives+=("start-to-synced-v1-chain-populated.tar.gz")
+
+download_asset() {
+    # Fetch an asset into the working archive directory when a release URL is
+    # configured; offline callers verify pre-populated files in place.
+    if [[ -n "$release_url" ]]; then
+        curl -fsSLO --retry 5 "$release_url/$1"
+    fi
+}
+
+manifest_entry() {
+    # Extract the exact checksum line so absent entries fail fast instead of
+    # piping empty stdin into sha256sum.
+    awk -v archive="$1" '
+        $2 == archive {
+            print
+            found = 1
+        }
+        END {
+            if (!found) {
+                exit 1
+            }
+        }
+    ' SHA256SUMS
+}
+
+# Authenticate SHA256SUMS and confirm every required archive is published
+# before downloading archives or provisioning storage.
 (
     cd "$download_dir"
+    download_asset SHA256SUMS
     printf '%s  SHA256SUMS\n' "$manifest_sha" | sha256sum -c -
+    entries=()
     for archive in "${archives[@]}"; do
-        # Some checksum tools accept empty input. Require a manifest match.
-        awk -v archive="$archive" -v base="${schema_keys[0]}" \
-            -v candidate="${schema_keys[1]}" '
-            $2 == archive { print; found = 1 }
-            END {
-                if (!found) {
-                    printf "Missing manifest entry for %s (base schema %s, candidate schema %s)\n", \
-                        archive, base, candidate > "/dev/stderr"
-                    exit 1
-                }
-            }
-        ' SHA256SUMS | sha256sum -c -
+        if ! entry=$(manifest_entry "$archive"); then
+            printf 'Missing manifest entry for %s (base schema %s, candidate schema %s)\n' \
+                "$archive" "${schema_keys[0]}" "${schema_keys[1]}" >&2
+            exit 1
+        fi
+        entries+=("$entry")
+    done
+    for i in "${!archives[@]}"; do
+        download_asset "${archives[$i]}"
+        printf '%s\n' "${entries[$i]}" | sha256sum -c -
     done
 )
 
