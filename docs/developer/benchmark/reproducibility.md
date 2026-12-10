@@ -271,6 +271,24 @@ done
 rm "$large_runner"
 ```
 
+To collect the address-only (`IncludeDetails: false`) series on the maintained
+backends (`kvdb`, `postgres`, `sqlite`), invoke `scripts/benchmark.sh` directly
+with explicit `BENCH_PACKAGE` and `BENCH_CASE` selectors across six small-node
+passes (`3s`), three medium-node passes (`5x`), and one large-node diagnostic
+pass (`1x` using the `2h` timeout copy above):
+
+```sh
+# Maintained kvdb selects 1-After; SQL backends use ./wallet/bench.
+BENCH_PACKAGE=./wallet \
+  BENCH_CASE='^BenchmarkListAddressesNoDetailsAPI$/^matched$/^<dataset>$/^1-After$' \
+  scripts/benchmark.sh list-addresses kvdb <dataset> '' <duration> \
+  /tmp/btcwallet-bench/list-addresses-no-details
+BENCH_PACKAGE=./wallet/bench \
+  BENCH_CASE='^BenchmarkListAddressesNoDetails$/^<dataset>$' \
+  scripts/benchmark.sh list-addresses <postgres|sqlite> <dataset> '' \
+  <duration> /tmp/btcwallet-bench/list-addresses-no-details
+```
+
 ## Persisted fixture reuse
 
 The volume `btcwallet-bench-fixtures`, mounted at `/fixtures`, saves datasets
