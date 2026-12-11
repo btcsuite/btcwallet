@@ -320,11 +320,21 @@ func stopManagerForTest(tb testing.TB, m *Manager) error {
 func testKVDBManagerAt(tb testing.TB, dbPath string) *Manager {
 	tb.Helper()
 
+	return testKVDBManagerAtWithChain(tb, dbPath, createTestChain(tb))
+}
+
+// testKVDBManagerAtWithChain opens a started kvdb Manager over dbPath and the
+// supplied chain source.
+func testKVDBManagerAtWithChain(tb testing.TB, dbPath string,
+	chain *bwmock.Chain) *Manager {
+
+	tb.Helper()
+
 	m, err := NewManager(context.Background(), ManagerConfig{
 		Backend:           DBBackendKVDB,
 		DataSource:        dbPath,
 		ChainParams:       chainParams,
-		ChainSource:       createTestChain(tb),
+		ChainSource:       chain,
 		KVDBPubPassphrase: []byte(InsecurePubPassphrase),
 	})
 	require.NoError(tb, err)

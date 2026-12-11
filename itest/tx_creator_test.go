@@ -179,12 +179,6 @@ func testCreateTransactionSelectCoins(h *bwtest.HarnessTest) {
 // before CreateTransaction returns: a later unmined payment to it is observed
 // without any block or restart revealing it.
 func testCreateTransactionWatchChange(h *bwtest.HarnessTest) {
-	// Kvdb keeps its legacy unwatched change allocation.
-	//nolint:staticcheck // This guard intentionally selects legacy kvdb.
-	if *dbBackend == string(wallet.DBBackendKVDB) {
-		h.Skip("live change registration requires SQL")
-	}
-
 	if _, ok := h.ChainClient.(*chain.NeutrinoClient); ok {
 		h.Skip("SPV does not deliver mempool transactions")
 	}

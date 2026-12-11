@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/addresstype"
@@ -3366,4 +3367,123 @@ func TestCreateTransactionDryRunDerivationError(t *testing.T) {
 	// bulkAddressErr and no transaction is returned.
 	require.ErrorIs(t, err, ErrAddressDerivationExhausted)
 	require.Nil(t, authored)
+}
+
+// TestAuthoredChangeWatchedOnEveryBackend verifies that change kept by
+// CreateTransaction and FundPsbt is registered on the live subscription
+// before the caller gets the transaction, on kvdb as well as SQLite. A
+// caller may broadcast a funded PSBT through another node, so the wallet's
+// own publish path cannot be relied on to add the change to the chain
+// filter. If the change is not watched, a later spend of it confirms without
+// the wallet ever recording it.
+func TestAuthoredChangeWatchedOnEveryBackend(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		backend DBBackend
+	}{
+		{name: "kvdb", backend: DBBackendKVDB},
+		{name: "sqlite", backend: DBBackendSQLite},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Sync a real wallet to genesis over a current
+			// chain so an active subscription is open, record every
+			// script the wallet registers on it, and store two
+			// spendable credits.
+			chain := bwmock.NewGenesisChain(t, true)
+			chain.On("BlockStamp").Return(&waddrmgr.BlockStamp{
+				Hash: *chainParams.GenesisHash,
+			}, nil).Maybe()
+
+			w := createFundingWallet(t, tc.backend, chain)
+			require.Eventually(t, func() bool {
+				info, err := w.SyncInfo(t.Context())
+				return err == nil && info.Synced
+			}, 5*time.Second, time.Millisecond)
+
+			var (
+				mu      sync.Mutex
+				watched = make(map[string]bool)
+			)
+
+			chain.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+				Unset()
+			chain.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					addrs, _ := args.Get(1).([]address.Address)
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					for _, addr := range addrs {
+						watched[addr.EncodeAddress()] = true
+					}
+				}).Return(nil).Maybe()
+
+			isWatched := func(script []byte) bool {
+				_, addrs, _, err := txscript.ExtractPkScriptAddrs(
+					script, &chainParams,
+				)
+				require.NoError(t, err)
+				require.Len(t, addrs, 1)
+
+				mu.Lock()
+				defer mu.Unlock()
+
+				return watched[addrs[0].EncodeAddress()]
+			}
+
+			script, first, second := storeFundingCredits(t, w)
+			changeSource := &ScopedAccount{
+				KeyScope:    waddrmgr.KeyScopeBIP0084,
+				AccountName: "funding",
+			}
+
+			// Author a direct tx keeping change and verify the live
+			// watch is registered before CreateTransaction returns.
+			authored, err := w.CreateTransaction(
+				t.Context(), &TxIntent{
+					Outputs: []wire.TxOut{{
+						Value: 10_000, PkScript: script,
+					}},
+					Inputs: &InputsManual{
+						UTXOs: []wire.OutPoint{first},
+					},
+					ChangeSource: changeSource,
+					FeeRate:      defaultFeeRate,
+				},
+			)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, authored.ChangeIndex, 0)
+			txChange := authored.Tx.TxOut[authored.ChangeIndex]
+			require.True(
+				t, isWatched(txChange.PkScript),
+				"CreateTransaction change not watched",
+			)
+
+			// Fund a PSBT keeping change and verify the live watch
+			// is registered before FundPsbt returns.
+			funded, err := w.FundPsbt(t.Context(), &FundIntent{
+				Packet: newFundingPacket(
+					t, script, 10_000, second,
+				),
+				FeeRate:      defaultFeeRate,
+				ChangeSource: changeSource,
+			})
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, funded.ChangeIndex, int32(0))
+
+			psbtOutputs := funded.Packet.UnsignedTx.TxOut
+			psbtChange := psbtOutputs[funded.ChangeIndex]
+			require.True(
+				t, isWatched(psbtChange.PkScript),
+				"FundPsbt change not watched",
+			)
+		})
+	}
 }

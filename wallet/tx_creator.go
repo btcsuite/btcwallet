@@ -715,10 +715,10 @@ type authoredTxResp struct {
 // and leaves the committed address unused. An ambiguous allocation commit
 // returns ErrIndeterminateCommit and no transaction, without retrying.
 // Direct-transaction watch delivery belongs to this wrapper: for ordinary
-// authoring on SQL wallets, change kept by the returned transaction is
-// registered from the live tip before return, and a registration failure
-// returns no transaction while the committed change address stays in the
-// wallet. Kvdb change and change for NoChainSync accounts are not registered.
+// authoring, change kept by the returned transaction is registered from the
+// live tip before return, and a registration failure returns no transaction
+// while the committed change address stays in the wallet. Change for
+// NoChainSync accounts is not registered.
 // With intent.DryRun set, change is derived in memory without persistence,
 // counter advances, or chain watches, and the returned transaction must not be
 // signed or broadcast. PSBT funding calls the neutral boundary independently so
@@ -866,13 +866,15 @@ func (w *Wallet) authorTxIntent(ctx context.Context, intent *TxIntent,
 }
 
 // watchAuthoredChange registers committed change that the authored result
-// keeps through the Wallet's live-watch path. Results without change register
-// nothing, nor do kvdb wallets and accounts excluded from chain sync. On
-// failure the committed change child stays in the Store.
+// keeps through the Wallet's live-watch path on every backend. The caller may
+// broadcast the result elsewhere, so the wallet's own publish path cannot be
+// relied on to watch it. Results without change register nothing, nor do
+// accounts excluded from chain sync. On failure the committed change child
+// stays in the Store.
 func (w *Wallet) watchAuthoredChange(ctx context.Context, changeIndex int,
 	account *db.AccountInfo, change *db.AddressInfo) error {
 
-	if changeIndex < 0 || w.addrStore != nil || account.NoChainSync {
+	if changeIndex < 0 || account.NoChainSync {
 		return nil
 	}
 

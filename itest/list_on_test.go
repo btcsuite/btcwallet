@@ -774,6 +774,10 @@ var allTestCases = []*testCase{
 		TestFunc: testPsbtManagerCompleteWorkflow,
 	},
 	{
+		Name:     "psbtmanager external change spend",
+		TestFunc: testPsbtManagerExternalChangeSpend,
+	},
+	{
 		Name:     "txpublisher check acceptance",
 		TestFunc: testCheckMempoolAcceptanceAccepted,
 	},
