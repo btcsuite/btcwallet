@@ -212,8 +212,8 @@ func effectiveAddrSchema(scopeSchema waddrmgr.ScopeAddrSchema,
 // the account at props.AccountNumber. Derived accounts read side-bucket
 // metadata and leave unannotated legacy rows nil for the wallet-layer override,
 // while imported XPub accounts delegate to resolveImportedMasterFingerprint so
-// explicit zero stays present, non-zero legacy native rows stay preserved, and
-// unannotated native zero stays nil.
+// explicit zero stays present, legacy native rows (zero included) stay
+// known, and an omitted fingerprint stays nil.
 func resolveMasterFingerprintForAccount(ns walletdb.ReadBucket,
 	scope waddrmgr.KeyScope,
 	props *waddrmgr.AccountProperties,
