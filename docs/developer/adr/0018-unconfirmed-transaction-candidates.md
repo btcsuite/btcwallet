@@ -9,7 +9,8 @@
 
 - **Amends:** [ADR 0006](0006-wtxmgr-sql-schema.md).
 - **Supersedes:** None.
-- **Amended by:** None.
+- **Amended by:** [ADR 0022](0022-watch-unmined-transaction-inputs.md) for
+  delivering confirmed competitors that spend foreign inputs.
 - **Superseded by:** None.
 
 ## 1. Problem
