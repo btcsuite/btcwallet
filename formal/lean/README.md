@@ -45,6 +45,10 @@ Contents:
 Citations of the form `Formal/Wallet/Store.lean:96-97` are relative to this
 directory, and SQL and Go citations are relative to the repository root.
 Every code block below is copied from the cited lines.
+`python3 scripts/check_readme.py` checks that claim: each cited Lean block
+must match its source lines, each theorem index row must name a theorem on
+its line, and each theorem in an indexed file must have a row. Run it with
+`lake build` after any change to the Lean sources.
 
 ## 1. Orientation
 
@@ -2747,9 +2751,9 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `World.find_of_mem` | With unique ids, looking up a world transaction's id returns it. | 103 |
 | `World.liveF_stable` | In an ordered world any fuel above the id gives the same `liveF` answer. | 112 |
 | `World.live_unfold` | `live` satisfies its one-step defining equation, with `live` on the parents. | 136 |
-| `Store.find_spec` | A successful store lookup returns a row with that id. | 91 |
-| `Store.find_none` | A failed store lookup means no row has that id. | 97 |
-| `Store.find_of_mem` | With unique ids, looking up a row's id returns that row. | 103 |
+| `Store.find_spec` | A successful store lookup returns a row with that id. | 172 |
+| `Store.find_none` | A failed store lookup means no row has that id. | 178 |
+| `Store.find_of_mem` | With unique ids, looking up a row's id returns that row. | 184 |
 | `Store.badAncF_stable` | In an ordered store any fuel above the id gives the same `badAncF` answer. | 193 |
 | `Store.bad_unfold` | `bad` satisfies the one-step equation of the `eligible_transactions` walk. | 220 |
 | `Store.eligible_eq` | `eligible` is "live status, and confirmed or not `bad`" (by `rfl`). | 242 |
