@@ -169,6 +169,10 @@ type dstRun struct {
 	// faucetCount numbers faucet outpoints.
 	faucetCount uint32
 
+	// coinbaseScript, when set, pays the next coinbase to a wallet
+	// script.
+	coinbaseScript []byte
+
 	// nonce numbers coinbases so every block hash is unique.
 	nonce uint32
 
@@ -700,11 +704,17 @@ func (r *dstRun) buildModel() *dstModel {
 
 	ownedOut := make(map[wire.OutPoint]struct{})
 	for _, b := range r.chain.canon[1:] {
-		for _, tx := range b.msg.Transactions[1:] {
+		for i, tx := range b.msg.Transactions {
 			txid := tx.TxHash()
 			m.confirmed[txid] = b.hash
 
-			for _, in := range tx.TxIn {
+			// A coinbase can pay the wallet but spends nothing.
+			ins := tx.TxIn
+			if i == 0 {
+				ins = nil
+			}
+
+			for _, in := range ins {
 				m.spends[in.PreviousOutPoint] = txid
 				delete(m.utxos, in.PreviousOutPoint)
 
@@ -1243,6 +1253,16 @@ func (r *dstRun) opDeposit(arg int, direct bool) error {
 		return r.fail("deposit script: %v", err)
 	}
 
+	// Some direct deposits are coinbase payouts, which can never return to
+	// the mempool after a reorg.
+	if direct && arg%4 == 3 {
+		r.coinbaseScript = script
+		r.mine(1, nil)
+		r.record("deposit %d coinbase", arg%len(r.issued))
+
+		return nil
+	}
+
 	value := int64(100_000 * (1 + r.rng.IntN(50)))
 	tx := depositTx(r.faucetOutpoint(), script, value)
 
@@ -1609,7 +1629,12 @@ func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 		SignatureScript:  script,
 		Sequence:         wire.MaxTxInSequenceNum,
 	})
-	coinbase.AddTxOut(wire.NewTxOut(5_000_000_000, dstExternalScript))
+	payout := dstExternalScript
+	if r.coinbaseScript != nil {
+		payout, r.coinbaseScript = r.coinbaseScript, nil
+	}
+
+	coinbase.AddTxOut(wire.NewTxOut(5_000_000_000, payout))
 
 	txns := []*wire.MsgTx{coinbase}
 	spent := make(map[wire.OutPoint]struct{})
@@ -1716,8 +1741,12 @@ func (c *simChain) branchState(tip *simBlock) (map[wire.OutPoint]struct{},
 	txns := make(map[chainhash.Hash]struct{})
 
 	for b := tip; b.height > 0; {
-		for _, tx := range b.msg.Transactions[1:] {
+		for i, tx := range b.msg.Transactions {
 			txns[tx.TxHash()] = struct{}{}
+			if i == 0 {
+				continue
+			}
+
 			for _, in := range tx.TxIn {
 				spends[in.PreviousOutPoint] = struct{}{}
 			}
@@ -1844,10 +1873,34 @@ func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 		c.mempool = slices.Clone(saved)
 	}
 
+	// Half the time the new branch double-spends a displaced tx, paying
+	// either the wallet or an outside script, as a reorg that reverses a
+	// payment does.
+	var conflict []*wire.MsgTx
+	if victim := c.reorgVictim(displaced, fork); victim != nil &&
+		r.rng.IntN(2) == 0 {
+
+		script := dstExternalScript
+		if len(r.issued) > 0 && r.rng.IntN(2) == 0 {
+			addr := r.issued[r.rng.IntN(len(r.issued))]
+			script, _ = txscript.PayToAddrScript(addr)
+		}
+
+		winner := depositTx(victim.TxIn[0].PreviousOutPoint, script,
+			int64(70_000*(1+r.rng.IntN(9))))
+		winner.TxIn[0].Sequence -= 2
+		conflict = []*wire.MsgTx{winner}
+	}
+
 	branch := make([]*simBlock, 0, newLen)
 	parent := fork
 	for range newLen {
-		b := c.buildBlock(parent, nil, len(branch) == 0, r)
+		var extra []*wire.MsgTx
+		if len(branch) == 0 {
+			extra = conflict
+		}
+
+		b := c.buildBlock(parent, extra, len(branch) == 0, r)
 		branch = append(branch, b)
 		parent = b
 	}
@@ -1899,6 +1952,25 @@ func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 			c.mempool = append(c.mempool, tx)
 		}
 	}
+}
+
+// reorgVictim picks the first displaced tx whose first input is a faucet
+// outpoint or confirmed at or below fork, so a conflicting spend of it is
+// valid on the new branch. Caller holds c.mu.
+func (c *simChain) reorgVictim(displaced []*wire.MsgTx,
+	fork *simBlock) *wire.MsgTx {
+
+	_, below := c.branchState(fork)
+	for _, tx := range displaced {
+		in := tx.TxIn[0].PreviousOutPoint
+		isFaucet := in.Hash[0] == simFaucetTag &&
+			in.Hash[1] == simFaucetTag
+		if _, ok := below[in.Hash]; ok || isFaucet {
+			return tx
+		}
+	}
+
+	return nil
 }
 
 // summarizeSends returns the chain's publish log.

@@ -376,7 +376,8 @@ func (c *simChain) BlockStamp() (*waddrmgr.BlockStamp, error) {
 	}, nil
 }
 
-// spentBy returns the canonical txid spending op, if any. Caller holds c.mu.
+// canonicalSpends maps each outpoint spent on the canonical chain to its
+// spender. Caller holds c.mu.
 func (c *simChain) canonicalSpends() map[wire.OutPoint]chainhash.Hash {
 	spends := make(map[wire.OutPoint]chainhash.Hash)
 	for _, b := range c.canon[1:] {
@@ -396,7 +397,7 @@ func (c *simChain) canonicalSpends() map[wire.OutPoint]chainhash.Hash {
 func (c *simChain) canonicalTxns() map[chainhash.Hash]int32 {
 	txns := make(map[chainhash.Hash]int32)
 	for _, b := range c.canon[1:] {
-		for _, tx := range b.msg.Transactions[1:] {
+		for _, tx := range b.msg.Transactions {
 			txns[tx.TxHash()] = b.height
 		}
 	}
