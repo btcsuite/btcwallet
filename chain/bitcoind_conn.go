@@ -462,11 +462,12 @@ func (c *BitcoindConn) RemoveClient(id uint64) {
 	delete(c.rescanClients, id)
 }
 
-// isBlockPrunedErr determines if the error returned by the GetBlock RPC
-// corresponds to the requested block being pruned.
+// isBlockPrunedErr determines if the error returned by the GetBlock RPC,
+// possibly wrapped, corresponds to the requested block being pruned.
 func isBlockPrunedErr(err error) bool {
-	rpcErr, ok := err.(*btcjson.RPCError)
-	return ok && rpcErr.Code == btcjson.ErrRPCMisc &&
+	var rpcErr *btcjson.RPCError
+
+	return errors.As(err, &rpcErr) && rpcErr.Code == btcjson.ErrRPCMisc &&
 		rpcErr.Message == errBlockPrunedStr
 }
 
