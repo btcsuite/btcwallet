@@ -3094,13 +3094,11 @@ func TestSignPsbtRejectsTaprootSingleWithoutOutput(t *testing.T) {
 	require.Equal(t, before, clonePacket(packet))
 }
 
-// TestSignPsbtSegwitSingleWithoutOutput tests that a segwit v0 input
-// requesting SIGHASH_SINGLE with no output at its index is still signed: BIP
-// 143 defines that digest, and the signature spends the input.
-func TestSignPsbtSegwitSingleWithoutOutput(t *testing.T) {
-	t.Parallel()
+// newSegwitSingleWithoutOutputPacket builds a two-input, one-output PSBT whose
+// second P2WPKH input requests SIGHASH_SINGLE with no matching output.
+func newSegwitSingleWithoutOutputPacket(t *testing.T) *psbt.Packet {
+	t.Helper()
 
-	// Arrange: a P2WPKH input at index 1 of a one-output transaction.
 	_, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
 	walletKey := walletPub.SerializeCompressed()
 
@@ -3114,27 +3112,53 @@ func TestSignPsbtSegwitSingleWithoutOutput(t *testing.T) {
 		Bip32Path: testBip32Path(84),
 	}}
 
+	return packet
+}
+
+// TestSignPsbtRejectsSegwitSingleWithoutOutput tests that a segwit v0 input
+// requesting SIGHASH_SINGLE with no output at its index fails before any key
+// is looked up, matching txscript/v2 v2.0.1+.
+func TestSignPsbtRejectsSegwitSingleWithoutOutput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: a P2WPKH input at index 1 of a one-output transaction.
+	packet := newSegwitSingleWithoutOutputPacket(t)
+	before := clonePacket(packet)
 	w, mocks := createUnlockedWalletWithMocks(t)
-	_, _ = expectVaultSigner(
-		t, mocks, waddrmgr.KeyScope{Purpose: 84, Coin: 1},
-		waddrmgr.DerivationPath{},
-	)
 
 	// Act: sign the packet.
-	result, err := w.SignPsbt(
-		t.Context(), &SignPsbtParams{Packet: packet},
-	)
+	_, err := w.SignPsbt(t.Context(), &SignPsbtParams{Packet: packet})
 
-	// Assert: the input is signed and the signature spends it.
-	require.NoError(t, err)
-	require.Equal(t, []uint32{1}, result.SignedInputs)
-
-	records := packet.Inputs[1].PartialSigs
-	require.Len(t, records, 1)
-	requireInputSpends(
-		t, packet, 1, nil,
-		wire.TxWitness{records[0].Signature, walletKey},
+	// Assert: the input is refused, no key was looked up, and the
+	// caller's packet is unchanged.
+	require.ErrorIs(t, err, ErrUnsafeSighash)
+	mocks.vault.AssertNotCalled(
+		t, "PubKey", mock.Anything, mock.Anything,
 	)
+	require.Equal(t, before, clonePacket(packet))
+}
+
+// TestFinalizePsbtRejectsSegwitSingleWithoutOutput tests that FinalizePsbt
+// refuses a segwit v0 input requesting SIGHASH_SINGLE with no output at its
+// index before any vault key lookup occurs.
+func TestFinalizePsbtRejectsSegwitSingleWithoutOutput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: a P2WPKH input at index 1 of a one-output transaction.
+	packet := newSegwitSingleWithoutOutputPacket(t)
+	before := clonePacket(packet)
+	w, mocks := createUnlockedWalletWithMocks(t)
+
+	// Act: finalize the packet through strict single-origin planning.
+	err := w.FinalizePsbt(t.Context(), packet)
+
+	// Assert: planBip32Origin refuses the input, skips vault key lookup,
+	// and leaves the caller's packet unchanged.
+	require.ErrorIs(t, err, ErrUnsafeSighash)
+	mocks.vault.AssertNotCalled(
+		t, "PubKey", mock.Anything, mock.Anything,
+	)
+	require.Equal(t, before, clonePacket(packet))
 }
 
 // TestSignPsbtRejectsOutOfRangeInputTweakError verifies that an InputTweaks
