@@ -1042,6 +1042,37 @@ func testImportAccount(t *testing.T, w *Wallet, tc *testCase, watchOnly bool,
 	require.Equal(t, true, addrManaged.Imported())
 }
 
+// TestFetchDerivationInfoFingerprintWireOrder verifies that legacy callers
+// can serialize an imported account's origin directly as a BIP 174 record.
+func TestFetchDerivationInfoFingerprintWireOrder(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Store an asymmetric fingerprint through legacy account import.
+	w := testWallet(t)
+	addrType := waddrmgr.WitnessPubKey
+	account, err := w.ImportAccountDeprecated(
+		"external signer", storeDerivationAccountPubKey(t), 0x2de67592,
+		&addrType,
+	)
+	require.NoError(t, err)
+	addr, err := w.NewAddressDeprecated(
+		account.AccountNumber, account.KeyScope,
+	)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	// Act: Look up the PSBT derivation through the legacy API.
+	origin, err := w.FetchDerivationInfo(script)
+	require.NoError(t, err)
+
+	// Assert: The serializer emits the original fingerprint bytes.
+	rawOrigin := psbt.SerializeBIP32Derivation(
+		origin.MasterKeyFingerprint, origin.Bip32Path,
+	)
+	require.Equal(t, []byte{0x2d, 0xe6, 0x75, 0x92}, rawOrigin[:4])
+}
+
 // TestCreateWatchingOnly checks that we can construct a watching-only
 // wallet.
 func TestCreateWatchingOnly(t *testing.T) {
