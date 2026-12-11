@@ -118,7 +118,9 @@ type simChain struct {
 	// the last block publish was behind the canonical tip, so heal can
 	// tell a wallet that trusted a lagging backend from one that missed
 	// a block event. A block published without lag reveals the real tip,
-	// so each publish clears it.
+	// so each publish clears it. A later truthful answer doesn't clear
+	// it: the controller's info and rescan paths also call GetBestBlock,
+	// and their answer never reaches the syncer.
 	laggedSincePublish bool
 
 	// rpcFailures makes the next n read RPCs fail.
