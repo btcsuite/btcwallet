@@ -65,13 +65,14 @@ type leanFpVector struct {
 }
 
 // leanRule selects which model reader the branch under test implements:
-// "new" for master (v0.19.0) and "lf" for the ADR 0021 branch.
+// "lf" for master since ADR 0021 (btcwallet#1630) landed, and "new" for
+// v0.19.0, which read a legacy zero imported fingerprint as unknown.
 func leanRule() string {
 	if r := os.Getenv("LEAN_FP_RULE"); r != "" {
 		return r
 	}
 
-	return "new"
+	return "lf"
 }
 
 // loadLeanFpVectors reads the fingerprint vectors.
