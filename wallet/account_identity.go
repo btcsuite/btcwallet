@@ -27,6 +27,10 @@ type AccountNumber uint32
 // master public key, as defined by BIP32. Those bytes can all be zero, so a
 // non-nil zero is a valid supplied fingerprint. A nil pointer means the
 // fingerprint was omitted.
+//
+// The integer is the big-endian reading of those bytes: fingerprint d90c6a4f
+// is 0xd90c6a4f. PSBT derivation records hold a different integer for the
+// same bytes; see [Wallet.GetDerivationInfo].
 type MasterFingerprint uint32
 
 // AccountSelector identifies an account by its portable wallet semantics.
