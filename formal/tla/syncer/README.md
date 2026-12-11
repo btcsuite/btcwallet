@@ -38,7 +38,8 @@ mempool buffer 1.
 The store is abstract: the wallet's committed block chain `wchain` (its
 synced-to tip is the last element) and whether the mempool tx P is recorded.
 Every store call is one atomic action whose effect on the tx graph is the
-Lean tx-graph step function of the same name, so the two models compose:
+Lean tx-graph step function listed for it in the table below, so the two
+models compose:
 this one fixes the order and atomicity of store calls and the liveness of
 the loop around them; the Lean model fixes what each call does.
 

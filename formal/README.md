@@ -100,7 +100,7 @@ test vectors.
 **TLA+ and P hold concurrency and ordering.** They do not repeat the store
 logic. In `SyncerLifecycle.tla` each store step (`StoreApplyMempoolTx`,
 `StoreApplyBlock`, `StoreRewind`) is one atomic action whose effect on the
-transaction graph is the Lean step function of the same name. What the TLA+
+transaction graph is the matching Lean step function (`mempoolStepD`, `blockTxStepD` or `disconnectStep`). What the TLA+
 model adds is the order in which those calls can happen: two independent
 channels for blocks and mempool transactions, a bounded block buffer, a
 lagging `GetBestBlock`, restarts, and the controller's retry or stop
@@ -422,8 +422,9 @@ lacks the unconfirmed conflict check (T1). A refinement from `Store` to the
 kvdb buckets is not written.
 
 **Go conformance for the wallet lane.** The migration lane has JSON vectors
-and Go tests. The wallet lane's scenarios are computable and could be
-emitted the same way; that emitter and its Go test do not exist yet.
+and Go tests. The wallet lane's emitter exists
+(`lean/scripts/EmitWalletVectors.lean`, three of the five watch rules), but
+the Go test that replays its vectors against the stores does not.
 
 **Bounded model checking.** The TLA+ and P results hold for the bounds in
 their configs (three blocks, two reorgs, a handful of transactions). Every

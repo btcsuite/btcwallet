@@ -38,7 +38,7 @@ Paths: NEW is the btcwallet main checkout at be578bdda; OLD is
 | `MC_old_norestart.cfg`, `MC_new_ordered_norestart.cfg` | Ablation: no restarts, ordered events; isolates the block-processing conflict path for the equivalence check. |
 | `run.sh` | Runs TLC once per (cfg, invariant) so each violation has its own shortest trace. |
 
-All four configs use `Txs = {T, Ts, Tw, D, P, Ps, P2}`, `MaxHeight = 3`,
+All six configs use `Txs = {T, Ts, Tw, D, P, Ps, P2}`, `MaxHeight = 3`,
 `MaxReorgs = 2`, `MaxRestarts = 2`.
 
 ### The tx graph
@@ -141,10 +141,10 @@ TOGETHER="MinedMatchesChain RelevantConflictRemoved NoPhantomSpendable NoRemoveL
 TOGETHER="MinedMatchesChain SpendableNotDead NoLockByDead NoPhantomSpendable NoRemoveLive" ./run.sh $O MC_old_reorder.cfg
 TOGETHER="..." ./run.sh $O MC_new.cfg                 # for SpendableNotDeadStrict only
 O=<scratch>/run7
-TOGETHER="MinedMatchesChain SpendableNotDead NoLockByDead" ./run.sh $O MC_old_hold.cfg   # MC_old.cfg with only those three
+TOGETHER="MinedMatchesChain SpendableNotDead NoLockByDead" ./run.sh $O MC_old.cfg   # a cfg copy with only those three invariants (not kept in the tree)
 TOGETHER="MinedMatchesChain RelevantConflictRemoved NoPhantomSpendable NoRemoveLive" ./run.sh $O MC_old_norestart.cfg MC_new_ordered_norestart.cfg
 O=<scratch>/run8
-TOGETHER="MinedMatchesChain SpendableNotDead NoLockByDead" ./run.sh $O MC_old_reorder_hold.cfg
+TOGETHER="MinedMatchesChain SpendableNotDead NoLockByDead" ./run.sh $O MC_old_reorder.cfg   # likewise, an untracked copy with only those three
 ```
 
 `<scratch>` was this session's scratchpad. Two earlier iterations were
@@ -189,7 +189,7 @@ Readings:
    `NoRemoveLive` and `MinedMatchesChain` (the `_norestart` rows): a confirmed
    wallet-relevant conflict removes the loser and its descendants in both, via
    the unchanged `insertMinedTx`/`removeDoubleSpends`. Reorg rollback to
-   unmined and re-confirmation keep the mined set exact in all four configs.
+   unmined and re-confirmation keep the mined set exact in all six configs.
 3. **The strict form of (a) fails in both versions**: between a non-relevant
    double spend and the next restart, OLD also lists the dead tx's outputs.
    OLD's cleanup is restart-gated, not immediate.

@@ -15,7 +15,7 @@
 (* fix (a block buffer overflow takes the retry path).                     *)
 (*                                                                         *)
 (* The file reads top to bottom: constants and state, helpers, the store   *)
-(* steps (each one atomic call, the Lean tx-graph step of the same name),  *)
+(* steps (each one atomic call, the Lean step mapped in README.md),        *)
 (* the controller's error policy, the environment (backend and stream),    *)
 (* the syncer actions in the order a run takes them, and the properties.  *)
 (* Every action names the code it models as file:line.  Paths are         *)
@@ -154,7 +154,7 @@ LiveReady(s) == s \in {"Synced", "Rescanning"}
 \* (the synced-to tip is its last element), hasM records P as unmined, and
 \* pState is the store's view of P.  Each store step below is one atomic
 \* store call; its effect on the tx graph is the Lean tx-graph step
-\* function of the same name.  This model fixes when and in what order
+\* function mapped to it in README.md.  This model fixes when and in what order
 \* the calls happen; the Lean model fixes what each call does.
 
 \* StoreApplyMempoolTx: an unconfirmed insert.  processMempoolTx
