@@ -1071,9 +1071,31 @@ func (f *fuzzer) sendBoth(args map[string]any) {
 		return
 	}
 
+	// Just under the relay floor the absolute fee covers old's 64-byte
+	// taproot signature but not new's 65-byte one (F14): old's copy is
+	// relayed and new's is turned away for its fee.
+	if oldR.OK && !newR.OK &&
+		slices.Contains(newR.Classes, "chain.ErrInsufficientFee") {
+
+		f.p.mu.Lock()
+		f.p.divergences = append(f.p.divergences, divergence{
+			Step: step, Op: "send_outputs", Args: args,
+			Old: oldR, New: newR, Waiver: floorSigReason,
+		})
+		f.p.mu.Unlock()
+
+		return
+	}
+
 	f.p.compareNorm(step, "send_outputs", args, oldR, newR,
 		lowFeeSendReason+"; "+sigHashAllReason, normSentTx)
 }
+
+// floorSigReason explains a sub-floor send only old gets relayed.
+const floorSigReason = "behavior change (fuzz F14) at the relay floor: " +
+	"new's SIGHASH_ALL taproot signature adds one weight unit, which can " +
+	"round the vsize up by one vbyte and leave a send below 250 sat/kw " +
+	"short of btcd's minimum relay fee where old's 64-byte copy passes"
 
 // secondCopyReason explains a low fee send that succeeds on one wallet.
 const secondCopyReason = "harness: both wallets publish their own " +
