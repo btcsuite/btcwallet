@@ -3794,5 +3794,20 @@ func (s *syncer) applyDisconnect(ctx context.Context, block db.Block,
 	// re-scanning earlier canonical batches.
 	s.recordAccountRescanReorg(fork.Height)
 
+	// The rewind moves the disconnected txns back to unmined, so outputs
+	// they spent become watch candidates again. A live subscription only
+	// learns about them if we register them now: a backend that filters
+	// for us, such as Neutrino, reports nothing it wasn't told about, so a
+	// re-confirmation of such a spend in a later block would otherwise
+	// never reach the wallet. Without a subscription, openSubscription
+	// installs the full watch set before going live.
+	if sub := s.sub.Load(); sub != nil {
+		err = s.refreshLiveWatches(ctx, *sub)
+		if err != nil {
+			return fmt.Errorf("refresh watches after disconnect: %w",
+				err)
+		}
+	}
+
 	return nil
 }
