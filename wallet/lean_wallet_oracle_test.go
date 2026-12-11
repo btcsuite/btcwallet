@@ -964,13 +964,16 @@ func leanHistoryOnly(mm leanMismatches, model, store []leanWRow) bool {
 	return leanSetString(want) == leanSetString(store)
 }
 
-// kvdbShape classifies a kvdb step by the row kvdb holds and the model does
-// not: K1 when a parent of it is Replaced or Failed in the model (kvdb
-// deleted it), and K2 or K3 when it spends an input a confirmed model row
-// spends, K2 for a foreign input and K3 for a wallet credit.
+// kvdbShape classifies a kvdb step by a row kvdb holds as live that the
+// model lacks or holds as Replaced or Failed: K1 when a parent of it is
+// Replaced or Failed in the model (kvdb deleted it, so a later delivery of
+// the child records it afresh), and K2 or K3 when it spends an input a
+// confirmed model row spends, K2 for a foreign input and K3 for a wallet
+// credit.
 func (h *leanHarness) kvdbShape(model, store []leanWRow) string {
 	for _, r := range store {
-		if _, ok := modelRow(model, r.ID); ok {
+		mr, ok := modelRow(model, r.ID)
+		if ok && liveStatus(mr.Status) {
 			continue
 		}
 
