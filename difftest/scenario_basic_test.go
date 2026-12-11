@@ -29,13 +29,9 @@ func TestWalletDiffBasic(t *testing.T) {
 	chain := newChain(t, dir)
 	p := newPair(t, dir)
 
-	p.waivers["last_unused"] = "intended: LastUnusedAddress returns the " +
-		"oldest unused external address (lnd release note 11719, " +
-		"Breaking Changes: newaddress --unused ordering)"
-	p.waivers["fetch_tx"] = "intended: an unknown txid returns (nil, nil) " +
-		"per the WalletController.FetchTx contract; the only caller, " +
-		"sweep/sweeper.go:639, handles nil, and old lnd's error aborted " +
-		"conflict cleanup for every later sweep"
+	for k, v := range basicWaivers {
+		p.waivers[k] = v
+	}
 
 	seed := bytes.Repeat([]byte{0x42}, 32)
 	birthday := time.Now().Add(-2 * time.Hour)
@@ -545,4 +541,16 @@ func normTaprootInputs(v any) any {
 	c["inputs"] = normIns
 
 	return c
+}
+
+// basicWaivers are the step families whose differences are intended, with
+// where each change is documented or why it is safe.
+var basicWaivers = map[string]string{
+	"last_unused": "intended: LastUnusedAddress returns the oldest " +
+		"unused external address (lnd release note 11719, Breaking " +
+		"Changes: newaddress --unused ordering)",
+	"fetch_tx": "intended: an unknown txid returns (nil, nil) per the " +
+		"WalletController.FetchTx contract; the only caller, " +
+		"sweep/sweeper.go:639, handles nil, and old lnd's error " +
+		"aborted conflict cleanup for every later sweep",
 }
