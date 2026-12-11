@@ -4,6 +4,7 @@ package itest
 
 //nolint:staticcheck // This test intentionally covers the legacy kvdb backend.
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -1440,4 +1441,398 @@ func TestWatchSetEndsForeignInputWatchConformance(t *testing.T) {
 		// Assert: Neither watch read tracks the failed claimant's input.
 		assertUnwatched(t, stores, payment.TxIn[0].PreviousOutPoint)
 	})
+}
+
+// requireUnminedWatched asserts that the store's watch set covers every live
+// unmined transaction it lists: each pays a watched script or spends a watched
+// outpoint. The syncer only learns that such a transaction confirmed if the
+// backend delivers it, so a live unmined row outside the watch set stays
+// unmined after it confirms and is rebroadcast at every entry into live mode.
+func requireUnminedWatched(t *testing.T, s watchStore) {
+	t.Helper()
+
+	watches, err := s.store.LoadWatchSet(t.Context(), s.id)
+	require.NoError(t, err)
+
+	scripts := make(map[string]struct{}, len(watches.AddressScripts))
+	for _, script := range watches.AddressScripts {
+		scripts[string(script)] = struct{}{}
+	}
+
+	outpoints := make(map[wire.OutPoint]struct{}, len(watches.Outputs))
+	for _, output := range watches.Outputs {
+		outpoints[output.OutPoint] = struct{}{}
+	}
+
+	recovery := watchOutPoints(t, s.store, s.id)
+
+	txns, err := s.store.ListTxns(t.Context(), db.ListTxnsQuery{
+		WalletID:    s.id,
+		UnminedOnly: true,
+	})
+	require.NoError(t, err)
+
+	for _, info := range txns {
+		if !db.IsUnminedStatus(info.Status) {
+			continue
+		}
+
+		tx := wire.NewMsgTx(2)
+		require.NoError(t, tx.Deserialize(
+			bytes.NewReader(info.SerializedTx),
+		))
+
+		var live, caughtUp bool
+		for _, out := range tx.TxOut {
+			if _, ok := scripts[string(out.PkScript)]; ok {
+				live, caughtUp = true, true
+			}
+		}
+
+		for _, in := range tx.TxIn {
+			if _, ok := outpoints[in.PreviousOutPoint]; ok {
+				live = true
+			}
+
+			if _, ok := recovery[in.PreviousOutPoint]; ok {
+				caughtUp = true
+			}
+		}
+
+		require.Truef(t, live, "unmined tx %v is not watched live",
+			info.Hash)
+		require.Truef(t, caughtUp, "unmined tx %v is not watched in "+
+			"catch-up", info.Hash)
+	}
+}
+
+// foreignAnchorFixture holds the transactions and blocks
+// TestForeignAnchorConformance shares across its cases.
+type foreignAnchorFixture struct {
+	fork, tip db.Block
+
+	// competitor spends coin A and pays the payer. spendC spends coin C
+	// and pays the payer, which replaces the payment when it confirms.
+	competitor, spendC *wire.MsgTx
+
+	// parent spends coin B and pays the payer. The wallet's second
+	// payment, the child, spends the parent's output.
+	parent *wire.MsgTx
+}
+
+// unmined returns the params that record tx as unmined.
+func (f *foreignAnchorFixture) unmined(s watchStore,
+	tx *wire.MsgTx) db.CreateTxParams {
+
+	return db.CreateTxParams{
+		WalletID: s.id,
+		Tx:       tx,
+		Received: time.Unix(1710000300, 0),
+		Status:   db.TxStatusPublished,
+	}
+}
+
+// mined returns the params that record tx in the tip block.
+func (f *foreignAnchorFixture) mined(s watchStore,
+	tx *wire.MsgTx) db.CreateTxParams {
+
+	return db.CreateTxParams{
+		WalletID: s.id,
+		Tx:       tx,
+		Received: time.Unix(1710000600, 0),
+		Block:    &f.tip,
+		Status:   db.TxStatusPublished,
+	}
+}
+
+// applyBatch records txns in one batch and moves the sync tip to synced.
+func (f *foreignAnchorFixture) applyBatch(t *testing.T, s watchStore,
+	synced *db.Block, txns ...db.CreateTxParams) {
+
+	t.Helper()
+
+	err := s.store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+		WalletID:     s.id,
+		Transactions: txns,
+		SyncedTo:     synced,
+	})
+	require.NoError(t, err)
+}
+
+// recordCompetitor records the competitor as unmined while the payment
+// anchors it, and checks that the store keeps it.
+func (f *foreignAnchorFixture) recordCompetitor(t *testing.T, s watchStore) {
+	t.Helper()
+
+	f.applyBatch(t, s, nil, f.unmined(s, f.competitor))
+
+	_, err := s.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: s.id, Txid: f.competitor.TxHash(),
+	})
+	require.NoError(t, err)
+	requireUnminedWatched(t, s)
+}
+
+// confirmCompetitor confirms the competitor and the parent in the tip block,
+// which replaces the payment, and records the child.
+func (f *foreignAnchorFixture) confirmCompetitor(t *testing.T, s watchStore,
+	child db.CreateTxParams) {
+
+	t.Helper()
+
+	f.applyBatch(
+		t, s, &f.tip, f.mined(s, f.competitor), f.mined(s, f.parent),
+	)
+
+	err := s.store.CreateTx(t.Context(), child)
+	require.NoError(t, err)
+}
+
+// foreignAnchorCase is one write that ends the competitor's anchor.
+type foreignAnchorCase struct {
+	name string
+
+	// rewind marks the cases that unmine the parent, which must stay
+	// recorded.
+	rewind bool
+
+	// sqlOnly marks a write kvdb does not implement.
+	sqlOnly bool
+
+	// end ends the competitor's anchor.
+	end func(t *testing.T, s watchStore, payment chainhash.Hash,
+		child db.CreateTxParams)
+}
+
+// foreignAnchorCases returns every write that can end the competitor's
+// anchor.
+func foreignAnchorCases(f *foreignAnchorFixture) []foreignAnchorCase {
+	deleteWith := func(remove func(t *testing.T, s watchStore,
+		payment chainhash.Hash) error) func(*testing.T, watchStore,
+		chainhash.Hash, db.CreateTxParams) {
+
+		return func(t *testing.T, s watchStore, payment chainhash.Hash,
+			_ db.CreateTxParams) {
+
+			t.Helper()
+
+			f.recordCompetitor(t, s)
+			require.NoError(t, remove(t, s, payment))
+		}
+	}
+
+	return []foreignAnchorCase{{
+		name:   "disconnect",
+		rewind: true,
+		end: func(t *testing.T, s watchStore, _ chainhash.Hash,
+			child db.CreateTxParams) {
+
+			t.Helper()
+
+			f.confirmCompetitor(t, s, child)
+			require.NoError(t, s.store.DisconnectBlock(
+				t.Context(), s.id, f.tip, &f.fork,
+				map[uint32]*chainhash.Hash{f.tip.Height: nil},
+			))
+		},
+	}, {
+		name:   "manual rewind",
+		rewind: true,
+		end: func(t *testing.T, s watchStore, _ chainhash.Hash,
+			child db.CreateTxParams) {
+
+			t.Helper()
+
+			f.confirmCompetitor(t, s, child)
+			require.NoError(t, s.store.RewindWallet(
+				t.Context(), db.RewindWalletParams{
+					WalletID: s.id,
+					Block:    f.fork,
+				},
+			))
+		},
+	}, {
+		name: "verdict",
+		end: deleteWith(func(t *testing.T, s watchStore,
+			payment chainhash.Hash) error {
+
+			t.Helper()
+
+			return s.store.InvalidateUnminedTx(
+				t.Context(), db.InvalidateUnminedTxParams{
+					WalletID: s.id, Txid: payment,
+				},
+			)
+		}),
+	}, {
+		name: "delete unmined",
+		end: deleteWith(func(t *testing.T, s watchStore,
+			payment chainhash.Hash) error {
+
+			t.Helper()
+
+			return s.store.DeleteUnminedTx(
+				t.Context(), db.DeleteUnminedTxParams{
+					WalletID: s.id, Txid: payment,
+				},
+			)
+		}),
+	}, {
+		name:    "delete leaf",
+		sqlOnly: true,
+		end: deleteWith(func(t *testing.T, s watchStore,
+			payment chainhash.Hash) error {
+
+			t.Helper()
+
+			return s.store.DeleteTx(t.Context(), db.DeleteTxParams{
+				WalletID: s.id, Txid: payment,
+			})
+		}),
+	}, {
+		name: "replacement",
+		end: func(t *testing.T, s watchStore, _ chainhash.Hash,
+			_ db.CreateTxParams) {
+
+			t.Helper()
+
+			f.recordCompetitor(t, s)
+			f.applyBatch(t, s, &f.tip, f.mined(s, f.spendC))
+		},
+	}, {
+		name: "late notice",
+		end: func(t *testing.T, s watchStore, _ chainhash.Hash,
+			_ db.CreateTxParams) {
+
+			t.Helper()
+
+			f.applyBatch(t, s, &f.tip, f.mined(s, f.spendC))
+			f.applyBatch(t, s, nil, f.unmined(s, f.competitor))
+		},
+	}}
+}
+
+// TestForeignAnchorConformance verifies that every write that ends a foreign
+// transaction's anchor leaves no live unmined transaction the watch set
+// cannot see confirm, on kvdb and on the SQL backend under test.
+//
+// A payment to the wallet spends two foreign coins, A and C, so both are
+// watched. A competitor that spends coin A pays nothing to the wallet and
+// spends no credit; the store keeps it only while the payment anchors it.
+// Each case ends that anchor in a different write: a disconnect or a manual
+// rewind of the competitor's block, the rebroadcast verdict, a delete, a
+// confirmed spend of coin C that replaces the payment, and a late mempool
+// notice of the competitor after that replacement. Once the anchor is gone
+// nothing watches coin A, so a competitor still listed as unmined would stay
+// unmined after it confirms. A foreign transaction that an unmined wallet
+// payment spends from is different: the payment's owned branch watches its
+// inputs, so a rewind must keep it.
+func TestForeignAnchorConformance(t *testing.T) {
+	t.Parallel()
+
+	payerScript := []byte{txscript.OP_TRUE}
+	coinA := wire.OutPoint{Hash: chainhash.Hash{0xbb}, Index: 0}
+	coinB := wire.OutPoint{Hash: chainhash.Hash{0xbb}, Index: 1}
+	coinC := wire.OutPoint{Hash: chainhash.Hash{0xbb}, Index: 2}
+	payTo := func(op wire.OutPoint) *wire.MsgTx {
+		return newRegularTx(
+			[]wire.OutPoint{op},
+			[]*wire.TxOut{{Value: 5_000, PkScript: payerScript}},
+		)
+	}
+
+	f := &foreignAnchorFixture{
+		fork: db.Block{
+			Hash: chainhash.Hash{0x01}, Height: 1,
+			Timestamp: time.Unix(1710000000, 0),
+		},
+		tip: db.Block{
+			Hash: chainhash.Hash{0x02}, Height: 2,
+			Timestamp: time.Unix(1710000600, 0),
+		},
+		competitor: payTo(coinA),
+		spendC:     payTo(coinC),
+		parent:     payTo(coinB),
+	}
+
+	for _, test := range foreignAnchorCases(f) {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			fixture, sqlStore, walletID := newWatchConformanceStores(
+				t, "wallet-foreign-anchor-"+test.name,
+			)
+			stores := []watchStore{
+				{fixture.store, 0}, {sqlStore, walletID},
+			}
+
+			if test.sqlOnly {
+				stores = stores[1:]
+			}
+
+			addr0, script0 := deriveScanAddress(
+				t, fixture.accountXPub, 0,
+			)
+			addr1, script1 := deriveScanAddress(
+				t, fixture.accountXPub, 1,
+			)
+
+			// payment spends coins A and C and pays the wallet.
+			payment := newRegularTx(
+				[]wire.OutPoint{coinA, coinC},
+				[]*wire.TxOut{{Value: 6_000, PkScript: script0}},
+			)
+			child := newRegularTx(
+				[]wire.OutPoint{{Hash: f.parent.TxHash()}},
+				[]*wire.TxOut{{Value: 4_000, PkScript: script1}},
+			)
+
+			for _, s := range stores {
+				// Arrange: Sync to the fork and record the
+				// unmined payment.
+				f.applyBatch(t, s, &f.fork)
+
+				err := s.store.CreateTx(t.Context(), db.CreateTxParams{
+					WalletID: s.id,
+					Tx:       payment,
+					Received: time.Unix(1710000100, 0),
+					Status:   db.TxStatusPublished,
+					Credits:  map[uint32]address.Address{0: addr0},
+				})
+				require.NoError(t, err)
+
+				// Act: End the competitor's anchor.
+				test.end(t, s, payment.TxHash(), db.CreateTxParams{
+					WalletID: s.id,
+					Tx:       child,
+					Received: time.Unix(1710000700, 0),
+					Status:   db.TxStatusPublished,
+					Credits:  map[uint32]address.Address{0: addr1},
+				})
+
+				// Assert: The watch set covers every live
+				// unmined transaction, so the competitor can
+				// no longer be one.
+				requireUnminedWatched(t, s)
+
+				if test.rewind {
+					requireUnminedParent(t, s, f.parent)
+				}
+			}
+		})
+	}
+}
+
+// requireUnminedParent asserts that parent stays recorded as unmined, because
+// the child's owned branch needs it.
+func requireUnminedParent(t *testing.T, s watchStore, parent *wire.MsgTx) {
+	t.Helper()
+
+	detail, err := s.store.GetTxDetail(t.Context(), db.GetTxDetailQuery{
+		WalletID: s.id,
+		Txid:     parent.TxHash(),
+	})
+	require.NoError(t, err)
+	require.Nil(t, detail.Block)
+	require.True(t, db.IsUnminedStatus(detail.Status))
 }
