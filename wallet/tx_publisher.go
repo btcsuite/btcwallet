@@ -24,6 +24,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/internal/txgraph"
 	"github.com/davecgh/go-spew/spew"
 )
 
@@ -519,47 +520,38 @@ func missingInputsErr(err error) error {
 func (w *Wallet) invalidateDeadUnminedTx(ctx context.Context,
 	tx *wire.MsgTx, rejectErr error) error {
 
-	txHash := tx.TxHash()
-
-	for _, txIn := range tx.TxIn {
-		parent, err := w.store.GetTx(ctx, db.GetTxQuery{
-			WalletID: w.id,
-			Txid:     txIn.PreviousOutPoint.Hash,
-		})
-
-		switch {
-		case errors.Is(err, db.ErrTxNotFound):
-			continue
-
-		case err != nil:
-			return errors.Join(rejectErr, err)
-
-		// The parent's own fate decides this tx's.
-		case parent.Block == nil:
-			return rejectErr
-		}
+	// The decision is txgraph's Store.shouldInvalidate, run on a view of
+	// the rows it reads; this function only reads that view and performs
+	// the effects (ADR 0023).
+	view, root, err := w.deadTxView(ctx, tx)
+	if err != nil {
+		return errors.Join(rejectErr, err)
 	}
 
-	err := w.store.InvalidateUnminedTx(ctx, db.InvalidateUnminedTxParams{
-		WalletID: w.id,
-		Txid:     txHash,
+	_, effs := txgraph.Step(view, txgraph.Event{
+		Kind:    txgraph.EvRebroadcastVerdict,
+		ID:      root,
+		Verdict: txgraph.VerdictMissingInputs,
 	})
 
+	// The parent's own fate decides this tx's.
+	if len(effs) == 0 {
+		return rejectErr
+	}
+
+	invalidated, err := w.performDeadTxEffects(ctx, tx, effs)
 	switch {
-	// The row was confirmed, removed or made terminal after the snapshot
-	// was read, so there is nothing left to invalidate.
-	case errors.Is(err, db.ErrInvalidateTx),
-		errors.Is(err, db.ErrTxNotFound):
-
-		return nil
-
 	case err != nil:
-		return errors.Join(rejectErr, fmt.Errorf("invalidate tx %v: %w",
-			txHash, err))
+		return errors.Join(rejectErr, err)
+
+	// The row was confirmed, removed or made terminal after the view was
+	// read, so there was nothing left to invalidate.
+	case !invalidated:
+		return nil
 	}
 
 	log.Infof("Marked unmined tx %v failed: backend reports its inputs "+
-		"missing or spent: %v", txHash, rejectErr)
+		"missing or spent: %v", tx.TxHash(), rejectErr)
 
 	return nil
 }
