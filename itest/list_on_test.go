@@ -402,6 +402,14 @@ var allTestCases = []*testCase{
 		TestFunc: testWalletSyncCoinbasePayments,
 	},
 	{
+		Name:     "wallet sync pruned catch up",
+		TestFunc: testWalletSyncPrunedCatchUp,
+	},
+	{
+		Name:     "wallet sync pruned catch up filters",
+		TestFunc: testWalletSyncPrunedCatchUpFilters,
+	},
+	{
 		Name:     "signer derive pubkey paths",
 		TestFunc: testSignerDerivePubKeyPaths,
 	},

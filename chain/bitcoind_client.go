@@ -1659,19 +1659,45 @@ func (c *BitcoindClient) GetBlocks(hashes []chainhash.Hash) (
 	// Use the pool's ordinary path for a single batch, including empty
 	// inputs, which retain the pool's existing error behavior.
 	if len(hashes) <= maxGetBlocksRPCBatchSize {
-		return c.batchClients.getBlocks(hashes)
+		return c.getBlockBatch(hashes)
 	}
 
 	// Wait for each isolated batch before queuing the next and discard the
 	// accumulated blocks if any chunk fails.
 	blocks := make([]*wire.MsgBlock, 0, len(hashes))
 	for chunk := range slices.Chunk(hashes, maxGetBlocksRPCBatchSize) {
-		batch, err := c.batchClients.getBlocks(chunk)
+		batch, err := c.getBlockBatch(chunk)
 		if err != nil {
 			return nil, err
 		}
 
 		blocks = append(blocks, batch...)
+	}
+
+	return blocks, nil
+}
+
+// getBlockBatch fetches one batch of full blocks in hash order. The batched
+// getblock call cannot serve blocks a pruned backend has discarded, so when
+// it reports one, the batch is fetched again block by block through
+// BitcoindConn.GetBlock, which requests pruned blocks from the backend's peers.
+func (c *BitcoindClient) getBlockBatch(hashes []chainhash.Hash) (
+	[]*wire.MsgBlock, error) {
+
+	blocks, err := c.batchClients.getBlocks(hashes)
+	if err == nil || !isBlockPrunedErr(err) {
+		return blocks, err
+	}
+
+	blocks = make([]*wire.MsgBlock, 0, len(hashes))
+	for i := range hashes {
+		block, err := c.chainConn.GetBlock(&hashes[i])
+		if err != nil {
+			return nil, fmt.Errorf("get block %v: %w", hashes[i],
+				err)
+		}
+
+		blocks = append(blocks, block)
 	}
 
 	return blocks, nil

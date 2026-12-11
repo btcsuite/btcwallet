@@ -183,6 +183,17 @@ func (h *HarnessTest) CreateTestAccount(w *wallet.Wallet,
 func (h *HarnessTest) ReloadWallet(current *wallet.Wallet) *wallet.Wallet {
 	h.Helper()
 
+	return h.ReloadWalletAfter(current, nil)
+}
+
+// ReloadWalletAfter reloads current like ReloadWallet, but runs offline, when
+// non-nil, after the old Manager has stopped and before the replacement
+// starts. A case uses it to change the chain while the wallet is closed.
+func (h *HarnessTest) ReloadWalletAfter(current *wallet.Wallet,
+	offline func()) *wallet.Wallet {
+
+	h.Helper()
+
 	require.NotNil(h, current, "cannot reload nil wallet")
 
 	h.mu.Lock()
@@ -222,6 +233,10 @@ func (h *HarnessTest) ReloadWallet(current *wallet.Wallet) *wallet.Wallet {
 	require.True(
 		h, h.ReleaseManager(manager), "failed to release wallet manager",
 	)
+
+	if offline != nil {
+		offline()
+	}
 
 	manager = h.NewWalletManager()
 	wallets, err := manager.Start(ctx)

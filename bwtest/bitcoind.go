@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +87,15 @@ type BitcoindBackend struct {
 
 	// cmdCancel cancels the process context to unblock shutdown paths.
 	cmdCancel context.CancelFunc
+
+	// pruned starts the daemon in manual pruning mode with small regtest
+	// block files, so a case can prune blocks with pruneblockchain. Core
+	// rejects -txindex in pruned mode, so it is dropped.
+	pruned bool
+
+	// noBlockFilterIndex disables the compact filter index, so wallets must
+	// fall back to full block scans.
+	noBlockFilterIndex bool
 }
 
 // NewBitcoindBackend creates a new BitcoindBackend.
@@ -139,6 +149,25 @@ func (b *BitcoindBackend) Name() string {
 	return backendBitcoind
 }
 
+// indexArgs returns the pruning and index flags for the daemon. Manual
+// pruning (-prune=1) lets a case pick the prune height, and -fastprune keeps
+// regtest block files small enough that a few hundred blocks span several
+// files. Core rejects -txindex when pruning.
+func (b *BitcoindBackend) indexArgs() []string {
+	var args []string
+	if b.pruned {
+		args = append(args, "-prune=1", "-fastprune")
+	} else {
+		args = append(args, "-txindex")
+	}
+
+	if !b.noBlockFilterIndex {
+		args = append(args, "-blockfilterindex=1")
+	}
+
+	return args
+}
+
 // Start launches the backend daemon without Core wallet resources.
 func (b *BitcoindBackend) Start() error {
 	return b.start(true)
@@ -183,8 +212,7 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		// handshake.
 		"-v2transport=0",
 
-		// Enable wallet-required indexing and RPC auth.
-		"-txindex",
+		// Enable RPC auth.
 		fmt.Sprintf("-disablewallet=%d", walletFlag),
 		"-rpcauth=" + bitcoindRPCAuthorization,
 		fmt.Sprintf("-rpcport=%d", b.rpcPort),
@@ -193,7 +221,6 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		// Use ZMQ notifications (blocks + txs) for low-latency chain updates.
 		"-zmqpubrawblock=" + b.zmqBlockHost,
 		"-zmqpubrawtx=" + b.zmqTxHost,
-		"-blockfilterindex=1",
 
 		// Reduce resource usage for test environments.
 		//
@@ -203,6 +230,8 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		fmt.Sprintf("-maxconnections=%d", bitcoindMaxConnections),
 		fmt.Sprintf("-maxmempool=%d", bitcoindMaxMempoolMB),
 	}
+
+	args = append(args, b.indexArgs()...)
 
 	cmdCtx, cmdCancel := context.WithCancel(context.Background())
 	b.cmdCancel = cmdCancel
@@ -442,12 +471,18 @@ func (b *BitcoindBackend) NewChainClient(ctx context.Context) (chain.Interface,
 	// Create a fresh chain connection for each subtest.
 	host := fmt.Sprintf("127.0.0.1:%d", b.rpcPort)
 	cfg := &chain.BitcoindConfig{
-		ChainParams:        harnessNetParams,
-		Host:               host,
-		User:               bitcoindRPCUser,
-		Pass:               bitcoindRPCPass,
-		Dialer:             nil,
-		PrunedModeMaxPeers: 0,
+		ChainParams: harnessNetParams,
+		Host:        host,
+		User:        bitcoindRPCUser,
+		Pass:        bitcoindRPCPass,
+		// The pruned block dispatcher only runs against a pruned daemon.
+		// It dials the daemon's outbound peers, which is the shared miner.
+		Dialer: func(addr string) (net.Conn, error) {
+			var d net.Dialer
+
+			return d.DialContext(context.Background(), "tcp", addr)
+		},
+		PrunedModeMaxPeers: 1,
 		// ZMQ endpoints are passed in the same block/tx order used by the
 		// daemon startup flags above.
 		ZMQConfig: &chain.ZMQConfig{

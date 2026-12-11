@@ -71,6 +71,10 @@ type HarnessTest struct {
 	// subtest.
 	WalletDBSource string
 
+	// SyncMethod selects the synchronization strategy passed to Managers
+	// created by this subtest harness. The zero value keeps SyncMethodAuto.
+	SyncMethod wallet.SyncMethod
+
 	// dbType is the configured wallet database backend.
 	dbType string
 
@@ -240,6 +244,7 @@ func (h *HarnessTest) newWalletManager(maxConnections int) *wallet.Manager {
 		DataSource:              h.WalletDBSource,
 		ChainParams:             *h.NetParams(),
 		ChainSource:             h.ChainClient,
+		SyncMethod:              h.SyncMethod,
 		RecoveryWindow:          defaultWalletRecoveryWindow,
 		WalletSyncRetryInterval: defaultWalletSyncRetryInterval,
 		KVDBPubPassphrase:       []byte(defaultPubPass),
