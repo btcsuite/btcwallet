@@ -20,6 +20,9 @@ The traces answer three questions, in this order:
    (understatement), and a payment whose unrecorded parent dies
    (overstatement, every rule). The #1631 verdict heals the latter, and is
    itself wrong when the backend merely dropped a live parent.
+4. What does a reorg do? It revives transactions the store marked Replaced,
+   which the store never revisits: a revived payment is hidden, its child
+   refused, and a wallet coin it spends listed as a phantom.
 
 ## Cast
 
@@ -618,7 +621,83 @@ theorem recorded_parent_guard_keeps_phantom :
       (recordedParentGuard ++ [.block [q8], .rebroadcast r8.id])).agrees owned = true := by
   decide +kernel
 
-/-! ## 5. Ingest validity
+/-! ## 5. Reorgs
+
+A disconnect unmines the tip block's rows and keeps their statuses
+(`trg_disconnect_transactions_before_block_delete`). A row the block's
+transactions had Replaced or Failed stays so, although its transaction is
+live again in the spec. The store invariant's `dead` field fails here, and
+both failure directions follow.
+
+### A replaced payment is not revived, and its child is refused
+
+1. `fund 0` confirms.
+2. tx1 pays the wallet from `A`; recorded.
+3. tx2 replaces tx1; recorded (it spends the watched `A`).
+4. tx2 confirms; tx1 becomes Replaced.
+5. The block disconnects. tx2 returns to the mempool; tx1 is live again.
+6. `k1 = {tx1:0}` spends the wallet's revived coin. `has_invalid_parent`
+   refuses it: its recorded parent tx1 is Replaced.
+7. (Extension) tx1 and `k1` confirm in the new chain.
+
+After step 5 the store hides `2:0`, a live coin (understated, which is
+safe). After step 6 it also misses `k1`. Step 7 heals both: tx1's Replaced
+row is reused, and `k1`, which pays the wallet, is delivered and recorded
+as confirmed. If instead tx2 confirms again, the store is exact at once. -/
+
+/-- A wallet spend of tx1's output. -/
+def k1 : Tx := ⟨4, [⟨2, 0⟩], [⟨1, 800⟩]⟩
+
+/-- The trace through the disconnect. -/
+def replacementDisconnected : List Event :=
+  [.block [fund 0], .mempool tx1, .mempool tx2, .block [tx2], .disconnect]
+
+theorem replacement_disconnected_payment_stays_replaced :
+    (Sys.run .ownedBranch owned replacementDisconnected).store.utxos owned = [] ∧
+    (Sys.run .ownedBranch owned replacementDisconnected).world.specUtxos owned
+      = [⟨2, 0⟩] ∧
+    (Sys.run .ownedBranch owned (replacementDisconnected ++ [.mempool k1])).store.rows.length
+      = 2 ∧
+    (Sys.run .ownedBranch owned (replacementDisconnected ++ [.mempool k1])).world.specUtxos
+      owned = [⟨4, 0⟩] ∧
+    (Sys.run .ownedBranch owned
+      (replacementDisconnected ++ [.mempool k1, .block [tx1, k1]])).agrees owned = true ∧
+    (Sys.run .ownedBranch owned (replacementDisconnected ++ [.block [tx2]])).agrees owned
+      = true := by
+  decide +kernel
+
+/-! ### A revived spend of a wallet coin is a phantom
+
+1. `fund 0` and `wr` (a wallet coin `140:0`) confirm.
+2. `j1 = {140:0, A}` pays a third party; recorded (it spends a credit).
+3. `j2 = {A}` replaces `j1`; recorded (it spends the watched `A`).
+4. `j2` confirms; `j1` becomes Replaced and stops claiming `140:0`.
+5. The block disconnects; `j1` is live again and still spends `140:0`.
+
+After step 4 the store is exact: `140:0` is a coin again. After step 5 it
+still lists `140:0`, while the live `j1` spends it: a phantom, under every
+rule, until `j1` or `j2` confirms. -/
+
+/-- A confirmed wallet coin `140:0`. -/
+def wr : Tx := ⟨140, [], [⟨1, 1000⟩]⟩
+/-- A joint spend of the wallet coin and the payer's `A`. -/
+def j1 : Tx := ⟨141, [⟨140, 0⟩, A], [⟨3, 1900⟩]⟩
+/-- The payer's replacement on `A`. -/
+def j2 : Tx := ⟨142, [A], [⟨2, 950⟩]⟩
+
+/-- The trace through the disconnect. -/
+def revivedSpend : List Event :=
+  [.block [fund 0, wr], .mempool j1, .mempool j2, .block [j2], .disconnect]
+
+theorem replacement_disconnected_revived_spend_phantom :
+    (Sys.run .ownedBranch owned (revivedSpend.take 4)).agrees owned = true ∧
+    (Sys.run .ownedBranch owned revivedSpend).store.utxos owned = [⟨140, 0⟩] ∧
+    (Sys.run .ownedBranch owned revivedSpend).world.specUtxos owned = [] ∧
+    (Sys.run .allUnmined owned revivedSpend).phantomFree owned = false ∧
+    (Sys.run .ownedBranch owned (revivedSpend ++ [.block [j2]])).agrees owned = true := by
+  decide +kernel
+
+/-! ## 6. Ingest validity
 
 1. `fund 0` confirms.
 2. tx1 pays the wallet from `A`.
