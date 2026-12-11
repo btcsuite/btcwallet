@@ -880,19 +880,21 @@ type leanVerdict struct {
 	finding string
 }
 
-// leanShapeStall, leanShapeK1 and leanShapeK2 name the known divergence
-// shapes that end a replay. The stall is the missed-disconnect
+// leanShapeStall, leanShapeK1, leanShapeK2 and leanShapeK3 name the known
+// divergence shapes that end a replay. The stall is the missed-disconnect
 // regime: the store holds a block the chain lost and the block path fails,
 // which the model's plain step does not represent (Sys.blockErr,
 // Scenarios.lean missed_disconnect_stalls_block_path). K1
 // (leanKvdbOrphanChild) is kvdb recording a child whose parent it deleted as
 // Replaced or Failed. K2 (leanKvdbForeignConflict) is kvdb recording a
 // transaction that conflicts a confirmed row on a foreign input, which it
-// cannot see.
+// cannot see. K3 (leanKvdbAuthorConflict) is kvdb's CreateTx recording an
+// authored spend of a credit a confirmed row already spends.
 const (
 	leanShapeStall = "missed-disconnect stall"
 	leanShapeK1    = "kvdb K1: child of a deleted parent"
 	leanShapeK2    = "kvdb K2: foreign confirmed conflict"
+	leanShapeK3    = "kvdb K3: authored spend of a spent credit"
 )
 
 // replayOracle replays a trace from the oracle and classifies each step
@@ -964,8 +966,8 @@ func leanHistoryOnly(mm leanMismatches, model, store []leanWRow) bool {
 
 // kvdbShape classifies a kvdb step by the row kvdb holds and the model does
 // not: K1 when a parent of it is Replaced or Failed in the model (kvdb
-// deleted it), and K2 when it spends a foreign input a confirmed model row
-// spends.
+// deleted it), and K2 or K3 when it spends an input a confirmed model row
+// spends, K2 for a foreign input and K3 for a wallet credit.
 func (h *leanHarness) kvdbShape(model, store []leanWRow) string {
 	for _, r := range store {
 		if _, ok := modelRow(model, r.ID); ok {
@@ -988,8 +990,8 @@ func (h *leanHarness) kvdbShape(model, store []leanWRow) string {
 	return ""
 }
 
-// confirmedConflict returns K2 when tx spends an input that a confirmed
-// model row spends and that input is not a wallet credit.
+// confirmedConflict returns K2 or K3 when tx spends an input that a
+// confirmed model row spends, by whether that input is a wallet credit.
 func (h *leanHarness) confirmedConflict(model []leanWRow, tx leanWTx) string {
 	for _, other := range model {
 		if other.Block == nil {
@@ -1005,7 +1007,7 @@ func (h *leanHarness) confirmedConflict(model []leanWRow, tx leanWTx) string {
 			if int(in.Idx) < len(parent.Outs) &&
 				h.owned[parent.Outs[in.Idx].Script] {
 
-				continue
+				return leanShapeK3
 			}
 
 			return leanShapeK2
