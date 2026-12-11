@@ -919,7 +919,24 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 			unminedSpends[in.PreviousOutPoint] = struct{}{}
 
 			spender, ok := m.spends[in.PreviousOutPoint]
-			if !ok || spender == txid || !m.visible(spender, mined) {
+			if !ok || spender == txid {
+				continue
+			}
+
+			// The backend told the wallet this tx's inputs are gone
+			// after the conflicting spend confirmed, so its
+			// rebroadcast cleanup (btcwallet#1631) must have failed
+			// it, whether or not the wallet saw the spend.
+			if r.refusedAfter(txid, spender, m) &&
+				r.parentsSettled(ctx, tx) {
+
+				return r.fail("unmined wallet tx %v survived a "+
+					"missing-inputs verdict after canonical tx "+
+					"%v spent %v", txid, spender,
+					in.PreviousOutPoint)
+			}
+
+			if !m.visible(spender, mined) {
 				continue
 			}
 
@@ -1096,6 +1113,44 @@ func (r *dstRun) touchesWallet(tx *wire.MsgTx) bool {
 	}
 
 	return false
+}
+
+// refusedAfter reports whether the backend delivered a missing-inputs verdict
+// on tx that it computed after the block confirming spender joined the
+// canonical chain.
+func (r *dstRun) refusedAfter(tx, spender chainhash.Hash, m *dstModel) bool {
+	block, ok := m.confirmed[spender]
+	if !ok {
+		return false
+	}
+
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	return r.chain.refusedAfter(tx, block)
+}
+
+// parentsSettled reports whether every parent of tx the wallet has recorded
+// is confirmed. The rebroadcast cleanup leaves a tx with an unconfirmed
+// recorded parent, whatever that parent's status, to the parent's fate rather
+// than judging it by the verdict.
+func (r *dstRun) parentsSettled(ctx context.Context, tx *wire.MsgTx) bool {
+	for _, in := range tx.TxIn {
+		parent, err := r.w.store.GetTx(ctx, db.GetTxQuery{
+			WalletID: r.w.id,
+			Txid:     in.PreviousOutPoint.Hash,
+		})
+
+		switch {
+		case errors.Is(err, db.ErrTxNotFound):
+			continue
+
+		case err != nil, parent.Block == nil:
+			return false
+		}
+	}
+
+	return true
 }
 
 // late reports whether the wallet last received tx from the mempool stream

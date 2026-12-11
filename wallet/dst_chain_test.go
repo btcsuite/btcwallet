@@ -169,8 +169,8 @@ type simChain struct {
 	deliveredAt map[chainhash.Hash]int
 
 	// refusedAt maps each tx to the seq of the last acceptance check that
-	// refused it for missing inputs, the verdict the wallet's rebroadcast
-	// cleanup acts on (btcwallet#1631).
+	// refused it for missing inputs and whose reply was delivered, the
+	// verdict the wallet's rebroadcast cleanup acts on (btcwallet#1631).
 	refusedAt map[chainhash.Hash]int
 
 	// epoch numbers harness steps, and addedIn maps each mempool tx to
@@ -714,12 +714,16 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 
 	c.mu.Lock()
 
+	c.seq++
+	verdictSeq := c.seq
+
+	var refused []chainhash.Hash
+
 	results := make([]*btcjson.TestMempoolAcceptResult, len(txns))
 	for i, tx := range txns {
 		reason := c.acceptReason(tx)
 		if reason == chain.ErrMissingInputs.Error() {
-			c.seq++
-			c.refusedAt[tx.TxHash()] = c.seq
+			refused = append(refused, tx.TxHash())
 		}
 
 		results[i] = &btcjson.TestMempoolAcceptResult{
@@ -735,7 +739,23 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 	// chain may have moved, as a slow RPC round trip can.
 	c.stallReply("TestMempoolAccept")
 
+	// Record a refusal once its reply is delivered, stamped with the seq
+	// the verdict was computed at.
+	c.mu.Lock()
+	for _, txid := range refused {
+		c.refusedAt[txid] = verdictSeq
+	}
+	c.mu.Unlock()
+
 	return results, nil
+}
+
+// refusedAfter reports whether a missing-inputs verdict on tx, computed after
+// block joined the canonical chain, has been delivered. Caller holds c.mu.
+func (c *simChain) refusedAfter(tx, block chainhash.Hash) bool {
+	refused, ok := c.refusedAt[tx]
+
+	return ok && refused > c.connectedAt[block]
 }
 
 // SubmitPackage implements chain.Interface.
