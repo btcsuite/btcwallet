@@ -1189,6 +1189,35 @@ func (f *fuzzer) actRelease() {
 		args["outpoint"] = f.randOutpoint()
 	}
 	f.logf("release %s", jsonString(args))
+
+	// New treats a lease on an output a wallet transaction spends as
+	// gone (spentLeaseReason), so releasing it reports an unknown output
+	// where old succeeds.
+	op, _ := args["outpoint"].(string)
+	if f.spentByWallet()[op] {
+		oldR, newR := f.p.both("release", args)
+		if equivalent(oldR, newR) {
+			return
+		}
+		d := divergence{
+			Step: f.name("release"), Op: "release", Args: args,
+			Old: oldR, New: newR,
+		}
+		if oldR.OK && !newR.OK && slices.Contains(newR.Classes,
+			"wtxmgr.ErrUnknownOutput") {
+
+			d.Waiver = spentLeaseReason
+		}
+		f.p.mu.Lock()
+		f.p.divergences = append(f.p.divergences, d)
+		f.p.mu.Unlock()
+		if d.Waiver == "" {
+			f.t.Errorf("DIVERGENCE %s (release)\n  old: %s\n  "+
+				"new: %s", d.Step, summarize(oldR), summarize(newR))
+		}
+
+		return
+	}
 	f.p.same(f.name("release"), "release", args)
 }
 
