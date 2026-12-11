@@ -1,15 +1,28 @@
 import Formal.Wallet.Facts
 /-!
-# World invariants
+# 7. World invariants
+
+`Spec` guards each event with an acceptance check; this file shows that the
+checks keep the world a valid history (`WInv`), and how liveness moves under
+each step. `StoreInv` (next) builds the store invariant on top of `WInv`.
 
 Every world reachable through valid events is topologically numbered, has
 unique ids, references only existing transactions, and has a chain without
 double spends whose inputs are all confirmed. Liveness only shrinks when a
 block connects, and does not change for existing transactions when a mempool
-transaction arrives.
+transaction arrives. These two facts are what let the store invariant
+survive a step: a row that was dead stays dead, and a row that is live
+after a block was live before it.
 -/
 namespace Formal.Wallet
 namespace World
+
+/-! ## The validity invariant
+
+Each field is needed by a later proof: `ord` for every unfolding, `uniq` to
+identify a row's transaction with the world's transaction of that id,
+`refs` to find the parent of an input, `noDouble` and `closed` to rule out a
+chain that confirms a spend of an unconfirmed or spent output. -/
 
 /-- The well-formedness of a reachable world. -/
 structure WInv (w : World) : Prop where
@@ -117,7 +130,11 @@ theorem not_chainConflict_unconf (hw : WInv w) {x : Tx}
   simp only [hnc, Bool.false_or, Bool.and_eq_true] at hl
   simpa using hl.1
 
-/-! ## Accepting a mempool transaction -/
+/-! ## Accepting a mempool transaction
+
+The world gains a seen transaction. Old transactions keep their liveness
+(the newcomer is nobody's parent, and an unconfirmed transaction kills
+nothing), and the newcomer is live by the acceptance check. -/
 
 /-- The world after the backend accepts `t`. -/
 def addSeen (w : World) (t : Tx) : World :=
@@ -230,7 +247,11 @@ theorem addSeen_winv (hw : WInv w) {t : Tx} (ha : w.acceptsMempool t = true) :
   · exact hw.noDouble
   · exact hw.closed
 
-/-! ## Confirming a block transaction -/
+/-! ## Confirming a block transaction
+
+The world gains a chain transaction. Its competitors die, and so does
+everything built on them; nothing comes alive (`live_addChain`), which is
+the direction the store proofs need. -/
 
 /-- The world after `c` joins the chain. -/
 def addChain (w : World) (c : Tx) : World :=

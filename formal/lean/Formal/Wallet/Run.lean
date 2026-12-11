@@ -1,11 +1,15 @@
 import Formal.Wallet.Store
 /-!
-# Events, delivery and the sequential run
+# 4. Events, delivery and the sequential run
+
+`Spec` and `Store` each define a state; this file moves them together and
+is the last definitional file. `Scenarios` (next) runs concrete traces
+through it, and the invariant files prove properties of every trace.
 
 The world and the store move together. Each event updates the world, and the
 backend delivers the transactions that are relevant to the watch set the
 store implies at that moment (`relevant`), which the syncer records
-(`applyStoreTxBatch`).
+(`applyStoreTxBatch`, `wallet/wallet_syncer.go:1243`).
 
 Ingest-time validity: a mempool event takes effect only if the backend would
 accept the transaction (`World.acceptsMempool`), and a block keeps only the
@@ -28,6 +32,16 @@ this model.
 -/
 namespace Formal.Wallet
 
+/-! ## Events
+
+Five things can happen. Mempool arrivals and blocks are the backend's
+notifications. A disconnect is a reorg of depth one. A drop is the backend
+losing a mempool transaction without a replacement (an eviction or a
+restart); the spec ignores it, because a dropped transaction can still
+confirm, but the backend's rebroadcast verdict does not. A rebroadcast is
+the wallet's periodic retry of one unmined row, judged against the current
+mempool (#1631). -/
+
 /-- What happens in the world. -/
 inductive Event
   /-- The backend accepts `t` into its mempool. -/
@@ -48,6 +62,14 @@ structure Sys where
   store : Store
 deriving DecidableEq, Repr
 
+/-! ## Delivery
+
+The theorems quantify over the delivery so that they hold for every
+backend and every refresh timing, not just for the exact filter. A
+theorem proved only for `ruleDelivery` would say nothing about a backend
+that delivers more, and every real backend does (bitcoind delivers whole
+blocks to the filter, neutrino matches scripts). -/
+
 /-- Which transactions the backend delivers to the syncer in a state. -/
 abbrev Delivery := Sys → Tx → Bool
 
@@ -56,6 +78,14 @@ def ruleDelivery (rule : WatchRule) (owned : List Script) : Delivery :=
   fun x t => relevant owned (x.store.watchSet owned rule) t
 
 namespace Sys
+
+/-! ## The step function
+
+A mempool event and each transaction of a block are applied only when
+valid; a delivered transaction is recorded with `recordUnmined` or
+`recordMined`. The block's transactions are applied in order, each one
+against the store the previous one produced, which is what one committed
+batch does in the syncer. -/
 
 /-- The empty system. -/
 def empty : Sys := ⟨World.empty, ⟨[]⟩⟩
@@ -131,6 +161,15 @@ def runFrom (rule : WatchRule) (owned : List Script) (x : Sys)
 /-- Run a trace from the empty system. -/
 def run (rule : WatchRule) (owned : List Script) (evs : List Event) : Sys :=
   runFrom rule owned empty evs
+
+/-! ## Comparing the store with the spec
+
+`phantomFree` is the safety property: the store lists no coin the spec does
+not have. A phantom is a coin the wallet may try to spend that is already
+spent by something that will or did confirm. `conservative` adds the
+spendable view; it is too strong for a safety target (the spec's contest
+check reads the whole mempool history, which the store never sees in full),
+so the safety theorem in `Safety` targets `specUtxos`. -/
 
 /-- The store agrees with the spec on both views: the wallet coins
 (`ListUnspent`, which callers such as lnd read) and the spendable coins

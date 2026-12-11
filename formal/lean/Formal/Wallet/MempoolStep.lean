@@ -1,17 +1,27 @@
 import Formal.Wallet.StoreInv
 /-!
-# The mempool step preserves the invariant
+# 9. The mempool step preserves the invariant
+
+The first of the step proofs; `Weakens`, `BlockStep` and `BlockInv` handle
+blocks. It corresponds to recording one unconfirmed transaction
+(`ApplyBatchTxWithOps` without a block, with `validateCreateTxInputs` at
+`wallet/internal/db/txstore_common.go:1297`).
 
 Recording a new unconfirmed transaction appends one unmined row that no
-existing row references, so every existing row keeps its eligibility, its
-ancestors and its ownership. The new row's branch is made of live
-transactions, because the backend only accepts a transaction that can still
-confirm.
+existing row references (its id is fresh), so every existing row keeps its
+eligibility, its ancestors and its ownership. The new row's branch is made
+of live transactions, because the backend only accepts a transaction that
+can still confirm. The validation in `recordUnmined` never rejects an
+accepted transaction under the invariant (`recordUnmined_push`): a parent
+that is ineligible is dead, and a dead parent would make the transaction
+dead too.
 -/
 namespace Formal.Wallet
 open World Store
 
 namespace Store
+
+/-! ## Appending a row nobody references -/
 
 /-- Append a row. -/
 def push (s : Store) (r : Row) : Store := ⟨s.rows ++ [r]⟩
@@ -113,6 +123,8 @@ end push
 end Store
 
 variable {owned : List Script} {w : World} {s : Store}
+
+/-! ## The step -/
 
 theorem Inv0.noref (h : Inv0 owned w s) {t : Tx} (hfr : w.fresh t.id = true) :
     ∀ r ∈ s.rows, ∀ op ∈ r.tx.ins, op.txid ≠ t.id := by

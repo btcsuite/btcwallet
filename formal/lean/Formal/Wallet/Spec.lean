@@ -1,6 +1,13 @@
 import Formal.Wallet.Basic
 /-!
-# The ideal wallet view (the spec)
+# 2. The world and the ideal wallet view (the spec)
+
+`Basic` gave transactions; this file gives the world they live in and the
+view of it an ideal wallet would hold. `Store` (next) models what the
+wallet actually holds, and everything after compares the two. The spec has
+no Go counterpart: it is the reference the store's SQL is judged against,
+following the definitions of ADR 0018
+(`docs/developer/adr/0018-unconfirmed-transaction-candidates.md`).
 
 The spec is a pure function of the world: the canonical chain (flattened, in
 block order) and the set of unconfirmed transactions the network has shown
@@ -32,6 +39,16 @@ blocks, so that a block can be disconnected.
 -/
 namespace Formal.Wallet
 
+/-! ## The world
+
+The world has four parts. `chain` and `seen` are the facts: what confirmed,
+and every unconfirmed transaction the backend ever accepted. `seen` is
+append-only, because a transaction that left the mempool is still a
+transaction that may confirm; dropping it would make the spec forget a
+spend that can still happen. `pool` and `blocks` are the backend's
+bookkeeping: the current mempool (used only for rebroadcast verdicts, see
+the end of this file) and the block sizes (used only to disconnect). -/
+
 /-- The world the wallet observes. -/
 structure World where
   /-- The canonical chain, flattened in block order. -/
@@ -49,6 +66,8 @@ namespace World
 /-- The empty world. -/
 def empty : World := ⟨[], [], [], []⟩
 
+/-! ## Lookups -/
+
 /-- `confirmed w id` holds when a transaction with this id is on the chain. -/
 def confirmed (w : World) (id : TxId) : Bool := w.chain.any (·.id == id)
 
@@ -65,6 +84,18 @@ def find (w : World) (id : TxId) : Option Tx := w.all.find? (·.id == id)
 def chainConflict (w : World) (t : Tx) : Bool :=
   w.chain.any fun c => c.conflicts t
 
+/-! ## Liveness
+
+A transaction is live when it can still confirm on some extension of the
+current chain. It is confirmed, or no chain transaction spends one of its
+inputs and every parent is known and live. Two live unconfirmed
+transactions may conflict: the network has not decided between them yet,
+so neither is dead. Killing the loser of an unconfirmed race early would
+make the spec drop a coin that may yet confirm.
+
+The recursion follows parents, whose ids are smaller, so `t.id + 1` is
+enough fuel; `Facts.live_unfold` removes the fuel. -/
+
 /-- Liveness with explicit fuel. -/
 def liveF : Nat → World → Tx → Bool
   | 0, _, _ => false
@@ -78,6 +109,15 @@ def liveF : Nat → World → Tx → Bool
 /-- `t` can still confirm on an extension of the canonical chain. The fuel is
 the id: parents have smaller ids. -/
 def live (w : World) (t : Tx) : Bool := liveF (t.id + 1) w t
+
+/-! ## The ideal views
+
+A wallet coin is an owned output of a live transaction that nothing live
+spends. Spends by dead transactions do not count, which is exactly what
+the store gets wrong in #1620: a replaced spend keeps claiming the coin.
+The spendable view also drops coins whose unconfirmed creator is in a race
+(`contested`), which mirrors `HasConflictingTx` in the stores. The balance
+sums the spendable view. -/
 
 /-- The live unconfirmed transactions. -/
 def liveUnconf (w : World) : List Tx := w.unconf.filter w.live
@@ -120,7 +160,21 @@ def valueOf (w : World) (op : OutPoint) : Nat :=
 def specBalance (w : World) (owned : List Script) : Nat :=
   ((w.specSpendable owned).map w.valueOf).sum
 
-/-! ## Ingest-time validity -/
+/-! ## Ingest-time validity
+
+The step function in `Run` applies an event only when the world would
+accept it, so every reachable world is a valid Bitcoin history (`WInv` in
+`WorldInv`). Without this, a trace could confirm two spends of one coin,
+and no store could agree with the spec, so every theorem would need a
+validity hypothesis of its own.
+
+* A mempool transaction needs inputs, a fresh id, inputs that refer to
+  existing outputs of smaller ids, and must be live. It may conflict a
+  pool transaction: that is a replacement, and both stay in `seen`.
+* A block transaction must not be confirmed yet, must be the transaction
+  `seen` holds under its id (if any), and must spend only confirmed,
+  unspent outputs. A block whose transactions spend each other is applied
+  transaction by transaction in block order, which is the same thing. -/
 
 /-- No transaction in the world has this id. -/
 def fresh (w : World) (id : TxId) : Bool := !w.all.any (·.id == id)
@@ -146,6 +200,15 @@ def acceptsBlockTx (w : World) (c : Tx) : Bool :=
     w.refsOk c &&
     c.ins.all fun op => w.confirmed op.txid && !w.chain.any (·.spends op)
 
+/-! ## The backend's mempool
+
+`pool` follows the backend's mempool policy closely enough for the
+rebroadcast verdict: accepting a transaction evicts its conflicts and their
+descendants (`removeRecursive` in Bitcoin Core), confirming one evicts it and
+its conflicts, and `drop` stands for an eviction or a restart that loses an
+unconfirmed transaction. Only `drop` can remove a live transaction without
+a replacement, which is how the orphan scenarios arise. -/
+
 /-- Remove pool transactions matching `bad` and, transitively, their pool
 descendants (`removeRecursive`). -/
 def evictF : Nat → List Tx → (Tx → Bool) → List Tx
@@ -170,7 +233,15 @@ def poolConfirm (w : World) (c : Tx) : List Tx :=
 def poolDrop (w : World) (id : TxId) : List Tx :=
   evictF w.pool.length w.pool (·.id == id)
 
-/-! ## The backend's `testmempoolaccept` verdict -/
+/-! ## The backend's `testmempoolaccept` verdict
+
+`chain/bitcoind_client.go:324` (`TestMempoolAccept`) maps the backend's
+refusal to `chain.ErrMissingInputs` or `ErrMissingInputsOrSpent` when an
+input is neither an unspent confirmed output nor an output of a mempool
+transaction. The verdict reads `pool`, not `seen`: the backend does not
+know about transactions it dropped. That difference between `pool` and the
+live part of `seen` is the whole reason the #1631 verdict can be wrong
+(`Rebroadcast`). -/
 
 /-- The backend can see `op` as spendable: an unspent confirmed output, or an
 output of a mempool transaction. -/

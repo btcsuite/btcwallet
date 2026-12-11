@@ -1,17 +1,37 @@
 import Formal.Wallet.BlockInv
 /-!
-# Safety: no phantom coin
+# 13. Safety: no phantom coin
+
+`BlockInv` proved that the invariant holds after every trace; this file
+draws the consequence a user cares about. `Rebroadcast` (next) extends the
+invariant to the #1631 verdict.
 
 Under the invariant, every wallet coin the store lists is a spec coin,
 provided the store holds every unconfirmed parent of its eligible unmined
-rows (`Closed`). The closure hypothesis is what the U2 and orphan scenarios
-violate: a recorded child of an unrecorded, dead foreign parent stays
-eligible, because nothing in the store says its parent died.
+rows (`Closed`). The closure hypothesis is what the payment-parent and
+orphan scenarios violate: a recorded child of an unrecorded, dead foreign
+parent stays eligible, because nothing in the store says its parent died.
+
+The proof has two halves. A listed coin is unspent in the spec
+(`Inv0.not_spent`): a confirmed spender is a confirmed row, a live
+unconfirmed spender is an eligible row, and either would claim it. Its
+creator is live in the spec (`Inv.live_of_branch`): a confirmed creator is
+on the chain, and an unconfirmed one is an eligible owned row, whose
+ancestry is recorded (by `Closed`) and free of confirmed competitors (by
+`main`).
+
+The target is `specUtxos`, not `specSpendable`. In the trace of
+`Scenarios.replacement_first_every_rule_overselects` every rule lists `2:0` as
+spendable while the spec calls it contested: tx2 arrived before tx1 and was
+not relevant then, so no store holds it. The spendable view is a policy on
+top of the coins; the coins are what must not be wrong.
 -/
 namespace Formal.Wallet
 open World Store
 
 variable {owned : List Script} {w : World} {s : Store}
+
+/-! ## Closure -/
 
 /-- Every unconfirmed parent of an eligible unmined row is itself a row. -/
 def Closed (w : World) (s : Store) : Prop :=
@@ -27,6 +47,8 @@ theorem mem_specUtxos (w : World) (owned : List Script) (op : OutPoint) :
     op ∈ w.specUtxos owned ↔ ∃ t ∈ w.all, w.live t = true ∧
       op ∈ t.ownedOutPoints owned ∧ w.spent op = false := by
   simp [specUtxos, List.mem_filter, List.mem_flatMap, and_assoc]
+
+/-! ## Listed creators are live -/
 
 /-- An unmined live-status parent of a row on an unmined branch is on the
 branch. -/
@@ -116,6 +138,8 @@ theorem Inv.live_of_branch (h : Inv owned w s) (hc : Closed w s) :
         rw [← hqp]
         exact ih q hq (by omega) hqb hqe hqo
 
+/-! ## Listed coins are unspent -/
+
 /-- A coin the store lists as unclaimed is unspent in the spec: a confirmed
 spender is a confirmed row (confirmed completeness) and a live unconfirmed
 spender is an eligible row (`mpSpend`), and either claims the coin. -/
@@ -151,6 +175,8 @@ theorem Inv0.not_spent (h : Inv0 owned w s) {r : Row} (hr : r ∈ s.rows) {op : 
       apply hclaim q hq _ (hqu ▸ hop)
       simp only [eligible_eq, Bool.and_eq_true] at he
       simp [claimCounts, he.1, eligible_eq, he.2]
+
+/-! ## The safety theorems -/
 
 /-- Safety: under the invariant and closure, every wallet coin the store
 lists is a spec wallet coin. -/

@@ -1,21 +1,38 @@
 import Formal.Wallet.WorldInv
 /-!
-# Store invariants: definitions, store facts, and the mempool step
+# 8. The store invariant
 
-`Inv owned w s` bundles what holds of the store in every reachable state of
-a trace of mempool and block events:
+`WorldInv` made the world well formed; this file states what the store
+keeps true about its relation to the world in every reachable state, and
+the store-side facts the step proofs share. `MempoolStep`, `Weakens`,
+`BlockStep` and `BlockInv` (next) prove each step preserves it, and
+`Safety` derives the no-phantom theorem from it.
+
+`Inv0 owned w s` holds of every store under any delivery that covers the
+credits (master's watch set):
 
 * the rows are world transactions with unique ids, and confirmed rows are on
   the chain and Published;
-* a Replaced or Failed row is dead in the spec (`dead`);
-* every live seen transaction that pays the wallet is recorded (`rec`);
-* no eligible unmined row on an owned branch has a confirmed competitor
-  (`main`). This is the watch-sufficiency property.
+* a Replaced or Failed row is dead in the spec (`dead`), so the store never
+  forgets a live claim;
+* every live seen payment to the wallet is a row (`recorded`);
+* every confirmed payment, and every confirmed spend of a wallet coin, is a
+  confirmed row (`ccPay`, `ccSpend`: confirmed completeness);
+* every live unconfirmed spend of a wallet coin is a row (`mpSpend`).
+
+`Inv` adds watch sufficiency (`main`): no eligible unmined row on an owned
+branch has a confirmed competitor. It needs a delivery that covers the
+owned-branch watch set (`BranchDelivery`); master's delivery does not, and
+the #1620 scenario is the counterexample.
 -/
 namespace Formal.Wallet
 open World
 
 namespace Store
+
+/-! ## Membership in the store's views
+
+Propositional forms of the Boolean views of `Store`. -/
 
 theorem confirmedConflict_iff (s : Store) (t : Tx) :
     s.confirmedConflict t = true ↔ ∃ o ∈ s.rows, o.block.isSome = true ∧ o.tx.conflicts t = true := by
@@ -50,6 +67,15 @@ theorem mem_creditArm (s : Store) (owned : List Script) (op : OutPoint) :
 end Store
 
 open Store
+
+/-! ## Deliveries that cover a watch set
+
+The step proofs never look at a rule. They assume a delivery covers either
+the credits (`CreditDelivery`) or the credits plus the inputs of every
+eligible unmined row on an owned branch (`BranchDelivery`, through
+`branchArm`). `CoversBranches` says a rule's watch set contains
+`branchArm`; it holds for owned branches, for #1632 and for owned branches
+plus conflicters, which is how one theorem covers all three. -/
 
 /-- The owned-branch arm: credits plus foreign inputs of owned branches. -/
 def branchArm (s : Store) (owned : List Script) : List OutPoint :=
@@ -114,6 +140,8 @@ theorem ruleDelivery_credit (owned : List Script) (rule : WatchRule) :
   intro op hop
   cases rule <;> simp [Store.watchSet, hop]
 
+/-! ## The invariant -/
+
 /-- The store invariant that holds under every rule. -/
 structure Inv0 (owned : List Script) (w : World) (s : Store) : Prop where
   world : WInv w
@@ -145,6 +173,13 @@ theorem inv_empty (owned : List Script) : Inv owned World.empty ⟨[]⟩ := by
   refine ⟨⟨empty_winv, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩ <;> simp [World.empty]
 
 variable {owned : List Script} {w : World} {s : Store}
+
+/-! ## Consequences shared by the step proofs
+
+The key one is `dead_of_not_eligible`: an ineligible row is dead in the
+spec. Eligibility can fail only through a non-live status (dead by `dead`),
+a confirmed competitor (dead because a chain transaction conflicts it), or
+an ineligible recorded parent (dead by induction on the id). -/
 
 theorem Inv0.ordered (h : Inv0 owned w s) : s.Ordered :=
   fun r hr => h.world.ord r.tx (h.rows r hr)

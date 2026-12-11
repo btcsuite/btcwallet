@@ -1,14 +1,26 @@
 import Formal.Wallet.Run
 /-!
-# Basic facts: list helpers, conflicts, and the id-fuelled walks
+# 6. Basic facts: list helpers, conflicts, and the id-fuelled walks
+
+From here on the files prove properties of every trace rather than check
+particular ones. This file has no Go counterpart; it makes the definitions
+of `Spec` and `Store` usable in proofs. `WorldInv` and `StoreInv` (next)
+state the invariants on top of it.
 
 The ancestry walks (`World.liveF`, `Store.badAncF`, `Store.unminedAncF`) take
 the id plus one as fuel. Under the topological numbering (every input refers
 to a smaller id) any fuel above the id gives the same answer, so each walk
 satisfies its one-step unfolding equation. Later proofs only use the
-unfolding equations.
+unfolding equations, never the fuel, which is why a change of fuel in a
+definition would touch only this file.
 -/
 namespace Formal.Wallet
+
+/-! ## List helpers and transaction predicates
+
+Congruence lemmas for `all`, `any` and `flatMap` that only need the two
+functions to agree on members of the list, and the propositional forms of
+`spends`, `conflicts` and `ownedOutPoints`. -/
 
 theorem all_congr' {α} {l : List α} {f g : α → Bool}
     (h : ∀ x ∈ l, f x = g x) : l.all f = l.all g := by
@@ -65,7 +77,11 @@ theorem Tx.mem_ownedOutPoints (owned : List Script) (t : Tx) (op : OutPoint) :
     · exact (List.getElem?_eq_some_iff.mp ho).1
     · rw [ho]; simp only [hs, ite_true]; cases op; simp_all
 
-/-! ## The world -/
+/-! ## The world
+
+`Ordered` is the topological numbering. Under it, `live_unfold` states
+liveness as one step of its own definition, with `live` in place of the
+fuelled walk on the parents. -/
 
 namespace World
 
@@ -139,7 +155,14 @@ theorem live_unfold (w : World) (hord : w.Ordered) (t : Tx)
 
 end World
 
-/-! ## The store -/
+/-! ## The store
+
+The same for the store's walks. `bad` is the canonical-fuel badness of a
+row, so eligibility reads as "live status, and confirmed or not bad"
+(`eligible_eq`), and `bad_unfold` is one step of the
+`eligible_transactions` recursion. `unminedAnc` is the canonical
+`conflict_affected_transactions` walk, and `mem_unminedAnc` characterises
+membership in it. -/
 
 namespace Store
 

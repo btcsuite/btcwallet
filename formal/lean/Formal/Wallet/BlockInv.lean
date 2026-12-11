@@ -1,11 +1,43 @@
 import Formal.Wallet.BlockStep
 /-!
-# The block step preserves the invariant: the proof
+# 12. The block step preserves the invariant
+
+With `Weakens` and the row-map form of `handleTxConflicts` from `BlockStep`,
+this file proves that one valid block transaction keeps `Inv`, then lifts
+that to whole blocks and to whole traces of mempool, block and drop events
+(`run_inv`). `Safety` (next) turns the invariant into the no-phantom
+theorem.
+
+The proof follows the three ways `recordMined`
+(`wallet/internal/db/txstore_common.go`, `checkReuseCreateTx` at `:1057`
+and `handleTxConflicts` at `:1247`) can go:
+
+* `c` is not delivered. Then it spends no watched outpoint, so it competes
+  with no eligible owned-branch row and spends no wallet coin; the store is
+  unchanged and the world change only kills transactions.
+* `c` has an unmined row (case E). The row is confirmed in place. Its status
+  was live, because `c` is live and a non-live row is dead (`dead`).
+* `c` has no row (case N). A confirmed row is pushed. No row can spend an
+  owned output of `c`: such a spender would make `c` a live seen payment,
+  which `recorded` says is a row.
+
+In both delivered cases the result of the first write is a weakening with
+only `c.id` newly confirmed, and `handleConflicts_inv` finishes: the rows
+that lose their live status are competitors of `c` and their descendants,
+all dead, and every surviving eligible owned-branch row was one before.
+The two remaining shapes of `recordMined` (an already confirmed row, a
+confirmed conflict) are ruled out by ingest validity.
 -/
 namespace Formal.Wallet
 open World Store
 
 variable {owned : List Script} {w : World} {s : Store}
+
+/-! ## Case: `c` is not delivered
+
+The first lemma is where `BranchDelivery` is used: every input of an
+eligible unmined owned-branch row is in `branchArm`, so a confirmed
+competitor of such a row would have been delivered. -/
 
 /-- An input of an eligible unmined row on an owned branch is in the
 owned-branch arm. -/
@@ -160,6 +192,15 @@ theorem blockTx_not_delivered {deliver : Delivery} (hD : BranchDelivery owned de
       · simp at hd; subst hd
         obtain ⟨_, op, hop1, hop2⟩ := (Tx.conflicts_iff d r.tx).mp hdc
         exact absurd (h.branchArm_of_branch hr hb he hob hop2) (hrel.2 op hop1)
+
+/-! ## Handling the conflicts of a confirmed transaction
+
+Given the store `s1` after `c`'s row is confirmed, as a weakening of `s`,
+the conflict pass keeps the invariant. The demoted rows are dead: the roots
+conflict `c`, which is on the chain, and the descendants spend outputs of
+dead rows. Watch sufficiency transfers back through two weakenings to `s`;
+the one new confirmed competitor is `c`, and a row that conflicts `c` was
+demoted, so it is not eligible any more. -/
 
 /-- The descendant walk keeps its starting ids. -/
 theorem descendantsF_sub (s : Store) :
@@ -316,6 +357,8 @@ theorem handleConflicts_inv {w' : World} {s1 : Store} {c : Tx}
       rw [(chainConflict_iff _ _).mpr ⟨d, hd, hdc⟩] at hold
       cases hold
     · simp at hd; subst hd; rw [hnc] at hdc; cases hdc
+
+/-! ## The two delivered cases -/
 
 /-- A transaction paying an owned outpoint pays the wallet. -/
 theorem Tx.paysOwned_of_mem {owned : List Script} {t : Tx} {op : OutPoint}
@@ -602,6 +645,14 @@ theorem confirm_new (h : Inv owned w s) {c : Tx} (ha : w.acceptsBlockTx c = true
       have hm := (Store.find_spec hfa).1
       unfold ownsSomething at hown ⊢
       rwa [any_congr' (fun op hop => hcred a hm op hop)] at hown
+
+/-! ## From one transaction to whole traces
+
+The pool and the block sizes do not enter the invariant (`Inv.congr_world`),
+so the bookkeeping parts of a block event and the drop event keep it for
+free. Disconnects and rebroadcast verdicts are not covered here: a
+disconnect revives transactions, and a verdict can be wrong
+(`Rebroadcast`). -/
 
 /-- Liveness depends only on the chain and the seen set. -/
 theorem liveF_congr {w w' : World} (hc : w'.chain = w.chain) (hs : w'.seen = w.seen) :

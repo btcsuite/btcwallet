@@ -1,16 +1,34 @@
 import Formal.Wallet.Spec
 /-!
-# The SQL store, as a derivation of its queries
+# 3. The SQL store, as a derivation of its queries
 
-A store row is a recorded transaction with its status and block. Every view
-below is a Lean transcription of one SQL view or query (sqlite migrations
-000006/000007 and `queries/*.sql`); the README maps each to file:line.
+`Spec` said what the wallet should list; this file says what the SQL store
+does list. A store row is a recorded transaction with its status and block.
+Every view below is a Lean transcription of one SQL view or query, under
+`wallet/internal/sql/sqlite/` (migrations `000006_transactions.up.sql`,
+`000007_utxos.up.sql`, and `queries/*.sql`); PostgreSQL has the same views.
+The writes at the end (`recordUnmined`, `recordMined`, `invalidate`,
+`disconnect`) transcribe the store methods in
+`wallet/internal/db/txstore_common.go`. `Run` (next) decides which
+transactions reach these writes.
+
+The store is deliberately not a function of the world. It sees only what
+the backend delivered, and it keeps statuses that no later fact rewrites.
+Every bug the scenarios exhibit is a gap between a stale status here and
+the live view in `Spec`.
 
 Credits are the owned outputs of a recorded transaction (the `utxos` rows
 inserted at record time); inputs are the `tx_inputs` rows (all prevouts,
 foreign ones included).
 -/
 namespace Formal.Wallet
+
+/-! ## Rows and statuses
+
+`tx_status` has five values. Pending and Published are the live statuses:
+the row may still confirm and its spends count. Replaced and Failed are
+terminal history: the row stays (so a later confirmation can reuse it) but
+no longer claims its inputs. -/
 
 /-- `TxStatus`: 0 pending, 1 published, 2 replaced, 3 failed. Orphaned
 coinbase (4) is out of scope. -/
@@ -39,6 +57,16 @@ structure Store where
 deriving DecidableEq, Repr
 
 namespace Store
+
+/-! ## Eligibility (`eligible_transactions`, `000006:208`)
+
+A row is eligible when its status is live and, if unmined, no ancestor
+reached through unmined live-status rows is bad: non-live, or in conflict
+with a confirmed row. Eligibility is the store's stand-in for liveness. The
+two differ in exactly one way that matters: the store can only see
+ancestors it recorded. An unrecorded parent that died is invisible, so its
+recorded child stays eligible; that is the payment-parent and
+parent-dropped family in `Scenarios`. -/
 
 /-- Look up the row of a txid (`uidx_transactions_hash`). -/
 def find (s : Store) (id : TxId) : Option Row := s.rows.find? (·.tx.id == id)
@@ -71,6 +99,13 @@ def eligible (s : Store) (r : Row) : Bool :=
 /-- The rows in `eligible_transactions`. -/
 def eligibleRows (s : Store) : List Row := s.rows.filter s.eligible
 
+/-! ## Conflict marking (`conflict_affected_transactions`, `000006:264`)
+
+An eligible unmined row is conflict-affected when it or an unmined ancestor
+shares an input with another eligible unmined row. This is the store's
+`contested`, and `HasConflictingTx` reads it to keep such coins out of
+automatic selection. -/
+
 /-- The unmined live-status ancestors walked by
 `conflict_affected_transactions` (including the row itself). -/
 def unminedAncF : Nat → Store → Row → List Row
@@ -89,6 +124,14 @@ def conflictAffected (s : Store) (r : Row) : Bool :=
     (unminedAncF (r.tx.id + 1) s r).any fun a =>
       s.rows.any fun peer =>
         peer.block.isNone && s.eligible peer && peer.tx.conflicts a.tx
+
+/-! ## Coins and balance (`queries/utxos.sql:70`, `:158`)
+
+A wallet coin is an owned output of a counting row that no counting row
+spends. A row counts when its status is live and it is confirmed or
+eligible. So a coin is freed exactly when every spender stops counting:
+a spender that the store never learned is dead keeps the coin claimed. The
+spendable view and the balance also skip conflict-affected creators. -/
 
 /-- A row whose claim counts (`spender.tx_status IN (0, 1)` and confirmed or
 eligible), as in `LoadUtxoCacheRows` and `Balance`. -/
@@ -124,6 +167,16 @@ def valueOf (s : Store) (op : OutPoint) : Nat :=
 /-- Store balance: the `Balance` query with no filters. -/
 def balance (s : Store) (owned : List Script) : Nat :=
   ((s.spendable owned).map s.valueOf).sum
+
+/-! ## The watch set (`outputs_to_watch`, `000007:82`, and #1632's arm)
+
+What the backend delivers is decided by the watch set: owned scripts plus a
+list of outpoints. On master the outpoints are the credits of eligible rows
+not spent by a confirmed row (`creditArm`). #1632 adds the inputs of
+unmined rows that are not wallet credits (`foreignArm`), so that a
+transaction spending such an input (a replacement of a recorded row) is
+delivered and marks the row Replaced when it confirms. The rules under
+comparison differ only in which unmined rows contribute their inputs. -/
 
 /-- `op` is a wallet credit: a `utxos` row exists for it, whatever the
 status of its creator (the `NOT EXISTS utxos` guard of #1632's arm). -/
@@ -211,6 +264,18 @@ def relevant (owned : List Script) (W : List OutPoint) (t : Tx) : Bool :=
   t.paysOwned owned || t.ins.any W.contains
 
 namespace Store
+
+/-! ## Writes (`wallet/internal/db/txstore_common.go`)
+
+Recording an unconfirmed transaction inserts a Published row unless a
+recorded parent is ineligible or a confirmed row conflicts it
+(`validateCreateTxInputs`, `:1297`). Recording a confirmed transaction
+confirms an existing unmined row in place, whatever its status
+(`checkReuseCreateTx`, `:1057`), or inserts a new one, and then runs
+`handleTxConflicts` (`:1247`): unmined live-status conflicters become
+Replaced and their unmined descendants Failed. Invalidation (#1631) fails a
+row and its descendants. Disconnect unmines a block's rows and keeps their
+statuses, so a Replaced row is not revived. -/
 
 /-- The rows that descend from `roots` through unmined live-status rows
 (`CollectDescendantTxIDs` over `ListUnminedTxRecords`), with fuel. -/

@@ -1,13 +1,32 @@
 import Formal.Wallet.Run
 /-!
-# Concrete scenarios: the #1620 counterexample and the #1632 watch-depth
-question
+# 5. Scenarios: concrete traces, checked by evaluation
 
-Every theorem here is closed by `decide` (kernel evaluation of the step
-functions), so the traces double as test vectors.
+`Run` defined how a trace moves the world and the store; this file runs
+concrete traces and states what each watch rule's store lists at the end,
+next to what the spec lists. Every theorem is closed by `decide` (kernel
+evaluation of the step functions), so each trace is also a test vector for
+the Go conformance test. The general theorems start in `Facts` (next).
 
-Scripts: `1` is the wallet's, `2` the payer's, `3` a third party's. Funding
-transaction `100` is confirmed and has outputs `A = 100:0` and `B i = 100:i`.
+The traces answer three questions, in this order:
+
+1. Does master list a phantom after a replacement confirms (#1620)? Yes,
+   and watching the inputs of recorded rows removes it.
+2. Does #1632's rule (watch the inputs of every unmined row) grow without
+   bound? Yes, under an RBF cascade of foreign transactions; the
+   owned-branch rule does not, and pay chains grow every rule alike.
+3. What does each rule still get wrong? A transaction that dies through an
+   input the wallet does not watch: a direct conflicter that dies
+   (understatement), and a payment whose unrecorded parent dies
+   (overstatement, every rule). The #1631 verdict heals the latter, and is
+   itself wrong when the backend merely dropped a live parent.
+
+## Cast
+
+Scripts: `1` is the wallet's, `2` the payer's, `3` a third party's. The
+funding transaction `fund n` has id `1`, is confirmed first in every trace,
+and has the payer's coins `A = 1:0` and `B i = 1:i`. Transaction ids are
+chosen per scenario and increase along each trace, as the model requires.
 -/
 namespace Formal.Wallet.Scenarios
 open Formal.Wallet
@@ -28,54 +47,100 @@ def fund (n : Nat) : Tx :=
 /-- tx1: the payer pays the wallet from `A`. -/
 def tx1 : Tx := ⟨2, [A], [⟨1, 900⟩]⟩
 
-/-! ## U1: the #1620 shape on master
+/-! ## 1. A replaced payment confirms elsewhere (#1620)
 
-The payer replaces tx1 with tx2, which spends `A` and pays only the payer;
-tx2 confirms. With `creditsOnly`, tx2 is never delivered. -/
+The trace:
+
+1. `fund 0` confirms.
+2. tx1 (id 2) spends `A` and pays the wallet; it is delivered (it pays an
+   owned script) and recorded.
+3. tx2 (id 3) spends `A` and pays the payer back: an RBF replacement that
+   pays the wallet nothing.
+4. tx2 confirms.
+
+On master the watch set holds only credits, so tx2 is never delivered,
+tx1 stays Published and eligible, and its output `2:0` stays listed. In the
+spec tx1 is dead (tx2 confirmed a spend of `A`), so there is no coin. -/
 
 /-- tx2: the replacement that pays the payer back. -/
 def tx2 : Tx := ⟨3, [A], [⟨2, 950⟩]⟩
 
-/-- The U1 trace. -/
-def u1 : List Event := [.block [fund 0], .mempool tx1, .mempool tx2, .block [tx2]]
+/-- The #1620 trace. -/
+def replacedPayment : List Event :=
+  [.block [fund 0], .mempool tx1, .mempool tx2, .block [tx2]]
 
-/-- On master the wallet keeps tx1's output spendable after tx2 confirms,
-while the spec has no coin: the phantom of #1620. -/
-theorem u1_master_phantom :
-    (Sys.run .creditsOnly owned u1).store.spendable owned = [⟨2, 0⟩] ∧
-    (Sys.run .creditsOnly owned u1).world.specSpendable owned = [] := by
+/-- After step 4, master lists `2:0` while the spec lists nothing. -/
+theorem replaced_payment_confirms_master_phantom :
+    (Sys.run .creditsOnly owned replacedPayment).store.spendable owned = [⟨2, 0⟩] ∧
+    (Sys.run .creditsOnly owned replacedPayment).world.specSpendable owned = [] := by
   decide
 
-/-- Under every input-watching rule, tx2 is delivered and tx1 is Replaced,
-so the store agrees with the spec. -/
-theorem u1_fixed_by_input_watch :
-    (Sys.run .allUnmined owned u1).agrees owned ∧
-    (Sys.run .ownedBranch owned u1).agrees owned ∧
-    (Sys.run .ownedOnly owned u1).agrees owned ∧
-    (Sys.run .ownedBranchConflicts owned u1).agrees owned := by
+/-- Every input-watching rule watches `A` (an input of the unmined tx1), so
+tx2 is delivered at step 3 and recorded, and at step 4 its confirmation
+marks tx1 Replaced: the store agrees with the spec. -/
+theorem replaced_payment_confirms_input_watch_exact :
+    (Sys.run .allUnmined owned replacedPayment).agrees owned ∧
+    (Sys.run .ownedBranch owned replacedPayment).agrees owned ∧
+    (Sys.run .ownedOnly owned replacedPayment).agrees owned ∧
+    (Sys.run .ownedBranchConflicts owned replacedPayment).agrees owned := by
   decide
 
-/-- Before tx2 confirms, master has no phantom (tx1 can still confirm) but
-overstates spendability: tx2 contests tx1 in the spec, and master never
-sees tx2, so it selects tx1's output at minconf 0. -/
-theorem u1_master_overselects_before_confirm :
-    (Sys.run .creditsOnly owned (u1.take 3)).phantomFree owned = true ∧
-    subset ((Sys.run .creditsOnly owned (u1.take 3)).store.spendable owned)
-      ((Sys.run .creditsOnly owned (u1.take 3)).world.specSpendable owned) = false ∧
-    (Sys.run .ownedOnly owned (u1.take 3)).agrees owned = true := by
+/-- Stopping after step 3: master has no phantom yet (tx1 can still
+confirm), but it overstates the spendable view. tx2 contests tx1 in the
+spec, master never sees tx2, so it would select `2:0` at minconf 0. -/
+theorem replacement_in_mempool_master_overselects :
+    (Sys.run .creditsOnly owned (replacedPayment.take 3)).phantomFree owned = true ∧
+    subset ((Sys.run .creditsOnly owned (replacedPayment.take 3)).store.spendable owned)
+      ((Sys.run .creditsOnly owned (replacedPayment.take 3)).world.specSpendable owned)
+      = false ∧
+    (Sys.run .ownedOnly owned (replacedPayment.take 3)).agrees owned = true := by
   decide
 
-/-! ## The #1632 cascade
+/-! ### The replacement arrives first
 
-`c 1` spends `A` and `B 1`; `c (i+1)` spends `B i` and `B (i+1)`. Each `c i`
-conflicts `c (i-1)` on one coin, so each is an RBF replacement of the last in
-the backend's mempool. -/
+1. `fund 0` confirms.
+2. tx2 spends `A` and pays the payer. Nothing watches `A` yet, so no rule
+   records it.
+3. tx1 spends `A` and pays the wallet; recorded.
+
+Both are live and conflict, so the spec calls `2:0` contested. No store
+holds tx2, so every rule lists `2:0` as spendable. No rule lists a phantom:
+`2:0` is still a coin. This is why `Safety` targets the coins, not the
+spendable view. -/
+
+/-- Every rule oversells `2:0` and none lists a phantom. -/
+theorem replacement_first_every_rule_overselects :
+    (Sys.run .allUnmined owned [.block [fund 0], .mempool tx2, .mempool tx1]).store.spendable
+      owned = [⟨2, 0⟩] ∧
+    (Sys.run .ownedBranch owned [.block [fund 0], .mempool tx2, .mempool tx1]).store.spendable
+      owned = [⟨2, 0⟩] ∧
+    (Sys.run .ownedBranch owned [.block [fund 0], .mempool tx2, .mempool tx1]).world.specSpendable
+      owned = [] ∧
+    (Sys.run .allUnmined owned [.block [fund 0], .mempool tx2, .mempool tx1]).phantomFree
+      owned = true ∧
+    (Sys.run .ownedBranch owned [.block [fund 0], .mempool tx2, .mempool tx1]).phantomFree
+      owned = true := by
+  decide
+
+/-! ## 2. Growth: an RBF cascade of foreign transactions
+
+The trace `rbfCascade n`:
+
+1. `fund n` confirms.
+2. tx1 pays the wallet from `A`.
+3. For `i = 1 .. n`, `c i` (id `10 + i`) spends `B (i-1)` and `B i` and pays
+   the payer. `c 1` conflicts tx1 on `A`, and each `c (i+1)` conflicts
+   `c i` on `B i`, so each hop is an RBF replacement of the last.
+
+Under #1632 every hop spends a watched input of the previous recorded hop,
+so every hop is delivered, recorded, and adds its own inputs to the watch
+set. Nothing in the cascade touches the wallet after `c 1`. -/
 
 /-- The i-th hop of the cascade. -/
 def c (i : Nat) : Tx := ⟨10 + i, [B (i - 1), B i], [⟨2, 900⟩]⟩
 
 /-- A cascade of `n` hops after the wallet is paid. -/
-def cascade (n : Nat) : List Event :=
+def rbfCascade (n : Nat) : List Event :=
   [.block [fund n], .mempool tx1] ++
     (List.range n).map fun i => .mempool (c (i + 1))
 
@@ -88,86 +153,175 @@ def watchCount (rule : WatchRule) (evs : List Event) : Nat :=
   let x := Sys.run rule owned evs
   (x.store.watchSet owned rule).eraseDups.length
 
-/-- #1632 records every hop and watches every hop's inputs, depth 1 records
-only the direct conflicter, depth 2 stops one hop later. -/
-theorem cascade_growth :
-    rowCount .allUnmined (cascade 8) = 9 ∧
-    watchCount .allUnmined (cascade 8) = 10 ∧
-    rowCount .ownedOnly (cascade 8) = 2 ∧
-    rowCount .ownedBranch (cascade 8) = 2 ∧
-    watchCount .ownedOnly (cascade 8) = 2 ∧
-    rowCount .ownedBranchConflicts (cascade 8) = 3 ∧
-    watchCount .ownedBranchConflicts (cascade 8) = 3 ∧
-    rowCount .creditsOnly (cascade 8) = 1 := by
+/-- At 8 hops #1632 holds 9 rows and watches 10 outpoints. Depth 1 and owned
+branches record only tx1 and `c 1` (the direct conflicter), owned branches
+plus conflicters one more, and master only tx1. -/
+theorem rbf_cascade_grows_only_1632 :
+    rowCount .allUnmined (rbfCascade 8) = 9 ∧
+    watchCount .allUnmined (rbfCascade 8) = 10 ∧
+    rowCount .ownedOnly (rbfCascade 8) = 2 ∧
+    rowCount .ownedBranch (rbfCascade 8) = 2 ∧
+    watchCount .ownedOnly (rbfCascade 8) = 2 ∧
+    rowCount .ownedBranchConflicts (rbfCascade 8) = 3 ∧
+    watchCount .ownedBranchConflicts (rbfCascade 8) = 3 ∧
+    rowCount .creditsOnly (rbfCascade 8) = 1 := by
   decide
 
-/-- In the cascade nothing confirms, so every hop is live and tx1 stays
-contested by `c 1`: all input-watching rules agree with the spec. -/
-theorem cascade_agrees :
-    (Sys.run .allUnmined owned (cascade 8)).agrees owned ∧
-    (Sys.run .ownedBranch owned (cascade 8)).agrees owned ∧
-    (Sys.run .ownedOnly owned (cascade 8)).agrees owned ∧
-    (Sys.run .ownedBranchConflicts owned (cascade 8)).agrees owned := by
+/-- The growth is linear in the number of hops: at 20 hops #1632 holds 21
+rows and watches 22 outpoints, while the other rules stay at 2 and 3. -/
+theorem rbf_cascade_20_hops :
+    rowCount .allUnmined (rbfCascade 20) = 21 ∧
+    watchCount .allUnmined (rbfCascade 20) = 22 ∧
+    rowCount .ownedOnly (rbfCascade 20) = 2 ∧
+    rowCount .ownedBranch (rbfCascade 20) = 2 ∧
+    rowCount .ownedBranchConflicts (rbfCascade 20) = 3 := by
+  decide +kernel
+
+/-- Nothing confirms in the cascade, so every hop is live and tx1 stays
+contested by `c 1`: every input-watching rule agrees with the spec. The
+extra rows of #1632 cost storage and watch-set size, not correctness. -/
+theorem rbf_cascade_all_exact :
+    (Sys.run .allUnmined owned (rbfCascade 8)).agrees owned ∧
+    (Sys.run .ownedBranch owned (rbfCascade 8)).agrees owned ∧
+    (Sys.run .ownedOnly owned (rbfCascade 8)).agrees owned ∧
+    (Sys.run .ownedBranchConflicts owned (rbfCascade 8)).agrees owned := by
   decide
 
-/-! ## Case 5: the direct conflicter dies through its other input
+/-! ### What the extra rows do after the last hop confirms
 
-`c 1` spends `A` and `B 1`; then `x`, which spends only `B 1` and pays a
-third party, confirms. In the spec `c 1` is dead, so tx1 is uncontested and
-its coin is spendable. -/
+Extend the cascade with a block carrying `c 8`. Only `c 7` conflicts it and
+is Replaced. Under #1632, tx1 and `c 1 .. c 6` stay eligible and Published,
+so they stay watched and are rebroadcast for as long as their inputs stay
+unspent. Owned branches never recorded them. Both rules agree with the
+spec: the rows are harmless to balances but are permanent foreign history.
+This, not row count, is what separates the rules. -/
+
+/-- The ids of the eligible unmined rows. -/
+def eligibleUnminedIds (rule : WatchRule) (evs : List Event) : List Nat :=
+  let x := Sys.run rule owned evs
+  (x.store.rows.filter fun r => r.block.isNone && x.store.eligible r).map (·.tx.id)
+
+/-- After `c 8` confirms, #1632 keeps ids 2 and 11 to 16 eligible; owned
+branches keep 2 and 11. -/
+theorem rbf_cascade_confirms_1632_keeps_foreign_rows :
+    eligibleUnminedIds .allUnmined (rbfCascade 8 ++ [.block [c 8]]) =
+      [2, 11, 12, 13, 14, 15, 16] ∧
+    eligibleUnminedIds .ownedBranch (rbfCascade 8 ++ [.block [c 8]]) = [2, 11] ∧
+    (Sys.run .allUnmined owned (rbfCascade 8 ++ [.block [c 8]])).agrees owned = true ∧
+    (Sys.run .ownedBranch owned (rbfCascade 8 ++ [.block [c 8]])).agrees owned = true := by
+  decide +kernel
+
+/-! ### A payer that replaces its own payment
+
+The trace `payerRbfChain n`:
+
+1. `fund n` confirms.
+2. For `i = 0 .. n-1`, the payer pays the wallet with `300 + i`, spending
+   `A` and `B (i+1)`; each replaces the previous one on `A`.
+
+Every replacement pays the wallet, so every rule records it and watches its
+inputs. Growth alone therefore does not distinguish the rules. -/
+
+/-- The payer replaces its payment `n` times, each time adding a coin. -/
+def payerRbfChain (n : Nat) : List Event :=
+  [.block [fund n]] ++
+    (List.range n).map fun i => .mempool ⟨300 + i, [A, B (i + 1)], [⟨1, 900 - i⟩]⟩
+
+/-- At 20 replacements, depth 1, owned branches and #1632 all hold 20 rows
+and 41 watched outpoints. -/
+theorem payer_rbf_chain_grows_all_rules_equally :
+    rowCount .ownedOnly (payerRbfChain 20) = 20 ∧
+    rowCount .ownedBranch (payerRbfChain 20) = 20 ∧
+    rowCount .allUnmined (payerRbfChain 20) = 20 ∧
+    watchCount .ownedOnly (payerRbfChain 20) = 41 ∧
+    watchCount .ownedBranch (payerRbfChain 20) = 41 ∧
+    watchCount .allUnmined (payerRbfChain 20) = 41 := by
+  decide +kernel
+
+/-! ## 3. Deaths through unwatched inputs
+
+Every remaining error has one shape: a transaction dies because something
+spends an input nobody watches, so its row keeps its old status. When the
+row is a competitor of a wallet payment, the payment stays contested and
+the store understates. When the row is the payment itself (or its
+ancestor), the store overstates.
+
+### A direct conflicter dies through its other input
+
+1. `fund 1` confirms.
+2. tx1 pays the wallet from `A`.
+3. `c 1` spends `A` and `B 1`: it contests tx1.
+4. `x5` spends only `B 1`, pays a third party, and confirms.
+
+In the spec `c 1` is dead, so tx1 is uncontested and `2:0` is spendable. -/
 
 /-- The confirmed spender of `B 1`. -/
 def x5 : Tx := ⟨50, [B 1], [⟨3, 900⟩]⟩
 
-/-- The case 5 trace. -/
-def case5 : List Event := [.block [fund 1], .mempool tx1, .mempool (c 1), .block [x5]]
+/-- The trace. -/
+def conflicterDies : List Event :=
+  [.block [fund 1], .mempool tx1, .mempool (c 1), .block [x5]]
 
-/-- #1632 and depth 2 see `x` and replace `c 1`: exact. Depth 1 does not
-watch `B 1`, keeps `c 1` eligible and marks tx1's coin conflicted:
-conservative (it understates, never overstates). -/
-theorem case5_depth1_conservative :
-    (Sys.run .allUnmined owned case5).agrees owned = true ∧
-    (Sys.run .ownedBranchConflicts owned case5).agrees owned = true ∧
-    (Sys.run .ownedOnly owned case5).store.spendable owned = [] ∧
-    (Sys.run .ownedOnly owned case5).world.specSpendable owned = [⟨2, 0⟩] ∧
-    (Sys.run .ownedOnly owned case5).conservative owned = true ∧
-    (Sys.run .ownedOnly owned case5).store.utxos owned = [⟨2, 0⟩] ∧
-    (Sys.run .ownedBranch owned case5).store.spendable owned = [] ∧
-    (Sys.run .ownedBranch owned case5).conservative owned = true := by
+/-- #1632 and owned branches plus conflicters watch `B 1` (an input of the
+recorded `c 1`), see `x5` and replace `c 1`: exact. Depth 1 and owned
+branches do not watch `B 1` (`c 1` owns nothing), keep `c 1` eligible and
+mark tx1's coin conflicted: they understate but never overstate. -/
+theorem conflicter_dies_by_other_input_depth1_understates :
+    (Sys.run .allUnmined owned conflicterDies).agrees owned = true ∧
+    (Sys.run .ownedBranchConflicts owned conflicterDies).agrees owned = true ∧
+    (Sys.run .ownedOnly owned conflicterDies).store.spendable owned = [] ∧
+    (Sys.run .ownedOnly owned conflicterDies).world.specSpendable owned = [⟨2, 0⟩] ∧
+    (Sys.run .ownedOnly owned conflicterDies).conservative owned = true ∧
+    (Sys.run .ownedOnly owned conflicterDies).store.utxos owned = [⟨2, 0⟩] ∧
+    (Sys.run .ownedBranch owned conflicterDies).store.spendable owned = [] ∧
+    (Sys.run .ownedBranch owned conflicterDies).conservative owned = true := by
   decide
 
-/-- #1631's verdict on `c 1` (missing inputs, no wallet-known unconfirmed
-parent) heals depth 1. -/
-theorem case5_depth1_healed_by_1631 :
-    (Sys.run .ownedOnly owned (case5 ++ [.rebroadcast (c 1).id])).agrees owned
+/-- A rebroadcast of `c 1` is refused for missing inputs (`B 1` is spent on
+chain) and `c 1` has no recorded unconfirmed parent, so #1631 fails it and
+depth 1 becomes exact. -/
+theorem conflicter_dies_by_other_input_verdict_heals :
+    (Sys.run .ownedOnly owned (conflicterDies ++ [.rebroadcast (c 1).id])).agrees owned
       = true := by
   decide
 
-/-! ## The coordinator's residue: tx2{O,P}, tx3{P,R}, tx4{R,S}, tx4 confirmed
+/-! ### A two-hop residue that stays live
 
-Here `c 1 = {A, B1}`, `c 2 = {B1, B2}`, `y = {B2, B3}` confirmed. `c 2` dies,
-`c 1` stays live (A and B1 are unspent on chain), so tx1 stays contested. -/
+1. `fund 3` confirms.
+2. tx1 pays the wallet from `A`.
+3. `c 1 = {A, B1}` contests tx1.
+4. `c 2 = {B1, B2}` replaces `c 1` on `B1`.
+5. `y = {B2, B3}` confirms.
+
+`c 2` dies; `c 1` stays live (`A` and `B 1` are unspent on chain), so tx1
+stays contested in the spec too. -/
 
 /-- The confirmed third hop. -/
 def y : Tx := ⟨60, [B 2, B 3], [⟨2, 900⟩]⟩
 
-/-- The residue trace. -/
-def residue : List Event :=
+/-- The trace. -/
+def twoHopResidue : List Event :=
   [.block [fund 3], .mempool tx1, .mempool (c 1), .mempool (c 2), .block [y]]
 
-/-- Every input-watching rule agrees with the spec here. -/
-theorem residue_agrees :
-    (Sys.run .allUnmined owned residue).agrees owned ∧
-    (Sys.run .ownedBranch owned residue).agrees owned ∧
-    (Sys.run .ownedOnly owned residue).agrees owned ∧
-    (Sys.run .ownedBranchConflicts owned residue).agrees owned := by
+/-- Every input-watching rule agrees with the spec. -/
+theorem two_hop_residue_all_exact :
+    (Sys.run .allUnmined owned twoHopResidue).agrees owned ∧
+    (Sys.run .ownedBranch owned twoHopResidue).agrees owned ∧
+    (Sys.run .ownedOnly owned twoHopResidue).agrees owned ∧
+    (Sys.run .ownedBranchConflicts owned twoHopResidue).agrees owned := by
   decide
 
-/-! ## Case 6: the direct conflicter dies through a foreign unconfirmed parent
+/-! ### A direct conflicter dies through a foreign unconfirmed parent
 
-`q` spends `B 1` unconfirmed; `c6` spends `A` and `q:0`; then `q'` spends
-`B 1` and confirms. `c6` is dead in the spec, but its watched prevout `q:0`
-is never spent on chain. Every rule is conservative. -/
+1. `fund 1` confirms.
+2. tx1 pays the wallet from `A`.
+3. `q` spends `B 1`, unconfirmed.
+4. `c6` spends `A` and `q:0`: it contests tx1.
+5. `q'` spends `B 1`, replacing `q`.
+6. `q'` confirms.
+
+`c6` is dead (its parent `q` is), but no rule records `q`, and the watched
+prevout `q:0` is never spent on chain. Every rule understates. -/
 
 /-- The foreign unconfirmed parent. -/
 def q : Tx := ⟨70, [B 1], [⟨2, 900⟩]⟩
@@ -176,24 +330,30 @@ def q' : Tx := ⟨71, [B 1], [⟨2, 800⟩]⟩
 /-- The direct conflicter of tx1 built on `q`. -/
 def c6 : Tx := ⟨72, [A, ⟨70, 0⟩], [⟨2, 1800⟩]⟩
 
-/-- The case 6 trace. -/
-def case6 : List Event :=
+/-- The trace. -/
+def conflicterParentDies : List Event :=
   [.block [fund 1], .mempool tx1, .mempool q, .mempool c6, .mempool q', .block [q']]
 
-/-- Every input-watching rule understates here. -/
-theorem case6_all_conservative :
-    (Sys.run .allUnmined owned case6).store.spendable owned = [] ∧
-    (Sys.run .ownedOnly owned case6).store.spendable owned = [] ∧
-    (Sys.run .ownedBranchConflicts owned case6).store.spendable owned = [] ∧
-    (Sys.run .allUnmined owned case6).world.specSpendable owned = [⟨2, 0⟩] := by
+/-- Every input-watching rule hides `2:0`, which the spec can spend. -/
+theorem conflicter_parent_dies_all_understate :
+    (Sys.run .allUnmined owned conflicterParentDies).store.spendable owned = [] ∧
+    (Sys.run .ownedOnly owned conflicterParentDies).store.spendable owned = [] ∧
+    (Sys.run .ownedBranchConflicts owned conflicterParentDies).store.spendable owned
+      = [] ∧
+    (Sys.run .allUnmined owned conflicterParentDies).world.specSpendable owned
+      = [⟨2, 0⟩] := by
   decide
 
-/-! ## U2: the paying transaction dies through a foreign unconfirmed parent
+/-! ### The payment dies through a foreign unconfirmed parent
 
-`p` spends `A` unconfirmed and pays the payer; tx1' spends `p:0` and pays the
-wallet; `p'` spends `A` and confirms. tx1' is dead in the spec, but its
-watched prevout `p:0` is never spent on chain: every rule keeps the phantom.
-Only #1631's verdict removes it. -/
+1. `fund 0` confirms.
+2. `p` spends `A` unconfirmed and pays the payer. It is not delivered.
+3. tx1' spends `p:0` and pays the wallet: recorded, and `p:0` is watched.
+4. `p'` spends `A`, replacing `p`. It spends nothing watched.
+5. `p'` confirms.
+
+tx1' is dead in the spec, but `p:0` is never spent on chain, and `A` was
+never watched because `p` was never recorded. Every rule keeps `82:0`. -/
 
 /-- The foreign unconfirmed parent. -/
 def p : Tx := ⟨80, [A], [⟨2, 950⟩]⟩
@@ -202,39 +362,36 @@ def p' : Tx := ⟨81, [A], [⟨2, 900⟩]⟩
 /-- The payment to the wallet built on `p`. -/
 def tx1' : Tx := ⟨82, [⟨80, 0⟩], [⟨1, 900⟩]⟩
 
-/-- The U2 trace. -/
-def u2 : List Event := [.block [fund 0], .mempool p, .mempool tx1', .mempool p', .block [p']]
+/-- The trace. -/
+def paymentParentDies : List Event :=
+  [.block [fund 0], .mempool p, .mempool tx1', .mempool p', .block [p']]
 
-/-- Every rule is unsound in U2, and #1631 heals it. -/
-theorem u2_all_unsound :
-    (Sys.run .allUnmined owned u2).unsound owned = true ∧
-    (Sys.run .ownedOnly owned u2).unsound owned = true ∧
-    (Sys.run .ownedBranchConflicts owned u2).unsound owned = true ∧
-    (Sys.run .allUnmined owned u2).store.spendable owned = [⟨82, 0⟩] ∧
-    (Sys.run .allUnmined owned u2).world.specSpendable owned = [] ∧
-    (Sys.run .ownedOnly owned (u2 ++ [.rebroadcast tx1'.id])).agrees owned
+/-- Every rule overstates; a rebroadcast of tx1' is refused for missing
+inputs (`p` is gone from the mempool and `p:0` is not confirmed), and #1631
+fails it. -/
+theorem payment_parent_dies_all_overstate :
+    (Sys.run .allUnmined owned paymentParentDies).unsound owned = true ∧
+    (Sys.run .ownedOnly owned paymentParentDies).unsound owned = true ∧
+    (Sys.run .ownedBranchConflicts owned paymentParentDies).unsound owned = true ∧
+    (Sys.run .allUnmined owned paymentParentDies).store.spendable owned = [⟨82, 0⟩] ∧
+    (Sys.run .allUnmined owned paymentParentDies).world.specSpendable owned = [] ∧
+    (Sys.run .ownedOnly owned (paymentParentDies ++ [.rebroadcast tx1'.id])).agrees owned
       = true := by
   decide
 
-/-- The growth is linear in the number of hops: at 20 hops #1632 holds 21
-rows and watches 22 outpoints, while depth 1 and depth 2 stay at 2 and 3. -/
-theorem cascade_growth_20 :
-    rowCount .allUnmined (cascade 20) = 21 ∧
-    watchCount .allUnmined (cascade 20) = 22 ∧
-    rowCount .ownedOnly (cascade 20) = 2 ∧
-    rowCount .ownedBranch (cascade 20) = 2 ∧
-    rowCount .ownedBranchConflicts (cascade 20) = 3 := by
-  decide +kernel
+/-! ### Depth 1 misses a recorded parent of an owned row
 
-/-! ## U3: depth 1 misses a dead recorded parent of an owned row
+1. `fund 2` confirms.
+2. `t0 = {A, B2}` pays the wallet.
+3. `d1 = {A, B1}` replaces `t0` and pays the payer; recorded, because it
+   spends the watched `A`.
+4. `t3 = {d1:0}` pays the wallet from `d1`'s change.
+5. `y3 = {B2}` confirms and kills `t0`.
+6. `x3 = {B1}` confirms and kills `d1` and so `t3`.
 
-`t0 = {A, B2}` pays the wallet. The payer replaces it in the mempool with
-`d1 = {A, B1}`, which is recorded because it spends the watched `A`, and then
-pays the wallet again from `d1`'s change with `t3 = {d1:0}`. A confirmed `y`
-spends `B2` and replaces `t0`. Then a confirmed `x` spends `B1`, so `d1` and
-`t3` are dead. Depth 1 does not watch `B1` (`d1` owns nothing), so `t3` stays
-a spendable phantom. Watching owned branches (`t3`'s unmined ancestors) or
-every unmined row sees `x`. -/
+Depth 1 watches the inputs of owned rows only; `d1` owns nothing, so `B 1`
+is not watched, `x3` is not delivered, and `t3` stays a phantom. Owned
+branches include `d1` (an unmined ancestor of the owned `t3`) and see `x3`. -/
 
 /-- The first payment. -/
 def t0 : Tx := ⟨90, [A, B 2], [⟨1, 1500⟩]⟩
@@ -247,41 +404,44 @@ def y3 : Tx := ⟨93, [B 2], [⟨2, 900⟩]⟩
 /-- The confirmed spender of `B 1`. -/
 def x3 : Tx := ⟨94, [B 1], [⟨2, 900⟩]⟩
 
-/-- The U3 trace. -/
-def u3 : List Event :=
+/-- The trace. -/
+def ownedParentDies : List Event :=
   [.block [fund 2], .mempool t0, .mempool d1, .mempool t3, .block [y3],
    .block [x3]]
 
-/-- Depth 1 is unsound in U3; owned branches, owned branches plus
-conflicters, and #1632 are exact. -/
-theorem u3_depth1_unsound :
-    (Sys.run .ownedOnly owned u3).store.spendable owned = [⟨92, 0⟩] ∧
-    (Sys.run .ownedOnly owned u3).world.specSpendable owned = [] ∧
-    (Sys.run .ownedBranch owned u3).agrees owned = true ∧
-    (Sys.run .ownedBranchConflicts owned u3).agrees owned = true ∧
-    (Sys.run .allUnmined owned u3).agrees owned = true := by
+/-- Depth 1 overstates; owned branches, owned branches plus conflicters,
+and #1632 are exact. -/
+theorem owned_parent_dies_depth1_overstates :
+    (Sys.run .ownedOnly owned ownedParentDies).store.spendable owned = [⟨92, 0⟩] ∧
+    (Sys.run .ownedOnly owned ownedParentDies).world.specSpendable owned = [] ∧
+    (Sys.run .ownedBranch owned ownedParentDies).agrees owned = true ∧
+    (Sys.run .ownedBranchConflicts owned ownedParentDies).agrees owned = true ∧
+    (Sys.run .allUnmined owned ownedParentDies).agrees owned = true := by
   decide +kernel
 
-/-- #1631 heals U3 under depth 1, but only through `d1`'s own verdict: `t3`
-has a wallet-known unconfirmed parent (`d1`), so the guard skips `t3`, while
-`d1` (Published, no wallet-known unconfirmed parent) is invalidated and its
-descendant `t3` fails with it. -/
-theorem u3_depth1_healed_by_1631 :
-    (Sys.run .ownedOnly owned (u3 ++ [.rebroadcast d1.id])).agrees owned
+/-- #1631 heals depth 1, but only through `d1`'s own verdict: `t3` has a
+recorded unconfirmed parent (`d1`), so the guard skips `t3`, while `d1` is
+failed and its descendant `t3` fails with it. -/
+theorem owned_parent_dies_verdict_on_parent_heals :
+    (Sys.run .ownedOnly owned (ownedParentDies ++ [.rebroadcast d1.id])).agrees owned
       = true := by
   decide +kernel
 
-/-! ## U4: owned branches miss a parent that #1632 records by luck
+/-! ### Owned branches miss a parent that #1632 records by luck
 
-`c1 = {A, B1}` replaces the payment `tx1 = {A}` and is recorded under both
-rules. `p4 = {B1, B2}` replaces `c1` in the mempool; #1632 records it because
-`B1` is watched (an input of the unmined `c1`), owned branches do not (`c1`
-owns nothing and has no owned descendant). The payer then pays the wallet with
-`t4 = {p4:0}`. A confirmed `x4 = {B2}` kills `p4` and so `t4`. #1632 watches
-`B2` (an input of the recorded `p4`) and is exact; owned branches only watch
-`p4:0` and keep `t4` as a phantom. This is the U2 shape (an unrecorded
-unconfirmed parent), which #1632 escapes only because `p4` happened to
-conflict a recorded row. #1631 heals it under owned branches. -/
+1. `fund 2` confirms.
+2. tx1 pays the wallet from `A`.
+3. `c4 = {A, B1}` replaces tx1; recorded under both rules (it spends `A`).
+4. `p4 = {B1, B2}` replaces `c4`. #1632 records it, because `B 1` is an
+   input of the unmined `c4`; owned branches do not, because `c4` owns
+   nothing and has no owned descendant.
+5. `t4 = {p4:0}` pays the wallet.
+6. `x4 = {B2}` confirms and kills `p4` and so `t4`.
+
+#1632 watches `B 2` (an input of its recorded `p4`) and is exact. Owned
+branches watch only `p4:0` and keep `t4` as a phantom. This is the shape of
+the payment-parent case above, which #1632 escapes only because `p4`
+happened to conflict a recorded row. -/
 
 /-- The replacement of tx1. -/
 def c4 : Tx := ⟨100, [A, B 1], [⟨2, 1900⟩]⟩
@@ -292,113 +452,69 @@ def t4 : Tx := ⟨102, [⟨101, 0⟩], [⟨1, 1900⟩]⟩
 /-- The confirmed spender of `B 2`. -/
 def x4 : Tx := ⟨103, [B 2], [⟨3, 900⟩]⟩
 
-/-- The U4 trace. -/
-def u4 : List Event :=
+/-- The trace. -/
+def unrecordedParentDies : List Event :=
   [.block [fund 2], .mempool tx1, .mempool c4, .mempool p4, .mempool t4,
    .block [x4]]
 
-/-- #1632 is exact in U4, owned branches overstate, and #1631 heals them. -/
-theorem u4_owned_branch_misses_unrecorded_parent :
-    (Sys.run .allUnmined owned u4).agrees owned = true ∧
-    (Sys.run .ownedBranch owned u4).store.spendable owned = [⟨102, 0⟩] ∧
-    (Sys.run .ownedBranch owned u4).world.specSpendable owned = [] ∧
-    (Sys.run .ownedBranch owned (u4 ++ [.rebroadcast t4.id])).agrees owned
-      = true := by
+/-- #1632 is exact, owned branches overstate, and #1631 heals them. -/
+theorem unrecorded_parent_dies_owned_branch_overstates :
+    (Sys.run .allUnmined owned unrecordedParentDies).agrees owned = true ∧
+    (Sys.run .ownedBranch owned unrecordedParentDies).store.spendable owned
+      = [⟨102, 0⟩] ∧
+    (Sys.run .ownedBranch owned unrecordedParentDies).world.specSpendable owned = [] ∧
+    (Sys.run .ownedBranch owned
+      (unrecordedParentDies ++ [.rebroadcast t4.id])).agrees owned = true := by
   decide +kernel
 
-/-! ## Orphan verdict (#1631): unsound, and healed on confirmation
+/-! ## 4. The #1631 verdict on an orphan
 
-The payer's unconfirmed `p5 = {A}` funds the wallet payment `t5 = {p5:0}`.
-The backend drops `p5` (a btcd restart), so the rebroadcast of `t5` is refused
-for missing inputs even though both can still confirm. #1631 fails `t5`; the
-store then understates. When `p5` and `t5` confirm, `t5` is delivered (it
-pays the wallet), its Failed row is reused, and the store agrees again. -/
+The verdict reads the backend's current mempool. When the backend loses a
+live parent (an eviction or a restart), the child reads as missing inputs
+although both can still confirm.
+
+### The verdict fails a live payment; confirmation heals it
+
+1. `fund 0` confirms.
+2. `p5 = {A}` pays the payer, unconfirmed.
+3. `t5 = {p5:0}` pays the wallet; recorded.
+4. The backend drops `p5`.
+5. The rebroadcast of `t5` is refused for missing inputs; `t5` has no
+   recorded parent, so #1631 fails it.
+6. (Extension) `p5` and `t5` confirm. `t5` pays the wallet, so it is
+   delivered, and its Failed row is reused and confirmed. -/
 
 /-- The foreign unconfirmed parent. -/
 def p5 : Tx := ⟨110, [A], [⟨2, 950⟩]⟩
 /-- The wallet payment built on it. -/
 def t5 : Tx := ⟨111, [⟨110, 0⟩], [⟨1, 900⟩]⟩
 
-/-- The orphan trace, up to the verdict. -/
-def orphan : List Event :=
+/-- The trace, up to the verdict. -/
+def parentDropped : List Event :=
   [.block [fund 0], .mempool p5, .mempool t5, .drop p5.id, .rebroadcast t5.id]
 
-/-- The orphan verdict fails a live transaction; confirmation heals it. -/
-theorem orphan_verdict_unsound_then_heals :
-    (Sys.run .ownedBranch owned orphan).world.specSpendable owned = [⟨111, 0⟩] ∧
-    (Sys.run .ownedBranch owned orphan).store.spendable owned = [] ∧
-    (Sys.run .ownedBranch owned (orphan ++ [.block [p5, t5]])).agrees owned
+/-- After step 5 the store hides the live `111:0`; after step 6 it agrees. -/
+theorem parent_dropped_verdict_fails_payment_then_confirm_heals :
+    (Sys.run .ownedBranch owned parentDropped).world.specSpendable owned
+      = [⟨111, 0⟩] ∧
+    (Sys.run .ownedBranch owned parentDropped).store.spendable owned = [] ∧
+    (Sys.run .ownedBranch owned (parentDropped ++ [.block [p5, t5]])).agrees owned
       = true := by
   decide +kernel
 
-/-! ## Pay chains grow every input-watching rule alike
+/-! ### The verdict frees a coin the orphan spends
 
-When the payer RBFs the payment itself, every replacement pays the wallet,
-so every rule records it and watches its inputs. Growth in the number of
-rows is therefore not what separates the rules. -/
+1. `fund 0` and `w7` (a wallet coin `120:0`) confirm.
+2. `p7 = {A}` pays the payer, unconfirmed.
+3. `t7 = {120:0, p7:0}` pays a third party: a joint spend of a wallet coin
+   and a foreign output. Recorded, since it spends a credit.
+4. The backend drops `p7`.
+5. The verdict fails `t7`.
+6. (Extension) `p7` and `t7` confirm.
 
-/-- The payer replaces its payment `n` times, each time adding a coin. -/
-def payChain (n : Nat) : List Event :=
-  [.block [fund n]] ++
-    (List.range n).map fun i => .mempool ⟨300 + i, [A, B (i + 1)], [⟨1, 900 - i⟩]⟩
-
-/-- At 20 replacements, depth 1, owned branches and #1632 all hold 20 rows
-and 41 watched outpoints. -/
-theorem payChain_growth_equal :
-    rowCount .ownedOnly (payChain 20) = 20 ∧
-    rowCount .ownedBranch (payChain 20) = 20 ∧
-    rowCount .allUnmined (payChain 20) = 20 ∧
-    watchCount .ownedOnly (payChain 20) = 41 ∧
-    watchCount .ownedBranch (payChain 20) = 41 ∧
-    watchCount .allUnmined (payChain 20) = 41 := by
-  decide +kernel
-
-/-! ## What does separate #1632: rows with no wallet-adjacent input
-
-Under #1632 the cascade records `c 2 .. c n`, none of which spends a wallet
-coin or an input of a wallet transaction. When `c n` confirms, only
-`c (n-1)` conflicts it and is Replaced; `c 1 .. c (n-2)` stay eligible and
-Published, so they stay watched and are rebroadcast for as long as their
-inputs stay unspent. Owned branches never record them. Both rules agree with
-the spec here: the extra rows are harmless to balances but are permanent
-foreign history. -/
-
-/-- The ids of the eligible unmined rows. -/
-def eligibleUnminedIds (rule : WatchRule) (evs : List Event) : List Nat :=
-  let x := Sys.run rule owned evs
-  (x.store.rows.filter fun r => r.block.isNone && x.store.eligible r).map (·.tx.id)
-
-/-- After `c 8` confirms, #1632 keeps tx1 and `c 1 .. c 6` eligible (ids 11
-to 16) and Replaces only `c 7`; owned branches hold only tx1 and `c 1`. -/
-theorem cascade_confirm_leaves_foreign_rows :
-    eligibleUnminedIds .allUnmined (cascade 8 ++ [.block [c 8]]) =
-      [2, 11, 12, 13, 14, 15, 16] ∧
-    eligibleUnminedIds .ownedBranch (cascade 8 ++ [.block [c 8]]) = [2, 11] ∧
-    (Sys.run .allUnmined owned (cascade 8 ++ [.block [c 8]])).agrees owned = true ∧
-    (Sys.run .ownedBranch owned (cascade 8 ++ [.block [c 8]])).agrees owned = true := by
-  decide +kernel
-
-/-! ## Ingest validity: a conflicting block transaction is dropped
-
-After tx2 confirms, tx1 spends a spent coin, so the block that carries it
-keeps nothing. (The Go syncer would abort the whole batch on the confirmed
-conflict; the model drops the invalid transaction, which is what a valid
-chain looks like.) -/
-
-theorem conflicting_block_tx_dropped :
-    ((Sys.run .ownedBranch owned
-      [.block [fund 0], .mempool tx1, .block [tx2], .block [tx1]]).world.chain.map
-        (·.id)) = [1, 3] := by
-  decide +kernel
-
-/-! ## Orphan verdicts that overstate
-
-A wrong verdict on a row that spends a wallet coin frees that coin in the
-store while the live transaction still spends it in the spec: a phantom,
-under every rule (the verdict does not depend on the watch rule). The same
-happens to the input of a wallet child of the orphan, and that phantom
-outlives the orphan's own confirmation: the reuse of the Failed row heals
-only the confirmed row, and the child stays Failed until it confirms. -/
+After step 5 the Failed `t7` no longer claims `120:0`, so the store lists
+it, while the live `t7` still spends it in the spec: a phantom, under every
+rule, because the verdict does not depend on the watch rule. -/
 
 /-- A confirmed wallet coin `120:0`. -/
 def w7 : Tx := ⟨120, [], [⟨1, 1000⟩]⟩
@@ -408,38 +524,69 @@ def p7 : Tx := ⟨121, [A], [⟨2, 950⟩]⟩
 third party. -/
 def t7 : Tx := ⟨122, [⟨120, 0⟩, ⟨121, 0⟩], [⟨3, 1800⟩]⟩
 
-/-- The backend drops `p7`, and the verdict fails `t7`. -/
-def orphanSpend : List Event :=
+/-- The trace, up to the verdict. -/
+def parentDroppedSpend : List Event :=
   [.block [fund 0, w7], .mempool p7, .mempool t7, .drop p7.id, .rebroadcast t7.id]
 
-/-- After the verdict the wallet coin `120:0` is listed again while the live
-`t7` spends it; confirmation of `p7` and `t7` heals it. -/
-theorem orphan_spend_phantom :
-    (Sys.run .ownedBranch owned orphanSpend).store.utxos owned = [⟨120, 0⟩] ∧
-    (Sys.run .ownedBranch owned orphanSpend).world.specUtxos owned = [] ∧
-    (Sys.run .allUnmined owned orphanSpend).store.utxos owned = [⟨120, 0⟩] ∧
-    (Sys.run .ownedBranch owned (orphanSpend ++ [.block [p7, t7]])).agrees owned
+/-- After step 5 `120:0` is a phantom under owned branches and #1632; step 6
+heals it. -/
+theorem parent_dropped_verdict_frees_spent_coin :
+    (Sys.run .ownedBranch owned parentDroppedSpend).store.utxos owned = [⟨120, 0⟩] ∧
+    (Sys.run .ownedBranch owned parentDroppedSpend).world.specUtxos owned = [] ∧
+    (Sys.run .allUnmined owned parentDroppedSpend).store.utxos owned = [⟨120, 0⟩] ∧
+    (Sys.run .ownedBranch owned (parentDroppedSpend ++ [.block [p7, t7]])).agrees owned
       = true := by
   decide +kernel
+
+/-! ### A wallet child of the orphan stays Failed
+
+1. `fund 0` confirms.
+2. `p5` pays the payer, unconfirmed.
+3. `t5 = {p5:0}` pays the wallet.
+4. `t6 = {t5:0}` is a wallet self-spend of `t5`'s output.
+5. The backend drops `p5`.
+6. The verdict fails `t5` and its descendant `t6`.
+7. (Extension) `p5` and `t5` confirm; `t5`'s row is reused.
+8. (Extension) `t6` confirms.
+
+After step 7 `t6` is still Failed, so `111:0` is a phantom (the live `t6`
+spends it) and `112:0` is missing. The reuse heals only the row that
+confirms; each descendant heals on its own confirmation. -/
 
 /-- A wallet child of the orphan payment `t5`. -/
 def t6 : Tx := ⟨112, [⟨111, 0⟩], [⟨1, 800⟩]⟩
 
-/-- The orphan trace with a wallet child recorded before the verdict. -/
-def orphanChild : List Event :=
+/-- The trace, up to the verdict. -/
+def parentDroppedChild : List Event :=
   [.block [fund 0], .mempool p5, .mempool t5, .mempool t6, .drop p5.id,
     .rebroadcast t5.id]
 
-/-- The verdict fails `t5` and `t6`. When `t5` confirms its row is reused,
-but `t6` stays Failed, so `111:0` is a phantom (the live `t6` spends it) and
-`112:0` is missing. Only `t6`'s own confirmation restores agreement. -/
-theorem orphan_child_phantom_after_heal :
-    (Sys.run .ownedBranch owned (orphanChild ++ [.block [p5, t5]])).store.utxos owned
-      = [⟨111, 0⟩] ∧
-    (Sys.run .ownedBranch owned (orphanChild ++ [.block [p5, t5]])).world.specUtxos owned
-      = [⟨112, 0⟩] ∧
+/-- After step 7 the store lists `111:0` against the spec's `112:0`; after
+step 8 they agree. -/
+theorem parent_dropped_child_stays_failed_after_heal :
+    (Sys.run .ownedBranch owned (parentDroppedChild ++ [.block [p5, t5]])).store.utxos
+      owned = [⟨111, 0⟩] ∧
+    (Sys.run .ownedBranch owned (parentDroppedChild ++ [.block [p5, t5]])).world.specUtxos
+      owned = [⟨112, 0⟩] ∧
     (Sys.run .ownedBranch owned
-      (orphanChild ++ [.block [p5, t5], .block [t6]])).agrees owned = true := by
+      (parentDroppedChild ++ [.block [p5, t5], .block [t6]])).agrees owned = true := by
+  decide +kernel
+
+/-! ## 5. Ingest validity
+
+1. `fund 0` confirms.
+2. tx1 pays the wallet from `A`.
+3. tx2 confirms, spending `A`.
+4. A block carries tx1, which now spends a spent coin.
+
+The block keeps nothing: tx1 is rejected at ingest. The Go syncer would
+abort the whole batch on the confirmed conflict; the model drops the
+invalid transaction, which is what a valid chain looks like. -/
+
+theorem double_spend_block_tx_rejected :
+    ((Sys.run .ownedBranch owned
+      [.block [fund 0], .mempool tx1, .block [tx2], .block [tx1]]).world.chain.map
+        (·.id)) = [1, 3] := by
   decide +kernel
 
 end Formal.Wallet.Scenarios

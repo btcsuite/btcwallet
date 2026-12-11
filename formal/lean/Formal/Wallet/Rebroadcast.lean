@@ -1,6 +1,11 @@
 import Formal.Wallet.Safety
 /-!
-# The #1631 rebroadcast verdict
+# 14. The #1631 rebroadcast verdict
+
+The last file. `Safety` proved the store lists no phantom under `Closed`;
+the scenarios showed that the payment-parent family breaks `Closed` and
+that #1631's verdict repairs it. This file says when the verdict is itself
+safe to apply.
 
 `invalidateDeadUnminedTx` (`wallet/tx_publisher.go:524` on `origin/pr/1631`)
 marks an unmined Published row and its unmined descendants Failed when the
@@ -26,7 +31,7 @@ Results:
   parents are covered by the guard.
 * `rebroadcast_inv`, `stepD_rebroadcast_inv`: under those two conditions the
   verdict preserves the invariant, so the safety theorem still applies.
-* The orphan scenarios (`Scenarios.lean`) show the verdict is unsound when a
+* The parent-dropped scenarios (`Scenarios.lean`) show the verdict is unsound when a
   live unrecorded parent left the mempool: the Failed row stops claiming its
   inputs, and a wallet coin it spends reappears as spendable.
 * `heal_on_confirm`: when the wrongly Failed row confirms, the reuse of the
@@ -38,6 +43,14 @@ namespace Formal.Wallet
 open World Store
 
 variable {owned : List Script} {w : World} {s : Store}
+
+/-! ## Invalidating a dead row
+
+A row map that only demotes statuses of unmined rows whose transactions are
+dead keeps the invariant: `dead` holds by assumption, the completeness
+fields do not mention statuses, and watch sufficiency transfers back as in
+the block step. Invalidation is such a map once its root is dead, because
+everything the descendant walk reaches spends an output of something dead. -/
 
 /-- A status-demoting row map whose changed rows are all dead in the spec
 preserves the invariant. -/
@@ -165,6 +178,19 @@ theorem invalidate_inv (h : Inv owned w s) (id : Nat)
         · exact absurd rfl hne
     · exact h
 
+/-! ## When the verdict is right
+
+A missing input is one the backend cannot see. If the row is live and
+unconfirmed, each parent is live: a confirmed parent's output is unspent
+(a chain spender would conflict the row), a recorded parent is confirmed
+(the guard), and an unrecorded parent is in the mempool (`ParentsPooled`).
+So the verdict cannot fire on a live row. `ParentsPooled` is exactly what
+a drop or restart breaks. The hypothesis that the row is unconfirmed is
+needed because the model's verdict does not report "already confirmed":
+under owned branches a recorded non-branch row can confirm without being
+delivered, and bitcoind then answers "already known" while an output is
+unspent and "missing inputs" once every output is spent. -/
+
 /-- Every live unconfirmed parent of `t` that the store does not hold is in
 the backend's mempool. The orphan scenarios violate this. -/
 def ParentsPooled (w : World) (s : Store) (t : Tx) : Prop :=
@@ -262,6 +288,17 @@ theorem stepD_rebroadcast_inv {deliver : Delivery} {x : Sys}
     Inv owned (x.stepD deliver (.rebroadcast id)).world
       (x.stepD deliver (.rebroadcast id)).store :=
   rebroadcast_inv h id hcond
+
+/-! ## Healing on confirmation
+
+A wrong verdict leaves a live row Failed. When that transaction confirms it
+is delivered (if it pays the wallet or spends a watched outpoint), and
+`checkReuseCreateTx` confirms the Failed row in place. Confirming in place
+overwrites the status, and the conflict pass ignores the confirmed row, so
+the result is the same store the block would have produced without the
+verdict. The hypothesis that no live unmined row spends the transaction is
+needed: a Failed descendant is not revived, as
+`parent_dropped_child_stays_failed_after_heal` shows. -/
 
 /-- Invalidation, then confirmation of the same transaction, equals the
 confirmation alone when no live unmined row spends the invalidated one. -/

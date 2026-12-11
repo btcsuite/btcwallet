@@ -1,6 +1,10 @@
 import Formal.Wallet.Weakens
 /-!
-# The block step preserves the invariant
+# 11. The block step as row maps
+
+`Weakens` gave the transfer lemmas; this file puts `handleTxConflicts`
+(`wallet/internal/db/txstore_common.go:1247`) into the form they need, as a
+single map over rows. `BlockInv` (next) uses it to prove the block step.
 
 A confirmed transaction `c` either is not delivered (then, under a delivery
 that covers the owned-branch arm, it competes with no eligible row on an
@@ -14,6 +18,8 @@ namespace Formal.Wallet
 open World Store
 
 namespace Store
+
+/-! ## Row maps that keep transactions and blocks -/
 
 theorem isCredit_mapRows (s : Store) (f : Row → Row) (hf : ∀ r, (f r).tx = r.tx)
     (owned : List Script) (op : OutPoint) :
@@ -59,6 +65,13 @@ theorem weakens_mapRows (owned : List Script) (s : Store) (f : Row → Row)
     unfold ownsSomething at ho ⊢
     rw [hf a] at ho
     exact ho
+
+/-! ## `handleTxConflicts` as one map
+
+`roots` are the unmined live-status competitors of `c`, `desc` their
+unmined descendants. `handleConflicts_eq` shows the two `setStatus` passes
+of the definition equal one `mapRows` of `conflictMap`, which demotes
+`roots` to Replaced and the rest of the walk to Failed. -/
 
 /-- The status demotion used by `setStatus` with a non-live status. -/
 def demote (ids : List Nat) (st : Status) (r : Row) : Row :=
@@ -125,6 +138,14 @@ theorem handleConflicts_eq (s : Store) (c : Tx) :
   · rw [setStatus_eq, setStatus_eq]
     simp only [mapRows, List.map_map]
     rfl
+
+/-! ## What the map changes
+
+Only tx-preserving, block-preserving demotions (`conflictMap_tx`,
+`_block`, `_status`); a changed row is a root or a descendant
+(`conflictMap_changed`); every root loses its live status
+(`conflictMap_root`). `descendantsF_closed` is the induction principle for
+the descendant walk. -/
 
 theorem conflictMap_tx (s : Store) (c : Tx) (r : Row) : (s.conflictMap c r).tx = r.tx := by
   unfold conflictMap; rw [demote_tx, demote_tx]

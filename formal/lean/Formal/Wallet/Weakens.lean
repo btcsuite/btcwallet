@@ -1,6 +1,13 @@
 import Formal.Wallet.MempoolStep
 /-!
-# Store weakening
+# 10. Store weakening
+
+The block step writes the store twice: it confirms or inserts the row of the
+block transaction, then demotes that transaction's competitors. Neither
+write may create a new eligible row on an owned branch, except the newly
+confirmed one. This file captures that once, so `BlockStep` and
+`BlockInv` (next) and the rebroadcast proof in `Rebroadcast` can transfer
+watch sufficiency back to the earlier store instead of re-proving it.
 
 A store write that only demotes statuses, confirms the rows of a given set
 of ids (`newConf`), and possibly adds confirmed rows for those ids, can only
@@ -30,6 +37,14 @@ theorem setStatus_eq (s : Store) (ids : List Nat) (st : Status) :
 
 end Store
 
+/-! ## The weakening relation
+
+`fwd` and `bwd` relate rows by id; `newConfirmed` and `newNotBad` say a
+newly confirmed id was confirmed by the write and was not bad before it (a
+bad row turning confirmed would make its descendants eligible again, and
+the proof would have nothing to transfer back to); `owns` says ownership
+does not appear from nowhere. -/
+
 /-- `s'` is a weakening of `s`, where only ids satisfying `newConf` may become
 confirmed or new. -/
 structure Weakens (owned : List Script) (newConf : Nat → Prop) (s s' : Store) : Prop where
@@ -42,6 +57,13 @@ structure Weakens (owned : List Script) (newConf : Nat → Prop) (s s' : Store) 
   newNotBad : ∀ id a, newConf id → s.find id = some a → a.block = none → s.bad a = false
   owns : ∀ id a a', s.find id = some a → s'.find id = some a' →
     s'.ownsSomething owned a' = true → s.ownsSomething owned a = true
+
+/-! ## Transfer lemmas
+
+Badness only grows (`bad_mono`), so an eligible unmined row of `s'` was an
+eligible unmined row of `s` (`eligible_mono`), its unmined ancestors were
+ancestors in `s` (`unminedAnc_mono`), and a row on an owned branch of `s'`
+was on one in `s` (`onOwnedBranch_mono`). -/
 
 section
 variable {owned : List Script} {newConf : Nat → Prop} {s s' : Store}
