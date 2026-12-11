@@ -8,7 +8,6 @@ import (
 	"context"
 
 	"github.com/btcsuite/btcd/address/v2"
-	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
@@ -85,13 +84,14 @@ func (m *EventSubscription) WatchAddrs(ctx context.Context,
 // may return either an error or a delegation function matching the method
 // signature.
 func (m *EventSubscription) WatchOutputs(ctx context.Context,
-	points []*wire.OutPoint) error {
+	outputs []chain.WatchedOutput) error {
 
-	type watchOutputsFunc = func(context.Context, []*wire.OutPoint) error
+	type watchOutputsFunc = func(context.Context,
+		[]chain.WatchedOutput) error
 
-	args := m.Called(ctx, points)
+	args := m.Called(ctx, outputs)
 	if fn, ok := args.Get(0).(watchOutputsFunc); ok {
-		return fn(ctx, points)
+		return fn(ctx, outputs)
 	}
 
 	return args.Error(0)

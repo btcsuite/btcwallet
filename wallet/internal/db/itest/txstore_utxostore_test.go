@@ -4257,6 +4257,15 @@ func TestListOutputsToWatchBareMultisigUsesOutputScript(t *testing.T) {
 	// member address's own script that the UTXO row resolves to.
 	require.Equal(t, multiSigScript, utxos[0].PkScript)
 	require.NotEqual(t, memberScript, utxos[0].PkScript)
+
+	// LoadWatchSet must return the same on-chain multisig output script so
+	// live Neutrino spend watches match compact block filters.
+	watches, err := store.LoadWatchSet(t.Context(), walletID)
+	require.NoError(t, err)
+	require.Equal(t, []db.WatchedOutput{{
+		OutPoint: outPoint,
+		PkScript: multiSigScript,
+	}}, watches.Outputs)
 }
 
 // TestListOutputsToWatchExcludesNoChainSync verifies recovery keeps eligible
@@ -4339,9 +4348,13 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		require.NoError(t, err)
 
 		// Assert: Only the eligible account's script and outpoint
-		// survive the combined read.
+		// survive the combined read, and the outpoint carries the
+		// script it pays so Neutrino can watch its spend.
 		require.Equal(t, [][]byte{outputs[0].PkScript}, watches.AddressScripts)
-		require.Equal(t, []wire.OutPoint{expectedPoint}, watches.OutPoints)
+		require.Equal(t, []db.WatchedOutput{{
+			OutPoint: expectedPoint,
+			PkScript: outputs[0].PkScript,
+		}}, watches.Outputs)
 	})
 }
 
@@ -4414,7 +4427,9 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 
 	// Assert: The exact result detects either unexpected outpoint and also
 	// ensures that the eligible sibling credit stays watched.
-	require.ElementsMatch(t, []wire.OutPoint{funding[0]}, watches.OutPoints)
+	require.Len(t, watches.Outputs, 1)
+	require.Equal(t, funding[0], watches.Outputs[0].OutPoint)
+	require.NotEmpty(t, watches.Outputs[0].PkScript)
 }
 
 // TestApplyTxBatchChildBeforeParent checks that caller order does not change

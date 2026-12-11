@@ -97,7 +97,12 @@ func newMockEventSub(client *bwmock.Chain) mockEventSub {
 		).Maybe()
 		sub.On("WatchOutputs", mock.Anything, mock.Anything).Return(
 			func(_ context.Context,
-				points []*wire.OutPoint) error {
+				outputs []chain.WatchedOutput) error {
+
+				points := make([]*wire.OutPoint, len(outputs))
+				for i := range outputs {
+					points[i] = &outputs[i].OutPoint
+				}
 
 				return client.NotifySpent(points)
 			},
@@ -4215,9 +4220,10 @@ func TestRefreshLiveWatches(t *testing.T) {
 			AddressScripts: [][]byte{
 				paymentScript,
 			},
-			OutPoints: []wire.OutPoint{
-				outpoint,
-			},
+			Outputs: []db.WatchedOutput{{
+				OutPoint: outpoint,
+				PkScript: paymentScript,
+			}},
 		}, nil,
 	).Once()
 	chainSource.On(

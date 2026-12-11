@@ -105,7 +105,12 @@ func (s *Store) LoadWatchSet(ctx context.Context, _ uint32) (db.WatchSet,
 		}
 
 		for _, credit := range credits {
-			watches.OutPoints = append(watches.OutPoints, credit.OutPoint)
+			watches.Outputs = append(
+				watches.Outputs, db.WatchedOutput{
+					OutPoint: credit.OutPoint,
+					PkScript: credit.PkScript,
+				},
+			)
 		}
 
 		return nil

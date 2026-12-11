@@ -359,12 +359,14 @@ ORDER BY a.id;
 -- separate read transaction or second database round trip.
 -- The row kind separates the two collections without multiplying them; NULLs
 -- occupy fields that do not apply. The outpoint arm uses the same eligibility
--- view as the recovery query while projecting only the outpoint identity.
+-- view as the recovery query and projects raw_tx so each output keeps its
+-- on-chain script, including bare multisig credits.
 SELECT
     FALSE AS is_outpoint,
     a.script_pub_key,
     NULL::BYTEA AS tx_hash,
-    NULL::BIGINT AS output_index
+    NULL::BIGINT AS output_index,
+    NULL::BYTEA AS raw_tx
 FROM addresses AS a
 LEFT JOIN derived_addresses AS da ON a.id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
@@ -376,6 +378,7 @@ SELECT
     TRUE AS is_outpoint,
     NULL::BYTEA AS script_pub_key,
     tx_hash,
-    output_index
+    output_index,
+    raw_tx
 FROM outputs_to_watch
 WHERE wallet_id = sqlc.arg('wallet_id');

@@ -987,9 +987,31 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 		// in place of a missing leased or spent-by-unmined outpoint.
 		require.ElementsMatch(t, expectedScripts, kvdbSet.AddressScripts)
 		require.ElementsMatch(t, expectedScripts, sqlSet.AddressScripts)
-		require.ElementsMatch(t, expectedPoints, kvdbSet.OutPoints)
-		require.ElementsMatch(t, expectedPoints, sqlSet.OutPoints)
+		require.ElementsMatch(
+			t, expectedPoints, watchedOutPoints(kvdbSet.Outputs),
+		)
+		require.ElementsMatch(
+			t, expectedPoints, watchedOutPoints(sqlSet.Outputs),
+		)
+
+		// Both backends must carry the same script for each output, since
+		// Neutrino matches spends of the outpoint by that script.
+		require.ElementsMatch(t, kvdbSet.Outputs, sqlSet.Outputs)
+
+		for _, output := range kvdbSet.Outputs {
+			require.NotEmpty(t, output.PkScript)
+		}
 	})
+}
+
+// watchedOutPoints returns the outpoints of a watch set's outputs.
+func watchedOutPoints(outputs []db.WatchedOutput) []wire.OutPoint {
+	points := make([]wire.OutPoint, 0, len(outputs))
+	for _, output := range outputs {
+		points = append(points, output.OutPoint)
+	}
+
+	return points
 }
 
 // TestApplyScanBatchSkipsInvalidLastChild verifies that when the discovered

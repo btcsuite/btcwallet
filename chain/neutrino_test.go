@@ -1425,3 +1425,57 @@ func TestNeutrinoClientStopConcurrentNotifyReceived(t *testing.T) {
 		requireRescanCleared(t, c)
 	}
 }
+
+// TestNeutrinoClientWatchOutputSpends verifies output spend watches reach the
+// notification rescan. Neutrino reports a spend only for an outpoint in the
+// rescan's input watch list, so an output the wallet held before the rescan
+// started is missed unless it is added here with its script.
+func TestNeutrinoClientWatchOutputSpends(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start the notification rescan through address registration,
+	// as the wallet does before it registers outputs.
+	nc := newMockNeutrinoClient()
+	service, ok := nc.CS.(*mockChainService)
+	require.True(t, ok)
+	service.On("BestBlock").Return(testBestBlock, nil).Once()
+	require.NoError(t, nc.NotifyReceived(nil))
+
+	rescan, ok := nc.rescan.(*mockRescanner)
+	require.True(t, ok)
+
+	output := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{1}, Index: 2},
+		PkScript: []byte{0x51, 0x20},
+	}
+	missing := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{3}, Index: 4},
+	}
+
+	// Act and assert: An output without its script cannot be matched
+	// against block filters, so it is rejected before the rescan changes.
+	err := nc.watchOutputSpends(
+		t.Context(), []WatchedOutput{output, missing},
+	)
+	require.ErrorIs(t, err, ErrInvalidParam)
+	require.Zero(t, rescan.updateArgs.Len())
+
+	// Act and assert: Outputs with scripts extend the active rescan, and
+	// an empty request leaves it untouched.
+	require.NoError(t, nc.watchOutputSpends(
+		t.Context(), []WatchedOutput{output},
+	))
+	require.Equal(t, 1, rescan.updateArgs.Len())
+	require.NoError(t, nc.watchOutputSpends(t.Context(), nil))
+	require.Equal(t, 1, rescan.updateArgs.Len())
+	require.Same(t, rescan, nc.rescan)
+
+	// Act and assert: A canceled request does not reach the rescan.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = nc.watchOutputSpends(ctx, []WatchedOutput{output})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, rescan.updateArgs.Len())
+	service.AssertExpectations(t)
+}

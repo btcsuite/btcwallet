@@ -200,8 +200,19 @@ type WatchSet struct {
 	// AddressScripts preserves the backend-selected receiving scripts.
 	AddressScripts [][]byte
 
-	// OutPoints includes outputs that still need spend observations.
-	OutPoints []wire.OutPoint
+	// Outputs includes outputs that still need spend observations, with
+	// the scripts they pay.
+	Outputs []WatchedOutput
+}
+
+// WatchedOutput is a wallet output that still needs spend observations.
+type WatchedOutput struct {
+	// OutPoint identifies the output.
+	OutPoint wire.OutPoint
+
+	// PkScript is the script the output pays. Neutrino needs it to match
+	// the output's spend against block filters.
+	PkScript []byte
 }
 
 // WalletInfo contains the static properties of a wallet. This struct provides a

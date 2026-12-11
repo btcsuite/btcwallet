@@ -128,11 +128,12 @@ type EventSubscription interface {
 	// that P2PKH address, matching btcd's upstream filter.
 	WatchAddrs(ctx context.Context, addrs []address.Address) error
 
-	// WatchOutputs registers points on this subscription and delegates to
-	// NotifySpent, keeping its no-complete-mempool-snapshot contract
-	// (Neutrino's NotifySpent is a no-op so it only scopes txns surfaced
-	// by its active scan).
-	WatchOutputs(ctx context.Context, points []*wire.OutPoint) error
+	// WatchOutputs registers outputs on this subscription and watches for
+	// their spends. Full-node backends receive the outpoints through
+	// NotifySpent, keeping its no-complete-mempool-snapshot contract.
+	// Neutrino adds each output and its script to the notification
+	// rescan, which reports confirmed spends only.
+	WatchOutputs(ctx context.Context, outputs []WatchedOutput) error
 }
 
 // eventSubscription is the concrete EventSubscription backed by a
@@ -247,24 +248,41 @@ func (s eventSubscription) WatchAddrs(ctx context.Context,
 	return nil
 }
 
-// WatchOutputs registers points on this subscription and delegates to
-// NotifySpent, keeping its no-complete-mempool-snapshot contract (Neutrino's
-// NotifySpent is a no-op so it only scopes txns surfaced by its active scan).
+// WatchedOutput is a wallet output whose spend should be observed, with the
+// output script it pays. Full-node backends watch the outpoint alone;
+// Neutrino also needs the script to match block filters.
+type WatchedOutput struct {
+	// OutPoint identifies the output.
+	OutPoint wire.OutPoint
+
+	// PkScript is the script the output pays.
+	PkScript []byte
+}
+
+// outputSpendWatcher is implemented by clients that need each output's script
+// to watch for its spend. Other clients receive the outpoints via NotifySpent.
+type outputSpendWatcher interface {
+	watchOutputSpends(ctx context.Context, outputs []WatchedOutput) error
+}
+
+// WatchOutputs registers outputs on this subscription and asks the client to
+// watch for their spends: through NotifySpent on full-node backends, keeping
+// its no-complete-mempool-snapshot contract, and through the notification
+// rescan's input watch list on Neutrino, which reports confirmed spends only.
 func (s eventSubscription) WatchOutputs(ctx context.Context,
-	points []*wire.OutPoint) error {
+	outputs []WatchedOutput) error {
 
 	err := ctx.Err()
 	if err != nil {
 		return err
 	}
 
-	flat := make([]wire.OutPoint, len(points))
-	for i, op := range points {
-		if op == nil {
-			return fmt.Errorf("%w: nil op %d", ErrInvalidParam, i)
-		}
+	flat := make([]wire.OutPoint, len(outputs))
+	points := make([]*wire.OutPoint, len(outputs))
 
-		flat[i] = *op
+	for i := range outputs {
+		flat[i] = outputs[i].OutPoint
+		points[i] = &flat[i]
 	}
 
 	// Install keys under s.mu and release the lock before delegating so
@@ -279,7 +297,12 @@ func (s eventSubscription) WatchOutputs(ctx context.Context,
 		return err
 	}
 
-	err = client.NotifySpent(points)
+	if watcher, ok := client.(outputSpendWatcher); ok {
+		err = watcher.watchOutputSpends(ctx, outputs)
+	} else {
+		err = client.NotifySpent(points)
+	}
+
 	if err != nil {
 		rollbackWatchKeys(
 			s.stream, s.listener, &s.stream.outpointListeners,

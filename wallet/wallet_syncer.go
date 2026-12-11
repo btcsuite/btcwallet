@@ -472,18 +472,21 @@ func (s *syncer) refreshLiveWatches(ctx context.Context,
 		return fmt.Errorf("register addresses: %w", err)
 	}
 
-	if len(watches.OutPoints) == 0 {
+	if len(watches.Outputs) == 0 {
 		return nil
 	}
 
-	// Bind each registration pointer to its distinct output in the
-	// snapshot.
-	outpoints := make([]*wire.OutPoint, 0, len(watches.OutPoints))
-	for i := range watches.OutPoints {
-		outpoints = append(outpoints, &watches.OutPoints[i])
+	// Pass each output's script along with its outpoint: Neutrino cannot
+	// watch a spend without it.
+	outputs := make([]chain.WatchedOutput, 0, len(watches.Outputs))
+	for _, output := range watches.Outputs {
+		outputs = append(outputs, chain.WatchedOutput{
+			OutPoint: output.OutPoint,
+			PkScript: output.PkScript,
+		})
 	}
 
-	return sub.WatchOutputs(ctx, outpoints)
+	return sub.WatchOutputs(ctx, outputs)
 }
 
 // watchAddress selects the first address in a stored watch script using the

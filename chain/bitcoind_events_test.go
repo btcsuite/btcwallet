@@ -1916,7 +1916,7 @@ func TestChainEventSubscriptionWatchRegistration(t *testing.T) {
 
 	// Register on the live handle, publish a barrier for the unwatched
 	// sibling, cancel watched, and verify post-cancel rejection.
-	liveOutErr := watched.WatchOutputs(ctx, []*wire.OutPoint{op})
+	liveOutErr := watched.WatchOutputs(ctx, watchedOutputs(op))
 
 	stream.publish(BlockDisconnected{Block: wtxmgr.Block{Height: 9}})
 
@@ -1941,7 +1941,7 @@ func TestChainEventSubscriptionWatchRegistration(t *testing.T) {
 	cancel()
 	waitSubDone(t, watched)
 	require.ErrorIs(
-		t, watched.WatchOutputs(t.Context(), []*wire.OutPoint{op}),
+		t, watched.WatchOutputs(t.Context(), watchedOutputs(op)),
 		context.Canceled,
 	)
 	mc.AssertExpectations(t)
@@ -1998,23 +1998,19 @@ func TestChainEventSubscriptionWatchAddrsError(t *testing.T) {
 }
 
 // TestChainEventSubscriptionWatchOutputsError verifies WatchOutputs rejects
-// nil outpoints and expired deadline contexts without invoking the backend.
+// expired deadline contexts without invoking the backend.
 func TestChainEventSubscriptionWatchOutputsError(t *testing.T) {
 	t.Parallel()
 
-	// Set up an active subscription for nil-outpoint validation and an
-	// already-expired deadline subscription for deadline preservation.
-	_, mcLive, liveSub := newMockWatchSub(t.Context())
+	// Set up an already-expired deadline subscription for deadline
+	// preservation. Outputs are values, so a nil outpoint cannot be passed.
 	expiredCtx, mcExpired, expiredSub := newExpiredWatchSub(t)
 
-	// Attempt both invalid WatchOutputs registrations.
-	nilErr := liveSub.WatchOutputs(t.Context(), []*wire.OutPoint{nil})
+	// Attempt the invalid WatchOutputs registration.
 	deadlineErr := expiredSub.WatchOutputs(expiredCtx, nil)
 
-	// Confirm expected errors are returned without invoking NotifySpent.
-	require.ErrorIs(t, nilErr, ErrInvalidParam)
+	// Confirm the expected error is returned without invoking NotifySpent.
 	require.ErrorIs(t, deadlineErr, context.DeadlineExceeded)
-	mcLive.AssertExpectations(t)
 	mcExpired.AssertExpectations(t)
 }
 
@@ -2054,7 +2050,7 @@ func TestChainEventSubscriptionWatchRollbackError(t *testing.T) {
 		t, subFail.WatchAddrs(t.Context(), []address.Address{keepAddr}),
 	)
 	require.NoError(
-		t, subFail.WatchOutputs(t.Context(), []*wire.OutPoint{keepOP}),
+		t, subFail.WatchOutputs(t.Context(), watchedOutputs(keepOP)),
 	)
 
 	makeTx := func(txOut *wire.TxOut, txIn *wire.TxIn) *wtxmgr.TxRecord {
@@ -2083,13 +2079,13 @@ func TestChainEventSubscriptionWatchRollbackError(t *testing.T) {
 		t.Context(), []address.Address{keepAddr, failAddr},
 	)
 	outErr := subFail.WatchOutputs(
-		t.Context(), []*wire.OutPoint{keepOP, failOP},
+		t.Context(), watchedOutputs(keepOP, failOP),
 	)
 	require.NoError(
 		t, subOK.WatchAddrs(t.Context(), []address.Address{failAddr}),
 	)
 	require.NoError(
-		t, subOK.WatchOutputs(t.Context(), []*wire.OutPoint{failOP}),
+		t, subOK.WatchOutputs(t.Context(), watchedOutputs(failOP)),
 	)
 
 	stream.publish(RelevantTx{TxRecord: failAddrRec})
@@ -2170,7 +2166,7 @@ func TestChainEventSubscriptionAutoWatchRollbackError(t *testing.T) {
 
 	// Fail WatchOutputs on fundOP, then publish the Taproot key-path spend
 	// and a disconnect barrier.
-	watchErr := watched.WatchOutputs(t.Context(), []*wire.OutPoint{&fundOP})
+	watchErr := watched.WatchOutputs(t.Context(), watchedOutputs(&fundOP))
 
 	stream.publish(RelevantTx{TxRecord: spendRec})
 	stream.publish(BlockDisconnected{Block: wtxmgr.Block{Height: 11}})
@@ -2218,7 +2214,7 @@ func TestChainEventSubscriptionWatchConcurrentClose(t *testing.T) {
 	go func() {
 		<-start
 
-		errs <- sub.WatchOutputs(t.Context(), []*wire.OutPoint{op})
+		errs <- sub.WatchOutputs(t.Context(), watchedOutputs(op))
 	}()
 	go func() {
 		<-start
@@ -2404,7 +2400,7 @@ func TestBitcoindScopedWatch(t *testing.T) {
 		t, watched.WatchAddrs(t.Context(), []address.Address{addr}),
 	)
 	require.NoError(
-		t, watched.WatchOutputs(t.Context(), []*wire.OutPoint{scopedOP}),
+		t, watched.WatchOutputs(t.Context(), watchedOutputs(scopedOP)),
 	)
 
 	// Arrange: Build a mempool tx and a block with an explicit non-zero
@@ -2861,7 +2857,7 @@ func TestChainEventSubscriptionCancel(t *testing.T) {
 			t, sub.WatchAddrs(t.Context(), []address.Address{addr}),
 		)
 		require.NoError(
-			t, sub.WatchOutputs(t.Context(), []*wire.OutPoint{&op}),
+			t, sub.WatchOutputs(t.Context(), watchedOutputs(&op)),
 		)
 
 		tx := wire.NewMsgTx(wire.TxVersion)
@@ -2921,7 +2917,7 @@ func TestChainEventSubscriptionCancel(t *testing.T) {
 		// context.Canceled without invoking backend client mocks.
 		err = sub.WatchAddrs(t.Context(), []address.Address{addr})
 		require.ErrorIs(t, err, context.Canceled)
-		err = sub.WatchOutputs(t.Context(), []*wire.OutPoint{&op})
+		err = sub.WatchOutputs(t.Context(), watchedOutputs(&op))
 		require.ErrorIs(t, err, context.Canceled)
 
 		// Canceling parentCtx and closing the stream afterward must
@@ -3117,4 +3113,15 @@ func testGetBlocksBounded(t *testing.T) {
 		require.Greater(t, len(sizes), 1)
 		require.LessOrEqual(t, slices.Max(sizes), maxGetBlocksRPCBatchSize)
 	})
+}
+
+// watchedOutputs wraps outpoints as WatchedOutput values for WatchOutputs.
+// Full-node backends ignore the script, so none is set.
+func watchedOutputs(points ...*wire.OutPoint) []WatchedOutput {
+	outputs := make([]WatchedOutput, 0, len(points))
+	for _, op := range points {
+		outputs = append(outputs, WatchedOutput{OutPoint: *op})
+	}
+
+	return outputs
 }

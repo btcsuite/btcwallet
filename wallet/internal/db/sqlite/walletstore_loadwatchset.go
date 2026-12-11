@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite/sqlc"
@@ -36,24 +34,17 @@ func (s *Store) LoadWatchSet(ctx context.Context, walletID uint32) (db.WatchSet,
 				continue
 			}
 
-			hash, err := chainhash.NewHash(row.TxHash)
+			output, err := db.WatchOutputFromRow(
+				row.TxHash, row.OutputIndex, row.RawTx,
+			)
 			if err != nil {
-				return db.WatchSet{}, fmt.Errorf(
-					"watch output hash: %w", err,
-				)
+				return db.WatchSet{}, err
 			}
 
-			index, err := db.Int64ToUint32(row.OutputIndex)
-			if err != nil {
-				return db.WatchSet{}, fmt.Errorf(
-					"watch output index: %w", err,
-				)
-			}
-
-			watches.OutPoints = append(
-				watches.OutPoints, wire.OutPoint{
-					Hash:  *hash,
-					Index: index,
+			watches.Outputs = append(
+				watches.Outputs, db.WatchedOutput{
+					OutPoint: output.OutPoint,
+					PkScript: output.PkScript,
 				},
 			)
 		}
