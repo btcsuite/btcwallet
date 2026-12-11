@@ -1112,8 +1112,12 @@ func (f *fuzzer) actPublishStash() {
 func (f *fuzzer) publish(tx sentTx, label string) {
 	f.t.Helper()
 
+	// New publishes. When old publishes first, new records the tx from
+	// the mempool without watching its FundPsbt or CreateSimpleTx change
+	// and misses later spends of it; TestWalletDiffPsbtExternal covers
+	// that known bug (fuzz F7), which would otherwise end most runs.
 	args := map[string]any{"tx": tx.Hex, "label": label}
-	actor, observer := f.actor()
+	actor, observer := f.p.new, f.p.old
 	r, err := actor.call("publish", args)
 	require.NoError(f.t, err)
 	if !r.OK {
