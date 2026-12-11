@@ -1633,3 +1633,93 @@ func testPsbtManagerCompleteWorkflow(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	require.Equal(h, changeCoin, reloadedChange)
 }
+
+// testPsbtManagerExternalChangeSpend covers a FundPsbt packet that another
+// node broadcasts. The wallet funds, signs and finalizes two chained packets,
+// the second spending the first's change, and hands each one to the backend
+// directly instead of calling Broadcast. The wallet must still record both
+// confirmations and drop the spent change, which requires FundPsbt to watch
+// its change before returning the packet.
+func testPsbtManagerExternalChangeSpend(h *bwtest.HarnessTest) {
+	// Arrange: one confirmed coin and a payment script outside the wallet.
+	ctx := h.Context()
+	w, funding := h.NewWallet(bwtest.WalletFixture{
+		Seed:     h.SeedFromTestName(),
+		AddrType: waddrmgr.WitnessPubKey,
+		Amounts:  []btcutil.Amount{1_000_000},
+		Unlocked: true,
+	})
+
+	scope, err := waddrmgr.WitnessPubKey.KeyScope()
+	require.NoError(h, err)
+
+	const witnessProgramSize = 20
+
+	recipient, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, witnessProgramSize), h.NetParams(),
+	)
+	require.NoError(h, err)
+	paymentScript, err := txscript.PayToAddrScript(recipient)
+	require.NoError(h, err)
+
+	payment := wire.TxOut{Value: 100_000, PkScript: paymentScript}
+	changeSource := &wallet.ScopedAccount{
+		AccountName: waddrmgr.DefaultAccountName,
+		KeyScope:    scope,
+	}
+
+	// Act: fund, sign, finalize, and broadcast two chained PSBTs directly
+	// through the chain backend, with the second spending the first's
+	// change, mining and asserting each confirmation in turn.
+	var (
+		input   = funding.WalletOutpoints[0]
+		changes [2]wire.OutPoint
+	)
+	for i := range changes {
+		funded, err := w.FundPsbt(ctx, &wallet.FundIntent{
+			Packet:       newPaymentPacket(h, payment, input),
+			ChangeSource: changeSource,
+			FeeRate:      relayFeeRate,
+		})
+		require.NoError(h, err)
+		require.GreaterOrEqual(h, funded.ChangeIndex, int32(0))
+
+		_, err = w.SignPsbt(ctx, &wallet.SignPsbtParams{
+			Packet: funded.Packet,
+		})
+		require.NoError(h, err)
+		require.NoError(h, w.FinalizePsbt(ctx, funded.Packet))
+
+		tx, err := psbt.Extract(funded.Packet)
+		require.NoError(h, err)
+
+		_, err = h.ChainClient.SendRawTransaction(tx, false)
+		require.NoError(h, err)
+
+		block := h.MineBlockWithTx(tx)
+
+		details, err := w.GetTx(ctx, tx.TxHash())
+		require.NoError(h, err, "wallet missed tx %v", tx.TxHash())
+		require.NotNil(h, details.Block, "tx %v unconfirmed",
+			tx.TxHash())
+		require.Equal(h, block.BlockHash(), details.Block.Hash)
+
+		changes[i] = wire.OutPoint{
+			Hash:  tx.TxHash(),
+			Index: uint32(funded.ChangeIndex),
+		}
+		input = changes[i]
+	}
+
+	// Assert: the wallet dropped the spent first change and holds the
+	// second change as a confirmed UTXO.
+	_, err = w.GetUtxo(ctx, changes[0])
+	require.ErrorIs(
+		h, err, wallet.ErrUnknownOutput,
+		"spent change is still reported as a UTXO",
+	)
+
+	coin, err := w.GetUtxo(ctx, changes[1])
+	require.NoError(h, err)
+	require.Equal(h, int32(1), coin.Confirmations)
+}
