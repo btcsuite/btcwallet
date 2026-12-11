@@ -3,7 +3,7 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 19 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 20 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
   theorem, the #1631 rebroadcast results, and 28 scenario theorems about
@@ -65,6 +65,13 @@ says that for every trace of mempool, block and drop events, under every
 backend delivery that covers the owned-branch watch set, a store whose
 eligible unmined rows have their unconfirmed parents recorded lists no
 phantom coin. Section 5 builds it up from the per-step invariant.
+
+A second run-level theorem needs far less. `confirmed_exact`
+(`Formal/Wallet/Exact.lean`) says the store's confirmed coins are exactly
+the owned chain outputs no chain transaction spends, after any trace that
+includes the wallet's own sends and deletes, stale verdicts and disconnects
+to any depth, under any mempool delivery and a block delivery that covers
+only the credits (master's watch set). Section 7 explains it.
 
 The scenario theorems are the other half. Each runs a fixed trace through
 every watch rule and states what each rule's store lists next to what the
@@ -2233,6 +2240,88 @@ only events whose block the store does not hold or that are still
 canonical, so this trace needs an upstream fault; it is not a Go bug on its
 own.
 
+### Confirmed coins are exact (`Exact.lean`)
+
+The safety theorems bound the store's coins by the spec's under delivery,
+closure and mempool hypotheses. `confirmed_exact` is an equality with
+almost none: the store's confirmed coins (owned outputs of confirmed rows
+that no confirmed row spends, `Store.confirmedCoins`) are the owned chain
+outputs that no chain transaction spends (`World.chainCoins`).
+
+`Formal/Wallet/Exact.lean:894-899`
+
+```lean
+theorem confirmed_exact {md bd : Delivery} (hb : CreditDelivery owned bd)
+    (U : TxId → Tx) (evs : List Event) (hev : ∀ ev ∈ evs, ev.inU U ∧ ev.applied = true)
+    (op : OutPoint) :
+    op ∈ (evs.foldl (Sys.stepMB md bd) Sys.empty).store.confirmedCoins owned ↔
+      op ∈ (evs.foldl (Sys.stepMB md bd) Sys.empty).world.chainCoins owned :=
+  (XInv0.run (U := U) hb evs Sys.empty hev xinv0_empty).exact op
+```
+
+The step is `Sys.stepMB md bd`, which takes the mempool delivery and the
+block delivery separately. Only the block delivery has a hypothesis, and it
+is the weakest one in the tree: it covers the credits (`CreditDelivery`,
+master's watch set). The mempool delivery is arbitrary. The trace may use
+every event except `missedDisconnect`: the wallet's own `author`, `sendOk`,
+`sendFail` and `remove`, rebroadcast verdicts fresh or stale, and
+disconnects to any depth. There is no `Closed`, `PoolOk` or `ParentsPooled`.
+
+Two hypotheses remain. `CreditDelivery` is needed because a chain
+transaction that spends a credit has to reach the store. `ev.inU U` says
+every transaction an event carries is `U` of its id, for one fixed
+`U : TxId → Tx`. It stands for txids being hashes: without it, an authored
+transaction (which never enters `seen`) and a different block transaction
+could share an id, and confirming the row in place would confirm the wrong
+transaction.
+
+The invariant is `XInv` (`XInv0` between events adds `sum = length`):
+
+`Formal/Wallet/Exact.lean:91-103`
+
+```lean
+structure XInv (U : TxId → Tx) (owned : List Script) (w : World) (s : Store) : Prop where
+  world : WInv w
+  pc : PrefixClosed w.chain
+  sz : w.blocks.sum ≤ w.chain.length
+  univ : ∀ r ∈ s.rows, U r.tx.id = r.tx
+  rowIds : s.rows.Pairwise fun a b => a.tx.id ≠ b.tx.id
+  pub : ∀ r ∈ s.rows, r.block.isSome = true → r.status = .published
+  hgt : ∀ r ∈ s.rows, ∀ h, r.block = some h → h ≤ w.blocks.length ∧
+    ∃ i, w.chain[i]? = some r.tx ∧ w.start h ≤ i ∧
+      (h < w.blocks.length → i < w.start (h + 1))
+  comp : ∀ c ∈ w.chain, w.chainRel owned c →
+    ∃ r ∈ s.rows, r.tx = c ∧ r.block.isSome = true
+
+```
+
+`hgt` is the height bookkeeping. The world keeps the chain flattened with
+the block sizes, which is the same data as a list of blocks
+(`World.blockList`); `World.start h` is the index where block `h` starts.
+A confirmed row at height `h` holds the transaction at an index inside
+block `h`'s range, or inside the open block while a block event is being
+applied. A disconnect then unmines exactly the rows of the dropped block:
+a row below the tip sits below the dropped range, and a row at the tip
+holds a transaction of the dropped block, which by unique chain ids is not
+also in the kept prefix (`idx_unique`). `comp` is confirmed completeness:
+every chain transaction that pays the wallet or spends an owned chain
+output is a confirmed row. A block transaction with that property is in
+the credit arm's reach (`rel_delivered`), so `CreditDelivery` delivers it.
+
+Every write other than a confirmation and a disconnect leaves the confirmed
+rows exactly as they were (`XInv.stable`): the conflict pass, the
+invalidation and the delete walk only unmined descendants
+(`descendantsF_unmined`, `unminedDescF_unmined`, `not_mem_walk`).
+
+`blockErr_none` is the corollary for `Errors`: after any such trace, every
+delivered valid transaction of the next block records without error. The
+block-path stall of `missed_disconnect_stalls_block_path` needs the one
+excluded event.
+
+Not covered: the unconfirmed side. `Inv0`'s `recorded` and `mpSpend` are
+still stated against the world's `seen`, not against what the mempool
+delivery handed the store.
+
 ### Late mempool notices
 
 Block events and mempool notices arrive on separate channels, so the
@@ -2719,8 +2808,9 @@ See `../README.md` for the full list. For the Lean models:
 * Reorgs are covered by traces (`Formal/Wallet/Reorg.lean`), not by a
   general convergence theorem, and `Inv0.dead` does not survive a
   disconnect.
-* The block-path stall needs a confirmed row off the chain; no theorem yet
-  shows `Inv0.conf` survives every disconnect.
+* The block-path stall needs a confirmed row off the chain, which only a
+  disconnect the store never applies produces (`blockErr_none` in
+  `Exact.lean` covers every other event).
 * `creditsOnly` (master's rule) has no run-level theorem, and no theorem
   proves the block step under `CreditDelivery` alone. The kvdb model covers
   the insert check and the coin view, not hard delete.
@@ -2971,6 +3061,52 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `no_confirmed_conflict_confirmInPlace` | The same after confirming the row of the block transaction in place. | 69 |
 | `recordMined_ok` | If confirmed rows are on the chain, the block write of a valid transaction succeeds with `recordMined`'s result. | 87 |
 | `Inv0.recordMined_ok` | The same under `Inv0`. | 110 |
+
+### `Formal/Wallet/Exact.lean` (41)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `xinv0_empty` | The empty system satisfies `XInv0`. | 111 |
+| `XInv.conf` | Under `XInv` a confirmed row's transaction is on the chain. | 117 |
+| `paysOwned_of_owned` | A transaction with an owned outpoint pays an owned script. | 123 |
+| `XInv.exact` | Under `XInv` the store's confirmed coins are the chain's. | 131 |
+| `eq_of_rowIds` | Rows with pairwise distinct ids are equal when their ids are. | 158 |
+| `Row.ext'` | Rows with equal transaction, status and block are equal. | 171 |
+| `descendantsF_unmined` | The conflict pass's descendant walk adds only ids of unmined rows. | 176 |
+| `unminedDescF_unmined` | The delete's descendant walk adds only ids of unmined rows. | 196 |
+| `not_mem_walk` | A confirmed row's id is not reached by a walk from unmined rows. | 216 |
+| `XInv.stable` | A write that keeps exactly the confirmed rows preserves `XInv`. | 229 |
+| `XInv.mapRows` | A row map that fixes confirmed rows and keeps transactions and blocks preserves `XInv`. | 242 |
+| `XInv.handleConflicts` | The conflict pass preserves `XInv`. | 258 |
+| `XInv.invalidate` | The #1631 invalidation preserves `XInv`. | 279 |
+| `XInv.rebroadcast` | A rebroadcast verdict, fresh or stale, preserves `XInv`. | 302 |
+| `XInv.remove` | The hard delete preserves `XInv`. | 310 |
+| `XInv.recordUnmined` | The mempool insert preserves `XInv`. | 337 |
+| `getElem?_append_some` | An index of a list keeps its element after an append. | 362 |
+| `sum_take_le` | A prefix of a list of naturals sums to at most the whole. | 366 |
+| `start_mono` | Block start indices are monotone in the height. | 371 |
+| `PrefixClosed.append` | Appending a transaction whose inputs are on the chain keeps it prefix-closed. | 377 |
+| `rel_old` | A chain-relevant transaction of the old chain was relevant before the new block transaction. | 402 |
+| `rel_delivered` | A chain-relevant block transaction is delivered by any delivery covering the credits. | 417 |
+| `XInv.confirmStep` | The shape of every block write before its conflict pass preserves `XInv`. | 440 |
+| `XInv.blockTx` | One block transaction preserves `XInv` at the open height. | 476 |
+| `WInv.congr` | `WInv` depends only on the chain and `seen`. | 550 |
+| `blockTxStepD_blocks` | A block transaction step keeps the block sizes. | 570 |
+| `blockTxStepD_len` | A block transaction step never shortens the chain. | 574 |
+| `XInv.blockFold` | A block's transactions preserve `XInv`, the block sizes, and grow the chain. | 581 |
+| `XInv.closeBlock` | Closing a block restores `XInv0`. | 600 |
+| `ite_t` | Rewrite an `if` whose condition holds. | 637 |
+| `ite_f` | Rewrite an `if` whose condition fails. | 640 |
+| `idx_unique` | In a list with distinct ids, an element has one index. | 643 |
+| `XInv0.disconnect` | A disconnect of the tip block preserves `XInv0`. | 653 |
+| `XInv0.world_congr` | `XInv0` survives a world change that keeps the chain and the block sizes. | 813 |
+| `XInv0.store` | `XInv` of a new store between events is `XInv0`. | 825 |
+| `XInv0.mempool` | A mempool event under any delivery preserves `XInv0`. | 828 |
+| `XInv0.step` | Every event except `missedDisconnect` preserves `XInv0`. | 843 |
+| `XInv0.run` | Every trace of such events preserves `XInv0`. | 873 |
+| `confirmed_exact` | From the empty system, the store's confirmed coins are the chain's after any trace, under any mempool delivery and a block delivery covering the credits. | 894 |
+| `XInv.blockErr_none` | Under `XInv` every delivered valid block transaction records without error. | 903 |
+| `blockErr_none` | After any such trace the next block records without error. | 923 |
 
 ### `Formal/Wallet/Scenarios.lean` (28)
 

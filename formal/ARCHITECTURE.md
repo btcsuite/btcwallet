@@ -532,6 +532,12 @@ mempool, block and drop), and `Closed` (`Safety.lean:41`) on the final state.
 `Inv.ownedLive_of_closed`; `OwnedLive` is the weaker hypothesis that
 `Inv0.utxos_safe` actually uses.
 
+`confirmed_exact` (`lean/Formal/Wallet/Exact.lean`) is the second run
+theorem, and it needs the least: block delivery covering the credits, any
+mempool delivery, and every event except `missedDisconnect`, disconnects to
+any depth included. Its invariant `XInv` ties each confirmed row to a chain
+index inside its block's range, which is what makes a disconnect exact.
+
 The second diagram covers the results outside `runD_inv`: the #1631
 verdict, the balance lemmas and the reorg facts. None of them is a run
 theorem.
@@ -563,6 +569,14 @@ flowchart TB
     nd --> be
     ol --> uv
     cf --> rmo
+    xi["XInv0.step, XInv0.run<br/>any mempool delivery"]
+    ce["confirmed_exact"]
+    be2["blockErr_none"]
+    cd2{{"CreditDelivery<br/>blocks only"}}
+    cd2 --> xi
+    xi --> ce
+    xi --> be2
+    rmo --> be2
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the

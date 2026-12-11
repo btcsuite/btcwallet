@@ -1,4 +1,4 @@
-import Formal.Wallet.Errors
+import Formal.Wallet.Exact
 import Formal.Wallet.Vectors
 /-!
 # Axiom audit for the wallet lane
@@ -6,7 +6,7 @@ import Formal.Wallet.Vectors
 `lake build` prints the axioms of every headline wallet theorem listed
 below. The output must show only `propext`, `Classical.choice` and
 `Quot.sound`, never `sorryAx` (a hole) or `Lean.ofReduceBool`
-(`native_decide`, which trusts the compiler). Importing `Errors` and `Vectors`
+(`native_decide`, which trusts the compiler). Importing `Exact` and `Vectors`
 pulls in every other wallet module, so this file is the one place to look. Helper
 lemmas are covered through the theorems that use them. -/
 open Formal.Wallet Formal.Wallet.Scenarios
@@ -38,6 +38,10 @@ open Formal.Wallet Formal.Wallet.Scenarios
 -- Store errors.
 #print axioms recordUnmined_swallow
 #print axioms recordMined_ok
+
+-- Confirmed coins are exact.
+#print axioms confirmed_exact
+#print axioms blockErr_none
 
 -- Scenarios (kernel evaluation).
 #print axioms replaced_payment_confirms_master_phantom

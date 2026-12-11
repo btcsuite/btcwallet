@@ -276,6 +276,9 @@ Read the wallet lane first; it is the spec the rest refers to.
    balance comparison. `lean/Formal/Wallet/Reorg.lean`: what a disconnect
    does to Replaced rows. `lean/Formal/Wallet/Errors.lean`: which store
    writes can fail, and why the block path cannot in a reachable state.
+   `lean/Formal/Wallet/Exact.lean`: the store's confirmed coins equal the
+   chain's under any mempool delivery, with block delivery covering only
+   the credits.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -354,6 +357,7 @@ TLA+ results marked "this tree" were rerun on the configs in
 |---|---|---|---|
 | `recordUnmined_swallow` (Errors) | The Lean unconfirmed write is exactly the Go write with its stale-mempool errors swallowed. | `processMempoolTx` `wallet/wallet_syncer.go:2616`; `isStaleMempoolTxErr` `:2643` | none |
 | `recordMined_ok`, `Inv0.recordMined_ok` (Errors) | When every confirmed row is on the chain, a valid block transaction is recorded without error, with the plain write's result; the reuse-path replay of `validateCreateTxInputs` never fires. | `handleExistingCreateTx` `txstore_common.go:1368`; `checkReuseCreateTx` `:1057` | none |
+| `confirmed_exact`, `blockErr_none` (Exact) | Under any mempool delivery and a block delivery that covers only the credits (master's watch set), after any trace of mempool, block, drop, rebroadcast, author, send, delete and disconnect events to any depth, the store's confirmed coins are exactly the owned chain outputs no chain transaction spends, and the next block records without error. No `Closed`, `PoolOk` or `ParentsPooled` hypothesis. | `outputs_to_watch` `000007_utxos.up.sql:82`; `handleExistingCreateTx` `txstore_common.go:1368`; `DisconnectBlockWithOps` `:1987` | #1620 |
 | `missed_disconnect_stalls_block_path` (Scenarios) | A disconnect that reaches the world but not the store leaves a confirmed row off the chain; the next block then fails with `ErrTxInputConflict` or `ErrTxAlreadyExists`, a permanent stall. A later disconnect at or below the orphan heals it through the range removal. Needs an upstream fault; not a Go bug on its own. | `DisconnectBlockWithOps` guards `txstore_common.go:2000-2011`; range removal `disconnectStoredHistory` `:2084` | none |
 
 ### Unfiled: D1, A6, L1
@@ -406,8 +410,8 @@ mempool event is applied; the conflict is not wallet-relevant, so it is not
 recorded, and the late payment is recorded live. #1631 clears it only at
 the next live-mode entry, which needs a disconnect, a retry or a restart.
 
-**Disconnects.** `Store.disconnect` exists, but disconnect events are
-outside `Event.basic`, so no run theorem covers a reorg. A disconnect only
+**Disconnects.** Disconnect events are outside `Event.basic`, so `run_inv`
+does not cover a reorg; `confirmed_exact` does, for the confirmed coins. A disconnect only
 unmines the block's rows and keeps their status
 (`000006_transactions.up.sql:166-170`); nothing revives a row that the
 block's transactions had Replaced. That row stays Replaced while its
@@ -420,8 +424,11 @@ second a phantom). The invariant has to be weakened or healed across a
 reorg; neither is proved.
 
 **Confirmed completeness without branch coverage.** `Inv0` under
-`CreditDelivery` for the block step is not separated from the `Inv` proof,
-so master's credits-only rule has no run theorem of its own.
+`CreditDelivery` for the block step is not separated from the `Inv` proof.
+Master's credits-only rule does have a run theorem for the confirmed side:
+`confirmed_exact` (`Exact.lean`) holds under `CreditDelivery` for blocks
+and any mempool delivery, across disconnects. The unconfirmed side is still
+stated against the world's `seen`.
 
 **Balance.** `utxoValue_le` bounds the store's coin value by the spec's
 only under `OwnedLive`, and `balance_eq_of_views` needs the two spendable
