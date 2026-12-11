@@ -603,7 +603,7 @@ it. `stale_verdict_inv` (`lean/Formal/Wallet/Interleave.lean:104`) extends
 `verdict_dead` to a verdict applied after later mempool, block and drop
 events, through `run_dead` (`:85`); a disconnect breaks it
 (`stale_verdict_after_disconnect_fails_live_payment`,
-`lean/Formal/Wallet/Scenarios.lean:1058`).
+`lean/Formal/Wallet/Scenarios.lean:1061`).
 
 ## Migration: fingerprint layouts
 

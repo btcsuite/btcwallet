@@ -2360,7 +2360,12 @@ the write.
 | `stale_verdict_after_disconnect_fails_live_payment` | Fails across a disconnect: a payment that was dead when read is live again after its killer's block disconnects, and the stale verdict marks it Failed. The store hides `220:0`, the spec lists it, and `Inv0.dead` breaks. A fresh verdict leaves it Published. |
 
 The trace is vector `staleVerdict`. Go has the same window: a disconnect
-can land between the verdict and `InvalidateUnminedTx`.
+can land between the verdict and `InvalidateUnminedTx`. The disconnect
+returns `kv` to the pool (`disconnectStep`, `Run.lean:171`), so a fresh
+check reports a mempool conflict, which `isMissingInputsErr` does not
+match. `tv` is live only in the spec's sense that an unconfirmed race is
+undecided, and the hidden coin matters only if `tv` confirms. Reuse then
+heals its row, but not a wallet child the verdict also failed.
 
 ### Late mempool notices
 
@@ -3208,7 +3213,7 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `Scenarios.own_bump_replaces_only_its_branch` | The wallet's confirmed fee bump replaces its original and fails the original's child, and leaves an unrelated spend Published. | 983 |
 | `Scenarios.eventually_released_fails_unconfirmed_parent` | A retained child of an evicted live parent keeps its claim through every rebroadcast pass. | 1016 |
 | `Scenarios.missed_disconnect_stalls_block_path` | After a disconnect the store never applied, the block path fails (`inputConflict`, `alreadyExists`); a disconnect at or below the orphan heals it. | 876 |
-| `Scenarios.stale_verdict_after_disconnect_fails_live_payment` | A verdict read before a disconnect and applied after it fails a live payment and hides `220:0`; a fresh verdict leaves it Published. | 1058 |
+| `Scenarios.stale_verdict_after_disconnect_fails_live_payment` | A verdict read before a disconnect and applied after it fails a live payment and hides `220:0`; a fresh verdict leaves it Published. | 1061 |
 
 ### `Formal/Migration/Basic.lean` (5)
 

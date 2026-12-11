@@ -1054,7 +1054,10 @@ def staleVerdictPre : List Event := [.block [fund 0], .mempool tv, .mempool kv, 
 
 /-- A verdict read before a disconnect and applied after it fails a live
 payment and hides its coin; a fresh verdict leaves the payment Published
-with its coin listed. -/
+with its coin listed. The disconnect returns `kv` to the pool, so `tv` is
+live only in the spec's sense (an unconfirmed race is undecided), and the
+hidden coin matters only if `tv` goes on to confirm, where reuse heals the
+row but not a wallet child the verdict also failed. -/
 theorem stale_verdict_after_disconnect_fails_live_payment :
     (Sys.run .creditsOnly owned staleVerdictPre).world.missingInputs tv = true ∧
     (Sys.run .creditsOnly owned staleVerdictPre).world.live tv = false ∧
