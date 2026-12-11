@@ -34,19 +34,14 @@ func (s *Store) LoadWatchSet(ctx context.Context, walletID uint32) (db.WatchSet,
 				continue
 			}
 
-			output, err := db.WatchOutputFromRow(
+			output, err := db.WatchedOutputFromRow(
 				row.TxHash, row.OutputIndex.Int64, row.RawTx,
 			)
 			if err != nil {
 				return db.WatchSet{}, err
 			}
 
-			watches.Outputs = append(
-				watches.Outputs, db.WatchedOutput{
-					OutPoint: output.OutPoint,
-					PkScript: output.PkScript,
-				},
-			)
+			watches.Outputs = append(watches.Outputs, output)
 		}
 
 		return watches, nil
