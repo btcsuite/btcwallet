@@ -298,7 +298,10 @@ func (s eventSubscription) WatchOutputs(ctx context.Context,
 	}
 
 	if watcher, ok := client.(outputSpendWatcher); ok {
-		err = watcher.watchOutputSpends(ctx, outputs)
+		scripted := scriptedWatchedOutputs(outputs)
+		if len(scripted) > 0 {
+			err = watcher.watchOutputSpends(ctx, scripted)
+		}
 	} else {
 		err = client.NotifySpent(points)
 	}
@@ -313,6 +316,21 @@ func (s eventSubscription) WatchOutputs(ctx context.Context,
 	}
 
 	return nil
+}
+
+// scriptedWatchedOutputs returns the subset of outputs that carry an output
+// script. Neutrino matches block filters by script, so scriptless foreign
+// inputs are omitted from its spend watch list while full-node backends still
+// watch every outpoint via NotifySpent.
+func scriptedWatchedOutputs(outputs []WatchedOutput) []WatchedOutput {
+	scripted := make([]WatchedOutput, 0, len(outputs))
+	for _, output := range outputs {
+		if len(output.PkScript) > 0 {
+			scripted = append(scripted, output)
+		}
+	}
+
+	return scripted
 }
 
 // eventListener owns the writable ends for one subscription.

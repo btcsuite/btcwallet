@@ -81,8 +81,21 @@ relationship metadata, but do not rewrite its historical decision body.
   Transactions](./0018-unconfirmed-transaction-candidates.md) retains competing
   history with indexed inputs and derives spend availability. SQL implementation
   is provided by PR1512/PR1516; precise unconfirmed restoration remains open.
+  ADR 0022 amends it to deliver confirmed competitors of foreign inputs.
 - [ADR 0019: Non-Blocking Async Account
   Rescan](./0019-async-targeted-account-rescan.md) moves account-rescan
   fetching into a single background worker owned by `syncer` with single-shot
   event waiting so live block and mempool processing continues uninterrupted.
   It amends ADR 0004.
+- [ADR 0022: Watching Inputs of Unmined
+  Transactions](./0022-watch-unmined-transaction-inputs.md) adds the foreign
+  inputs of the owned branch (unmined transactions that create or spend a
+  credit, plus their recorded unmined ancestors) to the live and catch-up
+  watch sets, so a confirmed competitor reaches the ADR 0018 conflict rule. It
+  amends ADR 0018.
+- [ADR 0023: A Functional Core for the Transaction
+  Lifecycle](./0023-functional-core-transaction-state-machine.md) moves the
+  transaction lifecycle's decisions into a pure state machine,
+  `txgraph.Step(State, Event) -> (State, []Effect)`, transcribed from the Lean
+  model and kept in a Goose-translatable Go subset, with an imperative shell
+  that reads views and performs the effects.

@@ -330,6 +330,10 @@ var allTestCases = []*testCase{
 		TestFunc: testAccountManagerEnforceAccountImportLifecycle,
 	},
 	{
+		Name:     "unmined replaced payment cleared",
+		TestFunc: testUnminedReplacedPaymentCleared,
+	},
+	{
 		Name:     "controller unlock lock",
 		TestFunc: testControllerUnlockLock,
 	},
@@ -404,6 +408,14 @@ var allTestCases = []*testCase{
 	{
 		Name:     "wallet sync deep reorg burst",
 		TestFunc: testWalletSyncDeepReorgBurst,
+	},
+	{
+		Name:     "wallet sync replaced payment",
+		TestFunc: testWalletSyncReplacedPayment,
+	},
+	{
+		Name:     "wallet sync replaced payment offline",
+		TestFunc: testWalletSyncReplacedPaymentOffline,
 	},
 	{
 		Name:     "wallet sync coinbase payments",
