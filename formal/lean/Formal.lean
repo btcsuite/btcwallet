@@ -26,5 +26,6 @@ import Formal.Wallet.Reorg
 import Formal.Wallet.Vectors
 import Formal.Wallet.Errors
 import Formal.Wallet.Exact
+import Formal.Wallet.Lifecycle
 import Formal.Wallet.Axioms
 import Formal.Migration

@@ -278,7 +278,8 @@ Read the wallet lane first; it is the spec the rest refers to.
    writes can fail, and why the block path cannot in a reachable state.
    `lean/Formal/Wallet/Exact.lean`: the store's confirmed coins equal the
    chain's under any mempool delivery, with block delivery covering only
-   the credits.
+   the credits. `lean/Formal/Wallet/Lifecycle.lean`: the wallet's own
+   sends, fee bumps and deletes.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -359,6 +360,16 @@ TLA+ results marked "this tree" were rerun on the configs in
 | `recordMined_ok`, `Inv0.recordMined_ok` (Errors) | When every confirmed row is on the chain, a valid block transaction is recorded without error, with the plain write's result; the reuse-path replay of `validateCreateTxInputs` never fires. | `handleExistingCreateTx` `txstore_common.go:1368`; `checkReuseCreateTx` `:1057` | none |
 | `confirmed_exact`, `blockErr_none` (Exact) | Under any mempool delivery and a block delivery that covers only the credits (master's watch set), after any trace of mempool, block, drop, rebroadcast, author, send, delete and disconnect events to any depth, the store's confirmed coins are exactly the owned chain outputs no chain transaction spends, and the next block records without error. No `Closed`, `PoolOk` or `ParentsPooled` hypothesis. | `outputs_to_watch` `000007_utxos.up.sql:82`; `handleExistingCreateTx` `txstore_common.go:1368`; `DisconnectBlockWithOps` `:1987` | #1620 |
 | `missed_disconnect_stalls_block_path` (Scenarios) | A disconnect that reaches the world but not the store leaves a confirmed row off the chain; the next block then fails with `ErrTxInputConflict` or `ErrTxAlreadyExists`, a permanent stall. A later disconnect at or below the orphan heals it through the range removal. Needs an upstream fault; not a Go bug on its own. | `DisconnectBlockWithOps` guards `txstore_common.go:2000-2011`; range removal `disconnectStoredHistory` `:2084` | none |
+
+### W1: the wallet's own transactions (no issue)
+
+| Theorem or check | Claim | Code | Issue |
+|---|---|---|---|
+| `no_self_double_spend` (Lifecycle) | A transaction selected from the store's coins spends nothing a counting row claims; recording before the send is what blocks a second selection. | `broadcastTx` records before `publishTx` `wallet/tx_publisher.go:343-380` | none |
+| `rbf_bounds` (Lifecycle), `own_bump_replaces_only_its_branch` (Scenarios) | A confirmed fee bump marks its original Replaced and the original's unmined descendants Failed, and touches nothing else. | `handleTxConflicts` `txstore_common.go:1247` | none |
+| `authored_change_not_coin_fails` (Scenarios) | Refutes "an authored transaction's change is not a coin until the backend has it": the change is listed from the record, and still after a retained send (`ErrTxRetained`). | `addTxToWallet` before `publishTx`; `handlePublicationFailure` `tx_publisher.go:388` | none |
+| `claim_release_sound_fails_on_user_remove` (Scenarios) | Refutes "a released claim frees an unspent coin": the user's delete of a transaction the backend accepted lists the coin it spends, a phantom. The broadcast cleanup is sound, since it deletes only after a malformed refusal. Bitcoin Core's `abandontransaction` refuses a transaction in its mempool. | `handleDeleteUnconfirmedTx` `wallet/tx_writer.go:177`; `DeleteUnminedTxWithOps` `txstore_deleteunminedtx_common.go:36`; `shouldRemoveTx` `tx_publisher.go:1062` | none |
+| `eventually_released_fails_unconfirmed_parent` (Scenarios) | Refutes "every claim by a transaction the network lacks is eventually released": a retained child of an evicted, still-live parent is skipped by the #1631 guard on every rebroadcast pass. | `invalidateDeadUnminedTx` guard (#1631 branch) | #1631 |
 
 ### Unfiled: D1, A6, L1
 

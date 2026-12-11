@@ -885,4 +885,140 @@ theorem missed_disconnect_stalls_block_path :
     (Sys.run .ownedBranch owned (missedTip ++ [.disconnect, .block [fund 0], .block [tx3]])).agrees owned = true := by
   decide +kernel
 
+/-! ## 9. The wallet's own transactions
+
+`Wallet.Broadcast` (`wallet/tx_publisher.go:343`) records the wallet's
+transaction as a Published row before it sends it (`author`), so the
+inputs are claimed before any network reply. The send then lands
+(`sendOk`), is refused as malformed and cleaned up (`sendFail .invalid`,
+`shouldRemoveTx`, `:1062`), or is refused for any other reason and kept
+(`sendFail .retained`, `ErrTxRetained`). The user can delete an unmined row
+at any time (`remove`, `handleDeleteUnconfirmedTx`,
+`wallet/tx_writer.go:177`).
+
+The cast: the wallet's confirmed coins `wa = 200:0` and `wb = 201:0`; `a1`
+spends `wa`, pays a third party and returns change `202:1`; `u1` spends
+`wb`; `c1` spends `a1`'s change; `a2` is the wallet's fee bump of `a1`. -/
+
+/-- A confirmed wallet coin. -/
+def wa : Tx := ⟨200, [], [⟨1, 1000⟩]⟩
+/-- A second confirmed wallet coin. -/
+def wb : Tx := ⟨201, [], [⟨1, 500⟩]⟩
+/-- The wallet pays a third party from `wa`, with change `202:1`. -/
+def a1 : Tx := ⟨202, [⟨200, 0⟩], [⟨3, 600⟩, ⟨1, 390⟩]⟩
+/-- An unrelated wallet spend of `wb`. -/
+def u1 : Tx := ⟨203, [⟨201, 0⟩], [⟨3, 490⟩]⟩
+/-- A wallet child of `a1`'s change. -/
+def c1 : Tx := ⟨204, [⟨202, 1⟩], [⟨1, 380⟩]⟩
+/-- The wallet's fee bump of `a1`: the same input, less change. -/
+def a2 : Tx := ⟨205, [⟨200, 0⟩], [⟨3, 600⟩, ⟨1, 370⟩]⟩
+
+/-! ### Authored change is listed before the network has it
+
+1. `wa` confirms.
+2. The wallet authors `a1`: a Published row claims `wa` and creates the
+   change `202:1`.
+3. The send fails for a policy reason; the row is retained.
+
+The claim `authored_change_not_coin` (an authored transaction's change is
+not a coin until the backend accepts it) fails: after step 2, and still
+after step 3, the store lists `202:1` and the spec, which knows nothing of
+`a1`, lists `200:0`. The claim on `200:0` is the point of recording first;
+the change is the cost. A malformed refusal deletes the row and the store
+agrees again; a successful send makes the spec catch up. -/
+
+theorem authored_change_not_coin_fails :
+    (Sys.run .ownedBranch owned [.block [wa], .author a1]).store.utxos owned = [⟨202, 1⟩] ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1]).world.specUtxos owned =
+      [⟨200, 0⟩] ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendFail a1 .retained]).store.utxos
+      owned = [⟨202, 1⟩] ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendFail a1 .invalid]).agrees
+      owned = true ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendOk a1]).agrees owned = true := by
+  decide +kernel
+
+/-! ### Releasing a claim
+
+The broadcast cleanup deletes only after a malformed or script refusal, so
+the deleted transaction never reached a mempool, and the coin it released
+is a spec coin (the `.invalid` case above). The user's delete has no such
+guard: `DeleteUnminedTxWithOps` checks the row, not the backend.
+
+1. `wa` confirms.
+2. The wallet authors `a1` and the backend accepts it.
+3. The user deletes `a1`.
+
+`claim_release_sound` (a released coin is unspent in the spec) fails: the
+store lists `200:0`, which the live `a1` spends, and misses the change
+`202:1`. Bitcoin Core's `abandontransaction` refuses a transaction that is
+still in its mempool for this reason. -/
+
+theorem claim_release_sound_fails_on_user_remove :
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendOk a1, .remove a1.id]).store.utxos
+      owned = [⟨200, 0⟩] ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendOk a1, .remove a1.id]).world.specUtxos
+      owned = [⟨202, 1⟩] ∧
+    (Sys.run .ownedBranch owned [.block [wa], .author a1, .sendOk a1, .remove a1.id]).phantomFree
+      owned = false := by
+  decide +kernel
+
+/-! ### The wallet's own fee bump
+
+1. `wa` and `wb` confirm.
+2. The wallet sends `a1`, the unrelated `u1`, and `c1` on `a1`'s change.
+3. The wallet bumps `a1` with `a2`, which spends the same `wa`.
+4. `a2` confirms.
+
+At step 4 the conflict pass marks `a1` Replaced and its child `c1` Failed,
+and leaves `u1` Published: the bump's reach is exactly the conflicting
+branch (`rbf_bounds` in `Lifecycle` is the general statement). The store
+agrees with the spec throughout. -/
+
+/-- The bump trace. -/
+def ownBump : List Event :=
+  [.block [wa, wb], .author a1, .sendOk a1, .author u1, .sendOk u1, .author c1, .sendOk c1,
+   .author a2, .sendOk a2, .block [a2]]
+
+theorem own_bump_replaces_only_its_branch :
+    (Sys.run .ownedBranch owned ownBump).store.rows.map (fun r => (r.tx.id, r.status)) =
+      [(200, .published), (201, .published), (202, .replaced), (203, .published),
+       (204, .failed), (205, .published)] ∧
+    (Sys.run .ownedBranch owned (ownBump.take 9)).agrees owned = true ∧
+    (Sys.run .ownedBranch owned ownBump).agrees owned = true := by
+  decide +kernel
+
+/-! ### A retained child of an evicted parent is never released
+
+1. `fund 0` confirms.
+2. `pp` pays the wallet `210:0` from `A`; recorded.
+3. The backend drops `pp` (eviction). It is still live: it can confirm.
+4. The wallet authors `k2`, spending `210:0`. The send fails (the backend
+   has no `pp`), and the row is retained.
+5. The rebroadcast pass judges `k2`, then `pp`.
+
+`EventuallyReleased` (a claim by a transaction the network does not have is
+eventually released) fails. `k2` reads as missing inputs, but its recorded
+parent `pp` is unconfirmed, so the #1631 guard skips it; `pp` itself is not
+missing anything. Step 5 changes nothing, so no rebroadcast pass ever
+releases `210:0`, which the spec lists as a coin. Only `pp` confirming or
+dying, or a user delete, ends the claim. -/
+
+/-- The evicted parent. -/
+def pp : Tx := ⟨210, [A], [⟨1, 900⟩]⟩
+/-- The wallet's spend of it. -/
+def k2 : Tx := ⟨211, [⟨210, 0⟩], [⟨3, 800⟩]⟩
+
+/-- Steps 1 to 4. -/
+def retainedChild : List Event :=
+  [.block [fund 0], .mempool pp, .drop pp.id, .author k2, .sendFail k2 .retained]
+
+theorem eventually_released_fails_unconfirmed_parent :
+    (Sys.run .ownedBranch owned retainedChild).store.utxos owned = [] ∧
+    (Sys.run .ownedBranch owned retainedChild).world.specUtxos owned = [⟨210, 0⟩] ∧
+    (Sys.run .ownedBranch owned retainedChild).world.missingInputs k2 = true ∧
+    (Sys.run .ownedBranch owned (retainedChild ++ [.rebroadcast k2.id, .rebroadcast pp.id])).store =
+      (Sys.run .ownedBranch owned retainedChild).store := by
+  decide +kernel
+
 end Formal.Wallet.Scenarios

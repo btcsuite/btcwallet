@@ -3,10 +3,10 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 20 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 21 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
-  theorem, the #1631 rebroadcast results, and 28 scenario theorems about
+  theorem, the #1631 rebroadcast results, and 32 scenario theorems about
   #1620, #1631 and #1632.
 * **Migration** (`Formal/Migration/`, 6 Lean files): fingerprint and
   account-number storage across releases, the importer mapping, and the
@@ -1246,7 +1246,7 @@ shows the failure mode: a literal like 2^31 next to a free variable makes
 the kernel unfold `Nat.sub` one unit at a time, and `Formal/Migration/Basic.lean`
 seals such constants behind `opaque` to avoid it (section 8).
 
-The whole of `Scenarios.lean`, 28 theorems over all rules, elaborates in
+The whole of `Scenarios.lean`, 32 theorems over all rules, elaborates in
 about 1.7 seconds. The largest single declaration takes about 0.6 seconds
 of kernel checking. `native_decide` would be faster still, but it trusts the
 compiler (`Lean.ofReduceBool`), and the tree does not use it.
@@ -2322,6 +2322,28 @@ Not covered: the unconfirmed side. `Inv0`'s `recorded` and `mpSpend` are
 still stated against the world's `seen`, not against what the mempool
 delivery handed the store.
 
+### The wallet's own transactions (`Lifecycle.lean`)
+
+`Wallet.Broadcast` records its transaction before sending it
+(`wallet/tx_publisher.go:343-380`), so the model has `author` (record),
+`sendOk` (the backend accepts), `sendFail t .invalid` (a malformed refusal,
+which deletes the row and its descendants) and `sendFail t .retained`
+(any other refusal, which keeps the row), plus the user's `remove`. Five
+claims, two proved and three refuted:
+
+| Claim | Result |
+|---|---|
+| `no_self_double_spend` | Proved: a transaction selected from `utxos` spends nothing a counting row claims. |
+| `rbf_bounds` | Proved: a confirmation's conflict pass keeps every row's transaction and block, and changes the status only of unmined direct conflicters and their unmined descendants. `own_bump_replaces_only_its_branch` is the trace. |
+| `authored_change_not_coin` | Fails (`authored_change_not_coin_fails`): the change of a recorded, unsent transaction is listed, and stays listed after a retained send. |
+| `claim_release_sound` | Fails (`claim_release_sound_fails_on_user_remove`): the user's delete of a transaction the backend accepted lists the coin it spends, a phantom. The broadcast cleanup's delete agrees with the spec. |
+| `EventuallyReleased` | Fails (`eventually_released_fails_unconfirmed_parent`): a retained child of an evicted, still-live parent is skipped by the #1631 guard forever. |
+
+`Inv0` is not extended to authored rows: its `rows` field still says every
+row is a world transaction, so `run_inv` covers the old events only.
+`confirmed_exact` covers the new events without that field, because it
+identifies transactions through `U` rather than through the world.
+
 ### Late mempool notices
 
 Block events and mempool notices arrive on separate channels, so the
@@ -2717,11 +2739,15 @@ stores and compare.
 * Migration: `scripts/EmitMigrationVectors.lean`, consumed by the tests in
   section 8.
 * Wallet: `scripts/EmitWalletVectors.lean` prints `vectorsJson`
-  (`Formal/Wallet/Vectors.lean:172-176`): 18 traces under three rules
+  (`Formal/Wallet/Vectors.lean:198-202`): 24 traces under three rules
   (`creditsOnly`, `allUnmined`, `ownedBranch`), each step with the watch set
   before the event, the delivered ids, and after the event the rows, both
   views and the balance on each side; plus three late-notice entries. About
-  165 KB. No Go test consumes these yet.
+  220 KB. The six traces added for the wallet's own events and the missed
+  disconnect use the event kinds `author`, `sendOk`, `sendFail`, `remove`
+  and `missedDisconnect`; the first 18 traces are unchanged. The Go test
+  that consumes them is `wallet/lean_wallet_conformance_test.go` (commit
+  `ca2c754df` on branch `lean-wallet-conformance`, not yet merged).
 
 ```
 lake build && lake env lean --run scripts/EmitWalletVectors.lean > wallet_vectors.json
@@ -3108,7 +3134,15 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `XInv.blockErr_none` | Under `XInv` every delivered valid block transaction records without error. | 903 |
 | `blockErr_none` | After any such trace the next block records without error. | 923 |
 
-### `Formal/Wallet/Scenarios.lean` (28)
+### `Formal/Wallet/Lifecycle.lean` (3)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `no_self_double_spend` | A transaction selected from the store's coins spends nothing a counting row claims. | 44 |
+| `rbf_bounds` | The conflict pass changes the status only of unmined direct conflicters and their unmined descendants, and keeps transactions and blocks. | 60 |
+| `mem_roots_iff` | The conflict pass's roots are the unmined live-status rows that conflict the confirmed transaction. | 89 |
+
+### `Formal/Wallet/Scenarios.lean` (32)
 
 | Theorem | Meaning | Line |
 |---|---|---|
@@ -3139,6 +3173,10 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `Scenarios.late_notice_bumped_payment_kvdb_phantom` | A late notice for a bumped incoming payment: SQL refuses it, kvdb lists the dead `2:0`; a verdict clears kvdb. | 780 |
 | `Scenarios.late_notice_unseen_killer_both_phantom` | A late notice whose killer was never delivered: SQL and kvdb both list the dead `160:0`; a verdict clears SQL. | 810 |
 | `Scenarios.double_spend_block_tx_rejected` | A block transaction that double-spends a confirmed coin is rejected at ingest. | 833 |
+| `Scenarios.authored_change_not_coin_fails` | An authored, unsent transaction's change is listed; a malformed refusal or an accepted send restores agreement. | 930 |
+| `Scenarios.claim_release_sound_fails_on_user_remove` | The user's delete of an accepted transaction lists the coin it spends, a phantom. | 957 |
+| `Scenarios.own_bump_replaces_only_its_branch` | The wallet's confirmed fee bump replaces its original and fails the original's child, and leaves an unrelated spend Published. | 983 |
+| `Scenarios.eventually_released_fails_unconfirmed_parent` | A retained child of an evicted live parent keeps its claim through every rebroadcast pass. | 1016 |
 | `Scenarios.missed_disconnect_stalls_block_path` | After a disconnect the store never applied, the block path fails (`inputConflict`, `alreadyExists`); a disconnect at or below the orphan heals it. | 876 |
 
 ### `Formal/Migration/Basic.lean` (5)

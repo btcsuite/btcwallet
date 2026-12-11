@@ -351,6 +351,7 @@ stateDiagram-v2
     [*] --> Pend: CreateTx with caller status<br/>(no Lean step)
     [*] --> PubU: recordUnmined<br/>mempoolStepD_inv
     [*] --> Mined: recordMined, new row<br/>blockTxStepD_inv
+    [*] --> PubU: Broadcast records before send<br/>author, no_self_double_spend
     Pend --> PubU: handleExistingTx, promoteBatchDuplicate<br/>(no Lean step)
     Pend --> Mined: checkReuseCreateTx<br/>(no Lean row)
     PubU --> Mined: checkReuseCreateTx confirm<br/>blockTxStepD_inv
@@ -577,6 +578,9 @@ flowchart TB
     xi --> ce
     xi --> be2
     rmo --> be2
+    nsd["no_self_double_spend"]
+    rbb["rbf_bounds<br/>uses descendantsF_unmined"]
+    xi -. "same walk lemmas" .- rbb
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the

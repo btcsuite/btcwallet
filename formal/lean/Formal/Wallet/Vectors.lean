@@ -24,7 +24,15 @@ The top level is an object with two arrays.
   `owned`, the owned scripts.
 * `events`: `{"kind": "mempool", "tx": T}`, `{"kind": "block", "txs":
   [T]}`, `{"kind": "disconnect"}`, `{"kind": "drop", "id": n}`,
-  `{"kind": "rebroadcast", "id": n}`, where a transaction `T` is
+  `{"kind": "rebroadcast", "id": n}`, and the wallet's own events
+  `{"kind": "author", "tx": T}` (record before send, no delivery),
+  `{"kind": "sendOk", "tx": T}` (the backend accepts the send; applied like
+  a mempool event), `{"kind": "sendFail", "tx": T, "why": "invalid" |
+  "retained"}` (`invalid` deletes the row and its descendants),
+  `{"kind": "remove", "id": n}` (`DeleteUnminedTx`),
+  `{"kind": "applyVerdict", "id": n, "missing": b}` and
+  `{"kind": "missedDisconnect"}` (the world disconnects its tip and the
+  store is not told), where a transaction `T` is
   `{"id": n, "ins": [{"txid": n, "idx": n}], "outs": [{"script": n,
   "value": n}]}`.
 * `steps`: one entry per event, holding the event index, the watched
@@ -169,7 +177,13 @@ def traces : List (String × List Event) :=
    ("replacementDisconnected",
      replacementDisconnected ++ [.mempool k1, .block [tx1, k1]]),
    ("revivedSpend", revivedSpend ++ [.block [j2]]),
-   ("doubleSpendBlock", [.block [fund 0], .mempool tx1, .block [tx2], .block [tx1]])]
+   ("doubleSpendBlock", [.block [fund 0], .mempool tx1, .block [tx2], .block [tx1]]),
+   ("authoredChangeRetained", [.block [wa], .author a1, .sendFail a1 .retained]),
+   ("authoredInvalid", [.block [wa], .author a1, .sendFail a1 .invalid]),
+   ("userRemoveSent", [.block [wa], .author a1, .sendOk a1, .remove a1.id]),
+   ("ownBump", ownBump),
+   ("retainedChild", retainedChild ++ [.rebroadcast k2.id, .rebroadcast pp.id]),
+   ("missedDisconnect", missedTip ++ [.disconnect, .block [fund 0], .block [tx3]])]
 
 def rules : List WatchRule := [.creditsOnly, .allUnmined, .ownedBranch]
 
