@@ -1068,6 +1068,28 @@ func (f *fuzzer) sendBoth(args map[string]any) {
 		})
 		f.p.mu.Unlock()
 
+		// Labels are local to the wallet that wrote them, so the
+		// wallet whose copy was turned away labels the relayed one,
+		// as the observer does after an actor's send.
+		sent, failed := oldR, f.p.new
+		if newR.OK {
+			sent, failed = newR, f.p.old
+		}
+		if label, _ := args["label"].(string); label != "" {
+			var tx sentTx
+			require.NoError(f.t, json.Unmarshal(sent.Result, &tx))
+			f.waitSeen(tx.Txid)
+			r, err := failed.call("label_tx", map[string]any{
+				"txid": tx.Txid, "label": label,
+				"overwrite": true,
+			})
+			require.NoError(f.t, err)
+			if !r.OK {
+				f.logf("note: %s label failed: %s", failed.name,
+					summarize(r))
+			}
+		}
+
 		return
 	}
 
