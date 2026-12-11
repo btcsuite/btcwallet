@@ -386,14 +386,41 @@ WITH RECURSIVE owned_branch (id) AS (
 )
 
 SELECT
-    w.tx_hash,
-    w.output_index,
-    w.raw_tx,
+    t.tx_hash,
+    u.output_index,
+    t.raw_tx,
     -- sqlc maps this column to int64, so -1 marks a credit row.
     cast(-1 AS INTEGER) AS input_index,
     cast(0 AS INTEGER) AS spender_id
-FROM outputs_to_watch AS w
-WHERE w.wallet_id = ?1
+FROM utxos AS u
+INNER JOIN transactions AS t ON u.tx_id = t.id
+LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = ?1
+    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+    -- This is the outputs_to_watch eligibility without a second ancestry walk
+    -- per credit. An unmined tx that creates a credit is eligible exactly when
+    -- it is on owned_branch: the seed takes every such eligible row, and an
+    -- ancestor the recursive step adds is eligible because its ancestry is
+    -- part of an eligible descendant's. owned_branch is read twice, so it is
+    -- evaluated once and eligible_transactions is walked once per unmined row.
+    AND t.tx_status IN (0, 1)
+    AND (
+        t.block_height IS NOT NULL
+        OR t.id IN (SELECT branch.id FROM owned_branch AS branch)
+    )
+    -- Recovery still watches unconfirmed-spent credits; a current block ends it.
+    AND NOT EXISTS (
+        SELECT 1 FROM tx_inputs AS claim
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+            AND spender.block_height IS NOT NULL
+    )
 UNION ALL
 SELECT
     claim.prev_tx_hash AS tx_hash,
@@ -430,7 +457,7 @@ type ListOutputsToWatchRow struct {
 // Lists the outputs a recovery rescan must keep watching for one wallet.
 // Use the funding raw_tx to recover each on-chain output script,
 // including bare multisig credits whose owning address uses a different
-// script. Both watch readers share the view's eligibility.
+// script. Both watch readers apply the outputs_to_watch eligibility.
 // Foreign inputs of the owned branch follow with the spender's raw_tx and
 // input_index, so the caller can derive the spent output's script from the
 // input. The branch matches LoadWatchSet: eligible unmined rows that create or
