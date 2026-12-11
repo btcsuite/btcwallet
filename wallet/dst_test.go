@@ -20,6 +20,8 @@ package wallet
 //	go test ./wallet -run '^TestSyncerDSTSwarm$' -dst.swarm=5000 -dst.seed=1
 //	go test ./wallet -run '^TestSyncerDSTReplay$' -dst.replay=<hex> -v
 //
+// Add -dst.prodlog=debug to a replay to interleave the wallet's own logs.
+//
 // The swarm stops at the first failure and prints the seed and its run index.
 // -dst.keepgoing logs every failing seed instead, and -dst.double runs each
 // seed twice and compares the traces.
@@ -30,10 +32,13 @@ import (
 	"flag"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/btcsuite/btclog"
 )
 
 var (
@@ -44,6 +49,8 @@ var (
 	dstDouble = flag.Bool("dst.double", false, "double-run swarm seeds")
 	dstKeep   = flag.Bool("dst.keepgoing", false,
 		"log every failing seed instead of stopping at the first")
+	dstProdLog = flag.String("dst.prodlog", "",
+		"production log level (trace, debug, info) for a replay")
 )
 
 // dstCorpus holds smoke seeds and the regression seeds of fixed bugs.
@@ -209,6 +216,21 @@ func TestSyncerDSTReplay(t *testing.T) {
 	raw, err := hex.DecodeString(*dstReplay)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// With -dst.prodlog, route the wallet's own logs to stdout so a
+	// replay shows what production did between trace lines.
+	if *dstProdLog != "" {
+		level, ok := btclog.LevelFromString(*dstProdLog)
+		if !ok {
+			t.Fatalf("unknown log level %q", *dstProdLog)
+		}
+
+		logger := btclog.NewBackend(os.Stdout).Logger("BTWL")
+		logger.SetLevel(level)
+		UseLogger(logger)
+
+		defer DisableLog()
 	}
 
 	first, err := runDSTSeed(t, raw, t.Logf)
