@@ -152,7 +152,8 @@ func TestSyncerDSTSwarm(t *testing.T) {
 		}
 
 		if i%500 == 499 {
-			t.Logf("PROGRESS runs=%d failures=%d", i+1, failures)
+			t.Logf("PROGRESS runs=%d failures=%d excuses=%v", i+1,
+				failures, excuses)
 		}
 
 		// Double-run every seed with -dst.double, and otherwise a
