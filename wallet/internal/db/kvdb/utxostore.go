@@ -289,13 +289,9 @@ func (s *Store) LeaseOutput(_ context.Context,
 			return errMissingTxmgrNamespace
 		}
 
-		current, err := s.currentUTXOSet(ns)
+		_, err := s.loadCurrentCredit(ns, params.OutPoint)
 		if err != nil {
 			return err
-		}
-
-		if _, ok := current[params.OutPoint]; !ok {
-			return db.ErrUtxoNotFound
 		}
 
 		lock, err := s.lockOutput(
@@ -340,16 +336,11 @@ func (s *Store) LeaseOutputs(_ context.Context,
 			return errMissingTxmgrNamespace
 		}
 
-		current, err := s.currentUTXOSet(ns)
-		if err != nil {
-			return err
-		}
-
 		leases = make([]db.LeasedOutput, 0, len(params.OutPoints))
 		for _, outPoint := range params.OutPoints {
-			if _, ok := current[outPoint]; !ok {
-				return fmt.Errorf("utxo %s: %w", outPoint,
-					db.ErrUtxoNotFound)
+			_, err := s.loadCurrentCredit(ns, outPoint)
+			if err != nil {
+				return fmt.Errorf("utxo %s: %w", outPoint, err)
 			}
 
 			lock, err := s.lockOutput(
@@ -431,7 +422,7 @@ func kvdbLeasedOutput(lock *wtxmgr.LockedOutput) db.LeasedOutput {
 // backend with the shared db.UTXOStore release contract (see
 // db.ReleaseOutputWithOps).
 //
-// The outpoint is first gated through the current wallet UTXO set: a missing
+// The outpoint is first checked against the current wallet UTXOs: a missing
 // or non-current (spent-by-unmined) outpoint maps to db.ErrUtxoNotFound, the
 // same sentinel the SQL backends return. The legacy unlock is then translated
 // onto the shared sentinels: a wrong active lock ID becomes
@@ -459,17 +450,13 @@ func (s *Store) ReleaseOutput(_ context.Context,
 			)
 		}
 
-		// Gate the outpoint through the current UTXO set first so a
-		// missing or non-current output reports db.ErrUtxoNotFound,
-		// matching the SQL backends which resolve the wallet-owned row
-		// before attempting the release.
-		current, err := s.currentUTXOSet(ns)
+		// Gate the outpoint with a point lookup of the current UTXO
+		// first so a missing or non-current output reports
+		// db.ErrUtxoNotFound, matching the SQL backends which resolve
+		// the wallet-owned row before attempting the release.
+		_, err := s.loadCurrentCredit(ns, op)
 		if err != nil {
 			return err
-		}
-
-		if _, ok := current[op]; !ok {
-			return db.ErrUtxoNotFound
 		}
 
 		err = s.txStore.UnlockOutput(ns, lockID, op)
@@ -516,15 +503,18 @@ func (s *Store) ListLeasedOutputs(_ context.Context,
 			return fmt.Errorf("list locked outputs: %w", err)
 		}
 
-		current, err := s.currentUTXOSet(ns)
-		if err != nil {
-			return err
-		}
-
 		leases = make([]db.LeasedOutput, 0, len(locked))
 		for _, lease := range locked {
-			if _, ok := current[lease.Outpoint]; !ok {
+			// Only report leases on current UTXOs. Each lease is
+			// checked with a point lookup, so the cost scales with
+			// the number of leases rather than the UTXO set.
+			_, err := s.loadCurrentCredit(ns, lease.Outpoint)
+			if errors.Is(err, db.ErrUtxoNotFound) {
 				continue
+			}
+
+			if err != nil {
+				return err
 			}
 
 			leases = append(leases, kvdbLeasedOutput(lease))
@@ -913,24 +903,6 @@ func (s *Store) unminedConflictSet(ns walletdb.ReadBucket,
 	}
 
 	return conflicted, nil
-}
-
-// currentUTXOSet returns the set of current UTXOs, including leased outputs
-// but excluding outputs already spent by unmined wallet transactions.
-func (s *Store) currentUTXOSet(
-	txmgrNs walletdb.ReadBucket) (map[wire.OutPoint]struct{}, error) {
-
-	credits, err := s.txStore.UnspentOutputsIncludingLocked(txmgrNs)
-	if err != nil {
-		return nil, fmt.Errorf("list current utxos: %w", err)
-	}
-
-	current := make(map[wire.OutPoint]struct{}, len(credits))
-	for i := range credits {
-		current[credits[i].OutPoint] = struct{}{}
-	}
-
-	return current, nil
 }
 
 // utxoInfoBase maps one legacy wtxmgr credit into the bare db UTXO
