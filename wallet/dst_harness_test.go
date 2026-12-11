@@ -1143,6 +1143,10 @@ func (r *dstRun) excuse(kind string) {
 // wallet to converge. It never restarts the wallet: a wallet that stopped
 // while the chain source was alive stays stopped and fails the run.
 func (r *dstRun) heal() error {
+	r.chain.mu.Lock()
+	r.chain.epoch++
+	r.chain.mu.Unlock()
+
 	if r.chain.releaseStall() {
 		r.record("heal: stall released")
 	}
@@ -1252,6 +1256,10 @@ func (r *dstRun) enabled(f uint16) bool {
 //nolint:cyclop // One case per op in the seed alphabet.
 func (r *dstRun) applyOp(b byte) error {
 	op, arg := b%16, int(b/16)
+
+	r.chain.mu.Lock()
+	r.chain.epoch++
+	r.chain.mu.Unlock()
 
 	switch op {
 	case 0:
@@ -1885,7 +1893,6 @@ func (r *dstRun) opReplace(arg int) {
 		return
 	}
 
-	r.chain.evict([]*wire.MsgTx{replacement})
 	r.chain.addMempool(replacement)
 	r.recordLocked("replace %v by %v bump=%v",
 		victim.TxHash().String()[:8],

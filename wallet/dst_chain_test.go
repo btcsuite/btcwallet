@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -171,6 +172,15 @@ type simChain struct {
 	// refused it for missing inputs, the verdict the wallet's rebroadcast
 	// cleanup acts on (btcwallet#1631).
 	refusedAt map[chainhash.Hash]int
+
+	// epoch numbers harness steps, and addedIn maps each mempool tx to
+	// the epoch it arrived in. The wallet rebroadcasts its unmined set in
+	// map order, so when two of its txns conflict, which one reaches the
+	// mempool first is not a function of the seed. Within one epoch a
+	// conflict therefore goes to the lower txid, whatever the arrival
+	// order, as if it paid the higher fee.
+	epoch   int
+	addedIn map[chainhash.Hash]int
 }
 
 // simStall is a one-shot gate on a chain RPC.
@@ -263,6 +273,7 @@ func newSimChain(params *chaincfg.Params) *simChain {
 		connectedAt: make(map[chainhash.Hash]int),
 		deliveredAt: make(map[chainhash.Hash]int),
 		refusedAt:   make(map[chainhash.Hash]int),
+		addedIn:     make(map[chainhash.Hash]int),
 	}
 }
 
@@ -574,6 +585,10 @@ func (c *simChain) acceptReason(tx *wire.MsgTx) string {
 		}
 
 		for _, m := range c.mempool {
+			if c.replaceable(m, txid) {
+				continue
+			}
+
 			for _, mIn := range m.TxIn {
 				if mIn.PreviousOutPoint == in.PreviousOutPoint {
 					return chain.ErrMempoolConflict.Error()
@@ -585,9 +600,22 @@ func (c *simChain) acceptReason(tx *wire.MsgTx) string {
 	return ""
 }
 
-// addMempool records tx as unconfirmed and publishes it to subscribers.
-// Caller holds c.mu.
+// replaceable reports whether a newcomer with txid displaces mempool tx m on
+// a conflict: m arrived in the current epoch and has the higher txid. Caller
+// holds c.mu.
+func (c *simChain) replaceable(m *wire.MsgTx, txid chainhash.Hash) bool {
+	mid := m.TxHash()
+
+	return c.addedIn[mid] == c.epoch && bytes.Compare(txid[:], mid[:]) < 0
+}
+
+// addMempool records tx as unconfirmed, evicting any mempool txns it
+// conflicts with and their descendants, and publishes it to subscribers.
+// Callers check acceptReason first unless tx replaces by design. Caller holds
+// c.mu.
 func (c *simChain) addMempool(tx *wire.MsgTx) {
+	c.evict([]*wire.MsgTx{tx})
+	c.addedIn[tx.TxHash()] = c.epoch
 	c.mempool = append(c.mempool, tx)
 	c.recordOutputs(tx)
 
