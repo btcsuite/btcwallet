@@ -3501,3 +3501,33 @@ func TestAuthoredChangeWatchedOnEveryBackend(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateManualInputSourceKeepsStoreCause verifies that a manual input
+// rejected because the store read failed still exposes the store's cause.
+// Authoring no longer reads an account balance first, so an unavailable UTXO
+// cache now surfaces at this read, and callers must still be able to match
+// db.ErrUtxoCacheUnavailable alongside ErrUtxoNotEligible.
+func TestCreateManualInputSourceKeepsStoreCause(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: the processed tip is available, but the UTXO read fails
+	// with the cache sentinel a lost UTXO commit leaves behind.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	ctx := t.Context()
+	mocks.syncer.On("syncedTo", ctx).Return(
+		waddrmgr.BlockStamp{Height: 100}, nil,
+	).Once()
+	mocks.store.On("GetUtxo", ctx, db.GetUtxoQuery{
+		WalletID: w.id, OutPoint: validUTXO,
+	}).Return(nil, db.ErrUtxoCacheUnavailable).Once()
+
+	// Act: build the input source for the one listed outpoint.
+	source, err := w.createManualInputSource(ctx, &InputsManual{
+		UTXOs: []wire.OutPoint{validUTXO},
+	})
+
+	// Assert: both the eligibility sentinel and the store cause match.
+	require.Nil(t, source)
+	require.ErrorIs(t, err, ErrUtxoNotEligible)
+	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
+}

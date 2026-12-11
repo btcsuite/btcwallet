@@ -1125,9 +1125,13 @@ func (w *Wallet) createManualInputSource(ctx context.Context,
 				OutPoint: outpoint,
 			},
 		)
+
+		// Keep the store's cause, so a failure that is not about
+		// this outpoint, such as an unavailable UTXO cache, stays
+		// visible to errors.Is.
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrUtxoNotEligible,
-				outpoint)
+			return nil, fmt.Errorf("%w: %v: %w",
+				ErrUtxoNotEligible, outpoint, err)
 		}
 
 		// Trust the store's enriched lock state rather than scanning
