@@ -22,7 +22,9 @@ namespace World
 Each field is needed by a later proof: `ord` for every unfolding, `uniq` to
 identify a row's transaction with the world's transaction of that id,
 `refs` to find the parent of an input, `noDouble` and `closed` to rule out a
-chain that confirms a spend of an unconfirmed or spent output. -/
+chain that confirms a spend of an unconfirmed or spent output, and
+`chainIds` and `seenIds` so that the spec's views list each coin once (the
+balance lemma in `Balance`). -/
 
 /-- The well-formedness of a reachable world. -/
 structure WInv (w : World) : Prop where
@@ -31,6 +33,8 @@ structure WInv (w : World) : Prop where
   refs : ∀ x ∈ w.all, ∀ op ∈ x.ins, ∃ p ∈ w.all, p.id = op.txid ∧ op.idx < p.outs.length
   noDouble : ∀ c ∈ w.chain, ∀ d ∈ w.chain, c.conflicts d = false
   closed : ∀ c ∈ w.chain, ∀ op ∈ c.ins, w.confirmed op.txid = true
+  chainIds : w.chain.Pairwise fun a b => a.id ≠ b.id
+  seenIds : w.seen.Pairwise fun a b => a.id ≠ b.id
 
 theorem confirmed_iff (w : World) (id : Nat) :
     w.confirmed id = true ↔ ∃ c ∈ w.chain, c.id = id := by
@@ -44,7 +48,7 @@ theorem mem_all {w : World} {x : Tx} : x ∈ w.all ↔ x ∈ w.chain ∨ x ∈ w
   simp [all]
 
 theorem empty_winv : WInv empty := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp [empty, all, Ordered]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp [empty, all, Ordered]
 
 variable {w : World}
 
@@ -222,7 +226,7 @@ theorem addSeen_winv (hw : WInv w) {t : Tx} (ha : w.acceptsMempool t = true) :
   obtain ⟨_, hfresh, hrefs, _⟩ := (acceptsMempool_iff w t).mp ha
   have hfr := (fresh_iff w t.id).mp hfresh
   have hrk := (refsOk_iff w t).mp hrefs
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro x hx op hop
     rw [addSeen_all] at hx
     rcases List.mem_append.mp hx with hx | hx
@@ -246,6 +250,12 @@ theorem addSeen_winv (hw : WInv w) {t : Tx} (ha : w.acceptsMempool t = true) :
       exact ⟨p, List.mem_append_left _ hp, hid, hidx⟩
   · exact hw.noDouble
   · exact hw.closed
+  · exact hw.chainIds
+  · show (w.seen ++ [t]).Pairwise _
+    refine List.pairwise_append.mpr ⟨hw.seenIds, by simp, ?_⟩
+    intro a ha' b hb
+    simp at hb; subst hb
+    exact hfr a (mem_all.mpr (Or.inr ha'))
 
 /-! ## Confirming a block transaction
 
@@ -307,7 +317,7 @@ theorem addChain_winv (hw : WInv w) {c : Tx} (ha : w.acceptsBlockTx c = true) :
     WInv (w.addChain c) := by
   obtain ⟨hnc, hseen, hrefs, hins⟩ := (acceptsBlockTx_iff w c).mp ha
   have hrk := (refsOk_iff w c).mp hrefs
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro x hx op hop
     rcases addChain_all_mem.mp hx with hx | hx
     · exact hw.ord x hx op hop
@@ -362,6 +372,12 @@ theorem addChain_winv (hw : WInv w) {c : Tx} (ha : w.acceptsBlockTx c = true) :
     rcases List.mem_append.mp hx with hx1 | hx1
     · exact hmono _ (hw.closed x hx1 op hop)
     · simp at hx1; rw [hx1] at hop; exact hmono _ (hins op hop).1
+  · rw [addChain_chain]
+    refine List.pairwise_append.mpr ⟨hw.chainIds, by simp, ?_⟩
+    intro a ha' b hb heq
+    simp at hb; subst hb
+    rw [(confirmed_iff w b.id).mpr ⟨a, ha', heq⟩] at hnc; cases hnc
+  · exact hw.seenIds
 
 /-- Liveness only shrinks when a block transaction connects. -/
 theorem live_addChain (hw : WInv w) {c : Tx} (ha : w.acceptsBlockTx c = true) :

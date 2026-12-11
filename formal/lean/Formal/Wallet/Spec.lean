@@ -117,7 +117,9 @@ spends. Spends by dead transactions do not count, which is exactly what
 the store gets wrong in #1620: a replaced spend keeps claiming the coin.
 The spendable view also drops coins whose unconfirmed creator is in a race
 (`contested`), which mirrors `HasConflictingTx` in the stores. The balance
-sums the spendable view. -/
+sums the spendable view. Both views walk `txs`, which lists every
+transaction once; a transaction seen in the mempool and then confirmed is
+in both `chain` and `seen`, and walking both would count its coins twice. -/
 
 /-- The live unconfirmed transactions. -/
 def liveUnconf (w : World) : List Tx := w.unconf.filter w.live
@@ -140,14 +142,20 @@ def contested (w : World) (t : Tx) : Bool :=
   !w.confirmed t.id &&
     (unconfAncF (t.id + 1) w t).any fun a => w.liveUnconf.any (·.conflicts a)
 
+/-- Every transaction once: the chain, then the unconfirmed seen ones. A
+confirmed transaction that was first seen in the mempool is in both `chain`
+and `seen`; listing it once is what keeps the spec's views free of
+duplicate coins. -/
+def txs (w : World) : List Tx := w.chain ++ w.unconf
+
 /-- Spec wallet coins: owned, live, unspent outputs. -/
 def specUtxos (w : World) (owned : List Script) : List OutPoint :=
-  (w.all.filter w.live).flatMap fun t =>
+  (w.txs.filter w.live).flatMap fun t =>
     (t.ownedOutPoints owned).filter fun op => !w.spent op
 
 /-- Spec spendable coins (minconf 0 selection and the balance). -/
 def specSpendable (w : World) (owned : List Script) : List OutPoint :=
-  (w.all.filter fun t => w.live t && !w.contested t).flatMap fun t =>
+  (w.txs.filter fun t => w.live t && !w.contested t).flatMap fun t =>
     (t.ownedOutPoints owned).filter fun op => !w.spent op
 
 /-- The value of an outpoint, looked up in the world. -/

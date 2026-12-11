@@ -47,10 +47,30 @@ theorem mem_utxos (s : Store) (owned : List Script) (op : OutPoint) :
       op ∈ r.tx.ownedOutPoints owned ∧ s.claimed op = false := by
   simp [utxos, List.mem_filter, List.mem_flatMap, and_assoc]
 
-theorem mem_specUtxos (w : World) (owned : List Script) (op : OutPoint) :
+/-- Membership in `txs` is membership in `all`, in a valid world. -/
+theorem mem_txs (hw : WInv w) {t : Tx} : t ∈ w.txs ↔ t ∈ w.all := by
+  simp only [txs, unconf, List.mem_append, List.mem_filter, Bool.not_eq_true']
+  constructor
+  · rintro (h | ⟨h, _⟩)
+    · exact World.mem_all.mpr (Or.inl h)
+    · exact World.mem_all.mpr (Or.inr h)
+  · intro h
+    cases hc : w.confirmed t.id with
+    | true => exact Or.inl (mem_chain_of_confirmed hw h hc)
+    | false =>
+      rcases World.mem_all.mp h with h | h
+      · rw [(confirmed_iff w t.id).mpr ⟨t, h, rfl⟩] at hc; cases hc
+      · exact Or.inr ⟨h, by simp [hc]⟩
+
+theorem mem_specUtxos (hw : WInv w) (owned : List Script) (op : OutPoint) :
     op ∈ w.specUtxos owned ↔ ∃ t ∈ w.all, w.live t = true ∧
       op ∈ t.ownedOutPoints owned ∧ w.spent op = false := by
-  simp [specUtxos, List.mem_filter, List.mem_flatMap, and_assoc]
+  simp only [specUtxos, List.mem_flatMap, List.mem_filter, mem_txs hw]
+  constructor
+  · rintro ⟨t, ⟨ht, hl⟩, hop, hs⟩
+    exact ⟨t, ht, hl, hop, by simpa using hs⟩
+  · rintro ⟨t, ht, hl, hop, hs⟩
+    exact ⟨t, ⟨ht, hl⟩, hop, by simpa using hs⟩
 
 /-! ## Listed creators are live -/
 
@@ -205,7 +225,7 @@ theorem Inv0.utxos_safe (h : Inv0 owned w s) (hl : OwnedLive owned w s) :
     ∀ op ∈ s.utxos owned, op ∈ w.specUtxos owned := by
   intro op hop
   obtain ⟨r, hr, hrc, hro, hcl⟩ := (mem_utxos s owned op).mp hop
-  refine (mem_specUtxos w owned op).mpr ⟨r.tx, h.rows r hr, ?_, hro,
+  refine (mem_specUtxos h.world owned op).mpr ⟨r.tx, h.rows r hr, ?_, hro,
     h.not_spent hr hro hcl⟩
   have hrc' := hrc
   simp only [claimCounts, Bool.and_eq_true, Bool.or_eq_true] at hrc'

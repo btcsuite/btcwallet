@@ -138,7 +138,7 @@ theorem blockTx_not_delivered {deliver : Delivery} (hD : BranchDelivery owned de
       cases hrel
   simp only [relevant, Bool.or_eq_false_iff, List.any_eq_false, List.contains_iff_mem]
     at hrel hcred
-  refine ⟨⟨hw', rows_addChain h.toInv0 c, h.uniq, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+  refine ⟨⟨hw', rows_addChain h.toInv0 c, h.uniq, ?_, ?_, ?_, ?_, ?_, ?_, h.rowIds⟩, ?_⟩
   · intro r hr hb
     have := h.conf r hr hb
     exact ⟨by rw [addChain_chain]; exact List.mem_append_left _ this.1, this.2⟩
@@ -274,7 +274,7 @@ theorem handleConflicts_inv {w' : World} {s1 : Store} {c : Tx}
     subst this
     exact ⟨hb, hQ2 _ hin⟩
   have hInv0 : Inv0 owned w' (s1.mapRows (s1.conflictMap c)) := by
-    refine ⟨h1.world, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨h1.world, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rowIds_mapRows hft h1.rowIds⟩
     · intro r' hr'
       obtain ⟨r, hr, rfl⟩ := (hmem r').mp hr'
       rw [hft]; exact h1.rows r hr
@@ -429,7 +429,7 @@ theorem confirm_existing (h : Inv owned w s) {c : Tx} (ha : w.acceptsBlockTx c =
     ⟨_, (hmem _).mpr ⟨e, hem, rfl⟩, by rw [hft]; exact heid, by rw [hfc e heid]; rfl⟩
   have hall : ∀ {u}, u ∈ w.seen → u ∈ (w.addChain c).all :=
     fun hu => addChain_all_mem.mpr (Or.inl (World.mem_all.mpr (Or.inr hu)))
-  refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+  refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rowIds_mapRows hft h.rowIds⟩, ?_⟩
   · intro r' hr'
     obtain ⟨r, hr, rfl⟩ := (hmem r').mp hr'
     rw [hft]; exact rows_addChain h.toInv0 c r hr
@@ -553,7 +553,7 @@ theorem confirm_new (h : Inv owned w s) {c : Tx} (ha : w.acceptsBlockTx c = true
   have hcRow : ∃ r ∈ (s.push ⟨c, .published, some hgt⟩).rows, r.tx.id = c.id ∧
       r.block.isSome = true := ⟨_, (hmem _).mpr (Or.inr rfl), rfl, rfl⟩
   have hcw : c ∈ (w.addChain c).chain := by rw [addChain_chain]; simp
-  refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+  refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rowIds_push s c h.rowIds hf _ _⟩, ?_⟩
   · intro r hr
     rcases (hmem r).mp hr with hr | rfl
     · exact rows_addChain h.toInv0 c r hr
@@ -675,13 +675,15 @@ theorem Inv.congr_world {w' : World} (hc : w'.chain = w.chain) (hs : w'.seen = w
   have hlive : w'.live = w.live := by
     funext t; exact liveF_congr hc hs _ t
   have hw : WInv w' := by
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · unfold World.Ordered; rw [hall]; exact h.world.ord
     · rw [hall]; exact h.world.uniq
     · rw [hall]; exact h.world.refs
     · rw [hc]; exact h.world.noDouble
     · rw [hc, hconf]; exact h.world.closed
-  refine ⟨⟨hw, ?_, h.uniq, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+    · rw [hc]; exact h.world.chainIds
+    · rw [hs]; exact h.world.seenIds
+  refine ⟨⟨hw, ?_, h.uniq, ?_, ?_, ?_, ?_, ?_, ?_, h.rowIds⟩, ?_⟩
   · rw [hall]; exact h.rows
   · rw [hc]; exact h.conf
   · rw [hlive]; exact h.dead

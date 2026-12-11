@@ -31,6 +31,15 @@ theorem find_mapRows (s : Store) (f : Row → Row) (hf : ∀ r, (f r).tx = r.tx)
     funext r; simp [hf r]
   rw [this]
 
+/-- A map that keeps transactions keeps row ids distinct. -/
+theorem rowIds_mapRows {s : Store} {f : Row → Row} (hf : ∀ r, (f r).tx = r.tx)
+    (h : s.rows.Pairwise fun a b => a.tx.id ≠ b.tx.id) :
+    (s.mapRows f).rows.Pairwise fun a b => a.tx.id ≠ b.tx.id := by
+  unfold mapRows
+  refine List.pairwise_map.mpr (h.imp ?_)
+  intro a b hab
+  rw [hf, hf]; exact hab
+
 theorem setStatus_eq (s : Store) (ids : List Nat) (st : Status) :
     s.setStatus ids st =
       s.mapRows fun r => if ids.contains r.tx.id then { r with status := st } else r := rfl

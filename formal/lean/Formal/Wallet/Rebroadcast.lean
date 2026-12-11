@@ -67,7 +67,7 @@ theorem inv_demote (h : Inv owned w s) (f : Row → Row) (hft : ∀ r, (f r).tx 
     Inv owned w (s.mapRows f) := by
   have hmem := mem_mapRows s f
   have hInv0 : Inv0 owned w (s.mapRows f) := by
-    refine ⟨h.world, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨h.world, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rowIds_mapRows hft h.rowIds⟩
     · intro r' hr'
       obtain ⟨r, hr, rfl⟩ := (hmem r').mp hr'
       rw [hft]; exact h.rows r hr

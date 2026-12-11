@@ -19,6 +19,7 @@ credits (master's watch set):
 * every confirmed payment, and every confirmed spend of a wallet coin, is a
   confirmed row (`ccPay`, `ccSpend`: confirmed completeness);
 * every live unconfirmed spend of a wallet coin is a row (`mpSpend`).
+* each id has one row (`rowIds`), so the views list each coin once.
 
 `Inv` adds watch sufficiency (`main`): no eligible unmined row on an owned
 branch has a confirmed competitor. It needs a delivery that covers the
@@ -162,6 +163,9 @@ structure Inv0 (owned : List Script) (w : World) (s : Store) : Prop where
   /-- A live unconfirmed spend of a wallet coin is a row. -/
   mpSpend : ∀ u ∈ w.seen, w.live u = true → ∀ op ∈ u.ins,
     (∃ r ∈ s.rows, op ∈ r.tx.ownedOutPoints owned) → ∃ q ∈ s.rows, q.tx.id = u.id
+  /-- Each id has one row, at one position: the store never lists a row
+  twice, so its views list each coin once. -/
+  rowIds : s.rows.Pairwise fun a b => a.tx.id ≠ b.tx.id
 
 /-- The full store invariant: `Inv0` plus watch sufficiency on owned
 branches. -/
@@ -170,7 +174,7 @@ structure Inv (owned : List Script) (w : World) (s : Store) : Prop extends Inv0 
     s.onOwnedBranch owned r = true → w.chainConflict r.tx = false
 
 theorem inv_empty (owned : List Script) : Inv owned World.empty ⟨[]⟩ := by
-  refine ⟨⟨empty_winv, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩ <;> simp [World.empty]
+  refine ⟨⟨empty_winv, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩ <;> simp [World.empty]
 
 variable {owned : List Script} {w : World} {s : Store}
 

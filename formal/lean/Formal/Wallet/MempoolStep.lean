@@ -119,6 +119,15 @@ theorem ownsSomething_push (owned : List Script) (st : Status) (b : Option Nat)
   intro op hop
   exact isCredit_push s t owned (hnoref a ha op hop) st b
 
+/-- Appending a row with a new id keeps row ids distinct. -/
+theorem rowIds_push (h : s.rows.Pairwise fun a b => a.tx.id ≠ b.tx.id)
+    (hf : s.find t.id = none) (st : Status) (b : Option Nat) :
+    (s.push ⟨t, st, b⟩).rows.Pairwise fun a b => a.tx.id ≠ b.tx.id := by
+  refine List.pairwise_append.mpr ⟨h, by simp, ?_⟩
+  intro a ha r hr
+  simp at hr; subst hr
+  exact find_none hf a ha
+
 end push
 end Store
 
@@ -222,7 +231,7 @@ theorem mempoolStepD_inv {deliver : Delivery} (hD : CreditDelivery owned deliver
       (∀ op ∈ t.ins, ∀ r ∈ x.store.rows, op ∉ r.tx.ownedOutPoints owned) →
       Inv owned (x.world.addSeen t) x.store := by
     intro hpo hns
-    refine ⟨⟨hw', ?_, h.uniq, ?_, ?_, ?_, h.ccPay, h.ccSpend, ?_⟩, ?_⟩
+    refine ⟨⟨hw', ?_, h.uniq, ?_, ?_, ?_, h.ccPay, h.ccSpend, ?_, h.rowIds⟩, ?_⟩
     · intro r hr; rw [addSeen_all]; exact List.mem_append_left _ (h.rows r hr)
     · intro r hr hb; exact h.conf r hr hb
     · intro r hr hs; rw [hold r hr]; exact h.dead r hr hs
@@ -249,7 +258,8 @@ theorem mempoolStepD_inv {deliver : Delivery} (hD : CreditDelivery owned deliver
       intro r hr; simpa [push] using hr
     have hin : ∀ r ∈ x.store.rows, r ∈ (x.store.push ⟨t, .published, none⟩).rows := by
       intro r hr; simp [push, hr]
-    refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+    refine ⟨⟨hw', ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+      rowIds_push x.store t h.rowIds hf _ _⟩, ?_⟩
     · intro r hr
       rw [addSeen_all]
       rcases hrows' r hr with hr | hr
