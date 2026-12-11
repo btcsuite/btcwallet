@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -304,6 +305,32 @@ func newSQLiteAccountRescanFixture(t *testing.T) *sqliteAccountRescanFixture {
 	}
 }
 
+// expectOwnedMempoolTx expects the syncer to read back a recorded mempool tx
+// that pays the wallet at output 0, look up the parent of its single input,
+// which the store does not hold, and watch that input on the backend.
+func expectOwnedMempoolTx(store *walletmock.Store, backend *bwmock.Chain,
+	tx *wire.MsgTx) {
+
+	store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+		WalletID: testRescanWalletID,
+		Txid:     tx.TxHash(),
+	}).Return(&db.TxDetailInfo{
+		Hash:   tx.TxHash(),
+		Status: db.TxStatusPublished,
+		OwnedOutputs: []db.TxOwnedOutput{{
+			Index:  0,
+			Amount: btcutil.Amount(tx.TxOut[0].Value),
+		}},
+	}, nil).Once()
+	store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+		WalletID: testRescanWalletID,
+		Txid:     tx.TxIn[0].PreviousOutPoint.Hash,
+	}).Return(nil, db.ErrTxNotFound).Once()
+	backend.On("NotifySpent", []*wire.OutPoint{
+		&tx.TxIn[0].PreviousOutPoint,
+	}).Return(nil).Once()
+}
+
 // TestAccountRescanDoesNotBlockLiveEvents verifies through consecutive
 // runSyncStep turns that live block connects, concurrent burst catch-up via
 // advanceChainSync/scanBatch, and mempool txns proceed while a historical
@@ -465,6 +492,10 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	})
 	store.On("ApplyTxBatch", mock.Anything, matchMempoolTx).
 		Return(nil).Once()
+
+	// The recorded mempool tx pays the wallet, so its foreign input is then
+	// watched and a confirmed competitor would be delivered.
+	expectOwnedMempoolTx(store, backend, mempoolTx)
 
 	matchRescanBatch := mock.MatchedBy(
 		func(params db.ScanBatchParams) bool {
