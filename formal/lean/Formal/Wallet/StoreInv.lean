@@ -8,8 +8,11 @@ the store-side facts the step proofs share. `MempoolStep`, `Weakens`,
 `BlockStep` and `BlockInv` (next) prove each step preserves it, and
 `Safety` derives the no-phantom theorem from it.
 
-`Inv0 owned w s` holds of every store under any delivery that covers the
-credits (master's watch set):
+`Inv0 owned w s` is the part of the invariant that does not mention the
+watch rule. Its mempool step is proved under a delivery that covers only
+the credits (master's watch set, `mempoolStepD_inv` takes a
+`CreditDelivery`); the block step is proved for the full `Inv`, under
+`BranchDelivery`. Its fields:
 
 * the rows are world transactions with unique ids, and confirmed rows are on
   the chain and Published;

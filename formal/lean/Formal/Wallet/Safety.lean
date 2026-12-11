@@ -60,7 +60,7 @@ theorem mem_txs (hw : WInv w) {t : Tx} : t ∈ w.txs ↔ t ∈ w.all := by
     | false =>
       rcases World.mem_all.mp h with h | h
       · rw [(confirmed_iff w t.id).mpr ⟨t, h, rfl⟩] at hc; cases hc
-      · exact Or.inr ⟨h, by simp [hc]⟩
+      · exact Or.inr ⟨h, by simp⟩
 
 theorem mem_specUtxos (hw : WInv w) (owned : List Script) (op : OutPoint) :
     op ∈ w.specUtxos owned ↔ ∃ t ∈ w.all, w.live t = true ∧

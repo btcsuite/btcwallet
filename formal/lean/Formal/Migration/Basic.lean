@@ -7,7 +7,7 @@ four-byte big-endian encoding kvdb uses for fingerprints.
 
 Release names: NEW is btcwallet master (v0.19.0, `be578bdda`; `origin/master`
 `d3ee80dec` only bumps neutrino). LF is the `legacy-fingerprint` branch that
-implements ADR 0021 (`.worktrees/legacy-fingerprint`, commit `8390148ec`).
+implements ADR 0021 (`.worktrees/legacy-fingerprint`, commit `a54279b76`).
 OLD is the tag `v0.18.1`.
 
 Integers that are `uint32` in Go are `Nat` here. Every theorem that needs the

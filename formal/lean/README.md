@@ -104,9 +104,9 @@ Lean's logic. The scenario theorems need only `propext` (for example
 `rbf_cascade_20_hops`), and `disconnect_keeps_status` needs `propext` and
 `Quot.sound`. No theorem uses `sorryAx` or `Lean.ofReduceBool`, the axiom
 `native_decide` would add, because the tree never calls `native_decide`.
-`Formal/Axioms.lean` and `Formal/Migration/Axioms.lean` print the axioms of
-the builder and migration theorems on every build. The wallet lane has no
-such file yet; section 10 shows how to print them.
+`Formal/Axioms.lean`, `Formal/Migration/Axioms.lean` and
+`Formal/Wallet/Axioms.lean` print the axioms of the builder, migration and
+wallet headline theorems on every build.
 
 The trust that remains is in the modelling: that each Lean function computes
 what its Go or SQL counterpart computes. The vectors (section 8 and
@@ -2573,7 +2573,9 @@ trace that shows it is, and add that trace as a scenario.
 
 ### Printing axioms
 
-Write a scratch file outside the tree:
+`Formal/Wallet/Axioms.lean` prints the wallet headline theorems on every
+build; add a new headline theorem there. For a one-off check, write a
+scratch file outside the tree:
 
 ```lean
 import Formal
@@ -2603,10 +2605,9 @@ See `../README.md` for the full list. For the Lean models:
 * `creditsOnly` (master's rule) has no run-level theorem, and no theorem
   proves the block step under `CreditDelivery` alone. The kvdb model covers
   the insert check and the coin view, not hard delete.
-* The wallet vectors exist (`scripts/EmitWalletVectors.lean`); no Go test
-  consumes them yet.
-* The wallet lane has no `#print axioms` file in the build; the builder and
-  migration lanes do.
+* The wallet vectors exist (`scripts/EmitWalletVectors.lean`); the Go test
+  that consumes them (`wallet/lean_wallet_conformance_test.go`, commit
+  `ca2c754df` on branch `lean-wallet-conformance`) is not yet merged.
 * The Goose and Perennial refinement of the pure kernels is not started.
 
 ## 12. Theorem index

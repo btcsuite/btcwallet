@@ -214,9 +214,7 @@ theorem kv_label_fits_sql (l : List Nat) (hv : ValidUtf8Widths l)
   simp [kvLabelOk, sqlLabelOk] at *
   omega
 
-/-- The converse fails: 500 two-byte characters pass SQL and fail kvdb. The
-wallet API checks bytes (`wallet/tx_writer.go:15-25`), so it accepts only
-labels both stores accept. -/
+/-- The byte length of `n` characters of `w` bytes each is `n * w`. -/
 theorem labelBytes_replicate (n w : Nat) : labelBytes (List.replicate n w) = n * w := by
   induction n with
   | zero => simp [labelBytes]
@@ -224,6 +222,9 @@ theorem labelBytes_replicate (n w : Nat) : labelBytes (List.replicate n w) = n *
     simp only [labelBytes, List.replicate_succ, List.foldr_cons] at *
     rw [ih, Nat.succ_mul, Nat.add_comm]
 
+/-- The converse fails: 500 two-byte characters pass SQL and fail kvdb. The
+wallet API checks bytes (`wallet/tx_writer.go:15-25`), so it accepts only
+labels both stores accept. -/
 theorem sql_label_not_kv :
     sqlLabelOk (List.replicate 500 2) = true ∧ kvLabelOk (List.replicate 500 2) = false := by
   constructor
@@ -345,9 +346,10 @@ outpoint for credits and leases). -/
 def upsert {α β : Type} (key : α → Nat) (f : α → β) (a : α) (t : Table β) : Table β :=
   fun k => if k = key a then some (f a) else t k
 
-/-- Import a list of records. Later records are applied last, so on a
-duplicate key the first one in the list wins here; kvdb keys are unique, which
-`resume_from_cursor` assumes. -/
+/-- Import a list of records. The list is applied from its end, so the head
+is written last and on a duplicate key the first record in the list wins
+(`importAll_apply`); kvdb keys are unique, which `resume_from_cursor`
+assumes. -/
 def importAll {α β : Type} (key : α → Nat) (f : α → β) : List α → Table β → Table β
   | [], t => t
   | a :: as, t => upsert key f a (importAll key f as t)

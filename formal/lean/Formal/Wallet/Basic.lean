@@ -16,6 +16,12 @@ list the coins it should? Reading order:
    the invariant.
 8. `Safety`: the invariant implies that the store lists no phantom coin.
 9. `Rebroadcast`: when the #1631 verdict keeps the invariant.
+10. `Balance`: the store's balance equals the spec's when the views agree.
+11. `Reorg`: what a disconnect does to the store.
+12. `Vectors`: the scenarios emitted as JSON conformance vectors.
+
+The section numbers in each file's title count files, not the groups
+above: `Balance`, `Reorg` and `Vectors` are files 15, 16 and 17.
 
 Here a transaction is `wire.MsgTx` (`wire/msgtx.go` in btcd) reduced to what
 the wallet's bookkeeping reads: its txid, the outpoints it spends and the

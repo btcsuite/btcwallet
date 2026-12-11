@@ -109,8 +109,9 @@ theorem rows_addChain (h : Inv0 owned w s) (c : Tx) :
     ∀ r ∈ s.rows, r.tx ∈ (w.addChain c).all :=
   fun r hr => addChain_all_mem.mpr (Or.inl (h.rows r hr))
 
-/-- Liveness in the new world implies liveness in the old one, for any
-transaction of the new world. -/
+/-- A world transaction that is dead stays dead when a block transaction
+confirms (the contrapositive of: liveness in the new world implies liveness
+in the old one). -/
 theorem dead_addChain (h : Inv0 owned w s) {c : Tx} (ha : w.acceptsBlockTx c = true)
     {x : Tx} (hx : x ∈ w.all) (hd : w.live x = false) : (w.addChain c).live x = false := by
   cases hl : (w.addChain c).live x with

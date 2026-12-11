@@ -4,11 +4,12 @@ import Formal.Wallet.Run
 
 `Run` defined how a trace moves the world and the store; this file runs
 concrete traces and states what each watch rule's store lists at the end,
-next to what the spec lists. Every theorem is closed by `decide` (kernel
-evaluation of the step functions), so each trace is also a test vector for
-the Go conformance test. The general theorems start in `Facts` (next).
+next to what the spec lists. Every theorem is closed by kernel evaluation
+of the step functions (`decide`, or `decide +kernel` where the elaborator's
+`Decidable` instance search would be too slow), so each trace is also a
+conformance vector (`Vectors`). The general theorems start in `Facts` (next).
 
-The traces answer three questions, in this order:
+The traces answer five questions, in this order:
 
 1. Does master list a phantom after a replacement confirms (#1620)? Yes,
    and watching the inputs of recorded rows removes it.

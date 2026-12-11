@@ -24,4 +24,5 @@ import Formal.Wallet.Rebroadcast
 import Formal.Wallet.Balance
 import Formal.Wallet.Reorg
 import Formal.Wallet.Vectors
+import Formal.Wallet.Axioms
 import Formal.Migration

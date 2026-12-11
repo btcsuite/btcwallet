@@ -6,8 +6,11 @@ The theorems are about Lean functions; they say something about the Go
 stores only if those functions compute what the Go code computes. This file
 runs the model on every trace of `Scenarios` and prints, step by step, what
 the model's store and spec hold, as JSON. `scripts/EmitWalletVectors.lean`
-prints `vectorsJson`. A Go conformance test replays each vector against the
-kvdb and SQL stores and compares. Nothing here is hand-written expected
+prints `vectorsJson`. A Go conformance test replays each vector against
+the kvdb and SQL stores and compares (`wallet/lean_wallet_conformance_test.go`,
+commit `ca2c754df` on branch `lean-wallet-conformance`, not yet merged).
+SQLite and PostgreSQL match this model on every step; kvdb differs where it
+hard-deletes Replaced and Failed rows. Nothing here is hand-written expected
 output: every expected value is computed by the same functions the
 theorems are about.
 

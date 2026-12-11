@@ -338,9 +338,6 @@ theorem mempoolStepD_inv {deliver : Delivery} (hD : CreditDelivery owned deliver
             · rw [← unminedAncF_push x.store t hnoref .published _ o ho']; exact hy
         · subst hr'; exact hlive_ok hlt
       · -- The owner is the new row: its branch is live.
-        have hinv' : Inv owned (x.world.addSeen t) (x.store.push ⟨t, .published, none⟩) →
-            True := fun _ => trivial
-        clear hinv'
         have hord' : (x.store.push ⟨t, .published, none⟩).Ordered :=
           fun y hy => hw'.ord y.tx (hrw' y hy)
         -- Walk the new row's ancestors.

@@ -2,7 +2,7 @@ import Formal.Wallet.Safety
 /-!
 # 14. The #1631 rebroadcast verdict
 
-The last file. `Safety` proved the store lists no phantom under `Closed`;
+`Safety` (13) proved the store lists no phantom under `Closed`;
 the scenarios showed that the payment-parent family breaks `Closed` and
 that #1631's verdict repairs it. This file says when the verdict is itself
 safe to apply.
