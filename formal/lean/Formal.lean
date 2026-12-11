@@ -20,4 +20,5 @@ import Formal.Wallet.Weakens
 import Formal.Wallet.BlockStep
 import Formal.Wallet.BlockInv
 import Formal.Wallet.Safety
+import Formal.Wallet.Rebroadcast
 import Formal.Migration

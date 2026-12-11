@@ -391,4 +391,55 @@ theorem conflicting_block_tx_dropped :
         (·.id)) = [1, 3] := by
   decide +kernel
 
+/-! ## Orphan verdicts that overstate
+
+A wrong verdict on a row that spends a wallet coin frees that coin in the
+store while the live transaction still spends it in the spec: a phantom,
+under every rule (the verdict does not depend on the watch rule). The same
+happens to the input of a wallet child of the orphan, and that phantom
+outlives the orphan's own confirmation: the reuse of the Failed row heals
+only the confirmed row, and the child stays Failed until it confirms. -/
+
+/-- A confirmed wallet coin `120:0`. -/
+def w7 : Tx := ⟨120, [], [⟨1, 1000⟩]⟩
+/-- A foreign unconfirmed parent. -/
+def p7 : Tx := ⟨121, [A], [⟨2, 950⟩]⟩
+/-- A joint transaction: the wallet coin and the foreign output, paying a
+third party. -/
+def t7 : Tx := ⟨122, [⟨120, 0⟩, ⟨121, 0⟩], [⟨3, 1800⟩]⟩
+
+/-- The backend drops `p7`, and the verdict fails `t7`. -/
+def orphanSpend : List Event :=
+  [.block [fund 0, w7], .mempool p7, .mempool t7, .drop p7.id, .rebroadcast t7.id]
+
+/-- After the verdict the wallet coin `120:0` is listed again while the live
+`t7` spends it; confirmation of `p7` and `t7` heals it. -/
+theorem orphan_spend_phantom :
+    (Sys.run .ownedBranch owned orphanSpend).store.utxos owned = [⟨120, 0⟩] ∧
+    (Sys.run .ownedBranch owned orphanSpend).world.specUtxos owned = [] ∧
+    (Sys.run .allUnmined owned orphanSpend).store.utxos owned = [⟨120, 0⟩] ∧
+    (Sys.run .ownedBranch owned (orphanSpend ++ [.block [p7, t7]])).agrees owned
+      = true := by
+  decide +kernel
+
+/-- A wallet child of the orphan payment `t5`. -/
+def t6 : Tx := ⟨112, [⟨111, 0⟩], [⟨1, 800⟩]⟩
+
+/-- The orphan trace with a wallet child recorded before the verdict. -/
+def orphanChild : List Event :=
+  [.block [fund 0], .mempool p5, .mempool t5, .mempool t6, .drop p5.id,
+    .rebroadcast t5.id]
+
+/-- The verdict fails `t5` and `t6`. When `t5` confirms its row is reused,
+but `t6` stays Failed, so `111:0` is a phantom (the live `t6` spends it) and
+`112:0` is missing. Only `t6`'s own confirmation restores agreement. -/
+theorem orphan_child_phantom_after_heal :
+    (Sys.run .ownedBranch owned (orphanChild ++ [.block [p5, t5]])).store.utxos owned
+      = [⟨111, 0⟩] ∧
+    (Sys.run .ownedBranch owned (orphanChild ++ [.block [p5, t5]])).world.specUtxos owned
+      = [⟨112, 0⟩] ∧
+    (Sys.run .ownedBranch owned
+      (orphanChild ++ [.block [p5, t5], .block [t6]])).agrees owned = true := by
+  decide +kernel
+
 end Formal.Wallet.Scenarios
