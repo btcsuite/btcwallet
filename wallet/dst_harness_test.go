@@ -23,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/pkg/btcunit"
@@ -1512,8 +1513,24 @@ func (r *dstRun) opDeposit(arg int, direct bool) error {
 	return nil
 }
 
-// opSend authors a wallet spend and broadcasts it with the seed's publish
-// fault.
+// sendPath selects who publishes a wallet-authored tx.
+type sendPath int
+
+const (
+	// sendViaWallet publishes through Wallet.Broadcast.
+	sendViaWallet sendPath = iota
+
+	// sendExternalMempool hands the tx to the backend directly, as a
+	// caller that broadcasts a funded PSBT through another node does.
+	sendExternalMempool
+
+	// sendExternalBlock gets the tx mined without a mempool notification,
+	// as a direct submission to a miner does.
+	sendExternalBlock
+)
+
+// opSend authors a wallet spend and publishes it, through the wallet with the
+// seed's publish fault or, with faultExternal, through the backend directly.
 func (r *dstRun) opSend(arg int) error {
 	if r.walletStopped() {
 		r.record("send skipped: wallet stopped")
@@ -1521,49 +1538,46 @@ func (r *dstRun) opSend(arg int) error {
 		return nil
 	}
 
-	ctx := context.Background()
-
-	var (
-		authored *txauthor.AuthoredTx
-		err      error
-	)
-
-	callErr := r.call("create tx", func() {
-		authored, err = r.w.CreateTransaction(ctx, &TxIntent{
-			Outputs: []wire.TxOut{{
-				Value:    int64(20_000 * (1 + arg)),
-				PkScript: dstExternalScript,
-			}},
-			Inputs: &InputsPolicy{
-				Strategy: CoinSelectionLargest,
-				MinConfs: uint32(arg % 2),
-				Source:   dstScopedAccount,
-			},
-			ChangeSource: dstScopedAccount,
-			FeeRate:      btcunit.NewSatPerKVByte(2000),
-		})
-	})
-	if callErr != nil {
-		return callErr
+	// Draw from the generator only when the class is on, so seeds without
+	// it decode as before.
+	usePsbt, path := false, sendViaWallet
+	if r.enabled(faultExternal) {
+		usePsbt = r.rng.IntN(2) == 0
+		path = sendPath(r.rng.IntN(3))
 	}
 
-	if err != nil {
-		r.record("send author err: %v", dstErrClass(err))
-
-		return nil //nolint:nilerr // API errors are trace, not failures.
+	tx, err := r.authorSend(arg, usePsbt)
+	if err != nil || tx == nil {
+		return err
 	}
 
-	tx := authored.Tx
+	switch path {
+	case sendExternalMempool:
+		r.chain.mu.Lock()
+		reason := r.chain.acceptReason(tx)
+		if reason == "" {
+			r.chain.addMempool(tx)
+		}
+		r.chain.mu.Unlock()
 
-	// Move change last so the txid does not depend on the production
-	// change position shuffle, which reads the process-global math/rand.
-	if authored.ChangeIndex >= 0 {
-		change := tx.TxOut[authored.ChangeIndex]
-		tx.TxOut = slices.Delete(
-			tx.TxOut, authored.ChangeIndex, authored.ChangeIndex+1,
-		)
-		tx.TxOut = append(tx.TxOut, change)
-		r.owned[string(change.PkScript)] = struct{}{}
+		r.record("send %v external mempool psbt=%v reason=%q",
+			tx.TxHash().String()[:8], usePsbt, reason)
+
+		return nil
+
+	case sendExternalBlock:
+		r.mine(1, []*wire.MsgTx{tx})
+
+		r.chain.mu.Lock()
+		_, mined := r.chain.canonicalTxns()[tx.TxHash()]
+		r.chain.mu.Unlock()
+
+		r.record("send %v external block psbt=%v mined=%v",
+			tx.TxHash().String()[:8], usePsbt, mined)
+
+		return nil
+
+	case sendViaWallet:
 	}
 
 	fault := sendHonest
@@ -1575,17 +1589,111 @@ func (r *dstRun) opSend(arg int) error {
 	r.chain.nextSend = fault
 	r.chain.mu.Unlock()
 
-	callErr = r.call("broadcast", func() {
+	ctx := context.Background()
+
+	callErr := r.call("broadcast", func() {
 		err = r.w.Broadcast(ctx, tx, "")
 	})
 	if callErr != nil {
 		return callErr
 	}
 
-	r.record("send %v fault=%d err=%v", tx.TxHash().String()[:8], fault,
-		dstErrClass(err))
+	r.record("send %v fault=%d psbt=%v err=%v", tx.TxHash().String()[:8],
+		fault, usePsbt, dstErrClass(err))
 
 	return nil
+}
+
+// authorSend funds a payment to an outside script with CreateTransaction or,
+// with usePsbt, FundPsbt, and records its change script as owned. It returns a
+// nil tx when the wallet refuses, which is trace, not a failure. A FundPsbt
+// result is used unsigned: the simulated backend checks no scripts and the
+// txid does not cover the witness.
+func (r *dstRun) authorSend(arg int, usePsbt bool) (*wire.MsgTx, error) {
+	ctx := context.Background()
+	payment := wire.TxOut{
+		Value:    int64(20_000 * (1 + arg)),
+		PkScript: dstExternalScript,
+	}
+	policy := &InputsPolicy{
+		Strategy: CoinSelectionLargest,
+		MinConfs: uint32(arg % 2),
+		Source:   dstScopedAccount,
+	}
+	feeRate := btcunit.NewSatPerKVByte(2000)
+
+	var (
+		tx          *wire.MsgTx
+		changeIndex int
+		err         error
+	)
+
+	callErr := r.call("create tx", func() {
+		if !usePsbt {
+			var authored *txauthor.AuthoredTx
+
+			authored, err = r.w.CreateTransaction(ctx, &TxIntent{
+				Outputs:      []wire.TxOut{payment},
+				Inputs:       policy,
+				ChangeSource: dstScopedAccount,
+				FeeRate:      feeRate,
+			})
+			if err == nil {
+				tx, changeIndex = authored.Tx, authored.ChangeIndex
+			}
+
+			return
+		}
+
+		unsigned := wire.NewMsgTx(wire.TxVersion)
+		unsigned.AddTxOut(&payment)
+
+		var packet *psbt.Packet
+
+		packet, err = psbt.NewFromUnsignedTx(unsigned)
+		if err != nil {
+			return
+		}
+
+		var funded *FundResult
+
+		funded, err = r.w.FundPsbt(ctx, &FundIntent{
+			Packet:       packet,
+			Policy:       policy,
+			FeeRate:      feeRate,
+			ChangeSource: dstScopedAccount,
+		})
+		if err == nil {
+			tx = funded.Packet.UnsignedTx
+			changeIndex = int(funded.ChangeIndex)
+		}
+	})
+	if callErr != nil {
+		return nil, callErr
+	}
+
+	if err != nil {
+		r.record("send author err: %v", dstErrClass(err))
+
+		return nil, nil
+	}
+
+	if changeIndex < 0 {
+		return tx, nil
+	}
+
+	r.owned[string(tx.TxOut[changeIndex].PkScript)] = struct{}{}
+
+	// FundPsbt sorts outputs by BIP 69. CreateTransaction shuffles the
+	// change position with the process-global math/rand, so move its
+	// change last to keep the txid a function of the seed.
+	if !usePsbt {
+		change := tx.TxOut[changeIndex]
+		tx.TxOut = slices.Delete(tx.TxOut, changeIndex, changeIndex+1)
+		tx.TxOut = append(tx.TxOut, change)
+	}
+
+	return tx, nil
 }
 
 // dstErrClass reduces an error to a stable class for the trace.
@@ -2144,6 +2252,11 @@ func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 			ah, bh := a.TxHash(), b.TxHash()
 			return bytes.Compare(ah[:], bh[:])
 		})
+
+		// An extra tx whose parent is in the mempool joins once the
+		// parent is in, after the mempool txns that were already
+		// mineable.
+		pool = append(pool, extra...)
 
 		for progress := true; progress; {
 			progress = false
