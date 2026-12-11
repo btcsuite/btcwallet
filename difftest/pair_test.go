@@ -38,6 +38,28 @@ func workDir(t *testing.T) string {
 	return dir
 }
 
+// fixedBugs reports whether WALLETDIFF_FIXED is set, which says the new
+// driver is built on the btcwallet fix stack. The waivers and fuzz steering
+// for the bugs that stack fixes (ledger U1, N1, R1, P1, S1, A1, A4/F7, T1)
+// are then off, so a fixed bug that fires again fails like any other
+// divergence. Bugs without a fix (A12) and old-side bugs (B1) keep their
+// handling either way.
+func fixedBugs() bool {
+	return os.Getenv("WALLETDIFF_FIXED") != ""
+}
+
+// waiveUnfixed waives the steps under key for a bug the fix stack fixes,
+// unless WALLETDIFF_FIXED is set.
+func (p *pair) waiveUnfixed(key, reason string) {
+	if fixedBugs() {
+		p.t.Logf("WALLETDIFF_FIXED: no waiver for %s (%s)", key,
+			reason)
+
+		return
+	}
+	p.waivers[key] = reason
+}
+
 // node is one driver process: a wallet built against one lnd/btcwallet
 // version.
 type node struct {

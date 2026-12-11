@@ -96,8 +96,8 @@ func TestWalletDiffDeadUnmined(t *testing.T) {
 	// transactions; v0.18.1 removed one the backend rejected, v0.19.0 keeps
 	// it. The divergence is recorded under the issue rather than failing,
 	// so this scenario tracks the bug until it is fixed.
-	p.waivers["restarted"] = "KNOWN BUG btcwallet#1620: v0.19.0 never " +
-		"prunes an unmined tx whose competitor is not wallet-relevant"
+	p.waiveUnfixed("restarted", "KNOWN BUG btcwallet#1620: v0.19.0 never "+
+		"prunes an unmined tx whose competitor is not wallet-relevant")
 	p.restart()
 	open()
 	chain.mine(1)

@@ -1300,8 +1300,15 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 	// the mempool without watching its FundPsbt or CreateSimpleTx change
 	// and misses later spends of it; TestWalletDiffPsbtExternal covers
 	// that known bug (fuzz F7), which would otherwise end most runs.
+	// With WALLETDIFF_FIXED either wallet publishes first. The coin is
+	// drawn from its own generator so the step's choices, and so the
+	// replay of a seed, stay the same as without it.
 	args := map[string]any{"tx": tx.Hex, "label": label}
 	actor, observer := f.p.new, f.p.old
+	flip := rand.New(rand.NewPCG(f.seed^0xf7f7f7f7, uint64(f.step)))
+	if fixedBugs() && flip.IntN(2) == 0 {
+		actor, observer = f.p.old, f.p.new
+	}
 	r, err := actor.call("publish", args)
 	require.NoError(f.t, err)
 	if !r.OK {
@@ -1886,6 +1893,25 @@ func (f *fuzzer) waitSynced() bool {
 	if r.OK {
 		return true
 	}
+
+	// A12's backoff is capped at five minutes, so a wallet still behind
+	// after six more has stopped rather than backed off: the overflow
+	// shutdown (ledger A1) or a new bug. Without WALLETDIFF_FIXED both
+	// end the run as A12, as before.
+	if fixedBugs() {
+		args["seconds"] = 360
+		r, err = f.p.new.call("wait_block", args)
+		require.NoError(f.t, err)
+		if !r.OK {
+			f.t.Errorf("step %d: new never reached %d, past A12's "+
+				"maximum backoff (A1 regression or new bug): %s",
+				f.step, height, r.Err)
+
+			return false
+		}
+		f.logf("note: new reached %d only after A12's backoff",
+			height)
+	}
 	f.logf("known A12: new did not reach %d: %s", height, r.Err)
 	f.stopReason = "new sync loop in retry backoff (A12): " + r.Err
 
@@ -1910,6 +1936,14 @@ func (f *fuzzer) checkDeadUnmined() {
 			if n == f.p.new {
 				bug = "T1 loser re-inserted by new"
 			}
+
+			// The fix stack prunes a dead unmined tx in new (U1)
+			// and refuses to re-insert one (T1), so one that
+			// outlives the time the prune takes is a failure.
+			if n == f.p.new && fixedBugs() {
+				f.requireDeadPruned(txid, prev)
+				return
+			}
 			f.logf("known %s: unmined %s in %s spends %s, which a "+
 				"confirmed tx spent", bug, txid, n.name, prev)
 			f.stopReason = fmt.Sprintf("%s keeps dead unmined tx %s "+
@@ -1918,6 +1952,27 @@ func (f *fuzzer) checkDeadUnmined() {
 			return
 		}
 	}
+}
+
+// requireDeadPruned waits up to thirty seconds for new to drop the dead
+// unmined transaction txid, and fails the run as a U1 or T1 regression if it
+// keeps one.
+func (f *fuzzer) requireDeadPruned(txid, prev string) {
+	f.t.Helper()
+
+	cur, curPrev := txid, prev
+	deadline := time.Now().Add(30 * time.Second)
+	for cur != "" && time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		cur, curPrev = f.deadUnmined(f.p.new)
+	}
+	if cur == "" {
+		f.logf("note: new pruned dead unmined %s", txid)
+		return
+	}
+	f.t.Errorf("step %d: new keeps dead unmined tx %s spending %s "+
+		"(first seen %s spending %s): U1/T1 regression", f.step, cur,
+		curPrev, txid, prev)
 }
 
 // deadUnmined returns the first unconfirmed transaction n holds that spends

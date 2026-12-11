@@ -40,7 +40,7 @@ func TestWalletDiffPsbtExternal(t *testing.T) {
 	for _, prefix := range []string{
 		"mined", "restarted", "mined2", "third",
 	} {
-		p.waivers[prefix] = bug
+		p.waiveUnfixed(prefix, bug)
 	}
 
 	seed := bytes.Repeat([]byte{0x7e}, 32)

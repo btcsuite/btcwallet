@@ -70,7 +70,7 @@ func TestWalletDiffReconnect(t *testing.T) {
 
 	for round := 0; round < 2; round++ {
 		prefix := fmt.Sprintf("reconnect-%d", round)
-		p.waivers[prefix] = reconnectWaiver
+		p.waiveUnfixed(prefix, reconnectWaiver)
 
 		// Watch an address and a coin from before the drop, then sever
 		// every connection and let rpcclient reconnect.
@@ -99,7 +99,7 @@ func TestWalletDiffReconnect(t *testing.T) {
 	// A restart is the only recovery lnd has. It shows whether the
 	// deposits missed while the filter was gone come back, or whether the
 	// blocks that carried them were committed as scanned for good.
-	p.waivers["restarted"] = reconnectWaiver
+	p.waiveUnfixed("restarted", reconnectWaiver)
 	p.restart()
 	open()
 	chain.mine(1)

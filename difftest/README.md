@@ -48,3 +48,14 @@ explains (`WALLETDIFF_CONTINUE=1` keeps going) and dumps both wallets' coins,
 leases and known transactions to `actions.log`; `WALLETDIFF_DUMP=1` dumps them
 at the end of a passing run too. `fuzz-report.json` holds the seed, the action
 log and every divergence.
+
+## Testing a fix stack
+
+`WALLETDIFF_FIXED=1` says the new driver is built on btcwallet with the open
+fixes applied. The waivers and fuzz steering for the bugs those fixes cover
+(ledger U1, N1, R1, P1, S1, A1, A4/F7 and T1) are then off: the dead-unmined,
+PSBT-external and reconnect scenarios compare without their waivers, the
+fuzzer lets either wallet publish first, a dead unmined transaction new keeps
+for more than thirty seconds fails the run, and a new wallet that is still
+behind six minutes past A12's backoff fails it as well. Intended changes and
+bugs with no fix yet (A12, old's B1) keep their waivers.
