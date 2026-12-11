@@ -1479,3 +1479,47 @@ func TestNeutrinoClientWatchOutputSpends(t *testing.T) {
 	require.Equal(t, 1, rescan.updateArgs.Len())
 	service.AssertExpectations(t)
 }
+
+// TestNeutrinoEventSubscriptionSkipsScriptlessOutputs verifies that
+// WatchOutputs forwards only scripted outputs to Neutrino's spend watcher so a
+// scriptless foreign input in a watch batch does not fail live watch refresh.
+func TestNeutrinoEventSubscriptionSkipsScriptlessOutputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start the notification rescan and subscribe to the client's
+	// event stream.
+	nc := newMockNeutrinoClient()
+	service, ok := nc.CS.(*mockChainService)
+	require.True(t, ok)
+	service.On("BestBlock").Return(testBestBlock, nil).Once()
+	require.NoError(t, nc.NotifyReceived(nil))
+
+	rescan, ok := nc.rescan.(*mockRescanner)
+	require.True(t, ok)
+
+	stream := newChainEventStream(nc.chainParams, nc)
+	sub := stream.subscribe(t.Context())
+	t.Cleanup(sub.Cancel)
+
+	scripted := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{1}, Index: 2},
+		PkScript: []byte{0x51, 0x20},
+	}
+	scriptless := WatchedOutput{
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash{3}, Index: 4},
+	}
+
+	// Act: Register a scriptless-only batch first, then a mixed batch.
+	require.NoError(t, sub.WatchOutputs(
+		t.Context(), []WatchedOutput{scriptless},
+	))
+	require.Zero(t, rescan.updateArgs.Len())
+
+	require.NoError(t, sub.WatchOutputs(
+		t.Context(), []WatchedOutput{scripted, scriptless},
+	))
+
+	// Assert: Only the scripted output triggered a rescan update.
+	require.Equal(t, 1, rescan.updateArgs.Len())
+	service.AssertExpectations(t)
+}
