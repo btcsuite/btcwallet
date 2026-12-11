@@ -2110,24 +2110,62 @@ func (f *fuzzer) deadUnmined(n *node) (string, string) {
 			}
 		}
 
-		for _, in := range decodeTx(f.t, tx.Raw).TxIn {
+		msgTx := decodeTx(f.t, tx.Raw)
+		if prev := f.confirmedSpentInput(msgTx); prev != "" {
+			return tx.Hash, prev
+		}
+
+		// A child of a dropped loser: the parent the wallet no
+		// longer holds is not on chain and itself spends an output
+		// a confirmed tx spent (ledger B1, descendant variant).
+		for _, in := range msgTx.TxIn {
 			prev := in.PreviousOutPoint
-			v, err := f.chain.miner.Client.GetRawTransactionVerbose(
-				&prev.Hash,
-			)
-			if err != nil || v.Confirmations == 0 {
+			if held[prev.Hash.String()] {
 				continue
 			}
 			out, err := f.chain.miner.Client.GetTxOut(
 				&prev.Hash, prev.Index, false,
 			)
-			if err == nil && out == nil {
+			if err != nil || out != nil {
+				continue
+			}
+			parent, err := f.chain.miner.Client.GetRawTransaction(
+				&prev.Hash,
+			)
+			if err != nil {
+				continue
+			}
+			if f.confirmedSpentInput(parent.MsgTx()) != "" {
 				return tx.Hash, prev.String()
 			}
 		}
 	}
 
 	return "", ""
+}
+
+// confirmedSpentInput returns the first input of tx that spends an output of
+// a confirmed transaction which the chain no longer holds unspent.
+func (f *fuzzer) confirmedSpentInput(tx *wire.MsgTx) string {
+	f.t.Helper()
+
+	for _, in := range tx.TxIn {
+		prev := in.PreviousOutPoint
+		v, err := f.chain.miner.Client.GetRawTransactionVerbose(
+			&prev.Hash,
+		)
+		if err != nil || v.Confirmations == 0 {
+			continue
+		}
+		out, err := f.chain.miner.Client.GetTxOut(
+			&prev.Hash, prev.Index, false,
+		)
+		if err == nil && out == nil {
+			return prev.String()
+		}
+	}
+
+	return ""
 }
 
 // resyncFork brings the fork node to the main miner's tip and separates it
