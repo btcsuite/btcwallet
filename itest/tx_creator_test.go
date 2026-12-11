@@ -1606,10 +1606,12 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 		input.WitnessUtxo,
 	)
 	require.Len(h, input.Bip32Derivation, 1)
+
+	wantFingerprint := psbtFingerprint(keys.masterKeyFingerprint)
 	require.Equal(
 		h, &psbt.Bip32Derivation{
 			PubKey:               info.PubKey.SerializeCompressed(),
-			MasterKeyFingerprint: keys.masterKeyFingerprint,
+			MasterKeyFingerprint: wantFingerprint,
 			Bip32Path: []uint32{
 				hdkeychain.HardenedKeyStart + keys.scope.Purpose,
 				hdkeychain.HardenedKeyStart + keys.scope.Coin,
@@ -1646,7 +1648,7 @@ func testFundPsbtWatchOnly(h *bwtest.HarnessTest) {
 	// child, allowing an external signer to recognize the destination.
 	wantOrigin := &psbt.Bip32Derivation{
 		PubKey:               wantChange.PubKey.SerializeCompressed(),
-		MasterKeyFingerprint: keys.masterKeyFingerprint,
+		MasterKeyFingerprint: wantFingerprint,
 		Bip32Path: []uint32{
 			hdkeychain.HardenedKeyStart + keys.scope.Purpose,
 			hdkeychain.HardenedKeyStart + keys.scope.Coin,

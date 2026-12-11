@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -44,14 +45,20 @@ func verifyDerivedChildReportsRootFingerprint(t *testing.T,
 	require.NoError(t, err)
 
 	// Assert: Account metadata, child address metadata, and PSBT
-	// derivation info all report the wallet's real root fingerprint.
+	// derivation info all report the wallet's real root fingerprint. The
+	// PSBT record holds the codec's little-endian integer for those bytes.
 	wantFP := MasterFingerprint(want)
 	require.Equal(t, &wantFP, acct.MasterKeyFingerprint)
 	require.NotNil(t, child.Derivation)
 	require.Equal(t, &wantFP, child.Derivation.MasterKeyFingerprint)
 	require.NotNil(t, info.Derivation)
 	require.Equal(t, &wantFP, info.Derivation.MasterKeyFingerprint)
-	require.Equal(t, want, derivation.MasterKeyFingerprint)
+	require.Equal(
+		t, binary.BigEndian.AppendUint32(nil, want),
+		binary.LittleEndian.AppendUint32(
+			nil, derivation.MasterKeyFingerprint,
+		),
+	)
 }
 
 // TestDerivedChildReportsRootFingerprint verifies that a child address of a

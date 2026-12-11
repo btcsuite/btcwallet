@@ -1338,8 +1338,10 @@ func TestGetDerivationInfoExternalAddressSuccess(t *testing.T) {
 	}
 
 	require.Equal(t, pubKey.SerializeCompressed(), derivationInfo.PubKey)
-	require.Equal(t, path.MasterKeyFingerprint,
-		derivationInfo.MasterKeyFingerprint)
+
+	// The PSBT record holds the codec's little-endian reading of the
+	// fingerprint bytes 0000007b, the wallet's big-endian 123.
+	require.Equal(t, uint32(0x7b000000), derivationInfo.MasterKeyFingerprint)
 	require.Equal(t, expectedPath, derivationInfo.Bip32Path)
 }
 
@@ -3958,9 +3960,10 @@ func TestDerivationForAddressInfoMaxImportedAccount(t *testing.T) {
 	derivation, err := derivationForAddressInfo(info)
 
 	// Assert: The scope components and 31-bit account index retain their
-	// hardened offsets cleanly.
+	// hardened offsets cleanly. The PSBT record holds the codec's
+	// little-endian reading of the fingerprint bytes 01020304.
 	require.NoError(t, err)
-	require.Equal(t, uint32(fp), derivation.MasterKeyFingerprint)
+	require.Equal(t, uint32(0x04030201), derivation.MasterKeyFingerprint)
 	require.Equal(t, []uint32{
 		84 + hdkeychain.HardenedKeyStart,
 		hdkeychain.HardenedKeyStart,

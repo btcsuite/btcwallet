@@ -1752,8 +1752,8 @@ func testAddressManagerNewAddressFingerprint(h *bwtest.HarnessTest) {
 	// trusting either the receiving result or its public derivation query.
 	wantDerivation := &psbt.Bip32Derivation{
 		PubKey: want.PubKey.SerializeCompressed(),
-		MasterKeyFingerprint: uint32(
-			*want.Derivation.MasterKeyFingerprint,
+		MasterKeyFingerprint: psbtFingerprint(
+			uint32(*want.Derivation.MasterKeyFingerprint),
 		),
 		Bip32Path: []uint32{
 			scope.Purpose + hdkeychain.HardenedKeyStart,

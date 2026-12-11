@@ -3,6 +3,7 @@
 package itest
 
 import (
+	"encoding/binary"
 	"math"
 	"time"
 
@@ -155,4 +156,14 @@ func createSignerPath(derivation *wallet.AddressDerivation) wallet.BIP32Path {
 			MasterKeyFingerprint: masterFingerprint,
 		},
 	}
+}
+
+// psbtFingerprint returns the integer a PSBT derivation record holds for a
+// wallet fingerprint. The wallet keeps the four BIP 32 fingerprint bytes as a
+// big-endian integer, and btcd's codec reads those same bytes as little
+// endian.
+func psbtFingerprint(fingerprint uint32) uint32 {
+	raw := binary.BigEndian.AppendUint32(nil, fingerprint)
+
+	return binary.LittleEndian.Uint32(raw)
 }

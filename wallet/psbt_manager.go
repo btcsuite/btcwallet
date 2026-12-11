@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"time"
 
@@ -3572,6 +3573,15 @@ func mergeOutputScripts(dest, src *psbt.POutput) error {
 	}
 
 	return nil
+}
+
+// psbtMasterFingerprint converts the wallet's big-endian fingerprint integer
+// to the little-endian integer the PSBT codec uses for both BIP 174 and
+// BIP 371. Both representations encode the same four HASH160 prefix bytes.
+// btcd issue 1796 tracks the codec's representation; the raw-byte tests fail
+// if it changes.
+func psbtMasterFingerprint(fingerprint uint32) uint32 {
+	return bits.ReverseBytes32(fingerprint)
 }
 
 // addInputInfoSegWitV0Common adds common SegWit v0 fields. A nil derivation
