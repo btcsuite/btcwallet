@@ -448,7 +448,9 @@ type ListOutputsToWatchRow struct {
 // Lists the outputs a recovery rescan must keep watching for one wallet.
 // Use the funding raw_tx to recover each on-chain output script,
 // including bare multisig credits whose owning address uses a different
-// script. Both watch readers apply the outputs_to_watch eligibility.
+// script. Both watch readers inline the outputs_to_watch eligibility, so the
+// view itself no longer has a reader. It stays only because dropping it needs
+// a migration, and its definition must be kept in step with these filters.
 // Foreign inputs of the owned branch follow with the spender's raw_tx and
 // input_index, so the caller can derive the spent output's script from the
 // input. The branch matches LoadWatchSet: eligible unmined rows that create or
