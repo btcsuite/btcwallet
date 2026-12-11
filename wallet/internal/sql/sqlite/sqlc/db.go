@@ -285,6 +285,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listTransactionsWithoutBlockStmt, err = db.PrepareContext(ctx, ListTransactionsWithoutBlock); err != nil {
 		return nil, fmt.Errorf("error preparing query ListTransactionsWithoutBlock: %w", err)
 	}
+	if q.listUnanchoredForeignTransactionsStmt, err = db.PrepareContext(ctx, ListUnanchoredForeignTransactions); err != nil {
+		return nil, fmt.Errorf("error preparing query ListUnanchoredForeignTransactions: %w", err)
+	}
 	if q.listUnminedTransactionsStmt, err = db.PrepareContext(ctx, ListUnminedTransactions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListUnminedTransactions: %w", err)
 	}
@@ -764,6 +767,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listTransactionsWithoutBlockStmt: %w", cerr)
 		}
 	}
+	if q.listUnanchoredForeignTransactionsStmt != nil {
+		if cerr := q.listUnanchoredForeignTransactionsStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listUnanchoredForeignTransactionsStmt: %w", cerr)
+		}
+	}
 	if q.listUnminedTransactionsStmt != nil {
 		if cerr := q.listUnminedTransactionsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listUnminedTransactionsStmt: %w", cerr)
@@ -955,6 +963,7 @@ type Queries struct {
 	listReplacementTxIDsByReplacedTxIDStmt        *sql.Stmt
 	listTransactionsByHeightRangeStmt             *sql.Stmt
 	listTransactionsWithoutBlockStmt              *sql.Stmt
+	listUnanchoredForeignTransactionsStmt         *sql.Stmt
 	listUnminedTransactionsStmt                   *sql.Stmt
 	listWalletsStmt                               *sql.Stmt
 	loadUtxoCacheRowsStmt                         *sql.Stmt
@@ -1061,6 +1070,7 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listReplacementTxIDsByReplacedTxIDStmt:        q.listReplacementTxIDsByReplacedTxIDStmt,
 		listTransactionsByHeightRangeStmt:             q.listTransactionsByHeightRangeStmt,
 		listTransactionsWithoutBlockStmt:              q.listTransactionsWithoutBlockStmt,
+		listUnanchoredForeignTransactionsStmt:         q.listUnanchoredForeignTransactionsStmt,
 		listUnminedTransactionsStmt:                   q.listUnminedTransactionsStmt,
 		listWalletsStmt:                               q.listWalletsStmt,
 		loadUtxoCacheRowsStmt:                         q.loadUtxoCacheRowsStmt,

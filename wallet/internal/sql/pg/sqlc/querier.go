@@ -518,6 +518,27 @@ type Querier interface {
 	// Performance:
 	// - Matches the dedicated no-confirming-block history index.
 	ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error)
+	// Lists the wallet's unmined foreign rows whose anchor has ended.
+	//
+	// How:
+	// - A foreign row creates no credit and spends none. One is recorded only
+	//   because it spends a watched foreign input of the owned branch, so it is
+	//   anchored: it is on owned_branch, or it shares an input with a row there.
+	// - A write that ends the anchor (a confirmed competitor of the branch row, a
+	//   disconnect or rewind that unmines the foreign row, an invalidation, a
+	//   delete) would leave it eligible and unmined while no watch covers its
+	//   inputs, so its confirmation would never be delivered.
+	// - Lists every eligible unmined foreign row without an anchor. Every
+	//   transaction-graph write deletes the rows it lists in its own transaction,
+	//   so no unanchored foreign row survives a commit. Such a row has no utxos
+	//   rows, and its tx_inputs and tx_replacements rows cascade.
+	// - The owned_branch walk matches LoadWatchSet and ListOutputsToWatch; keep
+	//   the three in step.
+	// Performance:
+	// - The candidate filters read the unmined rows through
+	//   idx_transactions_unconfirmed and stop at a row's first credit. The branch
+	//   walk runs only if a candidate survives them.
+	ListUnanchoredForeignTransactions(ctx context.Context, walletID int64) ([][]byte, error)
 	// Lists the wallet transactions that still belong to the active unmined set.
 	//
 	// How:
