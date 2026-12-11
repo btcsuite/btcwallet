@@ -29,7 +29,7 @@ harness artifacts are not bugs and are summarized at the end.
 
 | ID | Bug | Severity | Versions | Status | Also caught by |
 |---|---|---|---|---|---|
-| D1 | A competitor recorded only because it spends a watched foreign input goes back to unmined when a reorg or resync rewinds its block; when it confirms again no watch matches, so the wallet lists a confirmed tx as unmined forever and rebroadcasts it at every live entry (balances unaffected) | medium | unmerged #1632 | fix in progress for #1632; seeds held in `TestSyncerDSTKnownFailures` (#1647) | |
+| D1 | A competitor recorded only because it spends a watched foreign input goes back to unmined when a reorg or resync rewinds its block; when it confirms again no watch matches, so the wallet lists a confirmed tx as unmined forever and rebroadcasts it at every live entry (balances unaffected) | medium | unmerged #1632 | fix in progress for #1632; seeds held in `TestSyncerDSTKnownFailures` (#1647) | Lean model (model-side result below) |
 
 ## Lean model and its vectors
 
@@ -40,6 +40,7 @@ harness artifacts are not bugs and are summarized at the end.
 | M1 | kvdb: children of seed-derived accounts report master fingerprint 0 while the account reports the real root | low | v0.18.1, v0.19.0 (kvdb) | fixed, #1633 by #1634 (merged) | |
 | A11 | `CalcSatPerKVByte` computes `fee*1000` unchecked before the max-rate check, so an absurd sat/vbyte input wraps to a small rate | low | v0.19.0 | not filed | code review |
 | CE1 | v0.18.1 under-estimates the fee when the change output pushes the output count across the 253-output varint boundary | low | v0.18.1 | fixed in v0.19.0 | |
+| D1 (model) | Model-side result for the DST's D1. The raw owned-branch model strands the competitor too (`d1_raw_strands_competitor`, `d1_raw_late_notice_strands_competitor` in `Scenarios.lean`). `Anchor.lean` adds the anchor invariant (a foreign row exists only while a live owned-branch row anchors it) and proves the anchored step keeps it on every trace without a missed disconnect, disconnects, verdicts, deletes and sends included (`runMBA_anchored`, `runMBA_watched`, `runDA_inv`, `runDA_safe`, `runDA_watched`, `anchored_prune`, `Inv.prune`, `XInv.prune`), and that it lists nothing stale on the D1 traces (`d1_anchored_no_stale`, `d1_anchored_keeps_live_competitor`, `d1_anchored_late_notice`) | medium | unmerged #1632 | proved on #1646; the Go fix for #1632 follows this rule | syncer DST (first finder) |
 | W1 | #1632's first watch rule (watch the inputs of every unmined tx) grows without bound under an RBF cascade, and plain depth 1 leaves a phantom coin through a recorded non-owned parent | medium | unmerged #1632 (earlier revision) | fixed in #1632 by the owned-branch rule (ADR 0022) | |
 
 ## TLA+ and P models
