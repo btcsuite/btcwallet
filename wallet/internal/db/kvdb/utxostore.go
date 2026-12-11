@@ -226,7 +226,8 @@ func (s *Store) ListUTXOs(_ context.Context,
 }
 
 // ListOutputsToWatch lists outputs that recovery scans should monitor through
-// the legacy wtxmgr query path.
+// the legacy wtxmgr query path, followed by the foreign inputs of the owned
+// branch of unmined transactions once per claimant.
 func (s *Store) ListOutputsToWatch(_ context.Context,
 	_ uint32) ([]db.UtxoInfo, error) {
 
@@ -243,9 +244,18 @@ func (s *Store) ListOutputsToWatch(_ context.Context,
 			return fmt.Errorf("outputs to watch: %w", err)
 		}
 
-		utxos = make([]db.UtxoInfo, len(credits))
+		inputs, err := s.unminedForeignInputs(txmgrNs, credits)
+		if err != nil {
+			return err
+		}
+
+		utxos = make([]db.UtxoInfo, 0, len(credits)+len(inputs))
 		for i := range credits {
-			utxos[i] = utxoInfoBase(&credits[i])
+			utxos = append(utxos, utxoInfoBase(&credits[i]))
+		}
+
+		for _, txIn := range inputs {
+			utxos = append(utxos, db.WatchInput(txIn))
 		}
 
 		return nil
@@ -1275,4 +1285,112 @@ func accountIsImported(addrmgrNs walletdb.ReadBucket,
 // accounts, matching SQL's derived-only numeric isolation.
 func numericAccountMatches(owner resolvedOwner, wantAcct uint32) bool {
 	return !owner.accountImported && owner.acctNum == wantAcct
+}
+
+// unminedForeignInputs returns the foreign inputs of the owned branch, once
+// per claimant. The branch holds the unmined transactions that create or spend
+// one of credits, plus the unmined transactions they descend from. A
+// transaction recorded only because it spends a watched foreign input is not
+// on the branch, so its own inputs are not watched and a chain of replacements
+// cannot grow the set. The legacy store deletes invalidated and replaced
+// transactions, so every unmined record is still a live claimant.
+func (s *Store) unminedForeignInputs(ns walletdb.ReadBucket,
+	credits []wtxmgr.Credit) ([]*wire.TxIn, error) {
+
+	txs, err := s.txStore.UnminedTxs(ns)
+	if err != nil {
+		return nil, fmt.Errorf("list unmined txs: %w", err)
+	}
+
+	owned := make(map[wire.OutPoint]struct{}, len(credits))
+	for i := range credits {
+		owned[credits[i].OutPoint] = struct{}{}
+	}
+
+	branch := ownedBranch(txs, owned)
+
+	var inputs []*wire.TxIn
+	for _, tx := range txs {
+		if _, ok := branch[tx.TxHash()]; !ok {
+			continue
+		}
+
+		for _, txIn := range tx.TxIn {
+			if _, ok := owned[txIn.PreviousOutPoint]; ok {
+				continue
+			}
+
+			inputs = append(inputs, txIn)
+		}
+	}
+
+	return inputs, nil
+}
+
+// ownedBranch returns the hashes of the unmined txs that create or spend an
+// owned outpoint, plus every unmined tx they descend from.
+func ownedBranch(txs []*wire.MsgTx,
+	owned map[wire.OutPoint]struct{}) map[chainhash.Hash]struct{} {
+
+	byHash := make(map[chainhash.Hash]*wire.MsgTx, len(txs))
+	for _, tx := range txs {
+		byHash[tx.TxHash()] = tx
+	}
+
+	branch := make(map[chainhash.Hash]struct{})
+
+	var queue []*wire.MsgTx
+	for hash, tx := range byHash {
+		if ownsOutPoint(hash, tx, owned) {
+			branch[hash] = struct{}{}
+
+			queue = append(queue, tx)
+		}
+	}
+
+	// Walk up through unmined parents. Each tx enters the queue once.
+	for len(queue) > 0 {
+		tx := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+
+		for _, txIn := range tx.TxIn {
+			parentHash := txIn.PreviousOutPoint.Hash
+
+			parent, ok := byHash[parentHash]
+			if !ok {
+				continue
+			}
+
+			if _, ok := branch[parentHash]; ok {
+				continue
+			}
+
+			branch[parentHash] = struct{}{}
+
+			queue = append(queue, parent)
+		}
+	}
+
+	return branch
+}
+
+// ownsOutPoint reports whether tx, whose hash is hash, creates or spends an
+// owned outpoint.
+func ownsOutPoint(hash chainhash.Hash, tx *wire.MsgTx,
+	owned map[wire.OutPoint]struct{}) bool {
+
+	for _, txIn := range tx.TxIn {
+		if _, ok := owned[txIn.PreviousOutPoint]; ok {
+			return true
+		}
+	}
+
+	for i := range tx.TxOut {
+		op := wire.OutPoint{Hash: hash, Index: uint32(i)}
+		if _, ok := owned[op]; ok {
+			return true
+		}
+	}
+
+	return false
 }
