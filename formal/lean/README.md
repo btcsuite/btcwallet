@@ -2804,6 +2804,33 @@ stores and compare.
 lake build && lake env lean --run scripts/EmitWalletVectors.lean > wallet_vectors.json
 ```
 
+* Wallet oracle: `lake build wallet-oracle` builds
+  `.lake/build/bin/wallet-oracle` (`scripts/WalletOracle.lean`), for a Go
+  property test that generates its own traces. It reads one JSON object on
+  stdin, `{"rule": R, "events": [E]}`, where `R` is `creditsOnly`,
+  `allUnmined` or `ownedBranch` (`ownedOnly` and `ownedBranchConflicts` are
+  also accepted) and each `E` is a vector event object as below. It writes
+  one vector trace to stdout, named `oracle`, with the same `steps` fields.
+  Script `1` is the owned script. Exit status 1 means the input is not JSON
+  of that shape. Exit status 2 means an event is outside the model's
+  alphabet in the state it reaches; the message names the event index and
+  the reason. The model itself ignores such an event, but the oracle refuses
+  it so a generator learns its alphabet. The rules: a `mempool` or `sendOk`
+  tx needs inputs, a fresh id, inputs that are existing outputs of smaller
+  ids, and must be live; each `block` tx, in order, must be unconfirmed,
+  match any seen tx with its id, and spend only confirmed unspent outputs;
+  `disconnect` and `missedDisconnect` need a block; `drop` needs the id in
+  the pool; `rebroadcast`, `remove` and `applyVerdict` need an id the world
+  or the store knows; `author` and `sendFail` need inputs that are existing
+  outputs and an id no different transaction uses. Every vector trace
+  replays through the oracle to identical steps except `doubleSpendBlock`,
+  whose block deliberately holds a transaction the model rejects at ingest.
+
+```
+echo '{"rule":"creditsOnly","events":[{"kind":"disconnect"}]}' | .lake/build/bin/wallet-oracle
+# wallet-oracle: invalid event: event 0: no block to disconnect (exit 2)
+```
+
 ### Planned: Goose and Perennial refinement
 
 Vectors test the correspondence on chosen inputs. A refinement proof would
