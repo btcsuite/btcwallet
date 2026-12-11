@@ -5,8 +5,14 @@ package itest
 import (
 	"bytes"
 
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/bwtest"
+	"github.com/btcsuite/btcwallet/bwtest/wait"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/stretchr/testify/require"
 )
@@ -234,4 +240,213 @@ func testWalletSyncCoinbasePayments(h *bwtest.HarnessTest) {
 		require.NotNil(h, coinbase.Block)
 		require.Equal(h, block.BlockHash(), coinbase.Block.Hash)
 	}
+}
+
+// replacedPaymentFixture holds an incoming payment from a key the wallet does
+// not own, and the payer's replacement that spends the same coin and pays only
+// the payer.
+type replacedPaymentFixture struct {
+	// payment pays the wallet from the payer's coin.
+	payment *wire.MsgTx
+
+	// replacement spends the payer's coin again at a higher fee and pays
+	// only the payer.
+	replacement *wire.MsgTx
+}
+
+// newReplacedPaymentFixture confirms a coin for a fresh payer key and signs
+// both spends of it, paying walletScript in the payment. Both spends signal
+// BIP125, so either backend accepts the higher-fee replacement. Mining the
+// coin leaves every registered wallet synced.
+func newReplacedPaymentFixture(h *bwtest.HarnessTest,
+	walletScript []byte) replacedPaymentFixture {
+
+	h.Helper()
+
+	payerKey, err := btcec.NewPrivateKey()
+	require.NoError(h, err)
+
+	payerAddr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(payerKey.PubKey().SerializeCompressed()),
+		h.NetParams(),
+	)
+	require.NoError(h, err)
+
+	payerScript, err := txscript.PayToAddrScript(payerAddr)
+	require.NoError(h, err)
+
+	fundingTxid := h.SendOutput(&wire.TxOut{
+		Value:    oneBTC,
+		PkScript: payerScript,
+	}, bwtest.MinerFeeRate)
+	fundingTx := h.AssertTxInMempool(*fundingTxid)
+	h.MineBlockWithTx(fundingTx)
+
+	coin := wire.OutPoint{Hash: *fundingTxid}
+	for i, txOut := range fundingTx.TxOut {
+		if bytes.Equal(txOut.PkScript, payerScript) {
+			coin.Index = uint32(i)
+		}
+	}
+
+	spend := func(output *wire.TxOut) *wire.MsgTx {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: coin,
+			Sequence:         wire.MaxTxInSequenceNum - 2,
+		})
+		tx.AddTxOut(output)
+
+		fetcher := txscript.NewCannedPrevOutputFetcher(
+			payerScript, oneBTC,
+		)
+		witness, err := txscript.WitnessSignature(
+			tx, txscript.NewTxSigHashes(tx, fetcher), 0, oneBTC,
+			payerScript, txscript.SigHashAll, payerKey, true,
+		)
+		require.NoError(h, err)
+
+		tx.TxIn[0].Witness = witness
+
+		return tx
+	}
+
+	return replacedPaymentFixture{
+		payment: spend(&wire.TxOut{
+			Value:    oneBTC - 1_000,
+			PkScript: walletScript,
+		}),
+		replacement: spend(&wire.TxOut{
+			Value:    oneBTC - 10_000,
+			PkScript: payerScript,
+		}),
+	}
+}
+
+// assertPaymentReplaced checks that a replaced payment's output is no longer a
+// wallet coin. SQL keeps the payment as Replaced history, while kvdb deletes
+// it.
+func assertPaymentReplaced(h *bwtest.HarnessTest, w *wallet.Wallet,
+	payment *wire.MsgTx) {
+
+	h.Helper()
+
+	_, err := w.GetUtxo(h.Context(), wire.OutPoint{Hash: payment.TxHash()})
+	require.ErrorIs(h, err, wallet.ErrUnknownOutput)
+
+	got, err := w.GetTx(h.Context(), payment.TxHash())
+	if isSQLBackend() {
+		require.NoError(h, err)
+		require.Equal(h, wallet.TxStatusReplaced, got.Status)
+
+		return
+	}
+
+	require.ErrorIs(h, err, wallet.ErrTxNotFound)
+}
+
+// deliverReplacedPayment prepares a replaceable incoming payment to w,
+// broadcasts it, and waits until w tracks it as an unconfirmed UTXO.
+func deliverReplacedPayment(h *bwtest.HarnessTest,
+	w *wallet.Wallet) replacedPaymentFixture {
+
+	h.Helper()
+
+	walletScript, err := txscript.PayToAddrScript(h.NewWalletAddress(w))
+	require.NoError(h, err)
+
+	f := newReplacedPaymentFixture(h, walletScript)
+
+	_, err = h.ChainClient.SendRawTransaction(f.payment, false)
+	require.NoError(h, err)
+
+	err = wait.NoError(func() error {
+		_, err := w.GetUtxo(
+			h.Context(), wire.OutPoint{Hash: f.payment.TxHash()},
+		)
+
+		return err
+	}, pollTimeout)
+	require.NoError(h, err)
+
+	return f
+}
+
+// testWalletSyncReplacedPayment verifies that a live wallet drops an incoming
+// unconfirmed payment once the payer confirms a replacement that spends the
+// same coin and pays only the payer.
+func testWalletSyncReplacedPayment(h *bwtest.HarnessTest) {
+	// Neutrino delivers no mempool payments and has no outpoint watch to
+	// carry the replacement, so this case requires a full node.
+	if _, ok := h.ChainClient.(*chain.NeutrinoClient); ok {
+		h.Skip("live replacement delivery requires a full node")
+	}
+
+	// Arrange: deliver the payment to the live wallet and wait until it is
+	// a wallet coin, which is the phantom the replacement must end.
+	w, _ := h.NewWallet(bwtest.WalletFixture{})
+	f := deliverReplacedPayment(h, w)
+
+	// Act: replace the payment and confirm the replacement while the wallet
+	// stays live. Mining waits for the wallet to sync the block.
+	_, err := h.ChainClient.SendRawTransaction(f.replacement, false)
+	require.NoError(h, err)
+
+	h.MineBlockWithTx(h.AssertTxInMempool(f.replacement.TxHash()))
+
+	// Assert: the payment no longer leaves a wallet coin behind.
+	assertPaymentReplaced(h, w, f.payment)
+}
+
+// testWalletSyncReplacedPaymentOffline verifies that catch-up drops an
+// incoming unconfirmed payment whose replacement confirmed while the wallet
+// was stopped.
+func testWalletSyncReplacedPaymentOffline(h *bwtest.HarnessTest) {
+	// Neutrino delivers no mempool payments, so the wallet never records
+	// the payment this case replaces.
+	if _, ok := h.ChainClient.(*chain.NeutrinoClient); ok {
+		h.Skip("unmined payments require a full node")
+	}
+
+	// Arrange: deliver the payment to a live wallet whose Manager this case
+	// owns, so the replacement can confirm while it is stopped.
+	manager := h.NewWalletManager()
+	_, err := manager.Start(h.Context())
+	require.NoError(h, err, "failed to start manager")
+
+	w, err := manager.Create(h.TestWalletParams())
+	require.NoError(h, err, "failed to create wallet")
+	h.RegisterWallet(manager, w)
+
+	f := deliverReplacedPayment(h, w)
+
+	// Stop both consumers, so only the restarted catch-up scan can observe
+	// the replacement, then confirm it through a fresh client.
+	require.NoError(h, manager.Stop(), "failed to stop initial manager")
+	require.True(h, h.DeregisterWallet(w), "failed to deregister wallet")
+	require.True(h, h.ReleaseManager(manager), "failed to release manager")
+	h.ChainClient.Stop()
+
+	client, cleanup, err := h.Backend.NewChainClient(h.Context())
+	require.NoError(h, err, "failed to create fresh chain client")
+	h.Cleanup(cleanup)
+	h.ChainClient = client
+
+	_, err = h.ChainClient.SendRawTransaction(f.replacement, false)
+	require.NoError(h, err)
+
+	h.MineBlockWithTx(h.AssertTxInMempool(f.replacement.TxHash()))
+
+	// Act: restart the wallet and let catch-up scan the replacement block.
+	manager = h.NewWalletManager()
+	wallets, err := manager.Start(h.Context())
+	require.NoError(h, err, "failed to reopen manager")
+	require.Len(h, wallets, 1, "unexpected reopened wallet count")
+
+	w = wallets[0]
+	h.RegisterWallet(manager, w)
+	h.AssertWalletSynced(w)
+
+	// Assert: the payment no longer leaves a wallet coin behind.
+	assertPaymentReplaced(h, w, f.payment)
 }

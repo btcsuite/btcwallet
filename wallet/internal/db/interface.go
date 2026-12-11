@@ -202,6 +202,13 @@ type Store interface {
 type WalletStore interface {
 	// LoadWatchSet returns eligible receiving scripts and spend outpoints
 	// from one storage snapshot. It does not activate native subscriptions.
+	// The outpoints include the foreign inputs (inputs that spend no wallet
+	// credit) of the owned branch: the eligible unmined transactions that
+	// create or spend a credit, plus the recorded unmined transactions they
+	// descend from. A confirmed competitor that spends one is then delivered
+	// and replaces the unmined claimant. A transaction recorded only because
+	// it spends a watched input is not on the branch, so a chain of
+	// replacements cannot grow the set.
 	LoadWatchSet(ctx context.Context, walletID uint32) (WatchSet, error)
 
 	// CreateWallet creates a wallet and returns its information. An occupied
@@ -702,7 +709,10 @@ type UTXOStore interface {
 	DeleteExpiredLeases(ctx context.Context, walletID uint32) error
 
 	// ListOutputsToWatch returns UTXOs that recovery scans should watch.
-	// Accounts marked NoChainSync do not contribute recovery outputs.
+	// Accounts marked NoChainSync do not contribute recovery outputs. The
+	// result also holds the foreign inputs of the owned branch, as
+	// LoadWatchSet defines it, once per claimant, with PkScript derived as
+	// WatchInput documents.
 	ListOutputsToWatch(ctx context.Context, walletID uint32) ([]UtxoInfo,
 		error)
 

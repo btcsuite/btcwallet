@@ -905,6 +905,64 @@ func TestWatchOutputFromRowIndexAboveMaxInt32(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidParam)
 }
 
+// TestDecodeWatchRowReusesSpender verifies that DecodeWatchRow reads each
+// foreign input from its own row and caches a shared spending transaction by
+// spender ID so it is decoded once.
+func TestDecodeWatchRowReusesSpender(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a spender with two P2WPKH inputs and serialize it
+	// twice so the rows hold distinct byte slices as SQL rows do.
+	pubKey := make([]byte, 33)
+	pubKey[0] = 0x02
+
+	spender := wire.NewMsgTx(2)
+	for i := range uint32(2) {
+		spender.AddTxIn(&wire.TxIn{
+			PreviousOutPoint: wire.OutPoint{
+				Hash:  chainhash.Hash{1},
+				Index: i,
+			},
+			Witness: wire.TxWitness{{0x30}, pubKey},
+		})
+	}
+
+	spender.AddTxOut(wire.NewTxOut(1000, []byte{0x51}))
+
+	var first, second bytes.Buffer
+	require.NoError(t, spender.Serialize(&first))
+	require.NoError(t, spender.Serialize(&second))
+
+	const spenderID int64 = 42
+
+	spenders := make(map[int64]*wire.MsgTx)
+
+	// Act: Decode both input rows under the same spender ID, then decode
+	// an out-of-range input index.
+	infoA, err := DecodeWatchRow(
+		spenders, nil, 0, first.Bytes(), 0, spenderID,
+	)
+	require.NoError(t, err)
+
+	infoB, err := DecodeWatchRow(
+		spenders, nil, 0, second.Bytes(), 1, spenderID,
+	)
+	require.NoError(t, err)
+
+	_, err = DecodeWatchRow(
+		spenders, nil, 0, second.Bytes(), 2, spenderID,
+	)
+
+	// Assert: Each row returns its own prevout with the derived P2WPKH
+	// script, the spender is cached once, and a bad index is rejected.
+	require.Equal(t, spender.TxIn[0].PreviousOutPoint, infoA.OutPoint)
+	require.Equal(t, spender.TxIn[1].PreviousOutPoint, infoB.OutPoint)
+	require.Len(t, infoA.PkScript, 22)
+	require.Equal(t, infoA.PkScript, infoB.PkScript)
+	require.Len(t, spenders, 1)
+	require.ErrorIs(t, err, ErrInvalidParam)
+}
+
 // TestUtxoCacheReadsTimedLease checks that a cached lease expires at its
 // deadline even when no write removes the lease.
 func TestUtxoCacheReadsTimedLease(t *testing.T) {

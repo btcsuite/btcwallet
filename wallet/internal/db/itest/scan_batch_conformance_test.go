@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -764,9 +766,9 @@ func TestApplyScanBatchSkipsInvalidChild(t *testing.T) {
 }
 
 // deriveScanAddress derives the BIP0084 P2WPKH address and its script for the
-// given branch and index from the account extended public key, matching both
+// given external index from the account extended public key, matching both
 // the kvdb address manager and the SQL derivation callback.
-func deriveScanAddress(t *testing.T, accountXPub string, branch uint32,
+func deriveScanAddress(t *testing.T, accountXPub string,
 	index uint32) (address.Address, []byte) {
 
 	t.Helper()
@@ -774,7 +776,7 @@ func deriveScanAddress(t *testing.T, accountXPub string, branch uint32,
 	accountKey, err := hdkeychain.NewKeyFromString(accountXPub)
 	require.NoError(t, err)
 
-	branchKey, err := accountKey.Derive(branch)
+	branchKey, err := accountKey.Derive(0)
 	require.NoError(t, err)
 
 	addrKey, err := branchKey.Derive(index)
@@ -812,22 +814,18 @@ func watchOutPoints(t *testing.T, store db.Store,
 	return out
 }
 
-// TestListOutputsToWatchConformance proves that kvdb and the SQL backend under
-// test report the same recovery watch set for an identical transaction history
-// covering an unspent credit, a credit spent by an unmined transaction, and a
-// leased credit. Comparing each SQL backend against an in-process kvdb store
-// (and exercising both build tags) establishes kvdb == sqlite == postgres.
-// LoadWatchSet must also return matching persisted address scripts and
-// outpoints across the same backends.
-func TestListOutputsToWatchConformance(t *testing.T) {
-	t.Parallel()
+// newWatchConformanceStores returns a kvdb fixture and a SQL wallet that share
+// one account and its first external addresses, so the same history recorded
+// in both can be compared through the watch reads.
+func newWatchConformanceStores(t *testing.T, walletName string) (
+	kvdbScanFixture, db.Store, uint32) {
 
-	// Arrange: Mirror native derivation, funding, unmined spends and leases
-	// in SQL so both read APIs observe the same committed history.
+	t.Helper()
+
 	fixture := newKVDBScanFixture(t)
 
 	sqlStore := NewTestStoreWithDerive(t, realAddressDeriveFunc())
-	walletID := newWallet(t, sqlStore, "wallet-watch-conformance")
+	walletID := newWallet(t, sqlStore, walletName)
 
 	deriveAccount := func(_ context.Context, _ db.KeyScope, _ uint32,
 		watchOnly bool) (*db.DerivedAccountData, error) {
@@ -854,7 +852,7 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 	require.NotNil(t, sqlAccount.AccountID)
 
 	// Extend the external branch on both backends so the credited addresses
-	// below are owned by each store.
+	// derived by the caller are owned by each store.
 	kvdbHorizon := []db.ScanHorizon{{
 		Scope:       fixture.scope,
 		Account:     waddrmgr.DefaultAccountNum,
@@ -875,18 +873,35 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 	require.NoError(t, sqlStore.ApplyScanBatch(t.Context(),
 		db.ScanBatchParams{WalletID: walletID, Horizons: sqlHorizon}))
 
+	return fixture, sqlStore, walletID
+}
+
+// TestListOutputsToWatchConformance proves that kvdb and the SQL backend under
+// test report the same recovery watch set for an identical transaction history
+// covering an unspent credit, a credit spent by an unmined transaction, and a
+// leased credit. Comparing each SQL backend against an in-process kvdb store
+// (and exercising both build tags) establishes kvdb == sqlite == postgres.
+// LoadWatchSet must also return matching persisted address scripts and
+// outpoints across the same backends.
+func TestListOutputsToWatchConformance(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Mirror native derivation, funding, unmined spends and leases
+	// in SQL so both read APIs observe the same committed history.
+	fixture, sqlStore, walletID := newWatchConformanceStores(
+		t, "wallet-watch-conformance",
+	)
+
 	// addrKept funds an output that stays unspent; addrSpent funds an output
 	// that a later unmined transaction spends.
-	addrKept, scriptKept := deriveScanAddress(t, fixture.accountXPub, 0, 0)
-	addrSpent, scriptSpent := deriveScanAddress(t, fixture.accountXPub, 0, 1)
+	addrKept, scriptKept := deriveScanAddress(t, fixture.accountXPub, 0)
+	addrSpent, scriptSpent := deriveScanAddress(t, fixture.accountXPub, 1)
 
-	fundingTx := newRegularTx(
-		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{
-			{Value: 6000, PkScript: scriptKept},
-			{Value: 7000, PkScript: scriptSpent},
-		},
-	)
+	foreignIn, foreignScript := newForeignP2WKHInput(t)
+	fundingTx := wire.NewMsgTx(2)
+	fundingTx.AddTxIn(foreignIn)
+	fundingTx.AddTxOut(wire.NewTxOut(6000, scriptKept))
+	fundingTx.AddTxOut(wire.NewTxOut(7000, scriptSpent))
 	fundingHash := fundingTx.TxHash()
 
 	// An unmined transaction that spends the second funding output. The
@@ -942,22 +957,35 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 
 	// Both operations must keep the leased unspent output (funding:0),
 	// the spent-by-unmined output (funding:1), and the spend's own credit
-	// (spend:0) in the committed history.
-	expected := map[wire.OutPoint]struct{}{
-		{Hash: fundingHash, Index: 0}:      {},
-		{Hash: fundingHash, Index: 1}:      {},
-		{Hash: spendTx.TxHash(), Index: 0}: {},
+	// (spend:0) in the committed history. The unmined funding transaction's
+	// foreign input is watched as well (with its witness-derived script on
+	// ListOutputsToWatch), while the spend's input stays a single credit watch.
+	expectedScriptsByOutPoint := map[wire.OutPoint][]byte{
+		{Hash: fundingHash, Index: 0}:      scriptKept,
+		{Hash: fundingHash, Index: 1}:      scriptSpent,
+		{Hash: spendTx.TxHash(), Index: 0}: scriptKept,
+		foreignIn.PreviousOutPoint:         foreignScript,
 	}
 
 	t.Run("ListOutputsToWatch", func(t *testing.T) {
 		// Act: Read the recovery output-only operation from the same history
 		// in each backend.
-		kvdbWatch := watchOutPoints(t, fixture.store, 0)
-		sqlWatch := watchOutPoints(t, sqlStore, walletID)
+		for _, s := range []watchStore{
+			{fixture.store, 0}, {sqlStore, walletID},
+		} {
+			utxos, err := s.store.ListOutputsToWatch(t.Context(), s.id)
+			require.NoError(t, err)
 
-		// Assert: Both stores report exactly the expected recovery watches.
-		require.Equal(t, expected, kvdbWatch)
-		require.Equal(t, expected, sqlWatch)
+			got := make(map[wire.OutPoint][]byte, len(utxos))
+			for _, utxo := range utxos {
+				got[utxo.OutPoint] = utxo.PkScript
+			}
+
+			// Assert: Both stores report the credits with their own
+			// scripts and the foreign input with its derived script.
+			require.Len(t, utxos, len(expectedScriptsByOutPoint))
+			require.Equal(t, expectedScriptsByOutPoint, got)
+		}
 	})
 
 	t.Run("LoadWatchSet", func(t *testing.T) {
@@ -972,9 +1000,28 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 			expectedScripts = append(expectedScripts, script)
 		}
 
-		expectedPoints := make([]wire.OutPoint, 0, len(expected))
-		for point := range expected {
-			expectedPoints = append(expectedPoints, point)
+		expectedOutputs := []db.WatchedOutput{
+			{
+				OutPoint: wire.OutPoint{
+					Hash: fundingHash, Index: 0,
+				},
+				PkScript: scriptKept,
+			},
+			{
+				OutPoint: wire.OutPoint{
+					Hash: fundingHash, Index: 1,
+				},
+				PkScript: scriptSpent,
+			},
+			{
+				OutPoint: wire.OutPoint{
+					Hash: spendTx.TxHash(), Index: 0,
+				},
+				PkScript: scriptKept,
+			},
+			{
+				OutPoint: fundingTx.TxIn[0].PreviousOutPoint,
+			},
 		}
 
 		// Act: Load both collections from each backend's combined read.
@@ -985,22 +1032,12 @@ func TestListOutputsToWatchConformance(t *testing.T) {
 
 		// Assert: Exact unordered equality catches a duplicate watch
 		// in place of a missing leased or spent-by-unmined outpoint.
+		// Credits carry their output script for Neutrino, while the
+		// foreign input leaves PkScript nil on both backends.
 		require.ElementsMatch(t, expectedScripts, kvdbSet.AddressScripts)
 		require.ElementsMatch(t, expectedScripts, sqlSet.AddressScripts)
-		require.ElementsMatch(
-			t, expectedPoints, watchedOutPoints(kvdbSet.Outputs),
-		)
-		require.ElementsMatch(
-			t, expectedPoints, watchedOutPoints(sqlSet.Outputs),
-		)
-
-		// Both backends must carry the same script for each output, since
-		// Neutrino matches spends of the outpoint by that script.
-		require.ElementsMatch(t, kvdbSet.Outputs, sqlSet.Outputs)
-
-		for _, output := range kvdbSet.Outputs {
-			require.NotEmpty(t, output.PkScript)
-		}
+		require.ElementsMatch(t, expectedOutputs, kvdbSet.Outputs)
+		require.ElementsMatch(t, expectedOutputs, sqlSet.Outputs)
 	})
 }
 
@@ -1012,6 +1049,31 @@ func watchedOutPoints(outputs []db.WatchedOutput) []wire.OutPoint {
 	}
 
 	return points
+}
+
+// newForeignP2WKHInput returns an input that spends a P2WPKH coin the wallet
+// does not own, together with that coin's output script. The witness carries
+// a placeholder signature and the real public key, which is all a watch read
+// needs to derive the spent script.
+func newForeignP2WKHInput(t *testing.T) (*wire.TxIn, []byte) {
+	t.Helper()
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	pubKey := privKey.PubKey().SerializeCompressed()
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		address.Hash160(pubKey), scanBatchChainParams,
+	)
+	require.NoError(t, err)
+
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	txIn := wire.NewTxIn(&wire.OutPoint{Hash: RandomHash(), Index: 1}, nil,
+		wire.TxWitness{make([]byte, 71), pubKey})
+
+	return txIn, script
 }
 
 // TestApplyScanBatchSkipsInvalidLastChild verifies that when the discovered
@@ -1081,4 +1143,301 @@ func TestApplyScanBatchSkipsInvalidLastChild(t *testing.T) {
 	// beyond the invalid terminal index (index 4 -> next index 5).
 	account := getAccountByName(t, store, walletID, scope, accountName)
 	require.Equal(t, uint32(5), account.ExternalKeyCount)
+}
+
+// watchStore pairs a store with the wallet ID its watch reads use.
+type watchStore struct {
+	store db.Store
+	id    uint32
+}
+
+// TestWatchSetOwnedBranchConformance verifies that kvdb and the SQL backend
+// under test watch the foreign inputs of the owned branch and nothing else.
+// The branch holds the unmined transactions that create or spend a credit,
+// plus the recorded unmined transactions they descend from.
+func TestWatchSetOwnedBranchConformance(t *testing.T) {
+	t.Parallel()
+
+	payerScript := []byte{txscript.OP_TRUE}
+
+	// coin returns a distinct foreign outpoint for the given index.
+	coin := func(i uint32) wire.OutPoint {
+		return wire.OutPoint{Hash: chainhash.Hash{0xaa}, Index: i}
+	}
+
+	// record writes the same unmined txs to both stores. A tx is credited
+	// at output 0 when addr is non-nil.
+	type recorded struct {
+		tx   *wire.MsgTx
+		addr address.Address
+	}
+
+	record := func(t *testing.T, stores []watchStore, txs ...recorded) {
+		t.Helper()
+
+		for _, s := range stores {
+			for _, rec := range txs {
+				params := db.CreateTxParams{
+					WalletID: s.id,
+					Tx:       rec.tx,
+					Received: time.Unix(1710000200, 0),
+					Status:   db.TxStatusPublished,
+				}
+				if rec.addr != nil {
+					params.Credits = map[uint32]address.Address{
+						0: rec.addr,
+					}
+				}
+
+				err := s.store.CreateTx(t.Context(), params)
+				require.NoError(t, err)
+			}
+		}
+	}
+
+	// assertWatched checks that both watch reads of every store return
+	// exactly want.
+	assertWatched := func(t *testing.T, stores []watchStore,
+		want []wire.OutPoint) {
+
+		t.Helper()
+
+		wantSet := make(map[wire.OutPoint]struct{}, len(want))
+		for _, op := range want {
+			wantSet[op] = struct{}{}
+		}
+
+		for _, s := range stores {
+			watches, err := s.store.LoadWatchSet(t.Context(), s.id)
+			require.NoError(t, err)
+			require.ElementsMatch(
+				t, want, watchedOutPoints(watches.Outputs),
+			)
+			require.Equal(t, wantSet, watchOutPoints(t, s.store, s.id))
+		}
+	}
+
+	t.Run("replacement chain", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: A payment to the wallet spends coin 0. Each of 20
+		// replacement hops spends the previous hop's coin plus a fresh
+		// one and pays the payer, so it has no wallet-adjacent input
+		// and is recorded only because it spends a watched one.
+		const hops = 20
+
+		fixture, sqlStore, walletID := newWatchConformanceStores(
+			t, "wallet-watch-replacement-chain",
+		)
+		stores := []watchStore{{fixture.store, 0}, {sqlStore, walletID}}
+		addr, script := deriveScanAddress(t, fixture.accountXPub, 0)
+
+		payment := newRegularTx(
+			[]wire.OutPoint{coin(0)},
+			[]*wire.TxOut{{Value: 6_000, PkScript: script}},
+		)
+		txs := []recorded{{tx: payment, addr: addr}}
+
+		for i := uint32(1); i <= hops; i++ {
+			hop := newRegularTx(
+				[]wire.OutPoint{coin(i - 1), coin(i)},
+				[]*wire.TxOut{{Value: 5_000, PkScript: payerScript}},
+			)
+			txs = append(txs, recorded{tx: hop})
+		}
+
+		// Act: Record the payment and every hop.
+		record(t, stores, txs...)
+
+		// Assert: Only the payment's credit and its one foreign input
+		// are watched, so no hop's inputs pull in the next hop.
+		assertWatched(t, stores, []wire.OutPoint{
+			{Hash: payment.TxHash()}, coin(0),
+		})
+	})
+
+	t.Run("owned descendant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: The payer pays the wallet with t0 {A, B2}, replaces
+		// it with d1 {A, B1}, and pays the wallet again from d1's
+		// change with t3. A confirmed spend of B1 kills d1 and t3, so
+		// B1 must be watched although d1 alone is not owned.
+		fixture, sqlStore, walletID := newWatchConformanceStores(
+			t, "wallet-watch-owned-descendant",
+		)
+		stores := []watchStore{{fixture.store, 0}, {sqlStore, walletID}}
+		addr0, script0 := deriveScanAddress(t, fixture.accountXPub, 0)
+		addr1, script1 := deriveScanAddress(t, fixture.accountXPub, 1)
+
+		coinA, coinB1, coinB2 := coin(0), coin(1), coin(2)
+		t0 := newRegularTx(
+			[]wire.OutPoint{coinA, coinB2},
+			[]*wire.TxOut{{Value: 6_000, PkScript: script0}},
+		)
+		d1 := newRegularTx(
+			[]wire.OutPoint{coinA, coinB1},
+			[]*wire.TxOut{{Value: 5_000, PkScript: payerScript}},
+		)
+		d1Change := wire.OutPoint{Hash: d1.TxHash()}
+		t3 := newRegularTx(
+			[]wire.OutPoint{d1Change},
+			[]*wire.TxOut{{Value: 4_000, PkScript: script1}},
+		)
+
+		// Act: Record all three.
+		record(t, stores,
+			recorded{tx: t0, addr: addr0},
+			recorded{tx: d1},
+			recorded{tx: t3, addr: addr1},
+		)
+
+		// Assert: Both payments' credits and foreign inputs are watched,
+		// and so are the inputs of d1, which t3 descends from.
+		assertWatched(t, stores, []wire.OutPoint{
+			{Hash: t0.TxHash()}, {Hash: t3.TxHash()},
+			coinA, coinB2, coinB1, d1Change,
+		})
+	})
+}
+
+// TestWatchSetEndsForeignInputWatchConformance verifies on both kvdb and SQL
+// that a foreign input leaves both watch reads once its claimant is confirmed,
+// replaced by a confirmed competitor, or invalidated.
+func TestWatchSetEndsForeignInputWatchConformance(t *testing.T) {
+	t.Parallel()
+
+	// newPayment sets up paired kvdb and SQL stores with one unmined
+	// payment spending a foreign coin.
+	newPayment := func(t *testing.T, name string) (
+		[]watchStore, *wire.MsgTx) {
+
+		t.Helper()
+
+		fixture, sqlStore, walletID := newWatchConformanceStores(t, name)
+		stores := []watchStore{{fixture.store, 0}, {sqlStore, walletID}}
+		addr, script := deriveScanAddress(t, fixture.accountXPub, 0)
+
+		foreignIn, _ := newForeignP2WKHInput(t)
+		payment := wire.NewMsgTx(2)
+		payment.AddTxIn(foreignIn)
+		payment.AddTxOut(wire.NewTxOut(6_000, script))
+
+		for _, s := range stores {
+			err := s.store.CreateTx(t.Context(), db.CreateTxParams{
+				WalletID: s.id,
+				Tx:       payment,
+				Received: time.Unix(1710004500, 0),
+				Status:   db.TxStatusPublished,
+				Credits:  map[uint32]address.Address{0: addr},
+			})
+			require.NoError(t, err)
+		}
+
+		return stores, payment
+	}
+
+	assertUnwatched := func(t *testing.T, stores []watchStore,
+		op wire.OutPoint) {
+
+		t.Helper()
+
+		for _, s := range stores {
+			watches, err := s.store.LoadWatchSet(t.Context(), s.id)
+			require.NoError(t, err)
+			require.NotContains(t, watchedOutPoints(watches.Outputs), op)
+			require.NotContains(t, watchOutPoints(t, s.store, s.id), op)
+		}
+	}
+
+	t.Run("confirmed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record one unmined payment on both stores.
+		stores, payment := newPayment(t, "wallet-foreign-confirmed")
+		block := db.Block{
+			Height:    300,
+			Hash:      RandomHash(),
+			Timestamp: time.Unix(1710004600, 0).UTC(),
+		}
+
+		// Act: Confirm the claimant on both stores.
+		for _, s := range stores {
+			err := s.store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+				WalletID:     s.id,
+				SyncedBlocks: []db.Block{block},
+				Transactions: []db.CreateTxParams{{
+					WalletID: s.id,
+					Tx:       payment,
+					Received: block.Timestamp,
+					Block:    &block,
+					Status:   db.TxStatusPublished,
+				}},
+			})
+			require.NoError(t, err)
+		}
+
+		// Assert: Neither watch read tracks the settled foreign input.
+		assertUnwatched(t, stores, payment.TxIn[0].PreviousOutPoint)
+	})
+
+	t.Run("replaced claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record an unmined payment and a confirmed competitor
+		// spending the same foreign coin to an external script.
+		stores, payment := newPayment(t, "wallet-foreign-replaced")
+		foreign := payment.TxIn[0].PreviousOutPoint
+		competitor := newRegularTx(
+			[]wire.OutPoint{foreign},
+			[]*wire.TxOut{wire.NewTxOut(5_000, []byte{txscript.OP_TRUE})},
+		)
+		block := db.Block{
+			Height:    301,
+			Hash:      RandomHash(),
+			Timestamp: time.Unix(1710004600, 0).UTC(),
+		}
+
+		// Act: Deliver the confirmed competitor on both stores.
+		for _, s := range stores {
+			err := s.store.ApplyScanBatch(t.Context(), db.ScanBatchParams{
+				WalletID:     s.id,
+				SyncedBlocks: []db.Block{block},
+				Transactions: []db.CreateTxParams{{
+					WalletID: s.id,
+					Tx:       competitor,
+					Received: block.Timestamp,
+					Block:    &block,
+					Status:   db.TxStatusPublished,
+				}},
+			})
+			require.NoError(t, err)
+		}
+
+		// Assert: Neither the foreign input nor the replaced credit is
+		// watched on either store.
+		assertUnwatched(t, stores, foreign)
+		assertUnwatched(t, stores, wire.OutPoint{Hash: payment.TxHash()})
+	})
+
+	t.Run("failed claimant", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Record one unmined payment on both stores.
+		stores, payment := newPayment(t, "wallet-foreign-failed")
+
+		// Act: Invalidate the payment on both stores.
+		for _, s := range stores {
+			err := s.store.InvalidateUnminedTx(
+				t.Context(), db.InvalidateUnminedTxParams{
+					WalletID: s.id,
+					Txid:     payment.TxHash(),
+				},
+			)
+			require.NoError(t, err)
+		}
+
+		// Assert: Neither watch read tracks the failed claimant's input.
+		assertUnwatched(t, stores, payment.TxIn[0].PreviousOutPoint)
+	})
 }
