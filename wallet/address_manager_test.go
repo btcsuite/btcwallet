@@ -7,6 +7,7 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"iter"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
@@ -3935,6 +3937,54 @@ func TestNewAddressKVDBWatchesOnActiveSubscription(t *testing.T) {
 	// before NewAddress returns.
 	require.NoError(t, err)
 	require.Equal(t, info.Addr, watchedAddr)
+}
+
+// TestDerivationForAddressInfoBIP174Vector checks the fingerprint the wallet
+// hands the PSBT codec against the BIP 174 updater test vector, so the
+// expected wire bytes come from the specification and not from this code.
+func TestDerivationForAddressInfoBIP174Vector(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: BIP 174 derives its test keys from this master key. Its
+	// updater vector records the key at m/0'/0'/0' with the value below:
+	// the master fingerprint followed by three little-endian path elements.
+	const (
+		vectorMasterKey = "tprv8ZgxMBicQKsPd9TeAdPADNnSyH9SSUUbTVeFszDE2" +
+			"3Ki6TBB5nCefAdHkK8Fm3qMQR6sHwA56zqRmKmxnHk37JkiFzvncDqoKmPW" +
+			"ubu7hDF"
+		vectorRecord = "d90c6a4f000000800000008000000080"
+	)
+
+	masterKey, err := hdkeychain.NewKeyFromString(vectorMasterKey)
+	require.NoError(t, err)
+	masterPub, err := masterKey.ECPubKey()
+	require.NoError(t, err)
+
+	// The wallet stores this root's fingerprint as its own integer.
+	fp := MasterFingerprint(db.MasterKeyFingerprint(masterPub))
+	info := AddressInfo{
+		PubKey: masterPub,
+		Derivation: &AddressDerivation{
+			KeyScope:             waddrmgr.KeyScopeBIP0084,
+			MasterKeyFingerprint: &fp,
+		},
+	}
+
+	// Act: Build the PSBT record and serialize its fingerprint with the
+	// vector's path, as the codec does for input and output records.
+	derivation, err := derivationForAddressInfo(info)
+	require.NoError(t, err)
+
+	record := psbt.SerializeBIP32Derivation(
+		derivation.MasterKeyFingerprint, []uint32{
+			hdkeychain.HardenedKeyStart,
+			hdkeychain.HardenedKeyStart,
+			hdkeychain.HardenedKeyStart,
+		},
+	)
+
+	// Assert: The serialized record equals the vector's bytes.
+	require.Equal(t, vectorRecord, hex.EncodeToString(record))
 }
 
 // TestDerivationForAddressInfoMaxImportedAccount verifies
