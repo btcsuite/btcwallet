@@ -248,41 +248,7 @@ var leanKnownDivergences = []leanDivergence{
 	{"kvdb|staleVerdict|creditsOnly|5|rows", leanKvdbNoFailed},
 	{"kvdb|ownBump|creditsOnly|9|rows", leanKvdbNoReplaced},
 	{"kvdb|missedDisconnect|creditsOnly|6|rows", leanKvdbNoReplaced},
-	{
-		"kvdb|authorConfirmedConflict|creditsOnly|2|rows",
-		leanKvdbAuthorConflict,
-	},
-	{
-		"kvdb|authorConfirmedConflict|creditsOnly|2|utxos",
-		leanKvdbAuthorConflict,
-	},
-	{
-		"kvdb|authorConfirmedConflict|creditsOnly|2|spendable",
-		leanKvdbAuthorConflict,
-	},
-	{
-		"kvdb|authorConfirmedConflict|creditsOnly|2|balance",
-		leanKvdbAuthorConflict,
-	},
 }
-
-// leanKvdbAuthorConflict explains K3, which TestLeanWalletOracle found: kvdb
-// records an authored transaction that spends a credit a confirmed row
-// already spends. It is a Go-side gap in the kvdb backend, not a model bug.
-// The SQL CreateTx refuses it with ErrTxInputConflict
-// (wallet/internal/db/txstore_common.go validateCreateTxInputs), and the
-// model's author step swallows that refusal (Store.recordUnminedE). kvdb's
-// CreateTx (wallet/internal/db/kvdb/txstore.go) skips input-conflict
-// discovery by design, so it inserts the transaction, which can never
-// confirm, and marks its other inputs spent: the trace's 500-sat coin 1:1
-// leaves the UTXO set and the balance drops to 0 until the send fails and
-// the wallet removes the transaction.
-const leanKvdbAuthorConflict = "kvdb backend gap (K3): CreateTx " +
-	"(wallet/internal/db/kvdb/txstore.go) skips input-conflict " +
-	"discovery, so it records an authored spend of a credit a " +
-	"confirmed row already spends and locks the transaction's other " +
-	"inputs. The SQL stores refuse it with ErrTxInputConflict " +
-	"(txstore_common.go validateCreateTxInputs), as the model does."
 
 // leanKvdbNoFailed explains the kvdb row divergences after an invalidation.
 // It is neither a model bug nor a code bug: the model's rows transcribe the
