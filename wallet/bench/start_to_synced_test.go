@@ -135,6 +135,8 @@ func benchmarkStartToSynced(b *testing.B, method wallet.SyncMethod) {
 					assertSQLStartToSyncedDiscovery(
 						ctx, b, wallets[0], scenario, height,
 					)
+					b.Logf("perf db size bytes: %d",
+						perfDBSize(b, native))
 					// Keep census check outside timer and profile capture.
 				}()
 			}

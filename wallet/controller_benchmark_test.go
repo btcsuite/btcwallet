@@ -244,8 +244,9 @@ func runMaintainedStartToSynced(b *testing.B, scenario bwtest.SyncBenchmarkCase,
 	source, stopSource := bwtest.NewSyncBenchmarkClient(ctx, b, node)
 	defer stopSource()
 
+	dbPath := syncBenchmarkKVDBPath(b, fixture)
 	manager, err := NewManager(ctx, ManagerConfig{
-		Backend: DBBackendKVDB, DataSource: syncBenchmarkKVDBPath(b, fixture),
+		Backend: DBBackendKVDB, DataSource: dbPath,
 		ChainParams: chaincfg.RegressionNetParams, ChainSource: source,
 		SyncMethod:              method,
 		WalletSyncRetryInterval: 10 * time.Millisecond,
@@ -308,6 +309,10 @@ func runMaintainedStartToSynced(b *testing.B, scenario bwtest.SyncBenchmarkCase,
 	// Keep all census fields inside Go’s benchmark log limit.
 	b.Logf("startup outputs: %d, hit blocks: %d, startup output set: %s",
 		len(utxos), len(hitBlocks), strings.Join(outputs, ","))
+
+	dbInfo, err := os.Stat(dbPath)
+	require.NoError(b, err)
+	b.Logf("perf db size bytes: %d", dbInfo.Size())
 }
 
 const (
