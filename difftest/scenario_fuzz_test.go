@@ -952,22 +952,29 @@ func (f *fuzzer) actorCall(op string, args map[string]any,
 				Step: f.name(op, "actor"), Op: op, Args: args,
 				Old: oldR, New: newR,
 			}
-			if !oldR.OK && !newR.OK && (strings.Contains(
-				oldR.Err, "label exceeds limit") ||
-				strings.Contains(newR.Err, "label exceeds limit")) {
+			switch {
+			case oldR.OK || newR.OK:
+
+			case strings.Contains(oldR.Err+newR.Err,
+				"label exceeds limit"):
 
 				d.Waiver = labelOrderReason
+
+			case slices.Contains(oldR.Classes,
+				"chain.ErrMempoolConflict") &&
+				slices.Contains(newR.Classes,
+					"lnwallet.ErrDoubleSpend"):
+
+				d.Waiver = conflictMappingReason
 			}
 			f.p.mu.Lock()
 			f.p.divergences = append(f.p.divergences, d)
 			f.p.mu.Unlock()
-		}
-		if !equivalent(oldR, newR) && !strings.Contains(
-			oldR.Err+newR.Err, "label exceeds limit") {
-
-			f.t.Errorf("DIVERGENCE %s (%s)\n  old: %s\n  new: %s",
-				f.name(op, "actor"), op, summarize(oldR),
-				summarize(newR))
+			if d.Waiver == "" {
+				f.t.Errorf("DIVERGENCE %s (%s)\n  old: %s\n  "+
+					"new: %s", f.name(op, "actor"), op,
+					summarize(oldR), summarize(newR))
+			}
 		}
 		if hasChange {
 			f.deriveChange(actor)
@@ -989,6 +996,13 @@ func (f *fuzzer) actorCall(op string, args map[string]any,
 const labelOrderReason = "behavior change (fuzz F4): new checks mempool " +
 	"policy before it records the label (tx_publisher.go broadcastTx), old " +
 	"checks the label length first; both fail and nothing is broadcast"
+
+// conflictMappingReason explains a mempool conflict reported under
+// different errors.
+const conflictMappingReason = "behavior change (fuzz F8): a send whose " +
+	"input a mempool transaction already spends fails on both; old " +
+	"returns chain.ErrMempoolConflict, new maps it to " +
+	"lnwallet.ErrDoubleSpend (lnwallet/btcwallet mapRpcclientError)"
 
 // requireChange fails the run if tx pays nothing to addr, which means the
 // wallets left lockstep and every later comparison would be noise.
