@@ -518,6 +518,53 @@ def recordUnminedKvdb (s : Store) (owned : List Script) (t : Tx) : Store :=
     if s.creditSpentConfirmed owned t then s
     else ⟨s.rows ++ [⟨t, .published, none⟩]⟩
 
+/-! ## Unanchored foreign rows (branch `foreign-anchor`)
+
+A foreign row creates no credit and spends none (`ownsSomething` is
+false). #1632 records one only because it spends a watched foreign input
+of the owned branch, so when it is recorded it is anchored: it directly
+conflicts a row on an owned branch, or it is itself a foreign parent on
+one. Every write that ends such an anchor (a confirmed competitor that
+replaces the branch row, a disconnect that unmines the foreign row while
+its claimant stays Replaced, the #1631 verdict, a delete) used to leave
+the foreign row behind, eligible and unmined, while nothing in the watch
+set covers its inputs any more. When it then confirmed, no backend
+delivered it, so the store listed a confirmed transaction as unmined for
+good (D1).
+
+The anchor invariant says such a row exists only while its anchor does.
+`prune` is the step that keeps it: it deletes every eligible unmined
+foreign row without an anchor. The Go stores run it in the same database
+transaction as every transaction-graph write, on branch `foreign-anchor`:
+the SQL stores list the rows with `ListUnanchoredForeignTransactions` and
+delete each one (`deleteUnanchoredForeignTxns`,
+`wallet/internal/db/sqlite/txstore_anchor.go` and its PostgreSQL twin),
+and kvdb walks the same branch (`removeUnanchoredForeignTxns`,
+`wallet/internal/db/kvdb/txstore_anchor.go`). `Run.stepMBA` applies it
+after every event;
+`Anchor` proves that the result is anchored, that it changes no coin view
+and no part of the owned-branch watch set, and that every invariant of the
+raw step survives it. -/
+
+/-- `r` has an anchor: it is on an owned branch, or it directly conflicts
+a row on one. -/
+def anchored (s : Store) (owned : List Script) (r : Row) : Bool :=
+  s.onOwnedBranch owned r || s.conflictsOwnedBranch owned r
+
+/-- `r` is an eligible unmined foreign row without an anchor. -/
+def stray (s : Store) (owned : List Script) (r : Row) : Bool :=
+  r.block.isNone && s.eligible r && !s.ownsSomething owned r && !s.anchored owned r
+
+/-- The shared cleanup step: delete every stray row. The test reads the
+store before any delete, as the SQL list query does before the deletes
+it drives. -/
+def prune (s : Store) (owned : List Script) : Store :=
+  ⟨s.rows.filter fun r => !s.stray owned r⟩
+
+/-- No row is stray: the anchor invariant, as a decidable Boolean. -/
+def allAnchored (s : Store) (owned : List Script) : Bool :=
+  s.rows.all fun r => !s.stray owned r
+
 /-- kvdb's wallet coins (`wtxmgr` `UnspentOutputs`): owned outputs of
 stored transactions that no stored transaction spends. kvdb has no
 eligibility walk; a stored row is a live claim until it is deleted. -/

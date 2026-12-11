@@ -555,7 +555,7 @@ under `ruleDelivery rule owned` from the empty system.
 
 The comparisons between store and spec:
 
-`Formal/Wallet/Run.lean:242-261`
+`Formal/Wallet/Run.lean:272-291`
 
 ```lean
 /-- The store agrees with the spec on both views: the wallet coins
@@ -2450,6 +2450,51 @@ kvdb's check is `checkConfirmedSpendConflict`
 (`wallet/internal/db/kvdb/txstore.go:824` on branch `kvdb-stale-mempool`),
 which only sees spends of wallet credits.
 
+### The anchor invariant (`Anchor.lean`)
+
+#1632 records a foreign row, one that creates and spends no credit, only
+because it spends a watched foreign input of an owned branch. Every write
+that ends that anchor used to leave the row behind, eligible and unmined,
+while the watch set no longer covered it: a disconnect that unmines a
+competitor whose claimant stays Replaced, the #1631 verdict, a confirmed
+spend of the payment's other input, a delete, and a late mempool notice
+that records the competitor after the payment is dead. When the row then
+confirmed, nothing delivered it, so the store listed a confirmed
+transaction as unmined and rebroadcast it (D1, found by the syncer DST).
+`d1_raw_strands_competitor` and `d1_raw_late_notice_strands_competitor`
+(`Scenarios.lean`, section 11) show each case under the raw step.
+
+The fix is an invariant, not a check per write. `Store.stray` is an
+eligible unmined row that owns nothing and is neither on an owned branch
+nor a direct conflicter of one; `Anchored owned s` says no row is stray.
+`Store.prune` deletes every stray row, and the anchored step
+(`Sys.stepMBA`, `stepDA`, `runA` in `Run.lean`) applies it after every
+event. The raw `stepMB` is unchanged, so the rule-comparison scenarios
+still cite it. On branch `foreign-anchor` the Go stores run the same
+deletion in the same database transaction as every transaction-graph
+write (`ListUnanchoredForeignTransactions` with
+`deleteUnanchoredForeignTxns` on SQL, `removeUnanchoredForeignTxns` on
+kvdb).
+
+| Theorem | Result |
+|---|---|
+| `anchored_prune`, `prune_of_anchored` | After `prune` no row is stray; on an anchored store it deletes nothing. |
+| `utxos_prune`, `spendable_prune`, `balance_prune`, `mem_branchArm_prune` | `prune` changes no coin view, no balance and no part of the owned-branch watch set. |
+| `Inv.prune`, `XInv.prune`, `XInv0.prune` | `prune` keeps every store invariant of the raw step. |
+| `runDA_safe`, `confirmedA_exact`, `blockErrA_none` | `runD_safe`, `confirmed_exact` and `blockErr_none` hold for the anchored step. |
+| `runMBA_anchored` | Every applied trace (disconnects, verdicts, deletes and the wallet's own sends included) leaves the store anchored. |
+| `runMBA_watched`, `runDA_watched` | After every such trace, every eligible unmined row with inputs pays an owned script or spends an outpoint of the owned-branch watch set. |
+| `delivered_of_anchored` | So under `BranchDelivery` a block that confirms such a row delivers it, and the store confirms it. |
+| `d1_anchored_no_stale`, `d1_anchored_late_notice` | The five D1 traces under the anchored step: the competitor is deleted, and its confirmation lists nothing stale. |
+| `d1_anchored_keeps_live_competitor` | While the anchor holds, the anchored store equals the raw one. |
+
+The wallet vectors run the anchored step, with four traces `d1Rewind`,
+`d1Verdict`, `d1Replace` and `d1Remove` that end with the competitor's
+confirmation. Elsewhere the rows differ from the raw step only where an
+anchor ends: `replacementDisconnected`, `revivedSpend` and `staleVerdict`
+under `ownedBranch`, and the hop rows of the cascade traces under
+`allUnmined`. The coin views of the store are unchanged (`utxos_prune`).
+
 ## 8. The migration lane
 
 `Formal/Migration/` answers questions about moving wallet facts across
@@ -2832,8 +2877,8 @@ stores and compare.
 * Migration: `scripts/EmitMigrationVectors.lean`, consumed by the tests in
   section 8.
 * Wallet: `scripts/EmitWalletVectors.lean` prints `vectorsJson`
-  (`Formal/Wallet/Vectors.lean:209-210`), extended with the import cases as
-  `walletVectorsJson` (`Formal/Wallet/Import.lean`): 25 traces under three rules
+  (`Formal/Wallet/Vectors.lean:219-220`), extended with the import cases as
+  `walletVectorsJson` (`Formal/Wallet/Import.lean`): 29 traces under three rules
   (`creditsOnly`, `allUnmined`, `ownedBranch`), each step with the watch set
   before the event, the delivered ids, and after the event the rows, both
   views and the balance on each side; three late-notice entries; and four
@@ -3005,6 +3050,10 @@ See `../README.md` for the full list. For the Lean models:
   model changes.
 * Goose translates the `txgraph` core (branch `pure-core`); the Perennial
   refinement proofs are not started.
+* The anchor invariant (`Anchor.lean`) is proved for the anchored step; the
+  Go stores that run it (branch `foreign-anchor`) are not yet merged, and
+  kvdb's `RemoveUnminedTx` also removes a stray row's descendants, which
+  are foreign too, where the model deletes only stray rows.
 
 ## 12. Theorem index
 
@@ -3356,7 +3405,7 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `import_keeps_orphan_child` | K1: an orphaned child's dead coin is listed by both stores. | 479 |
 | `import_rejects_double_spend` | The importer refuses K2 and malformed records. | 492 |
 
-### `Formal/Wallet/Scenarios.lean` (33)
+### `Formal/Wallet/Scenarios.lean` (35)
 
 | Theorem | Meaning | Line |
 |---|---|---|
@@ -3393,6 +3442,76 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `Scenarios.eventually_released_fails_unconfirmed_parent` | A retained child of an evicted live parent keeps its claim through every rebroadcast pass. | 1016 |
 | `Scenarios.missed_disconnect_stalls_block_path` | After a disconnect the store never applied, the block path fails (`inputConflict`, `alreadyExists`); a disconnect at or below the orphan heals it. | 876 |
 | `Scenarios.stale_verdict_after_disconnect_fails_live_payment` | A verdict read before a disconnect and applied after it fails a live payment and hides `220:0`; a fresh verdict leaves it Published. | 1061 |
+| `Scenarios.d1_raw_strands_competitor` | D1: a rewind, a verdict, a confirmed spend of the payment's other input and a delete each leave the competitor stray, and its confirmation leaves it listed as unmined. | 1132 |
+| `Scenarios.d1_raw_late_notice_strands_competitor` | D1: a late notice records the competitor stray, and its confirmation leaves it listed as unmined. | 1151 |
+
+### `Formal/Wallet/Anchor.lean` (63)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `allAnchored_iff` | `Store.allAnchored` decides `Anchored`. | 47 |
+| `Store.mem_prune` | A row survives `prune` iff it is in the store and not stray. | 57 |
+| `Store.stray_spec` | A stray row is unmined, eligible, owns nothing and has no anchor. | 61 |
+| `Store.stray_of_confirmed` | A confirmed row is never stray. | 69 |
+| `Store.stray_of_owns` | A row that creates or spends a credit is never stray. | 76 |
+| `Store.stray_of_onOwnedBranch` | A row on an owned branch is never stray. | 81 |
+| `Store.ordered_prune` | `prune` keeps the store ordered. | 85 |
+| `Store.rowIds_prune` | `prune` keeps row ids distinct. | 88 |
+| `Store.find?_filter_ids` | With distinct ids, `find?` on a filtered list finds a kept row and misses a dropped one. | 97 |
+| `Store.find_prune` | `find` after `prune` is `find` filtered by not stray. | 117 |
+| `Store.confirmedConflict_prune` | `prune` leaves the confirmed-conflict check unchanged. | 123 |
+| `Store.outAt_not_owned` | A transaction that pays no owned script has no owned output. | 132 |
+| `Store.isCredit_prune` | `prune` leaves every credit check unchanged. | 141 |
+| `Store.ownsSomething_prune` | `prune` leaves ownership unchanged. | 159 |
+| `Store.bad_prune` | `prune` leaves every ancestor check unchanged: a stray row never made a descendant bad. | 166 |
+| `Store.eligible_prune` | `prune` leaves eligibility unchanged. | 196 |
+| `Store.head_mem_unminedAncF` | An unmined ancestor walk starts with its row. | 201 |
+| `Store.unminedAncF_prune` | An unmined ancestor walk that meets no stray row is the same after `prune`. | 206 |
+| `Store.ownedUnmined_prune` | `prune` keeps the owned unmined rows. | 245 |
+| `Store.ownedBranches_prune` | `prune` keeps the owned branches. | 258 |
+| `Store.onOwnedBranch_prune` | `prune` leaves `onOwnedBranch` unchanged. | 268 |
+| `Store.conflictsOwnedBranch_prune` | `prune` leaves `conflictsOwnedBranch` unchanged. | 273 |
+| `Store.stray_prune` | `prune` leaves `stray` unchanged on every row. | 279 |
+| `Store.isCredit_of_owned` | An owned output of a recorded row is a credit. | 291 |
+| `Store.ownedOutPoints_of_stray` | A stray row creates no owned outpoint. | 303 |
+| `Store.not_spends_of_stray` | A stray row spends no credit. | 312 |
+| `Store.flatMap_filter_congr` | `flatMap` over a filter is unchanged when dropped elements map to nothing. | 322 |
+| `Store.claimCounts_prune` | `prune` leaves the claim counts of credits unchanged. | 334 |
+| `Store.claimed_prune` | `prune` leaves the claimed check unchanged. | 339 |
+| `Store.utxos_prune` | `prune` leaves the wallet coins (`ListUnspent`) unchanged. | 356 |
+| `Store.conflictAffected_prune` | `prune` leaves the conflict-affected check unchanged. | 376 |
+| `Store.spendable_prune` | `prune` leaves the spendable coins unchanged. | 408 |
+| `Store.balance_prune` | `prune` leaves the balance unchanged. | 433 |
+| `Store.mem_creditArm_prune` | `prune` leaves the credit arm of the watch set unchanged. | 452 |
+| `Store.mem_foreignArm_prune` | `prune` leaves the foreign arm of the owned-branch watch set unchanged. | 470 |
+| `Store.mem_branchArm_prune` | `prune` leaves the owned-branch watch set (`LoadWatchSet`, `ListOutputsToWatch`) unchanged. | 485 |
+| `anchored_prune` | After `prune`, no row is stray. | 498 |
+| `prune_of_anchored` | On an anchored store `prune` deletes nothing. | 507 |
+| `eligible_of_unminedAnc` | The unmined ancestors of an eligible unmined row are recorded, unmined and eligible. | 528 |
+| `creditArm_of_spender` | A credit spent by an eligible unmined row is in the credit arm. | 555 |
+| `watched_of_anchored` | In an anchored store every eligible unmined row with inputs pays an owned script or spends a watched outpoint. | 615 |
+| `delivered_of_anchored` | Under `BranchDelivery`, a block that confirms an eligible unmined row of an anchored store delivers it. | 662 |
+| `Inv.prune` | `prune` keeps `Inv`. | 676 |
+| `XInv.prune` | `prune` keeps `XInv`. | 713 |
+| `XInv0.prune` | `prune` keeps `XInv0`. | 718 |
+| `stepDA_inv` | The anchored step keeps `Inv` on mempool, block and drop events. | 726 |
+| `stepDA_rebroadcast_inv` | The anchored step keeps `Inv` on a sound rebroadcast verdict. | 731 |
+| `stepDA_anchored` | After an anchored step from an `Inv` state, the store is anchored. | 740 |
+| `runDA_inv_anchored` | Every basic trace of the anchored step keeps `Inv` and leaves the store anchored. | 746 |
+| `anchored_empty` | The empty store is anchored. | 761 |
+| `runDA_inv` | Every basic trace of the anchored step keeps `Inv`. | 765 |
+| `runDA_safe` | `runD_safe` for the anchored step: no phantom coin under `Closed`. | 772 |
+| `runDA_watched` | After every basic trace of the anchored step, every eligible unmined row with inputs is watched. | 782 |
+| `XInv.ordered` | Under `XInv` over an ordered universe, the store is ordered. | 802 |
+| `XInv0.stepA` | The anchored step keeps `XInv0` on every applied event. | 807 |
+| `runMBA_xinv_anchored` | Every applied trace of the anchored step keeps `XInv0` and leaves the store anchored. | 813 |
+| `confirmedA_exact` | `confirmed_exact` for the anchored step. | 831 |
+| `blockErrA_none` | `blockErr_none` for the anchored step. | 850 |
+| `runMBA_anchored` | After every applied trace (disconnects, verdicts, deletes and own sends included), the store is anchored. | 871 |
+| `runMBA_watched` | After every applied trace, every eligible unmined row with inputs pays an owned script or spends a watched outpoint. | 878 |
+| `Scenarios.d1_anchored_no_stale` | D1 under the anchored step: rewind, verdict, replacement and delete each delete the competitor, and its confirmation lists nothing stale. | 909 |
+| `Scenarios.d1_anchored_keeps_live_competitor` | While the anchor holds, the anchored run's store equals the raw run's. | 928 |
+| `Scenarios.d1_anchored_late_notice` | The late notice under the anchored store changes nothing, and the competitor's confirmation lists nothing stale. | 937 |
 
 ### `Formal/Migration/Basic.lean` (5)
 

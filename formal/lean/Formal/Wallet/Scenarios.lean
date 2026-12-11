@@ -1078,4 +1078,81 @@ theorem stale_verdict_after_disconnect_fails_live_payment :
       owned = [⟨220, 0⟩] := by
   decide +kernel
 
+/-! ## 11. Foreign rows whose anchor ended (D1)
+
+#1632 records a foreign competitor: a transaction that spends a watched
+foreign input of an unmined payment but creates and spends no credit. The
+competitor is watched only through the payment's input. Each trace below
+ends the payment's claim on that input by a different write, then confirms
+the competitor. Nothing in the watch set covers it any more, so the block
+is not delivered, and the store keeps the competitor as an eligible
+unmined row of a transaction the chain has confirmed (`staleUnmined`). The
+wallet rebroadcasts it at every entry into live mode. The syncer DST found
+the rewind form on every store and scan mode.
+
+1. `d1Rewind`: the competitor tx2 confirms and replaces tx1; a reorg
+   unmines tx2 and leaves tx1 Replaced; tx2 confirms again.
+2. `d1Verdict`: tx2 arrives in the mempool, the #1631 verdict fails tx1,
+   tx2 confirms.
+3. `d1Replace`: tx1 spends `A` and `B 1`; tx2 competes on `A`; a third
+   transaction confirms a spend of `B 1`, which replaces tx1 but not tx2.
+4. `d1Remove`: the user deletes tx1 while tx2 is recorded.
+
+Each store is not anchored (`Store.allAnchored`) at the step that ends the
+anchor. `Anchor` runs the same traces through the anchored step. -/
+
+/-- Unmined rows with a live status whose transaction the chain confirmed:
+listed as unconfirmed, rebroadcast, and never confirmed in the store. -/
+def staleUnmined (x : Sys) : List TxId :=
+  (x.store.rows.filter fun r =>
+    r.block.isNone && r.status.isLive && x.world.confirmed r.tx.id).map (·.tx.id)
+
+/-- A rewind strands the confirmed competitor. -/
+def d1Rewind : List Event := [.block [fund 0], .mempool tx1, .block [tx2], .disconnect]
+
+/-- A verdict strands the mempool competitor. -/
+def d1Verdict : List Event :=
+  [.block [fund 0], .mempool tx1, .mempool tx2, .applyVerdict tx1.id true]
+
+/-- A payment from `A` and `B 1`. -/
+def d1p : Tx := ⟨2, [A, B 1], [⟨1, 900⟩]⟩
+/-- A competitor of d1p on `A` that pays the payer. -/
+def d1c : Tx := ⟨3, [A], [⟨2, 950⟩]⟩
+/-- A third party's spend of `B 1`. -/
+def d1x : Tx := ⟨4, [B 1], [⟨3, 990⟩]⟩
+
+/-- A confirmed spend of the payment's other input strands the competitor. -/
+def d1Replace : List Event := [.block [fund 1], .mempool d1p, .mempool d1c, .block [d1x]]
+
+/-- A delete strands the competitor. -/
+def d1Remove : List Event := [.block [fund 0], .mempool tx1, .mempool tx2, .remove tx1.id]
+
+/-- Under the owned-branch rule each write that ends the anchor leaves the
+competitor stray, and when it confirms the store lists it as unmined. -/
+theorem d1_raw_strands_competitor :
+    (Sys.run .ownedBranch owned (d1Rewind.take 3)).store.allAnchored owned = true ∧
+    (Sys.run .ownedBranch owned d1Rewind).store.allAnchored owned = false ∧
+    staleUnmined (Sys.run .ownedBranch owned (d1Rewind ++ [.block [tx2]])) = [tx2.id] ∧
+    (Sys.run .ownedBranch owned (d1Verdict.take 3)).store.allAnchored owned = true ∧
+    (Sys.run .ownedBranch owned d1Verdict).store.allAnchored owned = false ∧
+    staleUnmined (Sys.run .ownedBranch owned (d1Verdict ++ [.block [tx2]])) = [tx2.id] ∧
+    (Sys.run .ownedBranch owned (d1Replace.take 3)).store.allAnchored owned = true ∧
+    (Sys.run .ownedBranch owned d1Replace).store.allAnchored owned = false ∧
+    staleUnmined (Sys.run .ownedBranch owned (d1Replace ++ [.block [d1c]])) = [d1c.id] ∧
+    (Sys.run .ownedBranch owned (d1Remove.take 3)).store.allAnchored owned = true ∧
+    (Sys.run .ownedBranch owned d1Remove).store.allAnchored owned = false ∧
+    staleUnmined (Sys.run .ownedBranch owned (d1Remove ++ [.block [tx2]])) = [tx2.id] := by
+  decide +kernel
+
+/-- A late mempool notice: the competitor's notice is withheld until a
+confirmed spend of the payment's other input replaced the payment. The
+insert records it stray, and when it confirms the store lists it as
+unmined. -/
+theorem d1_raw_late_notice_strands_competitor :
+    (lateNotice (runD (delayed .ownedBranch d1c.id) d1Replace) d1c).store.allAnchored owned
+      = false ∧
+    staleUnmined ((lateNotice (runD (delayed .ownedBranch d1c.id) d1Replace) d1c).stepD
+      (ruleDelivery .ownedBranch owned) (.block [d1c])) = [d1c.id] := by
+  decide +kernel
+
 end Formal.Wallet.Scenarios

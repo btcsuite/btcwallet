@@ -73,7 +73,8 @@ def pRule (j : Json) : Except String WatchRule := do
 
 /-! ## The model's alphabet
 
-`Sys.stepD` ignores a transaction the world would not accept. The oracle
+`Sys.stepDA` (the anchored step) ignores a transaction the world would
+not accept. The oracle
 names the reason instead. -/
 
 def showOp (op : OutPoint) : String := s!"{op.txid}:{op.idx}"
@@ -136,7 +137,7 @@ def runChecked (rule : WatchRule) (evs : List Event) : Except String String := d
   let mut i := 0
   for ev in evs do
     if let some e := eventWhy x ev then throw s!"event {i}: {e}"
-    x := x.stepD (ruleDelivery rule owned) ev
+    x := x.stepDA owned (ruleDelivery rule owned) ev
     i := i + 1
   return jTrace "oracle" rule evs
 

@@ -288,7 +288,8 @@ Read the wallet lane first; it is the spec the rest refers to.
    the credits. `lean/Formal/Wallet/Lifecycle.lean`: the wallet's own
    sends, fee bumps and deletes. `Interleave.lean` and `Derive.lean`: split
    verdicts and the derive-or-store experiment. `Import.lean`: what a kvdb
-   import keeps.
+   import keeps. `Anchor.lean`: the anchor invariant, which deletes a
+   foreign row once nothing owned anchors it.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -380,6 +381,17 @@ TLA+ results marked "this tree" were rerun on the configs in
 | `claim_release_sound_fails_on_user_remove` (Scenarios) | Refutes "a released claim frees an unspent coin": the user's delete of a transaction the backend accepted lists the coin it spends, a phantom. The broadcast cleanup is sound, since it deletes only after a malformed refusal. Bitcoin Core's `abandontransaction` refuses a transaction in its mempool. | `handleDeleteUnconfirmedTx` `wallet/tx_writer.go:177`; `DeleteUnminedTxWithOps` `txstore_deleteunminedtx_common.go:36`; `shouldRemoveTx` `tx_publisher.go:1062` | none |
 | `eventually_released_fails_unconfirmed_parent` (Scenarios) | Refutes "every claim by a transaction the network lacks is eventually released": a retained child of an evicted, still-live parent is skipped by the #1631 guard on every rebroadcast pass. | `invalidateDeadUnminedTx` guard (#1631 branch) | #1631 |
 | `stale_verdict_inv` (Interleave), `stale_verdict_after_disconnect_fails_live_payment` (Scenarios) | The #1631 pass reads the verdict and invalidates in a later write. Across mempool, block and drop events a verdict read while the row was dead stays safe. Across a disconnect it does not: a payment dead at the read is live after its killer's block disconnects, the stale verdict marks it Failed, and the store hides its coin. Vector `staleVerdict`. | `invalidateDeadUnminedTx` `wallet/tx_publisher.go:524` (#1631 branch) reads `rejectErr`, then calls `InvalidateUnminedTx` with no recheck | #1631 |
+
+### F1: a foreign row outlives its anchor (#1632; the syncer DST's D1)
+
+This is D1 in the syncer DST's numbering, unrelated to the fingerprint D1
+under "Unfiled" below.
+
+| Theorem or check | Claim | Code | Issue |
+|---|---|---|---|
+| `d1_raw_strands_competitor`, `d1_raw_late_notice_strands_competitor` (Scenarios) | #1632 records a competitor of a watched foreign input. A rewind, a #1631 verdict, a confirmed spend of the payment's other input, a delete, or a late notice ends its anchor and leaves it eligible and unmined while the watch set no longer covers it; when it confirms the store lists it as unmined for good. Vectors `d1Rewind`, `d1Verdict`, `d1Replace`, `d1Remove`. | `LoadWatchSet` second arm (branch `unmined-input-watch`); `DisconnectBlock`, `InvalidateUnminedTx`, `DeleteUnminedTx`, `ApplyTxBatch` | #1632 |
+| `anchored_prune`, `utxos_prune`, `mem_branchArm_prune`, `Inv.prune`, `XInv0.prune` (Anchor) | Deleting every eligible unmined row that owns nothing and has no owned-branch anchor leaves no such row, changes no coin view and no part of the watch set, and keeps every store invariant. | `ListUnanchoredForeignTransactions` `queries/transactions.sql`, `deleteUnanchoredForeignTxns` `wallet/internal/db/sqlite/txstore_anchor.go`, `removeUnanchoredForeignTxns` `wallet/internal/db/kvdb/txstore_anchor.go` (branch `foreign-anchor`) | #1632 |
+| `runMBA_anchored`, `runMBA_watched`, `delivered_of_anchored`, `runDA_safe`, `confirmedA_exact` (Anchor) | With the deletion run after every write, every applied trace leaves the store anchored, every eligible unmined row with inputs is watched, so its confirmation is delivered; `runD_safe` and `confirmed_exact` still hold. `TestRewoundForeignTxConformance` checks the watched property on the Go stores. | `execTxWrite` `wallet/internal/db/sqlite/runtime.go` and the batch writes (branch `foreign-anchor`) | #1632 |
 
 ### X1: derive or store conflict deaths (experiment, no issue)
 
@@ -495,6 +507,12 @@ never decreases across a reorg.
 **Unmodeled backends.** `TxStoreLifecycle.tla` covers kvdb only, and the
 P model covers neutrino only. Neither SQL store is run under restarts with
 the rebroadcast policy.
+
+**The anchor invariant in Go.** `Anchor.lean` proves the invariant for the
+anchored step. The Go stores that run the deletion are on branch
+`foreign-anchor`, not in this tree, and kvdb's `RemoveUnminedTx` also
+removes a deleted row's descendants, which the model leaves to the next
+deletion.
 
 **Results from other branches.** #1631's `invalidateDeadUnminedTx` and
 #1632's foreign-input arm are not in this tree, so their rows above cite

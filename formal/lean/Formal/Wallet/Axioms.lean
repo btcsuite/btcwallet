@@ -1,13 +1,14 @@
 import Formal.Wallet.Import
 import Formal.Wallet.Vectors
+import Formal.Wallet.Anchor
 /-!
 # Axiom audit for the wallet lane
 
 `lake build` prints the axioms of every headline wallet theorem listed
 below. The output must show only `propext`, `Classical.choice` and
 `Quot.sound`, never `sorryAx` (a hole) or `Lean.ofReduceBool`
-(`native_decide`, which trusts the compiler). Importing `Import` and `Vectors`
-pulls in every other wallet module, so this file is the one place to look. Helper
+(`native_decide`, which trusts the compiler). Importing `Import`, `Vectors` and
+`Anchor` pulls in every other wallet module, so this file is the one place to look. Helper
 lemmas are covered through the theorems that use them. -/
 open Formal.Wallet Formal.Wallet.Scenarios
 
@@ -71,6 +72,30 @@ open Formal.Wallet Formal.Wallet.Scenarios
 #print axioms import_hides_dead_loser
 #print axioms import_keeps_orphan_child
 #print axioms import_rejects_double_spend
+
+-- The anchor invariant.
+#print axioms anchored_prune
+#print axioms prune_of_anchored
+#print axioms Store.utxos_prune
+#print axioms Store.spendable_prune
+#print axioms Store.balance_prune
+#print axioms Store.mem_branchArm_prune
+#print axioms watched_of_anchored
+#print axioms delivered_of_anchored
+#print axioms Inv.prune
+#print axioms XInv.prune
+#print axioms runDA_inv
+#print axioms runDA_safe
+#print axioms runDA_watched
+#print axioms confirmedA_exact
+#print axioms blockErrA_none
+#print axioms runMBA_anchored
+#print axioms runMBA_watched
+#print axioms d1_raw_strands_competitor
+#print axioms d1_raw_late_notice_strands_competitor
+#print axioms d1_anchored_no_stale
+#print axioms d1_anchored_keeps_live_competitor
+#print axioms d1_anchored_late_notice
 
 -- Scenarios (kernel evaluation).
 #print axioms replaced_payment_confirms_master_phantom

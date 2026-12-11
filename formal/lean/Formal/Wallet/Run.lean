@@ -230,6 +230,36 @@ def runFrom (rule : WatchRule) (owned : List Script) (x : Sys)
 def run (rule : WatchRule) (owned : List Script) (evs : List Event) : Sys :=
   runFrom rule owned empty evs
 
+/-! ## The anchored step (branch `foreign-anchor`)
+
+The step above is the store as #1632 left it, and `Scenarios` compares the
+watch rules on it. The fix for D1 runs one more step inside every write
+that can end an anchor: `Store.prune` deletes the eligible unmined foreign
+rows that no owned-branch row anchors any more. The model applies it after
+every event. On a store that is already anchored it deletes nothing
+(`Anchor.prune_of_allAnchored`), so it changes only the steps that end an
+anchor. The vectors and the oracle run this step. -/
+
+/-- Run the shared cleanup on the store. -/
+def settle (owned : List Script) (x : Sys) : Sys :=
+  { x with store := x.store.prune owned }
+
+/-- One event, then the cleanup. -/
+def stepMBA (owned : List Script) (md bd : Delivery) (x : Sys) (ev : Event) : Sys :=
+  (x.stepMB md bd ev).settle owned
+
+/-- The anchored step under one delivery for both channels. -/
+def stepDA (owned : List Script) (deliver : Delivery) (x : Sys) (ev : Event) : Sys :=
+  x.stepMBA owned deliver deliver ev
+
+/-- The anchored step under a rule's exact filter. -/
+abbrev stepA (rule : WatchRule) (owned : List Script) : Sys → Event → Sys :=
+  stepDA owned (ruleDelivery rule owned)
+
+/-- Run a trace of anchored steps from the empty system. -/
+def runA (rule : WatchRule) (owned : List Script) (evs : List Event) : Sys :=
+  evs.foldl (stepA rule owned) empty
+
 /-! ## Comparing the store with the spec
 
 `phantomFree` is the safety property: the store lists no coin the spec does

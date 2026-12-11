@@ -37,6 +37,7 @@ flowchart LR
         run["Run.lean<br/>Event, Sys.stepD, Delivery"]
         proofs["StoreInv, BlockInv, Safety<br/>Inv, runD_inv, runD_safe"]
         rb["Rebroadcast, Balance, Reorg"]
+        anc["Anchor.lean<br/>Store.prune, runMBA_anchored"]
         vec["Vectors.lean<br/>scripts/EmitWalletVectors.lean"]
     end
 
@@ -61,6 +62,8 @@ flowchart LR
     rb -. "Store.shouldInvalidate (#1631 branch)" .-> pub
     spec --> run
     store --> run --> proofs --> rb
+    proofs --> anc
+    anc -. "deleteUnanchoredForeignTxns (branch foreign-anchor)" .-> common
     vec -. "JSON, no Go consumer yet" .-> common
 ```
 
@@ -383,6 +386,13 @@ Read the diagram with three rules it cannot show.
 - **Delete is a hard delete.** `removeE` (`Store.lean:478`) transcribes
   `DeleteUnminedTxWithOps`: the root must be unmined with a live status,
   and every unmined descendant goes with it whatever its status.
+- **A foreign row needs an anchor.** On branch `foreign-anchor`, every
+  transaction-graph write ends by deleting each eligible unmined row that
+  creates and spends no credit and is neither on an owned branch nor a
+  direct conflicter of one (`Store.prune`). `runMBA_anchored`
+  (`lean/Formal/Wallet/Anchor.lean`) shows no such row survives any applied
+  trace, so every unmined row the store lists is one the watch set can see
+  confirm.
 - **A disconnect keeps every status.** The trigger clears `block_height`
   and keeps `tx_status` for non-coinbase rows
   (`000006_transactions.up.sql:166-171`). A row the disconnected block had

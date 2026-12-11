@@ -14,6 +14,12 @@ hard-deletes Replaced and Failed rows. Nothing here is hand-written expected
 output: every expected value is computed by the same functions the
 theorems are about.
 
+The vectors run the anchored step (`Sys.stepDA`, `Run`), which deletes the
+foreign rows whose anchor ended after every event, as the stores on branch
+`foreign-anchor` do in the same write. The coin views are the raw step's
+(`Anchor.utxos_prune`); the rows differ where a rewind, a verdict, a
+replacement or a delete ends a foreign row's anchor.
+
 ## Format
 
 The top level is an object with two arrays.
@@ -130,7 +136,7 @@ def delivered (deliver : Delivery) (x : Sys) : Event → List Nat
 
 def jStep (rule : WatchRule) (i : Nat) (x : Sys) (ev : Event) : String × Sys :=
   let d := ruleDelivery rule owned
-  let y := x.stepD d ev
+  let y := x.stepDA owned d ev
   (jObj [("event", jNat i),
     ("watch", jList ((x.store.watchSet owned rule).eraseDups.map jOutPoint)),
     ("delivered", jList ((delivered d x ev).map jNat)),
@@ -184,7 +190,11 @@ def traces : List (String × List Event) :=
    ("ownBump", ownBump),
    ("retainedChild", retainedChild ++ [.rebroadcast k2.id, .rebroadcast pp.id]),
    ("missedDisconnect", missedTip ++ [.disconnect, .block [fund 0], .block [tx3]]),
-   ("staleVerdict", staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true])]
+   ("staleVerdict", staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true]),
+   ("d1Rewind", d1Rewind ++ [.block [tx2]]),
+   ("d1Verdict", d1Verdict ++ [.block [tx2]]),
+   ("d1Replace", d1Replace ++ [.block [d1c]]),
+   ("d1Remove", d1Remove ++ [.block [tx2]])]
 
 def rules : List WatchRule := [.creditsOnly, .allUnmined, .ownedBranch]
 
@@ -192,7 +202,7 @@ def jLate (name : String) (evs : List Event) (t : Tx) : String :=
   let x := runD (delayed .ownedBranch t.id) evs
   jObj [("name", jStr name), ("owned", jList (owned.map jNat)),
     ("events", jList (evs.map jEvent)), ("delayed", jNat t.id),
-    ("utxos", jList (((lateNotice x t).store.utxos owned).map jOutPoint)),
+    ("utxos", jList ((((lateNotice x t).store.prune owned).utxos owned).map jOutPoint)),
     ("utxosKvdb", jList (((lateNoticeKvdb x t).store.utxosKvdb owned).map jOutPoint)),
     ("specUtxos", jList ((x.world.specUtxos owned).map jOutPoint))]
 
