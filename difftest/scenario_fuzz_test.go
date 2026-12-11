@@ -1309,11 +1309,11 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 	if fixedBugs() && flip.IntN(2) == 0 {
 		actor, observer = f.p.old, f.p.new
 	}
-	r, err := actor.call("publish", args)
-	require.NoError(f.t, err)
 	if f.staleMempoolSpend(tx) {
 		return
 	}
+	r, err := actor.call("publish", args)
+	require.NoError(f.t, err)
 	if !r.OK {
 		f.logf("publish by %s rejected: %s", actor.name, summarize(r))
 		f.p.same(f.name("publish", "rejected"), "publish", args)
@@ -1336,15 +1336,17 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 		map[string]any{"tx": tx.Hex})
 }
 
-// staleMempoolSpend ends the run under WALLETDIFF_FIXED when tx spends a
-// wallet output that a confirmed transaction in old's history already spent,
-// and btcd still holds that output's confirmed parent in its mempool.
+// staleMempoolSpend reports, under WALLETDIFF_FIXED, that tx must not be
+// published because it spends a wallet output that a confirmed transaction
+// in old's history already spent, and btcd still holds that output's
+// confirmed parent in its mempool.
 // Such a tx reaches btcd's mempool only through B1: btcd keeps a mined
 // parent in its mempool after a reorg and then fills the confirmed-spent
 // input from that stale copy (mempool.go fetchInputUtxos), so it accepts a
 // tx that can never confirm. Old records it as unmined, a phantom spend;
 // the T1 fix makes new's store refuse it with ErrTxInputConflict, which is
-// right. Every later step would only rediscover the phantom.
+// right. Publishing it would only end the run on that known difference, so
+// the generator drops the tx instead and the run goes on.
 func (f *fuzzer) staleMempoolSpend(tx sentTx) bool {
 	f.t.Helper()
 
@@ -1393,12 +1395,9 @@ func (f *fuzzer) staleMempoolSpend(tx sentTx) bool {
 		if !ok || !inPool[in.PreviousOutPoint.Hash] {
 			continue
 		}
-		f.logf("known B1: %s spends %v, which confirmed tx %s "+
-			"already spent", tx.Txid, in.PreviousOutPoint, spender)
-		f.stopReason = fmt.Sprintf("btcd accepts %s through a stale "+
-			"mempool parent of %v, spent by confirmed %s (B1); old "+
-			"records it, new refuses (T1 fix)", tx.Txid,
-			in.PreviousOutPoint, spender)
+		f.logf("known B1: not publishing %s: it spends %v, which "+
+			"confirmed tx %s already spent, through a stale btcd "+
+			"mempool parent", tx.Txid, in.PreviousOutPoint, spender)
 
 		return true
 	}
