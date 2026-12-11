@@ -924,11 +924,19 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 			}
 
 			// Known gap (btcwallet#1625): wtxmgr indexes only spends
-			// of wallet outputs, so kvdb cannot reject a late
-			// mempool loser whose contested input belongs to the
-			// sender, such as a fee-bumped incoming payment.
+			// of wallet outputs, so kvdb cannot reject a mempool
+			// loser whose contested input belongs to the sender,
+			// such as a fee-bumped incoming payment, when its
+			// notification arrives after the winner's block. Neither
+			// fix in the stack covers it: btcwallet#1626 checks only
+			// wallet credits, and btcwallet#1632 watches the input
+			// only once the loser is recorded, after the winner
+			// confirmed. The loser stays until the next entry into
+			// live mode, when btcwallet#1631 fails it on the
+			// backend's missing-inputs verdict.
 			if r.seed.mode.backend == DBBackendKVDB &&
-				!r.ownedOutput(in.PreviousOutPoint) {
+				!r.ownedOutput(in.PreviousOutPoint) &&
+				r.late(txid, spender, m) {
 
 				r.excuse("kvdb-external-input-loser")
 
@@ -1000,6 +1008,10 @@ func (r *dstRun) checkDeadDescendants(m *dstModel, unmined []*wire.MsgTx,
 
 	dead := make(map[chainhash.Hash]bool)
 
+	// killer maps each dead tx to the canonical spend that conflicts with
+	// it or with one of its ancestors.
+	killer := make(map[chainhash.Hash]chainhash.Hash)
+
 	var isDead func(chainhash.Hash) bool
 
 	isDead = func(txid chainhash.Hash) bool {
@@ -1018,10 +1030,16 @@ func (r *dstRun) checkDeadDescendants(m *dstModel, unmined []*wire.MsgTx,
 			spender, spent := m.spends[in.PreviousOutPoint]
 
 			visible := m.visible(spender, mined)
-			if spent && spender != txid && visible ||
-				isDead(in.PreviousOutPoint.Hash) {
-
+			if spent && spender != txid && visible {
 				dead[txid] = true
+				killer[txid] = spender
+
+				return true
+			}
+
+			if isDead(in.PreviousOutPoint.Hash) {
+				dead[txid] = true
+				killer[txid] = killer[in.PreviousOutPoint.Hash]
 
 				return true
 			}
@@ -1038,9 +1056,15 @@ func (r *dstRun) checkDeadDescendants(m *dstModel, unmined []*wire.MsgTx,
 			}
 
 			// Known gap (btcwallet#1625): kvdb cannot tell that a
-			// late child's parent lost to a confirmed spend once
-			// the block removed the parent.
-			if r.seed.mode.backend == DBBackendKVDB {
+			// child's parent lost to a confirmed spend once the
+			// block removed the parent, so a child whose
+			// notification arrives after that block is recorded
+			// again. wtxmgr keeps no record of the removed parent
+			// to check against, and none of the stack's fixes adds
+			// one; the SQL stores reject the write with
+			// ErrTxInputInvalidParent.
+			if r.seed.mode.backend == DBBackendKVDB &&
+				r.late(tx.TxHash(), killer[parent], m) {
 				r.excuse("kvdb-dead-descendant")
 
 				continue
@@ -1072,6 +1096,21 @@ func (r *dstRun) touchesWallet(tx *wire.MsgTx) bool {
 	}
 
 	return false
+}
+
+// late reports whether the wallet last received tx from the mempool stream
+// after the block that confirmed spender joined the canonical chain, which is
+// the only order the kvdb excuses cover.
+func (r *dstRun) late(tx, spender chainhash.Hash, m *dstModel) bool {
+	block, ok := m.confirmed[spender]
+	if !ok {
+		return false
+	}
+
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	return r.chain.lateDelivery(tx, block)
 }
 
 // ownedOutput reports whether op is an output paying a wallet script.
@@ -2358,6 +2397,9 @@ func (c *simChain) branchState(tip *simBlock) (map[wire.OutPoint]struct{},
 // mempool txns, and publishes the block. Caller holds c.mu.
 func (c *simChain) connect(b *simBlock) {
 	c.canon = append(c.canon, b)
+	c.seq++
+	c.connectedAt[b.hash] = c.seq
+	c.markUnread()
 	c.evictConfirmed(b)
 
 	for _, s := range slices.Clone(c.subs) {
@@ -2531,6 +2573,9 @@ func (c *simChain) reorg(depth, newLen int, mode reorgMode, r *dstRun) {
 	for _, b := range branch {
 		if mode == reorgSkip && b.height <= oldTip {
 			c.canon = append(c.canon, b)
+			c.seq++
+			c.connectedAt[b.hash] = c.seq
+			c.markUnread()
 			c.evictConfirmed(b)
 
 			continue

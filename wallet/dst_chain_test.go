@@ -153,6 +153,24 @@ type simChain struct {
 
 	// peerFetches counts pruned blocks served through the peer fallback.
 	peerFetches int
+
+	// seq numbers block connections and mempool deliveries in the order
+	// the backend made them.
+	seq int
+
+	// connectedAt maps each block to the seq at which it joined the
+	// canonical chain, the last time it did.
+	connectedAt map[chainhash.Hash]int
+
+	// deliveredAt maps each tx to the seq of its last mempool delivery to
+	// a subscription, so the checker can tell a late notification from
+	// one the wallet got before a block made it stale.
+	deliveredAt map[chainhash.Hash]int
+
+	// refusedAt maps each tx to the seq of the last acceptance check that
+	// refused it for missing inputs, the verdict the wallet's rebroadcast
+	// cleanup acts on (btcwallet#1631).
+	refusedAt map[chainhash.Hash]int
 }
 
 // simStall is a one-shot gate on a chain RPC.
@@ -242,6 +260,9 @@ func newSimChain(params *chaincfg.Params) *simChain {
 		canon:       []*simBlock{genesis},
 		prevScripts: make(map[wire.OutPoint][]byte),
 		txns:        make(map[chainhash.Hash]*wire.MsgTx),
+		connectedAt: make(map[chainhash.Hash]int),
+		deliveredAt: make(map[chainhash.Hash]int),
+		refusedAt:   make(map[chainhash.Hash]int),
 	}
 }
 
@@ -668,6 +689,11 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 	results := make([]*btcjson.TestMempoolAcceptResult, len(txns))
 	for i, tx := range txns {
 		reason := c.acceptReason(tx)
+		if reason == chain.ErrMissingInputs.Error() {
+			c.seq++
+			c.refusedAt[tx.TxHash()] = c.seq
+		}
+
 		results[i] = &btcjson.TestMempoolAcceptResult{
 			Txid:         tx.TxHash().String(),
 			Allowed:      reason == "",
@@ -920,6 +946,11 @@ type simSub struct {
 	// queued counts the block events treated as unread in the current
 	// publication step.
 	queued int
+
+	// sent holds the hashes of the mempool records sent, oldest first,
+	// trimmed to the buffer size. The last len(mempool) of them are
+	// still unread.
+	sent []chainhash.Hash
 }
 
 // A compile-time assertion that simSub implements chain.EventSubscription.
@@ -1084,8 +1115,43 @@ func (s *simSub) publishMempool(tx *wire.MsgTx) {
 func (s *simSub) sendMempool(rec *wtxmgr.TxRecord) {
 	select {
 	case s.mempool <- rec:
+		s.chain.seq++
+		s.chain.deliveredAt[rec.Hash] = s.chain.seq
+
+		s.sent = append(s.sent, rec.Hash)
+		if len(s.sent) > cap(s.mempool) {
+			s.sent = s.sent[1:]
+		}
+
 	default:
 	}
+}
+
+// markUnread treats every mempool record still buffered on a subscription as
+// delivered at the current seq. The syncer selects over its block and mempool
+// channels at random, so a record that is unread when a block arrives can be
+// applied after it. Caller holds c.mu and every bubble goroutine is idle.
+func (c *simChain) markUnread() {
+	for _, s := range c.subs {
+		unread := min(len(s.mempool), len(s.sent))
+		for _, h := range s.sent[len(s.sent)-unread:] {
+			c.deliveredAt[h] = c.seq
+		}
+	}
+}
+
+// lateDelivery reports whether the wallet may have applied tx from the mempool
+// stream after block: its record was sent, or still unread, once the block
+// joined the canonical chain. A missing-inputs verdict on tx after that
+// delivery ends it, since the wallet's rebroadcast cleanup should then have
+// failed the tx. Caller holds c.mu.
+func (c *simChain) lateDelivery(tx, block chainhash.Hash) bool {
+	delivered, ok := c.deliveredAt[tx]
+	if !ok || delivered < c.connectedAt[block] {
+		return false
+	}
+
+	return c.refusedAt[tx] < delivered
 }
 
 // releaseHeld delivers the oldest held mempool record, if any. Caller holds
