@@ -3531,3 +3531,34 @@ func TestCreateManualInputSourceKeepsStoreCause(t *testing.T) {
 	require.ErrorIs(t, err, ErrUtxoNotEligible)
 	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
 }
+
+// TestGetEligibleUTXOsFromListKeepsStoreCause verifies that a CoinSourceUTXOs
+// pool whose batched store read fails still exposes the store's cause. The
+// list path resolves every outpoint in one GetUtxos read, so an unavailable
+// UTXO cache surfaces there, and callers must still be able to match
+// db.ErrUtxoCacheUnavailable alongside ErrUtxoNotEligible.
+func TestGetEligibleUTXOsFromListKeepsStoreCause(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: the processed tip is available, but the UTXO read fails
+	// with the cache sentinel a lost UTXO commit leaves behind. The mock's
+	// GetUtxos delegates to GetUtxo, so this fails the batched read.
+	w, mocks := createTestWalletWithMocks(t)
+	ctx := t.Context()
+	mocks.syncer.On("syncedTo", ctx).Return(
+		waddrmgr.BlockStamp{Height: 100}, nil,
+	).Once()
+	mocks.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
+		WalletID: w.id, OutPoint: validUTXO,
+	}).Return(nil, db.ErrUtxoCacheUnavailable).Once()
+
+	// Act: select from a supplied pool holding the one outpoint.
+	eligible, err := w.getEligibleUTXOs(ctx, &CoinSourceUTXOs{
+		UTXOs: []wire.OutPoint{validUTXO},
+	}, 1)
+
+	// Assert: both the eligibility sentinel and the store cause match.
+	require.Nil(t, eligible)
+	require.ErrorIs(t, err, ErrUtxoNotEligible)
+	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
+}
