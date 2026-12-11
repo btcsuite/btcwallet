@@ -1,0 +1,157 @@
+import Formal.Wallet.Store
+/-!
+# Events, delivery and the sequential run
+
+The world and the store move together. Each event updates the world, and the
+backend delivers the transactions that are relevant to the watch set the
+store implies at that moment (`relevant`), which the syncer records
+(`applyStoreTxBatch`).
+
+Ingest-time validity: a mempool event takes effect only if the backend would
+accept the transaction (`World.acceptsMempool`), and a block keeps only the
+transactions that are valid on the chain built so far
+(`World.acceptsBlockTx`). An invalid event leaves the system unchanged, so
+every reachable world is a valid one.
+
+Delivery is a parameter (`Delivery`): which transactions the backend hands
+the syncer in a given state. The theorems assume only that it covers what the
+watch set makes relevant (`deliver ⊇ relevant (watchSet)`); a stale, larger
+live watch set or a chatty backend only delivers more. `ruleDelivery` is the
+exact filter, used by the scenarios.
+
+Ordering assumption (discharged by the TLA+ lane): events are processed in
+order, and at each delivery the backend's live watch set already covers the
+store's watch set. In code the live set is refreshed by `LoadWatchSet` on
+subscription and grown by `NotifySpent`/`watchTxInputs` after each committed
+batch, asynchronously; a block filtered before such a watch lands is outside
+this model.
+-/
+namespace Formal.Wallet
+
+/-- What happens in the world. -/
+inductive Event
+  /-- The backend accepts `t` into its mempool. -/
+  | mempool (t : Tx)
+  /-- A block with these transactions connects to the canonical chain. -/
+  | block (txs : List Tx)
+  /-- The tip block disconnects; its transactions return to the mempool. -/
+  | disconnect
+  /-- The backend drops `id` from its mempool (eviction or restart). -/
+  | drop (id : TxId)
+  /-- The rebroadcast pass judges unmined row `id` (#1631). -/
+  | rebroadcast (id : TxId)
+deriving DecidableEq, Repr
+
+/-- World plus store. -/
+structure Sys where
+  world : World
+  store : Store
+deriving DecidableEq, Repr
+
+/-- Which transactions the backend delivers to the syncer in a state. -/
+abbrev Delivery := Sys → Tx → Bool
+
+/-- The exact filter: relevance to the watch set of a rule. -/
+def ruleDelivery (rule : WatchRule) (owned : List Script) : Delivery :=
+  fun x t => relevant owned (x.store.watchSet owned rule) t
+
+namespace Sys
+
+/-- The empty system. -/
+def empty : Sys := ⟨World.empty, ⟨[]⟩⟩
+
+/-- Accept one mempool transaction: the world records it, and the store
+records it if the backend delivers it. -/
+def mempoolStepD (deliver : Delivery) (x : Sys) (t : Tx) : Sys :=
+  if x.world.acceptsMempool t then
+    let w := { x.world with seen := x.world.seen ++ [t],
+                            pool := x.world.poolAccept t }
+    let s := if deliver x t then x.store.recordUnmined t else x.store
+    ⟨w, s⟩
+  else x
+
+/-- Confirm one block transaction at height `h`, if it is valid. -/
+def blockTxStepD (deliver : Delivery) (h : Nat) (x : Sys) (c : Tx) : Sys :=
+  if x.world.acceptsBlockTx c then
+    let w := { x.world with chain := x.world.chain ++ [c],
+                            pool := x.world.poolConfirm c }
+    let s := if deliver x c then x.store.recordMined c h else x.store
+    ⟨w, s⟩
+  else x
+
+/-- The mempool step under a rule's exact filter. -/
+abbrev mempoolStep (rule : WatchRule) (owned : List Script) : Sys → Tx → Sys :=
+  mempoolStepD (ruleDelivery rule owned)
+
+/-- The block transaction step under a rule's exact filter. -/
+abbrev blockTxStep (rule : WatchRule) (owned : List Script) (h : Nat) :
+    Sys → Tx → Sys :=
+  blockTxStepD (ruleDelivery rule owned) h
+
+/-- The number of transactions a block step actually confirmed. -/
+def addBlockSize (before : Nat) (x : Sys) : Sys :=
+  { x with world := { x.world with
+      blocks := x.world.blocks ++ [x.world.chain.length - before] } }
+
+/-- Disconnect the tip block. -/
+def disconnectStep (x : Sys) : Sys :=
+  match x.world.blocks.getLast? with
+  | none => x
+  | some k =>
+    let w := x.world
+    let gone := w.chain.drop (w.chain.length - k)
+    let h := w.blocks.length - 1
+    let w' : World := {
+      chain := w.chain.take (w.chain.length - k),
+      seen := w.seen ++ gone.filter fun t => !w.seen.any (·.id == t.id),
+      pool := w.pool ++ gone.filter fun t => !t.ins.isEmpty,
+      blocks := w.blocks.dropLast }
+    ⟨w', x.store.disconnect h⟩
+
+/-- One event under a delivery. -/
+def stepD (deliver : Delivery) (x : Sys) : Event → Sys
+  | .mempool t => x.mempoolStepD deliver t
+  | .block txs =>
+    addBlockSize x.world.chain.length
+      (txs.foldl (blockTxStepD deliver x.world.blocks.length) x)
+  | .disconnect => x.disconnectStep
+  | .drop id => { x with world := { x.world with pool := x.world.poolDrop id } }
+  | .rebroadcast id =>
+    { x with store := x.store.rebroadcast x.world.missingInputs id }
+
+/-- One event under a rule's exact filter. -/
+abbrev step (rule : WatchRule) (owned : List Script) : Sys → Event → Sys :=
+  stepD (ruleDelivery rule owned)
+
+/-- Run a trace from a given system. -/
+def runFrom (rule : WatchRule) (owned : List Script) (x : Sys)
+    (evs : List Event) : Sys :=
+  evs.foldl (step rule owned) x
+
+/-- Run a trace from the empty system. -/
+def run (rule : WatchRule) (owned : List Script) (evs : List Event) : Sys :=
+  runFrom rule owned empty evs
+
+/-- The store agrees with the spec on both views: the wallet coins
+(`ListUnspent`, which callers such as lnd read) and the spendable coins
+(selection and balance). -/
+def agrees (owned : List Script) (x : Sys) : Bool :=
+  setEq (x.store.utxos owned) (x.world.specUtxos owned) &&
+    setEq (x.store.spendable owned) (x.world.specSpendable owned)
+
+/-- No phantom coin: every wallet coin the store lists is a spec coin. This
+is the safety property. -/
+def phantomFree (owned : List Script) (x : Sys) : Bool :=
+  subset (x.store.utxos owned) (x.world.specUtxos owned)
+
+/-- The store understates at most: no phantom coin, and no spendable coin
+the spec would not select. -/
+def conservative (owned : List Script) (x : Sys) : Bool :=
+  x.phantomFree owned && subset (x.store.spendable owned) (x.world.specSpendable owned)
+
+/-- The store lists a coin the spec does not have (a phantom). -/
+def unsound (owned : List Script) (x : Sys) : Bool :=
+  !x.phantomFree owned
+
+end Sys
+end Formal.Wallet

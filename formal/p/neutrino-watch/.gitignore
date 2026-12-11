@@ -1,0 +1,6 @@
+PGenerated/
+PCheckerOutput/
+*.trace.json
+*.dgml
+*.schedule
+results/
