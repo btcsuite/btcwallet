@@ -31,6 +31,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"runtime"
@@ -151,6 +152,15 @@ func TestSyncerDSTCorpus(t *testing.T) {
 	}
 }
 
+// dstModeTally counts swarm outcomes for one store and scan method. An
+// excused run passed only because a named excuse covered a known gap.
+type dstModeTally struct {
+	runs, fail, excused, doubled, nondet int
+}
+
+// dstExcuseSamples is how many seeds of each excuse kind a swarm logs.
+const dstExcuseSamples = 50
+
 // genDSTSeed draws one swarm seed from the generator.
 func genDSTSeed(rng *rand.Rand) []byte {
 	seed := make([]byte, 3+rng.IntN(dstMaxSteps))
@@ -177,6 +187,13 @@ func TestSyncerDSTSwarm(t *testing.T) {
 	failures := 0
 
 	excuses := make(map[string]int)
+	ops := make(map[string]int)
+
+	modes := make(map[string]*dstModeTally)
+	for _, mode := range dstModes {
+		modes[mode.String()] = &dstModeTally{}
+	}
+
 	for i := range *dstSwarm {
 		raw := genDSTSeed(rng)
 
@@ -186,10 +203,33 @@ func TestSyncerDSTSwarm(t *testing.T) {
 		}
 
 		first, err := runDSTSeed(t, raw, logf)
+
+		tally := modes[decodeDSTSeed(raw).mode.String()]
+		tally.runs++
+
+		excused := false
 		for _, line := range first {
 			if _, kind, ok := strings.Cut(line, " excuse "); ok {
 				excuses[kind]++
+				excused = true
+
+				// Log the first few seeds of each kind so a
+				// campaign can replay them.
+				if excuses[kind] <= dstExcuseSamples {
+					t.Logf("EXCUSED run=%d seed=%x kind=%s",
+						i+1, raw, kind)
+				}
 			}
+
+			ops[dstOpKind(line)]++
+		}
+
+		switch {
+		case err != nil:
+			tally.fail++
+
+		case excused:
+			tally.excused++
 		}
 
 		if err != nil && *dstKeep {
@@ -213,8 +253,12 @@ func TestSyncerDSTSwarm(t *testing.T) {
 		// Double-run every seed with -dst.double, and otherwise a
 		// deterministic sample of one seed in sixteen.
 		if *dstDouble || sha256.Sum256(raw)[0]%16 == 0 {
+			tally.doubled++
+
 			second, _ := runDSTSeed(t, raw, nil)
 			if !slices.Equal(first, second) {
+				tally.nondet++
+
 				diff := dstTraceDiff(first, second)
 				if !*dstKeep {
 					t.Fatalf("nondeterministic after %d runs: "+
@@ -232,11 +276,48 @@ func TestSyncerDSTSwarm(t *testing.T) {
 		t.Logf("EXCUSE %s runs=%d", kind, n)
 	}
 
+	for _, mode := range dstModes {
+		tally := modes[mode.String()]
+		t.Logf("MODE %v runs=%d pass=%d fail=%d excused=%d doubled=%d "+
+			"nondet=%d", mode, tally.runs,
+			tally.runs-tally.fail-tally.excused, tally.fail,
+			tally.excused, tally.doubled, tally.nondet)
+	}
+
+	for _, kind := range slices.Sorted(maps.Keys(ops)) {
+		t.Logf("OP %s lines=%d", kind, ops[kind])
+	}
+
 	if failures > 0 {
 		t.Fatalf("%d of %d runs failed", failures, *dstSwarm)
 	}
 
 	t.Logf("passed %d runs", *dstSwarm)
+}
+
+// dstOpKind reduces a trace line to its words and boolean outcomes, dropping
+// the step number, txids, counts and errors, so a campaign can report how
+// often each op and outcome occurred.
+func dstOpKind(line string) string {
+	fields := strings.Fields(line)
+
+	var kind []string
+	for _, f := range fields[1:min(len(fields), 7)] {
+		_, val, isKV := strings.Cut(f, "=")
+		if isKV && (val == "true" || val == "false") {
+			kind = append(kind, f)
+
+			continue
+		}
+
+		if isKV || strings.ContainsAny(f, "0123456789:") {
+			continue
+		}
+
+		kind = append(kind, f)
+	}
+
+	return strings.Join(kind, " ")
 }
 
 // dstTraceDiff describes the first line at which two traces differ.
