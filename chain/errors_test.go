@@ -177,6 +177,113 @@ func TestNeutrinoMapRPCErr(t *testing.T) {
 	require.ErrorIs(t, err, ErrNonStandardInputs)
 }
 
+// TestNeutrinoMapBroadcastErr checks that a peer reject is classified by the
+// code neutrino assigned to it, and that the peer's reason text can never turn
+// a rejection into an "already known" result.
+func TestNeutrinoMapBroadcastErr(t *testing.T) {
+	t.Parallel()
+
+	const peer = "rejected by 203.0.113.7:8333: "
+
+	testCases := []struct {
+		name    string
+		err     *pushtx.BroadcastError
+		want    error
+		notWant error
+	}{
+		{
+			name: "invalid code with confirmed reason",
+			err: &pushtx.BroadcastError{
+				Code: pushtx.Invalid,
+				Reason: peer + "transaction already exists " +
+					"in blockchain",
+			},
+			want:    ErrUndefined,
+			notWant: ErrTxAlreadyConfirmed,
+		},
+		{
+			name: "invalid code with mempool reason",
+			err: &pushtx.BroadcastError{
+				Code: pushtx.Invalid,
+				Reason: peer + "already have transaction " +
+					"in mempool",
+			},
+			want:    ErrUndefined,
+			notWant: ErrTxAlreadyInMempool,
+		},
+		{
+			name: "unknown code with mempool reason",
+			err: &pushtx.BroadcastError{
+				Code:   pushtx.Unknown,
+				Reason: peer + "already have transaction",
+			},
+			want:    ErrUndefined,
+			notWant: ErrTxAlreadyInMempool,
+		},
+		{
+			// Neutrino reports a peer's unverifiable "confirmed"
+			// claim as Mempool and keeps the peer text in the
+			// reason.
+			name: "mempool code with confirmed reason",
+			err: &pushtx.BroadcastError{
+				Code: pushtx.Mempool,
+				Reason: "peers report transaction " +
+					strings.Repeat("a", 64) +
+					" confirmed: " + peer +
+					"transaction already exists " +
+					"in blockchain",
+			},
+			want:    ErrTxAlreadyInMempool,
+			notWant: ErrTxAlreadyConfirmed,
+		},
+		{
+			name: "mempool code",
+			err: &pushtx.BroadcastError{
+				Code:   pushtx.Mempool,
+				Reason: peer + "already have transaction",
+			},
+			want: ErrTxAlreadyInMempool,
+		},
+		{
+			name: "confirmed code",
+			err: &pushtx.BroadcastError{
+				Code:   pushtx.Confirmed,
+				Reason: peer + "transaction already exists",
+			},
+			want: ErrTxAlreadyConfirmed,
+		},
+		{
+			name: "insufficient fee code keeps its reason",
+			err: &pushtx.BroadcastError{
+				Code: pushtx.InsufficientFee,
+				Reason: peer + "transaction has insufficient " +
+					"priority",
+			},
+			want: ErrInsufficientFee,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: the mapper needs no chain service, only the
+			// reject built by the broadcast path.
+			client := &NeutrinoClient{}
+
+			// Act
+			err := client.MapRPCErr(tc.err)
+
+			// Assert: the code decides, the peer text never marks
+			// the transaction as already known.
+			require.ErrorIs(t, err, tc.want)
+			if tc.notWant != nil {
+				require.NotErrorIs(t, err, tc.notWant)
+			}
+		})
+	}
+}
+
 // TestMatchErrStr checks that `matchErrStr` can correctly replace the dashes
 // with spaces and turn title cases into lowercases for a given error and match
 // it against the specified string pattern.

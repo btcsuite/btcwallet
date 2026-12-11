@@ -23,6 +23,7 @@ import (
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightninglabs/neutrino"
 	"github.com/lightninglabs/neutrino/headerfs"
+	"github.com/lightninglabs/neutrino/pushtx"
 )
 
 // ErrUnimplemented is returned when a certain method is not implemented for a
@@ -1203,9 +1204,47 @@ out:
 // `BtcdErrMap`, whose keys are btcd error strings and values are errors made
 // from bitcoind error strings.
 // Input diagnostics take precedence over their nested policy causes.
+// A pushtx.BroadcastError is classified by its code first, and its peer
+// reason text never maps it to an "already known" error.
 //
 // NOTE: we assume neutrino shares the same error strings as btcd.
 func (s *NeutrinoClient) MapRPCErr(rpcErr error) error {
+	var broadcastErr *pushtx.BroadcastError
+	if errors.As(rpcErr, &broadcastErr) {
+		return mapBroadcastErr(broadcastErr)
+	}
+
+	return mapNeutrinoErrStr(rpcErr)
+}
+
+// mapBroadcastErr classifies a peer reject collected by neutrino. The code is
+// neutrino's verdict over the peers that replied, while the reason is free
+// text chosen by a single peer. The reason may refine a rejection, but it must
+// never turn it into an "already known" result: the wallet would then report
+// the broadcast as a success for a transaction that no peer accepted.
+func mapBroadcastErr(broadcastErr *pushtx.BroadcastError) error {
+	switch broadcastErr.Code {
+	case pushtx.Mempool:
+		return ErrTxAlreadyInMempool
+
+	case pushtx.Confirmed:
+		return ErrTxAlreadyConfirmed
+	}
+
+	err := mapNeutrinoErrStr(broadcastErr)
+	if errors.Is(err, ErrTxAlreadyInMempool) ||
+		errors.Is(err, ErrTxAlreadyKnown) ||
+		errors.Is(err, ErrTxAlreadyConfirmed) {
+
+		return fmt.Errorf("%w: %v", ErrUndefined, broadcastErr)
+	}
+
+	return err
+}
+
+// mapNeutrinoErrStr maps an error to a defined error by matching its text
+// against the btcd error tables.
+func mapNeutrinoErrStr(rpcErr error) error {
 	// Peer rejects carry the same nested btcd causes, so share current
 	// classification before this backend's unversioned legacy fallback.
 	err := mapBtcdErr(rpcErr)
