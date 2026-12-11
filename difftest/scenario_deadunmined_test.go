@@ -90,6 +90,16 @@ func TestWalletDiffDeadUnmined(t *testing.T) {
 	v, err := chain.miner.Client.GetRawTransactionVerbose(&tx2Hash)
 	require.NoError(t, err)
 	require.Positive(t, v.Confirmations, "replacement not mined")
+
+	// The fix for #1620 watches the foreign inputs of unmined wallet
+	// transactions (ADR 0022), so new drops tx1 as soon as tx2 spends its
+	// input, while old keeps it until the restart below. New is right
+	// here; the two must agree again after the restart.
+	if fixedBugs() {
+		p.waivers["replaced"] = "fix stack (U1, ADR 0022): new drops " +
+			"a payment replaced away at once, old keeps it as " +
+			"unconfirmed until its startup rebroadcast"
+	}
 	p.deadState("replaced", tx1.TxHash().String())
 
 	// A restart runs each version's startup rebroadcast of unmined

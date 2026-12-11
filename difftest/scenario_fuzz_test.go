@@ -2125,8 +2125,12 @@ func (f *fuzzer) sameWith(step, op string, args any, reason string,
 		var ov, nv any
 		_ = json.Unmarshal(orNull(oldR.Result), &ov)
 		_ = json.Unmarshal(orNull(newR.Result), &nv)
-		if accept(ov, nv) {
+		fpReason, zero := fixedNorm(reason, nil)
+		switch {
+		case accept(ov, nv):
 			d.Waiver = reason
+		case fixedBugs() && accept(zero(ov), zero(nv)):
+			d.Waiver = fpReason
 		}
 	}
 	if d.Waiver == "" {

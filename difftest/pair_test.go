@@ -60,6 +60,59 @@ func (p *pair) waiveUnfixed(key, reason string) {
 	p.waivers[key] = reason
 }
 
+// rootFingerprintReason explains zeroFingerprints.
+const rootFingerprintReason = "fix stack (child-fingerprint 6ab5a17cf): " +
+	"kvdb children of seed-derived accounts report the wallet's root " +
+	"fingerprint in AddressInfo, FetchDerivationInfo and PSBT " +
+	"derivations (old and v0.19.0: 0), as their account and the SQL " +
+	"stores already did"
+
+// zeroFingerprints returns v with every master key fingerprint zeroed, the
+// difference rootFingerprintReason describes.
+func zeroFingerprints(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		c := make(map[string]any, len(x))
+		for k, val := range x {
+			if k == "fingerprint" || k == "bip32_fp" {
+				c[k] = float64(0)
+				continue
+			}
+			c[k] = zeroFingerprints(val)
+		}
+
+		return c
+
+	case []any:
+		c := make([]any, len(x))
+		for i, val := range x {
+			c[i] = zeroFingerprints(val)
+		}
+
+		return c
+	}
+
+	return v
+}
+
+// fixedNorm returns norm and its reason, extended under WALLETDIFF_FIXED with
+// the fingerprint change the fix stack makes. A nil norm is the identity.
+func fixedNorm(reason string, norm func(any) any) (string, func(any) any) {
+	if norm == nil {
+		norm = func(v any) any { return v }
+	}
+	if !fixedBugs() {
+		return reason, norm
+	}
+	if reason != "" {
+		reason += "; "
+	}
+
+	return reason + rootFingerprintReason, func(v any) any {
+		return zeroFingerprints(norm(v))
+	}
+}
+
 // node is one driver process: a wallet built against one lnd/btcwallet
 // version.
 type node struct {
@@ -282,6 +335,16 @@ func (p *pair) same(step, op string, args any) json.RawMessage {
 		Step: step, Op: op, Args: args, Old: oldR, New: newR,
 		Waiver: p.waivers[waiverKey(step)],
 	}
+	if reason, norm := fixedNorm("", nil); d.Waiver == "" &&
+		fixedBugs() && oldR.OK && newR.OK {
+
+		var ov, nv any
+		_ = json.Unmarshal(orNull(oldR.Result), &ov)
+		_ = json.Unmarshal(orNull(newR.Result), &nv)
+		if reflect.DeepEqual(norm(ov), norm(nv)) {
+			d.Waiver = reason
+		}
+	}
 	p.mu.Lock()
 	p.divergences = append(p.divergences, d)
 	p.mu.Unlock()
@@ -326,6 +389,7 @@ func (p *pair) compareNorm(step, op string, args any, oldR, newR *reply,
 		return oldR.Result
 	}
 
+	reason, norm = fixedNorm(reason, norm)
 	d := divergence{Step: step, Op: op, Args: args, Old: oldR, New: newR}
 	if oldR.OK && newR.OK {
 		var ov, nv any
