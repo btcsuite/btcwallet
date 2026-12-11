@@ -109,6 +109,11 @@ type simChain struct {
 	// bestLag makes GetBestBlock report a tip this many blocks behind.
 	bestLag int32
 
+	// lastBestLagged records whether the latest GetBestBlock answer was
+	// behind the canonical tip, so heal can tell a wallet that trusted a
+	// lagging backend from one that missed a block event.
+	lastBestLagged bool
+
 	// rpcFailures makes the next n read RPCs fail.
 	rpcFailures int
 
@@ -241,6 +246,7 @@ func (c *simChain) GetBestBlock() (*chainhash.Hash, int32, error) {
 	idx := max(0, len(c.canon)-1-int(c.bestLag))
 	b := c.canon[idx]
 	hash := b.hash
+	c.lastBestLagged = idx < len(c.canon)-1
 
 	return &hash, b.height, nil
 }

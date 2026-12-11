@@ -46,6 +46,11 @@ const (
 	// retry backoff.
 	dstHealLimit = 30 * time.Minute
 
+	// dstHealQuiet is how long heal waits for convergence before it mines
+	// a block, so a wallet that only notices a reorg when the next block
+	// arrives is reported rather than rescued.
+	dstHealQuiet = 10 * time.Minute
+
 	// dstStepDelay is the virtual time that passes after each op.
 	dstStepDelay = 200 * time.Millisecond
 
@@ -70,8 +75,10 @@ const (
 	faultSourceClose
 	faultRescan
 	faultRawTx
+	faultQuietReorg
+	faultDupConnect
 
-	faultAll uint16 = 1<<11 - 1
+	faultAll uint16 = 1<<13 - 1
 )
 
 // dstMode is a production configuration: store backend and scan method.
@@ -1066,6 +1073,11 @@ func (r *dstRun) heal() error {
 			"step %d) while the chain source is alive", r.stoppedAt)
 	}
 
+	err := r.healWithoutBlock()
+	if err != nil {
+		return err
+	}
+
 	// Mine one honest block so a wallet that lost its live stream has
 	// something to observe.
 	r.mine(1, nil)
@@ -1092,6 +1104,44 @@ func (r *dstRun) heal() error {
 
 	return r.fail("wallet did not converge within %v: %s", dstHealLimit,
 		why)
+}
+
+// healWithoutBlock waits for convergence before heal mines a block. Every
+// fault is cleared, so a wallet that needs a new block to notice the canonical
+// tip has a liveness gap that mining would hide.
+func (r *dstRun) healWithoutBlock() error {
+	quiet := time.Now().Add(dstHealQuiet)
+	for time.Now().Before(quiet) {
+		synctest.Wait()
+
+		ok, _ := r.converged()
+		if ok {
+			return nil
+		}
+
+		time.Sleep(time.Second)
+	}
+
+	ok, why := r.converged()
+	if ok {
+		return nil
+	}
+
+	r.chain.mu.Lock()
+	lagged := r.chain.lastBestLagged
+	r.chain.mu.Unlock()
+
+	// A wallet whose last best-block answer was stale has no event left
+	// that would reveal the real tip; the next block does. Any other
+	// wallet should already be at the tip.
+	if !lagged {
+		return r.fail("wallet needs a new block to reach the canonical "+
+			"tip: %s", why)
+	}
+
+	r.excuse("lagged-best-block")
+
+	return nil
 }
 
 // enabled reports whether fault class f is on for this seed.
@@ -1490,8 +1540,14 @@ func (r *dstRun) opReorg(depth, extra int) {
 		return
 	}
 
-	r.chain.reorg(depth, depth+extra%3, r)
-	r.record("reorg depth=%d new=%d", depth, depth+extra%3)
+	// A quiet reorg reports the new branch without disconnecting the
+	// old one, as a subscription created mid-reorg or a source that
+	// skips stale blocks does. The syncer handles it by exiting live mode.
+	quiet := r.enabled(faultQuietReorg) && r.rng.IntN(2) == 0
+
+	r.chain.reorg(depth, depth+extra%3, quiet, r)
+	r.record("reorg depth=%d new=%d quiet=%v", depth, depth+extra%3,
+		quiet)
 }
 
 // opDoubleSpend confirms a tx that spends the first input of a mempool tx,
@@ -1715,6 +1771,48 @@ func (r *dstRun) mine(n int, extra []*wire.MsgTx) {
 
 		r.chain.connect(r.chain.buildBlock(r.chain.tip(), txns, true, r))
 	}
+
+	if r.enabled(faultDupConnect) && r.rng.IntN(4) == 0 {
+		r.chain.redeliver(r)
+	}
+}
+
+// isCanonical reports whether b is on the canonical chain. Caller holds c.mu.
+func (c *simChain) isCanonical(b *simBlock) bool {
+	return int(b.height) < len(c.canon) && c.canon[b.height] == b
+}
+
+// redeliver publishes a second connected event for a recent canonical block
+// or for a stale block, as a source that reports one block twice or reports
+// a block after it was reorged out does. Caller holds c.mu.
+func (c *simChain) redeliver(r *dstRun) {
+	tip := c.tip()
+
+	candidates := make([]*simBlock, 0, 8)
+	for _, b := range c.blocks {
+		if b.height+6 < tip.height || b == tip {
+			continue
+		}
+
+		candidates = append(candidates, b)
+	}
+
+	if len(candidates) == 0 {
+		return
+	}
+
+	// Map order is random, so pick from a sorted list.
+	slices.SortFunc(candidates, func(a, b *simBlock) int {
+		return bytes.Compare(a.hash[:], b.hash[:])
+	})
+
+	b := candidates[r.rng.IntN(len(candidates))]
+	for _, s := range slices.Clone(c.subs) {
+		s.publishConnected(b)
+	}
+
+	r.record("redeliver height=%d stale=%v", b.height,
+		!c.isCanonical(b))
 }
 
 // nextNonce returns a fresh coinbase nonce.
@@ -1981,7 +2079,7 @@ func (c *simChain) evictConfirmed(b *simBlock) {
 // without a notification, as on Bitcoin Core.
 //
 //nolint:cyclop,gocognit // Disconnect, connect and mempool repair in one step.
-func (c *simChain) reorg(depth, newLen int, r *dstRun) {
+func (c *simChain) reorg(depth, newLen int, quiet bool, r *dstRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -2045,7 +2143,7 @@ func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 
 	// Publish the disconnects tip first, then the new branch.
 	c.canon = c.canon[:forkHeight+1]
-	for i := len(old) - 1; i >= 0; i-- {
+	for i := len(old) - 1; i >= 0 && !quiet; i-- {
 		for _, s := range slices.Clone(c.subs) {
 			s.publishDisconnected(old[i])
 		}
