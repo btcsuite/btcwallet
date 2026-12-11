@@ -110,7 +110,7 @@ func TestLoadWatchSetScopeSnapshot(t *testing.T) {
 	// Assert: The earlier view is valid and observes the empty wallet.
 	require.NoError(t, err)
 	require.Empty(t, watches.AddressScripts)
-	require.Empty(t, watches.OutPoints)
+	require.Empty(t, watches.Outputs)
 }
 
 // TestResolveOwnedAddressesScopeSnapshot excludes cached imports committed
@@ -795,7 +795,7 @@ func TestStoreReadRetry(t *testing.T) {
 		want, err := store.LoadWatchSet(t.Context(), 0)
 		require.NoError(t, err)
 		require.Len(t, want.AddressScripts, 1)
-		require.Len(t, want.OutPoints, 1)
+		require.Len(t, want.Outputs, 1)
 		reader := expectReadReplay(t, store, nil)
 
 		// Act by loading the interests registered during startup.

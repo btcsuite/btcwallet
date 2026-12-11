@@ -1391,8 +1391,8 @@ func TestNewImportedAddressDuplicateAcrossWallets(t *testing.T) {
 		// has no spend watches for the unfunded imports.
 		require.Equal(t, [][]byte{scriptPubKey}, firstSet.AddressScripts)
 		require.Equal(t, [][]byte{otherScript}, secondSet.AddressScripts)
-		require.Empty(t, firstSet.OutPoints)
-		require.Empty(t, secondSet.OutPoints)
+		require.Empty(t, firstSet.Outputs)
+		require.Empty(t, secondSet.Outputs)
 	})
 
 	t.Run("NewImportedAddress", func(t *testing.T) {

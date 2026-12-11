@@ -541,7 +541,8 @@ type Querier interface {
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs
 	// occupy fields that do not apply. The outpoint arm uses the same eligibility
-	// view as the recovery query while projecting only the outpoint identity.
+	// view as the recovery query and projects raw_tx so each output keeps its
+	// on-chain script, including bare multisig credits.
 	LoadWatchSet(ctx context.Context, walletID int64) ([]LoadWatchSetRow, error)
 	// Takes the same row lock as GetAndIncrementNext*Index without advancing the
 	// next_external_index/next_internal_index derivation counters, so no child

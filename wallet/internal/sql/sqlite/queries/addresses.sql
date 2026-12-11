@@ -407,13 +407,15 @@ WHERE a.wallet_id = sqlc.arg('wallet_id');
 -- separate read transaction or second database round trip.
 -- The row kind separates the two collections without multiplying them; NULLs
 -- occupy fields that do not apply. The outpoint arm uses the same eligibility
--- view as the recovery query while projecting only the outpoint identity.
+-- view as the recovery query and projects raw_tx so each output keeps its
+-- on-chain script, including bare multisig credits.
 SELECT
     FALSE AS is_outpoint,
     a.script_pub_key,
     cast(NULL AS BLOB) AS tx_hash,
     -- sqlc maps this column to int64, so the unused address-row index is 0.
-    0 AS output_index
+    0 AS output_index,
+    cast(NULL AS BLOB) AS raw_tx
 FROM addresses AS a
 LEFT JOIN derived_addresses AS da ON a.id = da.address_id
 LEFT JOIN accounts AS acc ON da.account_id = acc.id
@@ -425,6 +427,7 @@ SELECT
     TRUE AS is_outpoint,
     cast(NULL AS BLOB) AS script_pub_key,
     tx_hash,
-    output_index
+    output_index,
+    raw_tx
 FROM outputs_to_watch
 WHERE wallet_id = sqlc.arg('wallet_id');

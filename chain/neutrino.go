@@ -637,6 +637,17 @@ func (s *NeutrinoClient) NotifyBlocks() error {
 
 // NotifyReceived replicates the RPC client's NotifyReceived command.
 func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
+	return s.notifyRescan(addrs, nil)
+}
+
+// notifyRescan adds addresses and spend-watched inputs to the notification
+// rescan, starting one from the current tip if none is active. Neutrino
+// reports a transaction only if it pays a watched address or spends a
+// watched input, so an output the wallet held before this rescan started is
+// seen being spent only after it is added here.
+func (s *NeutrinoClient) notifyRescan(addrs []address.Address,
+	inputs []neutrino.InputWithScript) error {
+
 	// Obtain and hold the rescan mutex lock for the duration of the call.
 	s.rescanMtx.Lock()
 	defer s.rescanMtx.Unlock()
@@ -648,7 +659,9 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 		rescan := s.rescan
 		s.clientMtx.Unlock()
 
-		return rescan.Update(neutrino.AddAddrs(addrs...))
+		return rescan.Update(
+			neutrino.AddAddrs(addrs...), neutrino.AddInputs(inputs...),
+		)
 	}
 
 	runQuit := s.quit
@@ -689,6 +702,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 		neutrino.StartTime(s.startTime),
 		neutrino.QuitChan(s.rescanQuit),
 		neutrino.WatchAddrs(addrs...),
+		neutrino.WatchInputs(inputs...),
 	)
 	s.rescan = newRescan
 	s.rescanErr = s.rescan.Start()
@@ -696,10 +710,46 @@ func (s *NeutrinoClient) NotifyReceived(addrs []address.Address) error {
 	return nil
 }
 
-// NotifySpent is a no-op because SPV does not supply mempool spend events.
-// Confirmed spends remain covered by block scanning and Rescan input watches.
+// NotifySpent is a no-op because SPV does not supply mempool spend events and
+// Neutrino cannot watch an outpoint without its output script. Confirmed
+// spends are watched through watchOutputSpends, which carries the scripts.
 func (s *NeutrinoClient) NotifySpent(_ []*wire.OutPoint) error {
 	return nil
+}
+
+// A compile-time check that the Neutrino client receives output scripts.
+var _ outputSpendWatcher = (*NeutrinoClient)(nil)
+
+// watchOutputSpends adds outputs to the notification rescan's input watch
+// list so it reports their confirmed spends, after honoring pre-call
+// cancellation. Each output needs its script, which Neutrino matches against
+// block filters before it fetches a block.
+func (s *NeutrinoClient) watchOutputSpends(ctx context.Context,
+	outputs []WatchedOutput) error {
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if len(outputs) == 0 {
+		return nil
+	}
+
+	inputs := make([]neutrino.InputWithScript, 0, len(outputs))
+	for i, output := range outputs {
+		if len(output.PkScript) == 0 {
+			return fmt.Errorf("%w: output %d (%v) has no script",
+				ErrInvalidParam, i, output.OutPoint)
+		}
+
+		inputs = append(inputs, neutrino.InputWithScript{
+			OutPoint: output.OutPoint,
+			PkScript: output.PkScript,
+		})
+	}
+
+	return s.notifyRescan(nil, inputs)
 }
 
 // WatchAddrsFromTip temporarily routes address registration through the

@@ -586,7 +586,7 @@ func TestRPCClientScopedWatch(t *testing.T) {
 		t, watched.WatchAddrs(t.Context(), []address.Address{keyA.addr}),
 	)
 	require.NoError(
-		t, watched.WatchOutputs(t.Context(), []*wire.OutPoint{&fundOP}),
+		t, watched.WatchOutputs(t.Context(), watchedOutputs(&fundOP)),
 	)
 
 	// Broadcast the spend parent in mempool first so watched sees it via

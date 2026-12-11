@@ -254,7 +254,7 @@ func (s noopEventSubscription) WatchAddrs(ctx context.Context,
 
 // WatchOutputs rejects watch registration because no live stream is attached.
 func (s noopEventSubscription) WatchOutputs(ctx context.Context,
-	_ []*wire.OutPoint) error {
+	_ []chain.WatchedOutput) error {
 
 	return s.rejectWatch(ctx)
 }

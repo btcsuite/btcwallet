@@ -558,7 +558,8 @@ type Querier interface {
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs
 	// occupy fields that do not apply. The outpoint arm uses the same eligibility
-	// view as the recovery query while projecting only the outpoint identity.
+	// view as the recovery query and projects raw_tx so each output keeps its
+	// on-chain script, including bare multisig credits.
 	LoadWatchSet(ctx context.Context, walletID int64) ([]LoadWatchSetRow, error)
 	// Releases a lease for a UTXO ID if the lock_id matches.
 	//

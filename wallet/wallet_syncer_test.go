@@ -97,7 +97,12 @@ func newMockEventSub(client *bwmock.Chain) mockEventSub {
 		).Maybe()
 		sub.On("WatchOutputs", mock.Anything, mock.Anything).Return(
 			func(_ context.Context,
-				points []*wire.OutPoint) error {
+				outputs []chain.WatchedOutput) error {
+
+				points := make([]*wire.OutPoint, len(outputs))
+				for i := range outputs {
+					points[i] = &outputs[i].OutPoint
+				}
 
 				return client.NotifySpent(points)
 			},
@@ -182,6 +187,14 @@ func TestSyncerRollbackRejectsStaleBatch(t *testing.T) {
 		"DisconnectBlock", mock.Anything, uint32(7), disconnected,
 		&fork, map[uint32]*chainhash.Hash{100: nil},
 	).Return(nil).Once()
+
+	// The rewind re-registers the persisted watch set on the open
+	// subscription, since outputs spent by rewound txns are watch
+	// candidates again.
+	store.On("LoadWatchSet", mock.Anything, uint32(7)).
+		Return(db.WatchSet{}, nil).Once()
+	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
 	t.Cleanup(func() {
 		store.AssertExpectations(t)
 		backend.AssertExpectations(t)
@@ -4215,9 +4228,10 @@ func TestRefreshLiveWatches(t *testing.T) {
 			AddressScripts: [][]byte{
 				paymentScript,
 			},
-			OutPoints: []wire.OutPoint{
-				outpoint,
-			},
+			Outputs: []db.WatchedOutput{{
+				OutPoint: outpoint,
+				PkScript: paymentScript,
+			}},
 		}, nil,
 	).Once()
 	chainSource.On(
@@ -8730,11 +8744,13 @@ func TestScanBatchAncestry(t *testing.T) {
 	client.On("GetBlocks", connectedHashes).
 		Return([]*wire.MsgBlock{first, connected}, nil).Once()
 
-	// Only the connected retry commits a credit and refreshes its live watch
-	// on the active subscription; the fixture verifies these calls on cleanup.
+	// The first advance rewinds the old branch, which re-registers the
+	// watch set on the active subscription, and the connected retry commits
+	// a credit and refreshes its live watch again; the fixture verifies these
+	// calls on cleanup.
 	attachTestSubscription(t, s, client)
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+		Return(nil).Twice()
 	client.On("NotifySpent", []*wire.OutPoint{
 		{
 			Hash: tx.TxHash(),
@@ -9728,6 +9744,10 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 	source.On("GetBlockHashes", int64(1), int64(2)).Return(hashes, nil).Once()
 	source.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
 
+	// The detach re-registers the watch set on the open subscription.
+	source.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
+		Return(nil).Once()
+
 	// Act from the worker's settled state. Deliver a stale lower detach
 	// between public reads, without another scan that could mask a change.
 	ready, err := s.advanceChainSync(ctx)
@@ -10073,6 +10093,152 @@ func TestSyncerDisconnectBlockRevokesSyncedState(t *testing.T) {
 	require.Equal(t, fork.Hash, tip.Hash)
 	require.False(t, s.inLiveMode)
 	require.Equal(t, syncStateSyncing, s.syncState())
+}
+
+// TestSyncerDisconnectBlockRefreshesLiveWatches verifies that a live
+// disconnect that rewinds a confirmed spend re-registers the restored output
+// and its script on the open subscription. The rewind moves the disconnected
+// spend tx back to unmined, which makes the coin a watch candidate again; a
+// Neutrino subscription only reports a later re-confirmation of such a spend
+// if that output is registered again.
+func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Seed a real SQLite Wallet with a coin credited in fork
+	// block 1 and spent to an external script in losing block 2, then
+	// attach a live subscription that asserts the restored output watch.
+	ctx := t.Context()
+	store, _, id := newSQLScriptVault(t)
+	src := &bwmock.Chain{}
+	t.Cleanup(func() { src.AssertExpectations(t) })
+
+	watchAddr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x42}, 20), &chainParams,
+	)
+	require.NoError(t, err)
+
+	watchScript, err := txscript.PayToAddrScript(watchAddr)
+	require.NoError(t, err)
+
+	_, err = store.NewImportedAddress(ctx, db.NewImportedAddressParams{
+		WalletID:     id,
+		AddressType:  db.WitnessPubKey,
+		ScriptPubKey: watchScript,
+	})
+	require.NoError(t, err)
+
+	genesis := db.Block{
+		Height:    0,
+		Hash:      *chainParams.GenesisHash,
+		Timestamp: time.Unix(1, 0).UTC(),
+	}
+	fork := db.Block{
+		Height:    1,
+		Hash:      chainhash.Hash{1},
+		Timestamp: time.Unix(2, 0).UTC(),
+	}
+	orphan := db.Block{
+		Height:    2,
+		Hash:      chainhash.Hash{2},
+		Timestamp: time.Unix(3, 0).UTC(),
+	}
+	replacement := db.Block{
+		Height:    2,
+		Hash:      chainhash.Hash{3},
+		Timestamp: time.Unix(4, 0).UTC(),
+	}
+
+	fundingTx := wire.NewMsgTx(wire.TxVersion)
+	fundingTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{
+		Hash:  chainhash.Hash{0xaa},
+		Index: 0,
+	}, nil, nil))
+	fundingTx.AddTxOut(wire.NewTxOut(10_000, watchScript))
+
+	coin := wire.OutPoint{Hash: fundingTx.TxHash(), Index: 0}
+	spendTx := wire.NewMsgTx(wire.TxVersion)
+	spendTx.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	spendTx.AddTxOut(wire.NewTxOut(9_000, []byte{0x51}))
+
+	require.NoError(t, store.ApplyScanBatch(ctx, db.ScanBatchParams{
+		WalletID:     id,
+		SyncedBlocks: []db.Block{genesis, fork, orphan},
+		Transactions: []db.CreateTxParams{
+			{
+				WalletID: id,
+				Tx:       fundingTx,
+				Received: fork.Timestamp,
+				Block:    &fork,
+				Status:   db.TxStatusPublished,
+				Credits: map[uint32]address.Address{
+					0: watchAddr,
+				},
+			},
+			{
+				WalletID: id,
+				Tx:       spendTx,
+				Received: orphan.Timestamp,
+				Block:    &orphan,
+				Status:   db.TxStatusPublished,
+			},
+		},
+	}))
+
+	// Confirm the coin is not watched while its spend is mined in orphan.
+	beforeWatches, err := store.LoadWatchSet(ctx, id)
+	require.NoError(t, err)
+	require.Empty(t, beforeWatches.Outputs)
+
+	s := newTestSyncer(
+		Config{
+			Name:        "sql-watch-only-scripts",
+			Chain:       src,
+			ChainParams: &chainParams,
+		}, nil, nil, nil, store, id,
+	)
+	s.state.Store(uint32(syncStateSynced))
+	s.inLiveMode = true
+
+	ev := attachTestSubscription(t, s, nil)
+	t.Cleanup(func() { ev.sub.AssertExpectations(t) })
+	ev.sub.On(
+		"WatchAddrs", mock.Anything, []address.Address{watchAddr},
+	).Return(nil).Once()
+	ev.sub.On(
+		"WatchOutputs", mock.Anything, []chain.WatchedOutput{{
+			OutPoint: coin,
+			PkScript: watchScript,
+		}},
+	).Return(nil).Once()
+
+	forkHeader := &wire.BlockHeader{
+		PrevBlock: genesis.Hash,
+		Timestamp: fork.Timestamp,
+	}
+	replacementHeader := &wire.BlockHeader{
+		PrevBlock: fork.Hash,
+		Timestamp: replacement.Timestamp,
+	}
+
+	src.On("IsCurrent").Return(true).Once()
+	src.On("GetBestBlock").Return(&replacement.Hash, int32(2), nil).Times(2)
+	src.On("GetBlockHash", int64(1)).Return(&fork.Hash, nil).Once()
+	src.On("GetBlockHeader", &fork.Hash).Return(forkHeader, nil).Once()
+	src.On("GetBlockHashes", int64(2), int64(2)).
+		Return([]chainhash.Hash{replacement.Hash}, nil).Once()
+	src.On("GetBlockHeaders", []chainhash.Hash{replacement.Hash}).
+		Return([]*wire.BlockHeader{replacementHeader}, nil).Once()
+
+	// Act: Reconcile the live disconnect of the losing block holding the
+	// confirmed spend.
+	err = s.disconnectBlock(ctx, wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Height: 2, Hash: orphan.Hash},
+		Time:  orphan.Timestamp,
+	})
+
+	// Assert: The rewind succeeded and re-registered the restored coin and
+	// its script via WatchOutputs (verified on cleanup).
+	require.NoError(t, err)
 }
 
 // TestSyncerReconcileDisconnectRejectsNonCurrentChain verifies that

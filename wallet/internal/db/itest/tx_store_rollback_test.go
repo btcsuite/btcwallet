@@ -254,3 +254,84 @@ func TestDisconnectBlockIsolatesWalletHistory(t *testing.T) {
 	require.Equal(t, forkB.Hash, blocksB[0].Hash)
 	require.Equal(t, tipB.Hash, blocksB[1].Hash)
 }
+
+// TestDisconnectBlockRestoresSpentOutputWatch verifies that disconnecting the
+// block that confirmed a wallet spend makes the spent output a watch candidate
+// again. Before the disconnect, the output has a mined spender and is not
+// watched. Afterwards the spend is unmined and could re-confirm later, so a
+// light client backend only reports it if the output is watched again; the
+// syncer re-registers LoadWatchSet after a rewind and relies on this.
+func TestDisconnectBlockRestoresSpentOutputWatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := NewTestStore(t)
+	queries := store.Queries()
+
+	walletName := "wallet-restore-spent-watch"
+	walletID := newWallet(t, store, walletName)
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "default")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "default", false,
+	)
+
+	// Credit the wallet in block 500 and spend that credit to a foreign
+	// script in block 501.
+	fork := CreateBlockFixture(t, queries, walletID, 500)
+	tip := CreateBlockFixture(t, queries, walletID, 501)
+
+	credit := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{{Value: 9000, PkScript: addr.ScriptPubKey}},
+	)
+	err := store.CreateTx(ctx, db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       credit,
+		Received: time.Unix(1710006000, 0),
+		Block:    &fork,
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	coin := wire.OutPoint{Hash: credit.TxHash(), Index: 0}
+	spend := newRegularTx(
+		[]wire.OutPoint{coin},
+		[]*wire.TxOut{{Value: 8000, PkScript: []byte{0x51}}},
+	)
+	err = store.CreateTx(ctx, db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       spend,
+		Received: time.Unix(1710006001, 0),
+		Block:    &tip,
+		Status:   db.TxStatusPublished,
+	})
+	require.NoError(t, err)
+
+	err = store.UpdateWallet(ctx, db.UpdateWalletParams{
+		WalletID: walletID,
+		SyncedTo: &tip,
+	})
+	require.NoError(t, err)
+
+	// With the spend confirmed, the coin is no longer watched.
+	before, err := store.LoadWatchSet(ctx, walletID)
+	require.NoError(t, err)
+	require.NotContains(t, watchedOutPoints(before.Outputs), coin)
+
+	// Disconnect the block holding the spend.
+	err = store.DisconnectBlock(
+		ctx, walletID, tip, &fork,
+		map[uint32]*chainhash.Hash{tip.Height: nil},
+	)
+	require.NoError(t, err)
+
+	// The spend is unmined again, so the coin is watched again, with the
+	// script a light client needs to match its spend.
+	after, err := store.LoadWatchSet(ctx, walletID)
+	require.NoError(t, err)
+	require.Contains(t, after.Outputs, db.WatchedOutput{
+		OutPoint: coin,
+		PkScript: addr.ScriptPubKey,
+	})
+}

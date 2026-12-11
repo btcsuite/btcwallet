@@ -882,8 +882,8 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 	backend.On("GetBlockHash", int64(testRescanTipTwo)).
 		Return(&hash2B, nil).Once()
 	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Twice()
-	backend.On("NotifySpent", mock.Anything).Return(nil).Twice()
+		Return(nil).Times(3)
+	backend.On("NotifySpent", mock.Anything).Return(nil).Times(3)
 
 	t.Cleanup(func() {
 		s.stopAccountRescan()
@@ -1499,8 +1499,10 @@ func TestAccountRescanRejectsStaleBatchAfterDisconnect(t *testing.T) {
 		Return([]chainhash.Hash{replHash}, nil).Once()
 	backend.On("GetBlocks", []chainhash.Hash{replHash}).
 		Return([]*wire.MsgBlock{replBlock}, nil).Once()
+	// The disconnect re-registers the watch set on the live subscription,
+	// in addition to the replacement batch commit.
 	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+		Return(nil).Twice()
 	backend.On("NotifySpent", mock.Anything).Return(nil).Once()
 
 	cleanupAccountRescan(t, s, ob.ev.sub, backend)
@@ -1754,8 +1756,10 @@ func TestAccountRescanPreservesSyncingOnCanonicalCommitAfterDisconnect(
 		Return([]*wire.MsgBlock{ob.fx.block1}, nil).Once()
 	backend.On("GetBlockHash", int64(1)).
 		Return(&ob.fx.hash1, nil).Once()
+	// The queued disconnect re-registers the watch set on the live
+	// subscription before the batch commit refreshes it again.
 	backend.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
-		Return(nil).Once()
+		Return(nil).Twice()
 	backend.On("NotifySpent", mock.Anything).Return(nil).Once()
 	expectBlock2DisconnectToFork1(
 		backend, ob.fx.hash1, ob.fx.block1.Header.Timestamp,
@@ -2160,6 +2164,15 @@ func TestAccountRescanApplyBatchErrAfterDisconnect(t *testing.T) {
 			).Run(func(mock.Arguments) {
 				currentWallet.SyncedTo = tipOne
 			}).Return(nil).Once()
+
+			// The disconnect re-registers the watch set on the
+			// live subscription.
+			store.On("LoadWatchSet", mock.Anything,
+				testRescanWalletID,
+			).Return(db.WatchSet{}, nil).Once()
+			backend.On("WatchAddrsFromTip",
+				mock.Anything, mock.Anything,
+			).Return(nil).Once()
 			store.On("ApplyScanBatch",
 				mock.Anything, mock.Anything,
 			).Return(tc.applyErr).Once()
