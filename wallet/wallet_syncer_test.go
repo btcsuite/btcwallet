@@ -2000,6 +2000,17 @@ func TestProcessRelevantTxUsesStore(t *testing.T) {
 		matchUnminedTxBatch(walletID, tx, addr, received),
 	).Return(nil).Once()
 
+	// The recorded payment is owned but has no inputs, so its branch adds
+	// no live watches.
+	store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+		WalletID: walletID,
+		Txid:     tx.TxHash(),
+	}).Return(&db.TxDetailInfo{
+		Hash:         tx.TxHash(),
+		Status:       db.TxStatusPublished,
+		OwnedOutputs: []db.TxOwnedOutput{{Index: 0, Amount: 1000}},
+	}, nil).Once()
+
 	// Act: Consume an unconfirmed transaction from MempoolTxns through the
 	// SQL processor event loop.
 	err = s.waitForEvent(t.Context())
@@ -2007,6 +2018,272 @@ func TestProcessRelevantTxUsesStore(t *testing.T) {
 	// Assert: The notification was written through the store batch API.
 	require.NoError(t, err)
 	store.AssertExpectations(t)
+}
+
+// TestProcessMempoolTxWatchesInputs verifies that recording an unconfirmed
+// payment to the wallet from the mempool stream watches its foreign inputs on
+// the active subscription, once per subscription. The watch lets a confirmed
+// competitor that spends the same coin reach the store while the wallet stays
+// live. Bitcoin Core answers a new outpoint watch by redelivering the mempool
+// spender, so a repeated delivery must not register the inputs again, while a
+// fresh subscription must.
+func TestProcessMempoolTxWatchesInputs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A real store and a payment that spends a coin the wallet
+	// does not own. Expect one input watch for each of two subscriptions.
+	w, client, script := subscriptionWallet(t)
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	tx := subscriptionTx(script, 31)
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Unix(123, 0))
+	require.NoError(t, err)
+
+	client.On("NotifySpent", []*wire.OutPoint{
+		&tx.TxIn[0].PreviousOutPoint,
+	}).Return(nil).Twice()
+
+	// Act: Deliver the transaction twice on one subscription, as Bitcoin
+	// Core's redelivery does, then once more after resubscribing.
+	attachTestSubscription(t, s, client)
+	require.NoError(t, s.processMempoolTx(t.Context(), rec))
+	require.NoError(t, s.processMempoolTx(t.Context(), rec))
+
+	s.closeSubscription()
+	attachTestSubscription(t, s, client)
+	require.NoError(t, s.processMempoolTx(t.Context(), rec))
+
+	// Assert: Each subscription registered the input exactly once.
+	client.AssertNumberOfCalls(t, "NotifySpent", 2)
+}
+
+// spendTx returns an unmined transaction that spends ins and pays value to
+// script.
+func spendTx(script []byte, ins ...wire.OutPoint) *wire.MsgTx {
+	tx := wire.NewMsgTx(2)
+	for i := range ins {
+		tx.AddTxIn(wire.NewTxIn(&ins[i], nil, nil))
+	}
+
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: script})
+
+	return tx
+}
+
+// processMempoolTxs records each tx through the mempool path.
+func processMempoolTxs(t *testing.T, s *syncer, txs ...*wire.MsgTx) {
+	t.Helper()
+
+	for _, tx := range txs {
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Unix(123, 0))
+		require.NoError(t, err)
+		require.NoError(t, s.processMempoolTx(t.Context(), rec))
+	}
+}
+
+// TestProcessMempoolTxBoundsReplacementChain verifies that a chain of
+// replacements off a watched foreign input does not extend the live watch set.
+// Each hop spends the previous hop's extra coin plus a fresh one and pays the
+// payer, so it has no wallet-adjacent input and is recorded only because it
+// spends a watched one. If every recorded hop had its inputs watched, the next
+// hop would be delivered and recorded in turn, and the earlier hops would stay
+// eligible and be rebroadcast although they never change a coin's status.
+func TestProcessMempoolTxBoundsReplacementChain(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A payment to the wallet that spends a foreign coin, and 20
+	// replacement hops that pay a foreign script.
+	const hops = 20
+
+	w, client, script := subscriptionWallet(t)
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	payerScript := []byte{0x51}
+	coin := func(i uint32) wire.OutPoint {
+		return wire.OutPoint{Hash: chainhash.Hash{2}, Index: i}
+	}
+
+	payment := spendTx(script, coin(0))
+	client.On("NotifySpent", []*wire.OutPoint{
+		&payment.TxIn[0].PreviousOutPoint,
+	}).Return(nil).Once()
+
+	attachTestSubscription(t, s, client)
+
+	// Act: Record the payment, then every hop.
+	processMempoolTxs(t, s, payment)
+
+	for i := uint32(1); i <= hops; i++ {
+		processMempoolTxs(t, s, spendTx(payerScript, coin(i-1), coin(i)))
+	}
+
+	// Assert: Only the payment's input was registered live, and the stored
+	// watch set holds the payment's credit and its one foreign input.
+	client.AssertNumberOfCalls(t, "NotifySpent", 1)
+
+	watches, err := w.store.LoadWatchSet(t.Context(), w.id)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []db.WatchedOutput{
+		{OutPoint: wire.OutPoint{Hash: payment.TxHash()}, PkScript: script},
+		{OutPoint: coin(0)},
+	}, watches.Outputs)
+}
+
+// watchedForeignOutPoints returns the outpoints in LoadWatchSet excluding the
+// given wallet credits.
+func watchedForeignOutPoints(t *testing.T, w *Wallet,
+	credits ...wire.OutPoint) map[wire.OutPoint]struct{} {
+
+	t.Helper()
+
+	watches, err := w.store.LoadWatchSet(t.Context(), w.id)
+	require.NoError(t, err)
+
+	stored := make(map[wire.OutPoint]struct{}, len(watches.Outputs))
+	for _, output := range watches.Outputs {
+		if !slices.Contains(credits, output.OutPoint) {
+			stored[output.OutPoint] = struct{}{}
+		}
+	}
+
+	return stored
+}
+
+// TestProcessMempoolTxWatchesOwnedAncestors verifies that a payment to the
+// wallet that spends a recorded unmined competitor also watches the
+// competitor's foreign inputs. The payer first pays the wallet with t0 {A, B2},
+// replaces it with d1 {A, B1}, and then pays the wallet again from d1's change
+// with t3. If B1 is never watched, a confirmed spend of B1 that kills d1 and t3
+// is not delivered, and t3 stays a phantom coin.
+func TestProcessMempoolTxWatchesOwnedAncestors(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The three transactions of the trace.
+	w, client, script := subscriptionWallet(t)
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	coinA := wire.OutPoint{Hash: chainhash.Hash{3}, Index: 0}
+	coinB1 := wire.OutPoint{Hash: chainhash.Hash{3}, Index: 1}
+	coinB2 := wire.OutPoint{Hash: chainhash.Hash{3}, Index: 2}
+
+	t0 := spendTx(script, coinA, coinB2)
+	d1 := spendTx([]byte{0x51}, coinA, coinB1)
+	d1Change := wire.OutPoint{Hash: d1.TxHash()}
+	t3 := spendTx(script, d1Change)
+
+	client.On("NotifySpent", []*wire.OutPoint{&coinA, &coinB2}).
+		Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&d1Change, &coinB1}).
+		Return(nil).Once()
+
+	attachTestSubscription(t, s, client)
+
+	// Act: Record the payment, its replacement, and the second payment.
+	processMempoolTxs(t, s, t0, d1, t3)
+
+	// Assert: The replacement alone registered nothing, and the second
+	// payment registered its own input plus the replacement's B1.
+	client.AssertNumberOfCalls(t, "NotifySpent", 2)
+
+	stored := watchedForeignOutPoints(
+		t, w, wire.OutPoint{Hash: t0.TxHash()},
+		wire.OutPoint{Hash: t3.TxHash()},
+	)
+	require.Equal(t, stored, s.liveOutPoints)
+	require.Contains(t, stored, coinB1)
+}
+
+// TestProcessMempoolTxWatchesOutOfOrderOwnedAncestor verifies that when an
+// owned child payment arrives from the mempool stream before its recorded
+// foreign parent, the parent's other foreign input is still registered once
+// the parent arrives so live watches match LoadWatchSet.
+func TestProcessMempoolTxWatchesOutOfOrderOwnedAncestor(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a payment spending coinA, a foreign competitor parent
+	// spending coinA and coinB1, and a second wallet payment spending the
+	// parent's change output.
+	w, client, script := subscriptionWallet(t)
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	coinA := wire.OutPoint{Hash: chainhash.Hash{4}, Index: 0}
+	coinB1 := wire.OutPoint{Hash: chainhash.Hash{4}, Index: 1}
+
+	payment := spendTx(script, coinA)
+	parent := spendTx([]byte{0x51}, coinA, coinB1)
+	parentOut := wire.OutPoint{Hash: parent.TxHash()}
+	child := spendTx(script, parentOut)
+
+	client.On("NotifySpent", []*wire.OutPoint{&coinA}).Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&parentOut}).Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&coinB1}).Return(nil).Once()
+
+	attachTestSubscription(t, s, client)
+
+	// Act: Deliver the owned child before its unmined foreign parent.
+	processMempoolTxs(t, s, payment, child, parent)
+
+	// Assert: Both the persisted watch set and the live watch set include
+	// coinB1, and NotifySpent was called once for each new foreign input.
+	client.AssertNumberOfCalls(t, "NotifySpent", 3)
+
+	stored := watchedForeignOutPoints(
+		t, w, wire.OutPoint{Hash: payment.TxHash()},
+		wire.OutPoint{Hash: child.TxHash()},
+	)
+	require.Equal(t, stored, s.liveOutPoints)
+	require.Contains(t, stored, coinB1)
+}
+
+// TestProcessMempoolTxSkipsForeignParentOfInvalidatedChild verifies that a
+// late foreign parent does not inherit a stale liveOutPoints watch from an
+// already-invalidated owned child.
+func TestProcessMempoolTxSkipsForeignParentOfInvalidatedChild(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record a payment spending coinA and an owned child spending
+	// parentOut, then invalidate the child before parent arrives.
+	w, client, script := subscriptionWallet(t)
+	s, ok := w.sync.(*syncer)
+	require.True(t, ok)
+
+	coinA := wire.OutPoint{Hash: chainhash.Hash{5}, Index: 0}
+	coinB := wire.OutPoint{Hash: chainhash.Hash{5}, Index: 1}
+
+	payment := spendTx(script, coinA)
+	parent := spendTx([]byte{0x51}, coinA, coinB)
+	parentOut := wire.OutPoint{Hash: parent.TxHash()}
+	child := spendTx(script, parentOut)
+
+	client.On("NotifySpent", []*wire.OutPoint{&coinA}).Return(nil).Once()
+	client.On("NotifySpent", []*wire.OutPoint{&parentOut}).Return(nil).Once()
+
+	attachTestSubscription(t, s, client)
+	processMempoolTxs(t, s, payment, child)
+
+	err := w.store.InvalidateUnminedTx(t.Context(),
+		db.InvalidateUnminedTxParams{
+			WalletID: w.id,
+			Txid:     child.TxHash(),
+		})
+	require.NoError(t, err)
+
+	// Act: Deliver the late foreign parent after its owned child is gone.
+	processMempoolTxs(t, s, parent)
+
+	// Assert: Neither the store's watch set nor liveOutPoints includes
+	// coinB, and no extra NotifySpent call occurred for parent.
+	client.AssertNumberOfCalls(t, "NotifySpent", 2)
+
+	stored := watchedForeignOutPoints(
+		t, w, wire.OutPoint{Hash: payment.TxHash()},
+	)
+	require.NotContains(t, stored, coinB)
+	require.NotContains(t, s.liveOutPoints, coinB)
 }
 
 // TestProcessRelevantTxPreservesUnminedMetadata verifies that a mempool echo
@@ -10156,8 +10433,10 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 	fundingTx.AddTxOut(wire.NewTxOut(10_000, watchScript))
 
 	coin := wire.OutPoint{Hash: fundingTx.TxHash(), Index: 0}
+	foreignIn := wire.OutPoint{Hash: chainhash.Hash{0xbb}, Index: 0}
 	spendTx := wire.NewMsgTx(wire.TxVersion)
 	spendTx.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	spendTx.AddTxIn(wire.NewTxIn(&foreignIn, nil, nil))
 	spendTx.AddTxOut(wire.NewTxOut(9_000, []byte{0x51}))
 
 	require.NoError(t, store.ApplyScanBatch(ctx, db.ScanBatchParams{
@@ -10205,10 +10484,15 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 		"WatchAddrs", mock.Anything, []address.Address{watchAddr},
 	).Return(nil).Once()
 	ev.sub.On(
-		"WatchOutputs", mock.Anything, []chain.WatchedOutput{{
-			OutPoint: coin,
-			PkScript: watchScript,
-		}},
+		"WatchOutputs", mock.Anything, []chain.WatchedOutput{
+			{
+				OutPoint: coin,
+				PkScript: watchScript,
+			},
+			{
+				OutPoint: foreignIn,
+			},
+		},
 	).Return(nil).Once()
 
 	forkHeader := &wire.BlockHeader{
@@ -10236,8 +10520,9 @@ func TestSyncerDisconnectBlockRefreshesLiveWatches(t *testing.T) {
 		Time:  orphan.Timestamp,
 	})
 
-	// Assert: The rewind succeeded and re-registered the restored coin and
-	// its script via WatchOutputs (verified on cleanup).
+	// Assert: The rewind succeeded and re-registered the restored coin
+	// (with its script) and the rewound spend's foreign input via
+	// WatchOutputs (verified on cleanup).
 	require.NoError(t, err)
 }
 
