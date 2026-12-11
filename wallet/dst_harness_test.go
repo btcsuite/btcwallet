@@ -78,7 +78,21 @@ const (
 	faultQuietReorg
 	faultDupConnect
 
-	faultAll uint16 = 1<<13 - 1
+	// faultReplace replaces incoming payments in the mempool, relays
+	// txns a block or replacement evicted, and delays mempool acceptance
+	// verdicts until the chain may have moved.
+	faultReplace
+
+	// faultExternal publishes wallet-authored txns, funded by
+	// CreateTransaction or FundPsbt, through the backend instead of
+	// Broadcast.
+	faultExternal
+
+	// faultPruned turns the backend into a pruned node whose block
+	// fetches fall back to peers that can fail.
+	faultPruned
+
+	faultAll uint16 = 1<<16 - 1
 )
 
 // dstMode is a production configuration: store backend and scan method.
@@ -1219,6 +1233,12 @@ func (r *dstRun) applyOp(b byte) error {
 		r.opReorg(1+arg%4, arg/4)
 
 	case 6:
+		if r.enabled(faultReplace) && r.rng.IntN(2) == 0 {
+			r.opReplace(arg)
+
+			return nil
+		}
+
 		if !r.enabled(faultConflict) {
 			r.mine(1, nil)
 			r.record("mine 1 (conflict off)")
@@ -1246,7 +1266,15 @@ func (r *dstRun) applyOp(b byte) error {
 		}
 
 		if arg%2 == 1 {
-			r.opStall(arg / 2)
+			r.opStall(dstStallMethods[arg/2%len(dstStallMethods)])
+
+			return nil
+		}
+
+		// A late acceptance verdict can make the wallet act on a
+		// rebroadcast refusal after the block behind it is gone.
+		if arg >= 8 && r.enabled(faultReplace) {
+			r.opStall("TestMempoolAccept")
 
 			return nil
 		}
@@ -1306,6 +1334,18 @@ func (r *dstRun) applyOp(b byte) error {
 			on := r.chain.rawTxForBlocks
 			r.chain.mu.Unlock()
 			r.record("rawtx for blocks %v", on)
+
+			return nil
+		}
+
+		if r.enabled(faultReplace) && arg%4 == 2 {
+			r.opRelay(arg / 4)
+
+			return nil
+		}
+
+		if r.enabled(faultReplace) && arg%4 == 0 && arg >= 8 {
+			r.opExpire(arg / 4)
 
 			return nil
 		}
@@ -1643,6 +1683,148 @@ func (r *dstRun) opDoubleSpend(arg int) {
 		winner.TxHash().String()[:8])
 }
 
+// opReplace replaces an incoming payment in the mempool, as its sender does
+// with an RBF fee bump that pays the same script a little less, or with a
+// cancel that pays an outside script. The victim and its descendants leave
+// the mempool, and the replacement reaches the wallet only if it pays a
+// watched script or spends a watched outpoint, such as the foreign input of a
+// recorded payment (btcwallet#1632).
+func (r *dstRun) opReplace(arg int) {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	var victims []*wire.MsgTx
+	for _, tx := range r.chain.mempool {
+		in := tx.TxIn[0].PreviousOutPoint
+		if in.Hash[0] == simFaucetTag && in.Hash[1] == simFaucetTag {
+			victims = append(victims, tx)
+		}
+	}
+
+	if len(victims) == 0 {
+		r.recordLocked("replace: no incoming payment in the mempool")
+
+		return
+	}
+
+	victim := victims[arg%len(victims)]
+
+	script, value := dstExternalScript, int64(30_000*(1+arg))
+	if arg%2 == 1 {
+		script = victim.TxOut[0].PkScript
+		value = max(victim.TxOut[0].Value-5_000, 10_000)
+	}
+
+	replacement := depositTx(victim.TxIn[0].PreviousOutPoint, script, value)
+	replacement.TxIn[0].Sequence = victim.TxIn[0].Sequence - 3
+
+	if r.chain.mempoolIndex(replacement.TxHash()) >= 0 {
+		r.recordLocked("replace: replacement already in the mempool")
+
+		return
+	}
+
+	r.chain.evict([]*wire.MsgTx{replacement})
+	r.chain.addMempool(replacement)
+	r.recordLocked("replace %v by %v bump=%v",
+		victim.TxHash().String()[:8],
+		replacement.TxHash().String()[:8], arg%2 == 1)
+}
+
+// opRelay returns a tx the backend once knew, which a block or a replacement
+// evicted, to the mempool if it is valid again, as a peer that still holds it
+// does after a reorg. Wallet-authored txns that the wallet invalidated are
+// among the candidates.
+func (r *dstRun) opRelay(arg int) {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	var candidates []*wire.MsgTx
+	for _, tx := range r.chain.txns {
+		if blockchain.IsCoinBaseTx(tx) {
+			continue
+		}
+
+		if r.chain.acceptReason(tx) == "" {
+			candidates = append(candidates, tx)
+		}
+	}
+
+	if len(candidates) == 0 {
+		r.recordLocked("relay: nothing to relay")
+
+		return
+	}
+
+	// Map order is random, so pick from a sorted list.
+	slices.SortFunc(candidates, func(a, b *wire.MsgTx) int {
+		ah, bh := a.TxHash(), b.TxHash()
+		return bytes.Compare(ah[:], bh[:])
+	})
+
+	tx := candidates[arg%len(candidates)]
+	r.chain.addMempool(tx)
+	r.recordLocked("relay %v", tx.TxHash().String()[:8])
+}
+
+// opExpire drops a mempool tx and its descendants without a notification, as
+// a backend does when a tx expires or falls below its mempool size limit. A
+// replaced tx that was refused while this one held its inputs can then be
+// relayed again.
+func (r *dstRun) opExpire(arg int) {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	if len(r.chain.mempool) == 0 {
+		r.recordLocked("expire: mempool empty")
+
+		return
+	}
+
+	// Arrival order depends on rebroadcast map order, so pick by txid.
+	pool := slices.Clone(r.chain.mempool)
+	slices.SortFunc(pool, func(a, b *wire.MsgTx) int {
+		ah, bh := a.TxHash(), b.TxHash()
+		return bytes.Compare(ah[:], bh[:])
+	})
+
+	victim := pool[arg%len(pool)]
+	txid := victim.TxHash()
+
+	removed := map[chainhash.Hash]struct{}{txid: {}}
+	for changed := true; changed; {
+		changed = false
+
+		kept := r.chain.mempool[:0]
+		for _, tx := range r.chain.mempool {
+			drop := false
+			if _, ok := removed[tx.TxHash()]; ok {
+				drop = true
+			}
+
+			for _, in := range tx.TxIn {
+				if _, ok := removed[in.PreviousOutPoint.Hash]; ok {
+					drop = true
+				}
+			}
+
+			if drop {
+				removed[tx.TxHash()] = struct{}{}
+				changed = changed || tx.TxHash() != txid
+
+				continue
+			}
+
+			kept = append(kept, tx)
+		}
+
+		r.chain.mempool = kept
+	}
+
+	r.recordLocked("expire %v and %d descendants", txid.String()[:8],
+		len(removed)-1)
+}
+
 // dstStallMethods are the RPCs a stall op can gate.
 var dstStallMethods = []string{
 	"*", "GetBestBlock", "GetBlockHashes", "GetBlocks", "GetCFilters",
@@ -1650,18 +1832,21 @@ var dstStallMethods = []string{
 }
 
 // opStall releases an armed gate, or arms one on the next matching RPC.
-func (r *dstRun) opStall(arg int) {
+func (r *dstRun) opStall(method string) {
 	r.chain.mu.Lock()
 	armed := r.chain.stall != nil
 	r.chain.mu.Unlock()
 
 	if armed {
-		r.record("stall release hit=%v", r.chain.releaseStall())
+		r.chain.mu.Lock()
+		gated := r.chain.stall.method
+		r.chain.mu.Unlock()
+
+		r.record("stall release %s hit=%v", gated,
+			r.chain.releaseStall())
 
 		return
 	}
-
-	method := dstStallMethods[arg%len(dstStallMethods)]
 
 	r.chain.mu.Lock()
 	r.chain.stall = &simStall{method: method, release: make(chan struct{})}
@@ -2066,13 +2251,19 @@ func (c *simChain) flushRaw() bool {
 
 // evictConfirmed removes b's txns, their conflicts, and the descendants of
 // conflicts from the mempool. Caller holds c.mu.
+func (c *simChain) evictConfirmed(b *simBlock) {
+	c.evict(b.msg.Transactions)
+}
+
+// evict removes txns, the mempool txns that conflict with them, and the
+// descendants of those conflicts from the mempool. Caller holds c.mu.
 //
 //nolint:cyclop // Descendant eviction walks the mempool to a fixpoint.
-func (c *simChain) evictConfirmed(b *simBlock) {
+func (c *simChain) evict(txns []*wire.MsgTx) {
 	spent := make(map[wire.OutPoint]chainhash.Hash)
 
 	confirmed := make(map[chainhash.Hash]struct{})
-	for _, tx := range b.msg.Transactions {
+	for _, tx := range txns {
 		txid := tx.TxHash()
 
 		confirmed[txid] = struct{}{}

@@ -57,18 +57,18 @@ var (
 // dstCorpus holds smoke seeds and the regression seeds of fixed bugs.
 var dstCorpus = []string{
 	// Smoke: an address, deposits through the mempool and a block.
-	"00ffff0001020103",
-	"02ffff0001020103",
+	"00ff1f0001020103",
+	"02ff1f0001020103",
 
 	// A 140-block burst overflows the block buffer and must not stop
 	// the wallet (btcwallet#1627).
-	"adff30bad7f5cccea1bc89",
+	"adff10bad7f5cccea1bc89",
 
 	// A delayed mempool notification for a wallet send that lost to a
 	// confirmed double spend of its wallet input must not reinsert it on
 	// kvdb (btcwallet#1625): a hand-written seed and the swarm's.
-	"00ffff00030208040602",
-	"ec34cb39e29bb2346e1aa2f306220880e6f0c6273d435072d39be5f4e85637620" +
+	"00140000030208040602",
+	"ec340b39e29bb2346e1aa2f306220880e6f0c6273d435072d39be5f4e85637620" +
 		"f976642487d",
 
 	// The same late loser with a sender-owned input, excused on kvdb.

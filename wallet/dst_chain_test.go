@@ -169,6 +169,27 @@ func (c *simChain) stallPoint(method string) {
 	<-g.release
 }
 
+// stallReply blocks the caller if the armed gate names method exactly. It
+// models a reply the backend computed and then delivered late, so the caller
+// acts on a verdict that may be stale by the time it arrives. A "*" gate does
+// not match. It must be called without c.mu held.
+func (c *simChain) stallReply(method string) {
+	c.mu.Lock()
+
+	g := c.stall
+	if g == nil || g.hit || g.method != method {
+		c.mu.Unlock()
+
+		return
+	}
+
+	g.hit = true
+
+	c.mu.Unlock()
+
+	<-g.release
+}
+
 // releaseStall opens and clears any armed gate. It reports whether a caller
 // was blocked on it.
 func (c *simChain) releaseStall() bool {
@@ -608,6 +629,12 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 			RejectReason: reason,
 		}
 	}
+
+	c.mu.Unlock()
+
+	// The verdict is fixed now; a stalled reply delivers it after the
+	// chain may have moved, as a slow RPC round trip can.
+	c.stallReply("TestMempoolAccept")
 
 	return results, nil
 }
