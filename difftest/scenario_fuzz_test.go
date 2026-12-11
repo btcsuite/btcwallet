@@ -1038,9 +1038,34 @@ func (f *fuzzer) sendBoth(args map[string]any) {
 		return
 	}
 
+	// Both wallets sign the same transaction, and with new's 65-byte
+	// signatures the two copies differ in witness, so whichever reaches
+	// btcd second is turned away as a double spend.
+	doubleSpent := func(r *reply) bool {
+		return slices.Contains(r.Classes, "lnwallet.ErrDoubleSpend") ||
+			slices.Contains(r.Classes, "chain.ErrMempoolConflict")
+	}
+	if (oldR.OK && !newR.OK && doubleSpent(newR)) ||
+		(newR.OK && !oldR.OK && doubleSpent(oldR)) {
+
+		f.p.mu.Lock()
+		f.p.divergences = append(f.p.divergences, divergence{
+			Step: step, Op: "send_outputs", Args: args,
+			Old: oldR, New: newR, Waiver: secondCopyReason,
+		})
+		f.p.mu.Unlock()
+
+		return
+	}
+
 	f.p.compareNorm(step, "send_outputs", args, oldR, newR,
 		lowFeeSendReason+"; "+sigHashAllReason, normSentTx)
 }
+
+// secondCopyReason explains a low fee send that succeeds on one wallet.
+const secondCopyReason = "harness: both wallets publish their own " +
+	"signature of the same transaction, and btcd rejects the second " +
+	"copy as a double spend"
 
 // sigHashAllReason explains why the signed transactions of the two
 // wallets differ in size.
