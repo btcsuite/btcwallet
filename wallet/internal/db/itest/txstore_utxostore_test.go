@@ -3,6 +3,7 @@
 package itest
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -4248,24 +4249,34 @@ func TestListOutputsToWatchBareMultisigUsesOutputScript(t *testing.T) {
 
 	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 	require.NoError(t, err)
-	require.Len(t, utxos, 1)
+
+	// The unmined funding transaction's foreign input is watched beside
+	// the credit, so index the result by outpoint.
+	scripts := make(map[wire.OutPoint][]byte, len(utxos))
+	for _, utxo := range utxos {
+		scripts[utxo.OutPoint] = utxo.PkScript
+	}
+
+	require.Len(t, scripts, 2)
 
 	outPoint := wire.OutPoint{Hash: tx.TxHash(), Index: 0}
-	require.Equal(t, outPoint, utxos[0].OutPoint)
+	require.Contains(t, scripts, tx.TxIn[0].PreviousOutPoint)
+	require.Contains(t, scripts, outPoint)
 
 	// The watch script must be the on-chain multisig output script, not the
 	// member address's own script that the UTXO row resolves to.
-	require.Equal(t, multiSigScript, utxos[0].PkScript)
-	require.NotEqual(t, memberScript, utxos[0].PkScript)
+	require.Equal(t, multiSigScript, scripts[outPoint])
+	require.NotEqual(t, memberScript, scripts[outPoint])
 
 	// LoadWatchSet must return the same on-chain multisig output script so
-	// live Neutrino spend watches match compact block filters.
+	// live Neutrino spend watches match compact block filters, beside the
+	// unmined transaction's scriptless foreign input.
 	watches, err := store.LoadWatchSet(t.Context(), walletID)
 	require.NoError(t, err)
-	require.Equal(t, []db.WatchedOutput{{
-		OutPoint: outPoint,
-		PkScript: multiSigScript,
-	}}, watches.Outputs)
+	require.ElementsMatch(t, []db.WatchedOutput{
+		{OutPoint: outPoint, PkScript: multiSigScript},
+		{OutPoint: tx.TxIn[0].PreviousOutPoint},
+	}, watches.Outputs)
 }
 
 // TestListOutputsToWatchExcludesNoChainSync verifies recovery keeps eligible
@@ -4324,11 +4335,15 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		Hash: tx.TxHash(), Index: 1,
 	}))
 
-	// Both reads should retain only the first credit. The combined read
-	// also returns that credit's address script.
+	// Both reads should retain only the first credit, beside the unmined
+	// transaction's foreign input. The combined read also returns that
+	// credit's address script.
 	expectedPoint := wire.OutPoint{
 		Hash:  tx.TxHash(),
 		Index: 0,
+	}
+	expectedPoints := []wire.OutPoint{
+		expectedPoint, tx.TxIn[0].PreviousOutPoint,
 	}
 
 	t.Run("ListOutputsToWatch", func(t *testing.T) {
@@ -4336,9 +4351,14 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 		require.NoError(t, err)
 
-		// Assert: The recovery list retains only the eligible credit.
-		require.Len(t, utxos, 1)
-		require.Equal(t, expectedPoint, utxos[0].OutPoint)
+		// Assert: The recovery list retains only the eligible credit
+		// and the foreign input.
+		points := make([]wire.OutPoint, 0, len(utxos))
+		for _, utxo := range utxos {
+			points = append(points, utxo.OutPoint)
+		}
+
+		require.ElementsMatch(t, expectedPoints, points)
 	})
 
 	t.Run("LoadWatchSet", func(t *testing.T) {
@@ -4351,11 +4371,63 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		// survive the combined read, and the outpoint carries the
 		// script it pays so Neutrino can watch its spend.
 		require.Equal(t, [][]byte{outputs[0].PkScript}, watches.AddressScripts)
-		require.Equal(t, []db.WatchedOutput{{
-			OutPoint: expectedPoint,
-			PkScript: outputs[0].PkScript,
-		}}, watches.Outputs)
+		require.ElementsMatch(t, []db.WatchedOutput{
+			{OutPoint: expectedPoint, PkScript: outputs[0].PkScript},
+			{OutPoint: tx.TxIn[0].PreviousOutPoint},
+		}, watches.Outputs)
 	})
+}
+
+// TestWatchReadsExcludeNoChainSyncOnlyForeignInput verifies that an unmined tx
+// credited exclusively to a NoChainSync account does not seed the owned branch
+// or leak its foreign inputs into LoadWatchSet or ListOutputsToWatch.
+func TestWatchReadsExcludeNoChainSyncOnlyForeignInput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create only a NoChainSync account and record an unmined tx
+	// spending a foreign outpoint and crediting that excluded account.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-watch-no-chain-sync-only")
+
+	_, err := store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			WalletID:    walletID,
+			Scope:       db.KeyScopeBIP0084,
+			Name:        "excluded",
+			NoChainSync: true,
+		}, SpendableDeriveFn(),
+	)
+	require.NoError(t, err)
+
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "excluded", false,
+	)
+
+	tx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{wire.NewTxOut(5000, addr.ScriptPubKey)},
+	)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       tx,
+		Received: time.Unix(1710004500, 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	// Act: Read both the live watch set and the recovery outputs list.
+	watches, err := store.LoadWatchSet(t.Context(), walletID)
+	require.NoError(t, err)
+
+	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
+	require.NoError(t, err)
+
+	// Assert: Neither watch read includes the opted-out credit or its
+	// foreign input.
+	require.Empty(t, watches.AddressScripts)
+	require.Empty(t, watches.Outputs)
+	require.Empty(t, utxos)
 }
 
 // TestLoadWatchSetExcludesIneligibleOutputs verifies that a confirmed
@@ -4421,15 +4493,30 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 	require.NoError(t, err)
 	setTxStatus(t, store, walletID, ancestor.TxHash(), db.TxStatusFailed)
 
+	// The fixture's funding transaction is still unmined, so its foreign
+	// input stays watched. The failed ancestor and its ineligible child are
+	// not live claimants, so neither of their inputs is watched.
+	fundingInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     funding[0].Hash,
+	})
+	require.NoError(t, err)
+
+	var fundingTx wire.MsgTx
+
+	err = fundingTx.Deserialize(bytes.NewReader(fundingInfo.SerializedTx))
+	require.NoError(t, err)
+
 	// Act: Read the combined watch set after both exclusions are persisted.
 	watches, err := store.LoadWatchSet(t.Context(), walletID)
 	require.NoError(t, err)
 
 	// Assert: The exact result detects either unexpected outpoint and also
 	// ensures that the eligible sibling credit stays watched.
-	require.Len(t, watches.Outputs, 1)
-	require.Equal(t, funding[0], watches.Outputs[0].OutPoint)
-	require.NotEmpty(t, watches.Outputs[0].PkScript)
+	require.ElementsMatch(t, []db.WatchedOutput{
+		{OutPoint: funding[0], PkScript: credit.PkScript},
+		{OutPoint: fundingTx.TxIn[0].PreviousOutPoint},
+	}, watches.Outputs)
 }
 
 // TestApplyTxBatchChildBeforeParent checks that caller order does not change

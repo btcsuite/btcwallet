@@ -6,6 +6,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/walletdb"
@@ -99,21 +100,9 @@ func (s *Store) LoadWatchSet(ctx context.Context, _ uint32) (db.WatchSet,
 			return errMissingTxmgrNamespace
 		}
 
-		credits, err := s.txStore.OutputsToWatch(txns)
-		if err != nil {
-			return fmt.Errorf("read watch outputs: %w", err)
-		}
+		watches.Outputs, err = s.watchOutputs(txns)
 
-		for _, credit := range credits {
-			watches.Outputs = append(
-				watches.Outputs, db.WatchedOutput{
-					OutPoint: credit.OutPoint,
-					PkScript: credit.PkScript,
-				},
-			)
-		}
-
-		return nil
+		return err
 	}, func() {
 		// Both interest lists must come from the successful attempt.
 		watches = db.WatchSet{}
@@ -123,4 +112,44 @@ func (s *Store) LoadWatchSet(ctx context.Context, _ uint32) (db.WatchSet,
 	}
 
 	return watches, nil
+}
+
+// watchOutputs returns the credits to watch (with their output scripts)
+// followed by the foreign inputs of the owned branch of unmined transactions
+// (with nil PkScript). A confirmed competitor that spends a foreign input is
+// then delivered and removes the unmined claimant. Competing claimants can
+// share an input, so each input outpoint is returned once.
+func (s *Store) watchOutputs(ns walletdb.ReadBucket) ([]db.WatchedOutput,
+	error) {
+
+	credits, err := s.txStore.OutputsToWatch(ns)
+	if err != nil {
+		return nil, fmt.Errorf("read watch outputs: %w", err)
+	}
+
+	inputs, err := s.unminedForeignInputs(ns, credits)
+	if err != nil {
+		return nil, fmt.Errorf("read watch inputs: %w", err)
+	}
+
+	outputs := make([]db.WatchedOutput, 0, len(credits)+len(inputs))
+	for _, credit := range credits {
+		outputs = append(outputs, db.WatchedOutput{
+			OutPoint: credit.OutPoint,
+			PkScript: credit.PkScript,
+		})
+	}
+
+	seen := make(map[wire.OutPoint]struct{}, len(inputs))
+	for _, txIn := range inputs {
+		op := txIn.PreviousOutPoint
+		if _, ok := seen[op]; ok {
+			continue
+		}
+
+		seen[op] = struct{}{}
+		outputs = append(outputs, db.WatchedOutput{OutPoint: op})
+	}
+
+	return outputs, nil
 }
