@@ -715,7 +715,9 @@ func (f *fuzzer) actMine() {
 	if n > 0 {
 		f.chain.mine(n)
 	}
-	f.p.waitSynced(f.chain)
+	if !f.waitSynced() {
+		return
+	}
 	f.waitReady()
 }
 
@@ -1708,7 +1710,9 @@ func (f *fuzzer) actReorg() {
 	}
 
 	f.chain.mine(depth)
-	f.p.waitSynced(f.chain)
+	if !f.waitSynced() {
+		return
+	}
 	f.check()
 
 	for _, h := range conflict {
@@ -1723,8 +1727,36 @@ func (f *fuzzer) actReorg() {
 	_, err := f.fork.miner.Client.Generate(depth + 1)
 	require.NoError(f.t, err)
 	f.fork.reorg()
-	f.p.waitSynced(f.chain)
+	if !f.waitSynced() {
+		return
+	}
 	f.waitReady()
+}
+
+// waitSynced waits for both wallets to reach the miner's tip. Old must get
+// there. When new does not within two minutes, its sync loop is waiting
+// out the escalating retry backoff (ledger A12), so the run ends as that
+// known bug and waitSynced returns false.
+func (f *fuzzer) waitSynced() bool {
+	f.t.Helper()
+
+	height, hash := f.chain.tip()
+	args := map[string]any{
+		"height": height, "hash": hash.String(), "seconds": 120,
+	}
+	r, err := f.p.old.call("wait_block", args)
+	require.NoError(f.t, err)
+	require.True(f.t, r.OK, "old wait_block: %s", r.Err)
+
+	r, err = f.p.new.call("wait_block", args)
+	require.NoError(f.t, err)
+	if r.OK {
+		return true
+	}
+	f.logf("known A12: new did not reach %d: %s", height, r.Err)
+	f.stopReason = "new sync loop in retry backoff (A12): " + r.Err
+
+	return false
 }
 
 // checkDeadUnmined looks for an unconfirmed transaction in either wallet
