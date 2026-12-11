@@ -1039,7 +1039,40 @@ func (f *fuzzer) sendBoth(args map[string]any) {
 	}
 
 	f.p.compareNorm(step, "send_outputs", args, oldR, newR,
-		lowFeeSendReason, normStripWitness)
+		lowFeeSendReason+"; "+sigHashAllReason, normSentTx)
+}
+
+// sigHashAllReason explains why the signed transactions of the two
+// wallets differ in size.
+const sigHashAllReason = "behavior change (fuzz F14): new lnd signs " +
+	"wallet P2TR key-spend inputs with an explicit SIGHASH_ALL " +
+	"(lnwallet/btcwallet/btcwallet.go signAuthoredTx), a 65-byte " +
+	"signature, where old used SIGHASH_DEFAULT and 64 bytes"
+
+// normSentTx compares a sent transaction without its witness data,
+// signature sizes or weight, the differences lowFeeSendReason and
+// sigHashAllReason describe.
+func normSentTx(v any) any {
+	m, ok := normStripWitness(v).(map[string]any)
+	if !ok {
+		return v
+	}
+	delete(m, "vsize_x4")
+	ins, _ := m["inputs"].([]any)
+	for _, in := range ins {
+		im, ok := in.(map[string]any)
+		if !ok {
+			continue
+		}
+		wit, _ := im["witness"].([]any)
+		for i, w := range wit {
+			if w == "schnorr[65]" {
+				wit[i] = "schnorr[64]"
+			}
+		}
+	}
+
+	return m
 }
 
 // lowFeeSendReason explains normStripWitness.
