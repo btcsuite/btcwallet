@@ -407,7 +407,9 @@ func (c *BitcoindClient) NotifySpent(outPoints []*wire.OutPoint) error {
 	_ = c.NotifyBlocks()
 
 	// Now we do a quick check in current mempool to see if we already have
-	// txes that spends the given outpoints.
+	// txes that spends the given outpoints. A tx that spends several of
+	// them is fetched and delivered only once.
+	seen := make(map[chainhash.Hash]struct{})
 	for _, op := range outPoints {
 		op := op
 
@@ -417,6 +419,12 @@ func (c *BitcoindClient) NotifySpent(outPoints []*wire.OutPoint) error {
 			// Nothing found, continue to check the next.
 			continue
 		}
+
+		if _, ok := seen[txid]; ok {
+			continue
+		}
+
+		seen[txid] = struct{}{}
 
 		// Found the tx that spends the input, now we fetch the raw tx
 		// and send notification.
