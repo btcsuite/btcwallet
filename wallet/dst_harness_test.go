@@ -1541,13 +1541,24 @@ func (r *dstRun) opReorg(depth, extra int) {
 	}
 
 	// A quiet reorg reports the new branch without disconnecting the
-	// old one, as a subscription created mid-reorg or a source that
-	// skips stale blocks does. The syncer handles it by exiting live mode.
-	quiet := r.enabled(faultQuietReorg) && r.rng.IntN(2) == 0
+	// old one, as a subscription created mid-reorg does. A skipping
+	// reorg also drops the new branch's events at or below the old tip,
+	// as a source that loses notifications under load does. The syncer
+	// handles both by leaving live mode.
+	mode := reorgLoud
+	if r.enabled(faultQuietReorg) {
+		mode = reorgMode(r.rng.IntN(3))
+	}
 
-	r.chain.reorg(depth, depth+extra%3, quiet, r)
-	r.record("reorg depth=%d new=%d quiet=%v", depth, depth+extra%3,
-		quiet)
+	// A skipping reorg must still publish one block above the old tip,
+	// or the source has lost every event and only the next block can
+	// reveal the reorg.
+	if mode == reorgSkip && extra%3 == 0 {
+		mode = reorgQuiet
+	}
+
+	r.chain.reorg(depth, depth+extra%3, mode, r)
+	r.record("reorg depth=%d new=%d mode=%v", depth, depth+extra%3, mode)
 }
 
 // opDoubleSpend confirms a tx that spends the first input of a mempool tx,
@@ -2079,7 +2090,7 @@ func (c *simChain) evictConfirmed(b *simBlock) {
 // without a notification, as on Bitcoin Core.
 //
 //nolint:cyclop,gocognit // Disconnect, connect and mempool repair in one step.
-func (c *simChain) reorg(depth, newLen int, quiet bool, r *dstRun) {
+func (c *simChain) reorg(depth, newLen int, mode reorgMode, r *dstRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -2142,14 +2153,23 @@ func (c *simChain) reorg(depth, newLen int, quiet bool, r *dstRun) {
 	c.mempool = saved
 
 	// Publish the disconnects tip first, then the new branch.
+	oldTip := c.tip().height
 	c.canon = c.canon[:forkHeight+1]
-	for i := len(old) - 1; i >= 0 && !quiet; i-- {
+
+	for i := len(old) - 1; i >= 0 && mode == reorgLoud; i-- {
 		for _, s := range slices.Clone(c.subs) {
 			s.publishDisconnected(old[i])
 		}
 	}
 
 	for _, b := range branch {
+		if mode == reorgSkip && b.height <= oldTip {
+			c.canon = append(c.canon, b)
+			c.evictConfirmed(b)
+
+			continue
+		}
+
 		c.connect(b)
 	}
 
@@ -2187,6 +2207,36 @@ func (c *simChain) reorg(depth, newLen int, quiet bool, r *dstRun) {
 			c.mempool = append(c.mempool, tx)
 		}
 	}
+}
+
+// reorgMode selects which events a reorg publishes.
+type reorgMode int
+
+const (
+	// reorgLoud disconnects the old branch tip first, then connects the
+	// new branch.
+	reorgLoud reorgMode = iota
+
+	// reorgQuiet connects the new branch without disconnects.
+	reorgQuiet
+
+	// reorgSkip connects only the new branch blocks above the old tip.
+	reorgSkip
+)
+
+// String names the mode for the trace.
+func (m reorgMode) String() string {
+	switch m {
+	case reorgQuiet:
+		return "quiet"
+
+	case reorgSkip:
+		return "skip"
+
+	case reorgLoud:
+	}
+
+	return "loud"
 }
 
 // reorgVictim picks the first displaced tx whose first input is a faucet
