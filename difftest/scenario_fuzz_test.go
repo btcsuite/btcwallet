@@ -1192,7 +1192,8 @@ func (f *fuzzer) actRelease() {
 
 	// New treats a lease on an output a wallet transaction spends as
 	// gone (spentLeaseReason), so releasing it reports an unknown output
-	// where old succeeds.
+	// where old succeeds, or where old rejects a release under the wrong
+	// lock ID.
 	op, _ := args["outpoint"].(string)
 	if f.spentByWallet()[op] {
 		oldR, newR := f.p.both("release", args)
@@ -1203,7 +1204,9 @@ func (f *fuzzer) actRelease() {
 			Step: f.name("release"), Op: "release", Args: args,
 			Old: oldR, New: newR,
 		}
-		if oldR.OK && !newR.OK && slices.Contains(newR.Classes,
+		oldAllowed := oldR.OK || slices.Contains(oldR.Classes,
+			"wtxmgr.ErrOutputUnlockNotAllowed")
+		if oldAllowed && !newR.OK && slices.Contains(newR.Classes,
 			"wtxmgr.ErrUnknownOutput") {
 
 			d.Waiver = spentLeaseReason
