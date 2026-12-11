@@ -747,11 +747,20 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 	c.stallReply("TestMempoolAccept", len(refused) > 0)
 
 	// Record a refusal once its reply is delivered, stamped with the seq
-	// the verdict was computed at.
+	// the verdict was computed at. A mempool record of the refused tx
+	// still unread now can be applied after the wallet acts on the
+	// verdict, so it counts as delivered after it, as markUnread does for
+	// a block.
 	c.mu.Lock()
+
+	c.seq++
 
 	for _, txid := range refused {
 		c.refusedAt[txid] = verdictSeq
+
+		if c.unread(txid) {
+			c.deliveredAt[txid] = c.seq
+		}
 	}
 
 	c.mu.Unlock()
@@ -1195,6 +1204,19 @@ func (c *simChain) markUnread() {
 			c.deliveredAt[h] = c.seq
 		}
 	}
+}
+
+// unread reports whether a mempool record of tx is still buffered unread on a
+// subscription. Caller holds c.mu.
+func (c *simChain) unread(tx chainhash.Hash) bool {
+	for _, s := range c.subs {
+		unread := min(len(s.mempool), len(s.sent))
+		if slices.Contains(s.sent[len(s.sent)-unread:], tx) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // lateDelivery reports whether the wallet may have applied tx from the mempool
