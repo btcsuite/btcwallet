@@ -284,6 +284,17 @@ func (p *pair) sameNorm(step, op string, args any, reason string,
 	p.t.Helper()
 
 	oldR, newR := p.both(op, args)
+
+	return p.compareNorm(step, op, args, oldR, newR, reason, norm)
+}
+
+// compareNorm is the comparison half of sameNorm, for replies the caller
+// already has.
+func (p *pair) compareNorm(step, op string, args any, oldR, newR *reply,
+	reason string, norm func(any) any) json.RawMessage {
+
+	p.t.Helper()
+
 	if equivalent(oldR, newR) {
 		if !oldR.OK {
 			p.t.Logf("agree-err %s: %s", step, summarize(oldR))

@@ -1005,6 +1005,31 @@ const labelOrderReason = "behavior change (fuzz F4): new checks mempool " +
 	"policy before it records the label (tx_publisher.go broadcastTx), old " +
 	"checks the label length first; both fail and nothing is broadcast"
 
+// sendBoth runs send_outputs on both wallets and compares the results
+// without witnesses, waiving the known mapping of a mempool conflict.
+func (f *fuzzer) sendBoth(args map[string]any) {
+	f.t.Helper()
+
+	step := f.name("send_outputs", "fail")
+	oldR, newR := f.p.both("send_outputs", args)
+	if !oldR.OK && !newR.OK && slices.Contains(oldR.Classes,
+		"chain.ErrMempoolConflict") && slices.Contains(newR.Classes,
+		"lnwallet.ErrDoubleSpend") {
+
+		f.p.mu.Lock()
+		f.p.divergences = append(f.p.divergences, divergence{
+			Step: step, Op: "send_outputs", Args: args,
+			Old: oldR, New: newR, Waiver: conflictMappingReason,
+		})
+		f.p.mu.Unlock()
+
+		return
+	}
+
+	f.p.compareNorm(step, "send_outputs", args, oldR, newR,
+		lowFeeSendReason, normStripWitness)
+}
+
 // lowFeeSendReason explains normStripWitness.
 const lowFeeSendReason = "harness: a send below the relay floor runs on " +
 	"both wallets, and when btcd still accepts it both publish the same " +
@@ -1105,8 +1130,7 @@ func (f *fuzzer) actSend() {
 		if len(label) > 500 && args["fee_rate_kw"].(int64) < 250 {
 			args["label"] = ""
 		}
-		f.p.sameNorm(f.name("send_outputs", "fail"), "send_outputs",
-			args, lowFeeSendReason, normStripWitness)
+		f.sendBoth(args)
 		return
 	}
 
