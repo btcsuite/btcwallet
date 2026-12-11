@@ -109,10 +109,12 @@ type simChain struct {
 	// bestLag makes GetBestBlock report a tip this many blocks behind.
 	bestLag int32
 
-	// lastBestLagged records whether the latest GetBestBlock answer was
-	// behind the canonical tip, so heal can tell a wallet that trusted a
-	// lagging backend from one that missed a block event.
-	lastBestLagged bool
+	// laggedSincePublish records whether any GetBestBlock answer since
+	// the last block publish was behind the canonical tip, so heal can
+	// tell a wallet that trusted a lagging backend from one that missed
+	// a block event. A block published without lag reveals the real tip,
+	// so each publish clears it.
+	laggedSincePublish bool
 
 	// rpcFailures makes the next n read RPCs fail.
 	rpcFailures int
@@ -246,7 +248,10 @@ func (c *simChain) GetBestBlock() (*chainhash.Hash, int32, error) {
 	idx := max(0, len(c.canon)-1-int(c.bestLag))
 	b := c.canon[idx]
 	hash := b.hash
-	c.lastBestLagged = idx < len(c.canon)-1
+
+	if idx < len(c.canon)-1 {
+		c.laggedSincePublish = true
+	}
 
 	return &hash, b.height, nil
 }
@@ -1048,6 +1053,8 @@ func (s *simSub) sendBlock(ev chain.Event) {
 // restarts from the events still buffered. Caller holds c.mu and every
 // bubble goroutine is idle.
 func (c *simChain) beginPublish() {
+	c.laggedSincePublish = false
+
 	for _, s := range c.subs {
 		s.queued = len(s.blocks)
 	}

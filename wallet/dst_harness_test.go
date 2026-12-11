@@ -1128,12 +1128,13 @@ func (r *dstRun) healWithoutBlock() error {
 	}
 
 	r.chain.mu.Lock()
-	lagged := r.chain.lastBestLagged
+	lagged := r.chain.laggedSincePublish
 	r.chain.mu.Unlock()
 
-	// A wallet whose last best-block answer was stale has no event left
-	// that would reveal the real tip; the next block does. Any other
-	// wallet should already be at the tip.
+	// A wallet that got a stale best-block answer after the last block
+	// was published has no event left that would reveal the real tip;
+	// the next block does. Any other wallet should already be at the
+	// tip.
 	if !lagged {
 		return r.fail("wallet needs a new block to reach the canonical "+
 			"tip: %s", why)
