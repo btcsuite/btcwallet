@@ -572,6 +572,52 @@ theorem parent_dropped_child_stays_failed_after_heal :
       (parentDroppedChild ++ [.block [p5, t5], .block [t6]])).agrees owned = true := by
   decide +kernel
 
+/-! ### The guard keeps a phantom while a recorded parent is unconfirmed
+
+1. `fund 0` and `w8` (a wallet coin `130:0`) confirm.
+2. `q8 = {130:0}` is a wallet self-payment, unconfirmed; recorded.
+3. `p8 = {A}` pays the payer, unconfirmed; not recorded.
+4. `r8 = {q8:0, p8:0}` pays the wallet: a joint transaction on a recorded
+   and an unrecorded unconfirmed parent. Recorded.
+5. `p8' = {A}` replaces `p8`; it spends nothing watched.
+6. `p8'` confirms, killing `p8` and so `r8`.
+7. A rebroadcast of `r8` reads as missing inputs (`p8:0` is gone), but the
+   guard skips it: its recorded parent `q8` is unconfirmed.
+8. A rebroadcast of `q8` is accepted: `q8` is live.
+9. (Extension) `q8` confirms, and `r8` is rebroadcast again.
+
+After step 8 the store lists `133:0` (a phantom) and misses `131:0`, which
+the dead `r8` no longer spends, under every rule, and no verdict can fix it
+until `q8` confirms. The guard exists so that a wallet-built chain is
+judged by its parent (an evicted parent would otherwise fail its children),
+but here the parent is live and the child dead. -/
+
+/-- A confirmed wallet coin `130:0`. -/
+def w8 : Tx := ⟨130, [], [⟨1, 1000⟩]⟩
+/-- A wallet self-payment. -/
+def q8 : Tx := ⟨131, [⟨130, 0⟩], [⟨1, 990⟩]⟩
+/-- A foreign unconfirmed parent. -/
+def p8 : Tx := ⟨132, [A], [⟨2, 950⟩]⟩
+/-- The joint payment on `q8` and `p8`. -/
+def r8 : Tx := ⟨133, [⟨131, 0⟩, ⟨132, 0⟩], [⟨1, 1900⟩]⟩
+/-- The replacement of `p8`. -/
+def p8' : Tx := ⟨134, [A], [⟨2, 900⟩]⟩
+
+/-- The trace, through both verdicts. -/
+def recordedParentGuard : List Event :=
+  [.block [fund 0, w8], .mempool q8, .mempool p8, .mempool r8, .mempool p8',
+    .block [p8'], .rebroadcast r8.id, .rebroadcast q8.id]
+
+/-- After step 8 both rules list the phantom `133:0`; after step 9 the store
+agrees with the spec. -/
+theorem recorded_parent_guard_keeps_phantom :
+    (Sys.run .ownedBranch owned recordedParentGuard).store.utxos owned = [⟨133, 0⟩] ∧
+    (Sys.run .allUnmined owned recordedParentGuard).store.utxos owned = [⟨133, 0⟩] ∧
+    (Sys.run .ownedBranch owned recordedParentGuard).phantomFree owned = false ∧
+    (Sys.run .ownedBranch owned
+      (recordedParentGuard ++ [.block [q8], .rebroadcast r8.id])).agrees owned = true := by
+  decide +kernel
+
 /-! ## 5. Ingest validity
 
 1. `fund 0` confirms.

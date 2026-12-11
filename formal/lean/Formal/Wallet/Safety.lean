@@ -20,6 +20,10 @@ on the chain, and an unconfirmed one is an eligible owned row, whose
 ancestry is recorded (by `Closed`) and free of confirmed competitors (by
 `main`).
 
+Only the second half needs the watch rule. `Inv0.utxos_safe` states safety
+from `Inv0` and `OwnedLive` (every eligible unmined owned row is live), and
+`Inv.ownedLive_of_closed` is the route through `Closed`.
+
 The target is `specUtxos`, not `specSpendable`. In the trace of
 `Scenarios.replacement_first_every_rule_overselects` every rule lists `2:0` as
 spendable while the spec calls it contested: tx2 arrived before tx1 and was
@@ -178,9 +182,26 @@ theorem Inv0.not_spent (h : Inv0 owned w s) {r : Row} (hr : r ∈ s.rows) {op : 
 
 /-! ## The safety theorems -/
 
-/-- Safety: under the invariant and closure, every wallet coin the store
-lists is a spec wallet coin. -/
-theorem Inv.utxos_safe (h : Inv owned w s) (hc : Closed w s) :
+/-- Every eligible unmined owned row is live in the spec. This is the
+weakest hypothesis the safety proof uses; `Closed` is one way to get it
+under `Inv`, and the #1631 verdict is another (`Rebroadcast`). -/
+def OwnedLive (owned : List Script) (w : World) (s : Store) : Prop :=
+  ∀ r ∈ s.rows, r.block = none → s.eligible r = true →
+    s.ownsSomething owned r = true → w.live r.tx = true
+
+/-- Under `Inv` and `Closed` every eligible unmined owned row is live. -/
+theorem Inv.ownedLive_of_closed (h : Inv owned w s) (hc : Closed w s) :
+    OwnedLive owned w s := by
+  intro r hr hb he hown
+  have hoU : r ∈ s.ownedUnmined owned := (mem_ownedUnmined s owned r).mpr ⟨hr, he, hb, hown⟩
+  have hself : r ∈ s.unminedAnc r :=
+    (mem_unminedAnc s h.ordered r (h.ins_lt hr) r).mpr (Or.inl rfl)
+  exact h.live_of_branch hc (r.tx.id + 1) r hr (by omega) hb he
+    ((onOwnedBranch_iff s owned r).mpr ⟨r, hoU, r, hself, rfl⟩)
+
+/-- Safety from `Inv0` alone, given that owned rows are live: the watch
+rule enters only through how `OwnedLive` is obtained. -/
+theorem Inv0.utxos_safe (h : Inv0 owned w s) (hl : OwnedLive owned w s) :
     ∀ op ∈ s.utxos owned, op ∈ w.specUtxos owned := by
   intro op hop
   obtain ⟨r, hr, hrc, hro, hcl⟩ := (mem_utxos s owned op).mp hop
@@ -188,18 +209,18 @@ theorem Inv.utxos_safe (h : Inv owned w s) (hc : Closed w s) :
     h.not_spent hr hro hcl⟩
   have hrc' := hrc
   simp only [claimCounts, Bool.and_eq_true, Bool.or_eq_true] at hrc'
-  obtain ⟨hl, hb | he⟩ := hrc'
+  obtain ⟨_, hb | he⟩ := hrc'
   · exact live_of_chain r.tx (h.conf r hr hb).1
   · cases hb : r.block with
     | some _ => exact live_of_chain r.tx (h.conf r hr (by simp [hb])).1
     | none =>
-      have hown : s.ownsSomething owned r = true := by
-        simp [ownsSomething, Tx.paysOwned_of_mem hro]
-      have hoU : r ∈ s.ownedUnmined owned := (mem_ownedUnmined s owned r).mpr ⟨hr, he, hb, hown⟩
-      have hself : r ∈ s.unminedAnc r :=
-        (mem_unminedAnc s h.ordered r (h.ins_lt hr) r).mpr (Or.inl rfl)
-      exact h.live_of_branch hc (r.tx.id + 1) r hr (by omega) hb he
-        ((onOwnedBranch_iff s owned r).mpr ⟨r, hoU, r, hself, rfl⟩)
+      exact hl r hr hb he (by simp [ownsSomething, Tx.paysOwned_of_mem hro])
+
+/-- Safety: under the invariant and closure, every wallet coin the store
+lists is a spec wallet coin. -/
+theorem Inv.utxos_safe (h : Inv owned w s) (hc : Closed w s) :
+    ∀ op ∈ s.utxos owned, op ∈ w.specUtxos owned :=
+  h.toInv0.utxos_safe (h.ownedLive_of_closed hc)
 
 theorem mem_spendable_utxos (s : Store) (owned : List Script) :
     ∀ op ∈ s.spendable owned, op ∈ s.utxos owned := by

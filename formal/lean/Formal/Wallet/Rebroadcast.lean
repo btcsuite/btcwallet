@@ -34,6 +34,12 @@ Results:
 * The parent-dropped scenarios (`Scenarios.lean`) show the verdict is unsound when a
   live unrecorded parent left the mempool: the Failed row stops claiming its
   inputs, and a wallet coin it spends reappears as spendable.
+* `verdict_complete`: if the backend's mempool holds only live unconfirmed
+  transactions (`PoolOk`), every dead unconfirmed transaction reads as
+  missing inputs. The guard is therefore the only gap: a dead row with a
+  live recorded unconfirmed parent is never failed
+  (`Scenarios.recorded_parent_guard_keeps_phantom`), so no verdict pass
+  reaches `Closed` or `OwnedLive` in general.
 * `heal_on_confirm`: when the wrongly Failed row confirms, the reuse of the
   Failed row (`checkReuseCreateTx`, `txstore_common.go:1057`) yields exactly
   the store the block would have produced without the verdict, so the
@@ -357,5 +363,77 @@ theorem heal_on_confirm {deliver : Delivery} (hD : BranchDelivery owned deliver)
   unfold Sys.blockTxStepD at this
   simp only [ha, hd, ite_true] at this
   exact this
+
+/-! ## The verdict is complete, and the guard is where it stops
+
+The converse of `verdict_dead`: if the backend's mempool holds only live
+unconfirmed transactions (`PoolOk`), every dead unconfirmed transaction
+reads as missing inputs. Either a chain transaction spends one of its
+inputs (so the output is spent on chain, and its creator, being confirmed,
+is not in the mempool), or some parent is dead (so it is neither confirmed
+nor in the mempool).
+
+So for rows that pass the guard the verdict is exact under `PoolOk` and
+`ParentsPooled`. What it misses is a dead row with a recorded unconfirmed
+parent: the guard skips it, and the parent's own verdict does not fire if
+the parent is live. `Scenarios.recorded_parent_guard_keeps_phantom` is such
+a trace. -/
+
+/-- The backend's mempool holds only live unconfirmed world transactions.
+Not proved to be maintained by the steps; it is the condition under which
+the verdict is complete. -/
+def PoolOk (w : World) : Prop :=
+  ∀ t ∈ w.pool, t ∈ w.all ∧ w.confirmed t.id = false ∧ w.live t = true
+
+/-- A dead unconfirmed transaction reads as missing inputs. -/
+theorem verdict_complete (hw : WInv w) (hpool : PoolOk w) {t : Tx} (ht : t ∈ w.all)
+    (hd : w.live t = false) : w.missingInputs t = true := by
+  have hord := hw.ord t ht
+  have hnc : w.confirmed t.id = false := by
+    cases hc : w.confirmed t.id with
+    | false => rfl
+    | true => rw [live_of_chain t (mem_chain_of_confirmed hw ht hc)] at hd; cases hd
+  -- An outpoint whose creator is unconfirmed and not live in the mempool,
+  -- or that a chain transaction spends, is unavailable.
+  have hunavail : ∀ op : OutPoint,
+      ((∀ c ∈ w.chain, c.id ≠ op.txid) ∨ (∃ d ∈ w.chain, op ∈ d.ins)) →
+      (∀ p ∈ w.pool, p.id = op.txid → False) → w.available op = false := by
+    intro op h1 h2
+    simp only [available, Bool.or_eq_false_iff, List.any_eq_false, Bool.and_eq_true,
+      beq_iff_eq, decide_eq_true_eq, not_and, Bool.and_eq_false_iff, Bool.not_eq_false',
+      List.any_eq_true, Tx.spends_iff]
+    refine ⟨?_, fun p hp hid _ => h2 p hp hid⟩
+    rcases h1 with h1 | ⟨d, hd, hop⟩
+    · exact Or.inl fun c hc hid _ => h1 c hc hid
+    · exact Or.inr ⟨d, hd, hop⟩
+  rw [live_unfold w hw.ord t hord] at hd
+  simp only [hnc, Bool.false_or, Bool.and_eq_false_iff, Bool.not_eq_false',
+    List.all_eq_false] at hd
+  apply List.any_eq_true.mpr
+  rcases hd with hcc | ⟨op, hop, hbad⟩
+  · obtain ⟨d, hd, hdc⟩ := (chainConflict_iff w t).mp hcc
+    obtain ⟨_, op, hopd, hopt⟩ := (Tx.conflicts_iff d t).mp hdc
+    refine ⟨op, hopt, ?_⟩
+    have hconf := hw.closed d hd op hopd
+    rw [hunavail op (Or.inr ⟨d, hd, hopd⟩) (fun p hp hid => by
+      have := (hpool p hp).2.1
+      rw [hid, hconf] at this; cases this)]
+    rfl
+  · refine ⟨op, hop, ?_⟩
+    obtain ⟨p, hp, hpid, hidx⟩ := hw.refs t ht op hop
+    rw [← hpid, find_of_mem hw.uniq hp] at hbad
+    simp only [hidx, decide_true, Bool.true_and, Bool.not_eq_true] at hbad
+    have hpnc : w.confirmed p.id = false := by
+      cases hc : w.confirmed p.id with
+      | false => rfl
+      | true => rw [live_of_chain p (mem_chain_of_confirmed hw hp hc)] at hbad; cases hbad
+    rw [hunavail op (Or.inl fun c hc hid => by
+        rw [(confirmed_iff w p.id).mpr ⟨c, hc, hid.trans hpid.symm⟩] at hpnc; cases hpnc)
+      (fun p' hp' hid => by
+        have ⟨hpa, _, hpl⟩ := hpool p' hp'
+        have := hw.uniq p' hpa p hp (hid.trans hpid.symm)
+        subst this
+        rw [hpl] at hbad; cases hbad)]
+    rfl
 
 end Formal.Wallet
