@@ -180,3 +180,102 @@ func TestLoadAccountInfoFallsBackOnMissingFingerprintRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got.MasterKeyFingerprint)
 }
+
+// TestLegacyWatchOnlyZeroFingerprintIsKnown verifies that an account imported
+// through legacy waddrmgr with a zero master fingerprint, and therefore no
+// side-bucket entry, reads back with a known zero fingerprint on both the
+// account and its child addresses.
+//
+// lnd before the SQL port created every remote-signer wallet this way: it
+// imported each account xpub with fingerprint zero and built PSBT origins
+// from it. If that zero read back as absent, GetDerivationInfo would fail for
+// every coin such an upgraded wallet holds, and the node could no longer sign
+// a single on-chain input through its remote signer.
+func TestLegacyWatchOnlyZeroFingerprintIsKnown(t *testing.T) {
+	t.Parallel()
+
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	addrStore := newSpendableAddrMgr(t, dbConn)
+	store := NewStore(dbConn, nil, addrStore)
+
+	const name = "legacy-remote-signer"
+	importWatchOnlyXpubAccount(
+		t, dbConn, addrStore, waddrmgr.KeyScopeBIP0084, name,
+	)
+
+	child, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: name,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	acctName := name
+	acct, err := store.GetAccount(t.Context(), db.GetAccountQuery{
+		Scope:       db.KeyScopeBIP0084,
+		Name:        &acctName,
+		SkipBalance: true,
+	})
+	require.NoError(t, err)
+
+	read, err := store.GetAddress(t.Context(), db.GetAddressQuery{
+		ScriptPubKey: child.ScriptPubKey,
+	})
+	require.NoError(t, err)
+
+	var zero uint32
+	require.Equal(t, &zero, acct.MasterKeyFingerprint)
+	require.Equal(t, &zero, child.MasterKeyFingerprint)
+	require.Equal(t, &zero, read.MasterKeyFingerprint)
+}
+
+// TestOmittedFingerprintKeepsSideBucketReadable verifies that an import
+// without a master fingerprint leaves every value in the fingerprint side
+// bucket four bytes wide. Older releases reject any other width, so a marker
+// stored there would stop a downgraded wallet from loading the account.
+func TestOmittedFingerprintKeepsSideBucketReadable(t *testing.T) {
+	t.Parallel()
+
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	addrStore := newSpendableAddrMgr(t, dbConn)
+	store := NewStore(dbConn, nil, addrStore)
+
+	var zero uint32
+
+	_, err := store.CreateImportedAccount(
+		t.Context(), db.CreateImportedAccountParams{
+			Name:      "omitted",
+			Scope:     db.KeyScopeBIP0084,
+			PublicKey: deriveExternalDepth3PubKey(t, 0xDE, zero),
+		},
+	)
+	require.NoError(t, err)
+
+	err = walletdb.View(store.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgr.NamespaceKey)
+
+		omitted := ns.NestedReadBucket(
+			accountFingerprintOmittedBucketKey,
+		)
+		require.NotNil(t, omitted)
+
+		bucket := ns.NestedReadBucket(
+			accountMasterFingerprintBucketKey,
+		)
+		if bucket == nil {
+			return nil
+		}
+
+		return bucket.ForEach(func(_, v []byte) error {
+			require.Len(t, v, masterFingerprintValueLen)
+
+			return nil
+		})
+	})
+	require.NoError(t, err)
+}

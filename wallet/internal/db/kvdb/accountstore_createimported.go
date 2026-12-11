@@ -585,12 +585,13 @@ func writeWatchOnlyImportedAccount(ns walletdb.ReadWriteBucket,
 	}
 
 	if params.MasterFingerprint == nil {
-		return accountNumber, nil
+		err = putAccountFingerprintOmitted(ns, scope, accountNumber)
+	} else {
+		err = putAccountMasterFingerprint(
+			ns, scope, accountNumber, *params.MasterFingerprint,
+		)
 	}
 
-	err = putAccountMasterFingerprint(
-		ns, scope, accountNumber, *params.MasterFingerprint,
-	)
 	if err != nil {
 		scopedMgr.InvalidateAccountCache(accountNumber)
 
