@@ -16,7 +16,7 @@ package wallet
 //
 // Entry points:
 //
-//	go test ./wallet -run '^TestSyncerDSTSmoke$'
+//	go test ./wallet -run '^TestSyncerDSTCorpus$'
 //	go test ./wallet -run '^TestSyncerDSTSwarm$' -dst.swarm=5000 -dst.seed=1
 //	go test ./wallet -run '^TestSyncerDSTReplay$' -dst.replay=<hex> -v
 //
@@ -25,8 +25,10 @@ package wallet
 // seed twice and compares the traces.
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"flag"
+	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -44,14 +46,32 @@ var (
 		"log every failing seed instead of stopping at the first")
 )
 
-// TestSyncerDSTSmoke runs a fixed handful of seeds twice each.
-func TestSyncerDSTSmoke(t *testing.T) {
+// dstCorpus holds smoke seeds and the regression seeds of fixed bugs.
+var dstCorpus = []string{
+	// Smoke: an address, deposits through the mempool and a block.
+	"00ffff0001020103",
+	"02ffff0001020103",
+
+	// A 140-block burst overflows the block buffer and must not stop
+	// the wallet (btcwallet#1627).
+	"adff30bad7f5cccea1bc89",
+
+	// A delayed mempool notification for a wallet send that lost to a
+	// confirmed double spend of its wallet input must not reinsert it on
+	// kvdb (btcwallet#1625): a hand-written seed and the swarm's.
+	"00ffff00030208040602",
+	"ec34cb39e29bb2346e1aa2f306220880e6f0c6273d435072d39be5f4e85637620" +
+		"f976642487d",
+
+	// The same late loser with a sender-owned input, excused on kvdb.
+	"b977d530881136",
+}
+
+// TestSyncerDSTCorpus runs the corpus seeds twice each and compares traces.
+func TestSyncerDSTCorpus(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 
-	seeds := []string{
-		"00ffff0001020103",
-		"02ffff0001020103",
-	}
+	seeds := dstCorpus
 	for _, s := range seeds {
 		raw, err := hex.DecodeString(s)
 		if err != nil {
@@ -69,7 +89,8 @@ func TestSyncerDSTSmoke(t *testing.T) {
 		}
 
 		if !slices.Equal(first, second) {
-			t.Fatalf("seed %s is not deterministic", s)
+			t.Fatalf("seed %s is not deterministic: %s", s,
+				dstTraceDiff(first, second))
 		}
 	}
 }
@@ -124,11 +145,23 @@ func TestSyncerDSTSwarm(t *testing.T) {
 				err)
 		}
 
-		if *dstDouble {
+		if i%500 == 499 {
+			t.Logf("PROGRESS runs=%d failures=%d", i+1, failures)
+		}
+
+		// Double-run every seed with -dst.double, and otherwise a
+		// deterministic sample of one seed in sixteen.
+		if *dstDouble || sha256.Sum256(raw)[0]%16 == 0 {
 			second, _ := runDSTSeed(t, raw, nil)
 			if !slices.Equal(first, second) {
-				t.Fatalf("nondeterministic after %d runs: seed %x",
-					i+1, raw)
+				diff := dstTraceDiff(first, second)
+				if !*dstKeep {
+					t.Fatalf("nondeterministic after %d runs: "+
+						"seed %x: %s", i+1, raw, diff)
+				}
+
+				failures++
+				t.Logf("NONDET run=%d seed=%x %s", i+1, raw, diff)
 			}
 		}
 	}
@@ -142,6 +175,17 @@ func TestSyncerDSTSwarm(t *testing.T) {
 	}
 
 	t.Logf("passed %d runs", *dstSwarm)
+}
+
+// dstTraceDiff describes the first line at which two traces differ.
+func dstTraceDiff(a, b []string) string {
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return fmt.Sprintf("line %d: %q != %q", i, a[i], b[i])
+		}
+	}
+
+	return fmt.Sprintf("length %d != %d", len(a), len(b))
 }
 
 // TestSyncerDSTReplay replays one seed with its trace.
