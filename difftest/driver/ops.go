@@ -960,6 +960,12 @@ func (d *driver) opCreateTx(a *args) (any, error) {
 	result := txJSON(authored.Tx)
 	result["outputs"] = sortedOutputs(authored.Tx)
 	result["fee"] = inTotal - outTotal
+	if !a.DryRun {
+		// A signed, unpublished transaction; callers use it to build
+		// conflicts. It is not part of any comparison.
+		result["hex"] = txHex(authored.Tx)
+		result["txid"] = authored.Tx.TxHash().String()
+	}
 	if authored.ChangeIndex >= 0 {
 		change := authored.Tx.TxOut[authored.ChangeIndex]
 		result["change"] = map[string]any{
