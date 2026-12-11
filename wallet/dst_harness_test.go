@@ -525,7 +525,22 @@ func (r *dstRun) startManager() error {
 // process restart does.
 func (r *dstRun) restart(offline func()) error {
 	// A stalled RPC models a slow reply; real RPCs time out, so release
-	// it rather than hang shutdown.
+	// it rather than hang shutdown. An armed verdict gate nothing has hit
+	// yet is set aside for shutdown and armed again for the new process,
+	// since the startup rebroadcast is where a doomed tx gets its verdict.
+	r.chain.mu.Lock()
+
+	verdictGate := r.chain.stall
+	if verdictGate != nil && (!verdictGate.refusals || verdictGate.hit) {
+		verdictGate = nil
+	}
+
+	if verdictGate != nil {
+		r.chain.stall = nil
+	}
+
+	r.chain.mu.Unlock()
+
 	r.chain.releaseStall()
 
 	err := r.mgr.Stop()
@@ -541,6 +556,12 @@ func (r *dstRun) restart(offline func()) error {
 	// The chain may move while the process is down.
 	if offline != nil {
 		offline()
+	}
+
+	if verdictGate != nil {
+		r.chain.mu.Lock()
+		r.chain.stall = verdictGate
+		r.chain.mu.Unlock()
 	}
 
 	return r.startManager()
@@ -1395,7 +1416,7 @@ func (r *dstRun) applyOp(b byte) error {
 		// A late acceptance verdict can make the wallet act on a
 		// rebroadcast refusal after the block behind it is gone.
 		if arg >= 8 && r.enabled(faultReplace) {
-			r.opStall("TestMempoolAccept")
+			r.opStallVerdict()
 
 			return nil
 		}
@@ -2085,6 +2106,33 @@ func (r *dstRun) opPrune(arg int) {
 var dstStallMethods = []string{
 	"*", "GetBestBlock", "GetBlockHashes", "GetBlocks", "GetCFilters",
 	"GetBlockHeaders", "GetBlockHeader", "GetBlockHash",
+}
+
+// opStallVerdict arms a TestMempoolAccept stall that holds the first reply
+// refusing a tx for missing inputs, so the wallet acts on a rebroadcast
+// verdict that a reorg in the meantime can make stale. A fresh Broadcast,
+// which the backend accepts, leaves the gate armed. An armed gate is released
+// instead.
+func (r *dstRun) opStallVerdict() {
+	r.chain.mu.Lock()
+	armed := r.chain.stall != nil
+	r.chain.mu.Unlock()
+
+	if armed {
+		r.opStall("TestMempoolAccept")
+
+		return
+	}
+
+	r.chain.mu.Lock()
+	r.chain.stall = &simStall{
+		method:   "TestMempoolAccept",
+		refusals: true,
+		release:  make(chan struct{}),
+	}
+	r.chain.mu.Unlock()
+
+	r.record("stall arm TestMempoolAccept refusal")
 }
 
 // opStall releases an armed gate, or arms one on the next matching RPC.

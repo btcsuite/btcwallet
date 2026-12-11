@@ -190,6 +190,10 @@ type simStall struct {
 	// method is the RPC name to stall, or "*" for any read RPC.
 	method string
 
+	// refusals limits a TestMempoolAccept gate to a call whose verdict
+	// refuses a tx for missing inputs.
+	refusals bool
+
 	// hit is set once a caller is blocked on the gate.
 	hit bool
 
@@ -216,15 +220,16 @@ func (c *simChain) stallPoint(method string) {
 	<-g.release
 }
 
-// stallReply blocks the caller if the armed gate names method exactly. It
-// models a reply the backend computed and then delivered late, so the caller
-// acts on a verdict that may be stale by the time it arrives. A "*" gate does
-// not match. It must be called without c.mu held.
-func (c *simChain) stallReply(method string) {
+// stallReply blocks the caller if the armed gate names method exactly and, for
+// a refusals gate, the reply refuses a tx. It models a reply the backend
+// computed and then delivered late, so the caller acts on a verdict that may
+// be stale by the time it arrives. A "*" gate does not match. It must be
+// called without c.mu held.
+func (c *simChain) stallReply(method string, refuses bool) {
 	c.mu.Lock()
 
 	g := c.stall
-	if g == nil || g.hit || g.method != method {
+	if g == nil || g.hit || g.method != method || (g.refusals && !refuses) {
 		c.mu.Unlock()
 
 		return
@@ -739,7 +744,7 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 
 	// The verdict is fixed now; a stalled reply delivers it after the
 	// chain may have moved, as a slow RPC round trip can.
-	c.stallReply("TestMempoolAccept")
+	c.stallReply("TestMempoolAccept", len(refused) > 0)
 
 	// Record a refusal once its reply is delivered, stamped with the seq
 	// the verdict was computed at.
