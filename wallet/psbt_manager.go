@@ -947,10 +947,10 @@ func validatePsbtParentOutput(outPoint wire.OutPoint,
 //     positive, non-dust change is kept.
 //  3. Population: Calling `populatePsbtPacket` to apply the selected inputs and
 //     change output to the PSBT structure and sort it according to BIP 69.
-//  4. Registration: On SQL wallets, registering change kept by the funded
-//     packet from the live tip. A registration failure returns no packet while
-//     the committed change address stays in the wallet, and acquires no lease.
-//     Kvdb change and change for NoChainSync accounts are not registered.
+//  4. Registration: Registering change kept by the funded packet from the
+//     live tip. A registration failure returns no packet while the committed
+//     change address stays in the wallet, and acquires no lease. Change for
+//     NoChainSync accounts is not registered.
 //  5. Reservation: Unless `FundIntent.NoLease` is true, atomically leasing the
 //     packet's complete input set under a fresh random lease ID generated for
 //     this attempt. Either every input is leased or none is, and no packet is
