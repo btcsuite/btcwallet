@@ -126,6 +126,10 @@ so a run's report lists exactly what was accepted.
 
 ## What it found
 
+The full list of bugs from every verification method, this harness
+included, is in
+[verification_findings.md](../docs/developer/verification_findings.md).
+
 Against v0.19.0 the harness reproduced U1 (btcwallet#1620), R1
 (btcwallet#1539), S1 (btcwallet#1628), A1 (btcwallet#1627) and the
 neutrino outpoint watch gap (btcwallet#1619), and it turned up the
