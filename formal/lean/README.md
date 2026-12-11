@@ -101,8 +101,8 @@ recursive walks, the same order of checks. `Store.eligible` is the
 block, and so on. Section 3 sets each Lean function beside its SQL. A
 reader who checks that correspondence line by line can carry the theorems
 over to the SQL; nothing mechanical does so yet. Section 10 describes the
-planned Goose and Perennial refinement that would make the correspondence a
-theorem for the pure Go kernels.
+Goose and Perennial refinement (translation done, proofs not started) that
+would make the correspondence a theorem for the pure Go kernels.
 
 ### What is trusted
 
@@ -2880,7 +2880,23 @@ echo '{"rule":"creditsOnly","events":[{"kind":"disconnect"}]}' | .lake/build/bin
 # wallet-oracle: invalid event: event 0: no block to disconnect (exit 2)
 ```
 
-### Planned: Goose and Perennial refinement
+The Go property test that drives the oracle is
+`wallet/lean_wallet_oracle_test.go` (branch `lean-wallet-conformance`,
+commit `dbe139a45`; `eeb6ac987` on the #1632 variant). It is skipped unless
+`LEAN_WALLET_ORACLE` names the binary. A rapid generator tracks the model's
+world, so the oracle refuses only 0.2 to 0.3% of cases, and weights the
+generator toward replacement then disconnect, a parent dying with a child,
+and stale verdicts. Each oracle trace replays through the same step
+comparison as the vectors. On 10,000 cases per backend, plus 500 on
+PostgreSQL, SQLite and PostgreSQL match the model on every step. kvdb
+differs only in three known ways: K1 (a revived child of a deleted parent),
+K2 (an import it refuses) and K3, found by this test: kvdb's `CreateTx`
+skips the input-conflict check, so it records an authored transaction that
+spends a credit a confirmed transaction already spent, which the model and
+the SQL stores refuse with `ErrTxInputConflict`. The shrunk K3 trace is kept
+in `wallet/testdata/lean_wallet_oracle_cases.json`.
+
+### Goose and Perennial refinement
 
 Vectors test the correspondence on chosen inputs. A refinement proof would
 make it a theorem. The approach is the one `roasbeef/btclean` uses for
@@ -2899,9 +2915,23 @@ describe: `Store.shouldInvalidate` (the #1631 decision), eligibility, the
 fingerprint resolver, and the importer's `MapAccount` and `MapTxStatus`.
 The plan is to write each as a plain Go function without interfaces,
 translate it, and prove it refines the Lean definition.
-`Formal/Migration/README.md` lists the Go candidates. None of this is done,
-and the SQL views would stay outside it: a refinement covers Go code, so
-the SQL correspondence remains a reviewed transcription tested by vectors.
+`Formal/Migration/README.md` lists the Go candidates. The SQL views stay
+outside it: a refinement covers Go code, so the SQL correspondence remains a
+reviewed transcription tested by vectors.
+
+The first step is done on branch `pure-core` (not merged; see ADR 0023
+there). Package `wallet/internal/txgraph` is a pure transcription of
+`Store.lean` and the store half of `Sys.stepMB`, with one function per Lean
+definition and a comment naming it: `Step(State, Event) -> (State, []Effect)`.
+A purity test keeps the package inside the Goose subset (no imports, maps,
+interfaces, closures, goroutines or panics). `scripts/txgraph-goose.sh`
+translates all 67 function bodies and 8 structs, and the output elaborates
+against Perennial 4b18a8f4, the commit btclean pins. The Go core matches the
+compiled `wallet-oracle` on 20,000 random traces (608,404 steps) and on all
+vector traces, and a mutant suite (19 of 19 caught) shows the comparison
+detects a dropped rule. The #1631 verdict in the wallet now runs through
+`Step`. The Perennial proofs that `Step` refines the Lean definitions are not
+started.
 
 ### Adding a scenario
 
@@ -2967,10 +2997,14 @@ See `../README.md` for the full list. For the Lean models:
 * `creditsOnly` (master's rule) has no run-level theorem, and no theorem
   proves the block step under `CreditDelivery` alone. The kvdb model covers
   the insert check and the coin view, not hard delete.
-* The wallet vectors exist (`scripts/EmitWalletVectors.lean`); the Go test
-  that consumes them (`wallet/lean_wallet_conformance_test.go`, commit
-  `ca2c754df` on branch `lean-wallet-conformance`) is not yet merged.
-* The Goose and Perennial refinement of the pure kernels is not started.
+* The wallet vectors exist (`scripts/EmitWalletVectors.lean`); the Go tests
+  that consume them (`wallet/lean_wallet_conformance_test.go` and the
+  oracle property test `wallet/lean_wallet_oracle_test.go`, branch
+  `lean-wallet-conformance`) are not yet merged.
+* kvdb divergences K1, K2 and K3 (section 10) are open Go-side gaps, not
+  model changes.
+* Goose translates the `txgraph` core (branch `pure-core`); the Perennial
+  refinement proofs are not started.
 
 ## 12. Theorem index
 

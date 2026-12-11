@@ -120,18 +120,25 @@ a handful of transactions, scripts as numbers, two or three blocks. Go-side
 conformance tests replay the Lean vectors against the real stores
 (`TestLean*` on branch `lean-migration-conformance`, see
 `lean/Formal/Migration/README.md`). Deterministic simulation, rapid
-property tests and fuzzing are the intended way to exercise the same
-properties at scale against the real code; none of them is in this tree
-yet.
+property tests and fuzzing exercise the same properties at scale against
+the real code. They live on their own branches, not in this tree: a rapid
+property test that drives the compiled `wallet-oracle` against every store
+(`lean-wallet-conformance`), the syncer DST (`dst-syncer-stack`, guide in
+`wallet/DST.md`), and the old-versus-new differential fuzzer
+(`wallet-diff-harness`).
 
-**Planned: Goose and Perennial refinement.** The decision kernels the Lean
+**Goose and Perennial refinement.** The decision kernels the Lean
 functions describe are small and pure: the #1631 verdict
 (`Store.shouldInvalidate`), eligibility, the fingerprint resolver, and the
 importer's `MapAccount` and `MapTxStatus`. Following the approach in
-`roasbeef/btclean`, the plan is to write each as a plain Go function with no
-interfaces, translate it with Goose, and prove it refines the Lean function
-in Perennial. The Go candidates for the migration lane are already listed
-in `lean/Formal/Migration/README.md`. None of this is done.
+`roasbeef/btclean`, each is written as a plain Go function with no
+interfaces, translated with Goose, and proved to refine the Lean function in
+Perennial. The wallet lane's first step is on branch `pure-core`: package
+`wallet/internal/txgraph` transcribes `Store.lean` and the store half of the
+step function as one pure `Step`, Goose translates it, and the translation
+elaborates against Perennial. The proofs are not started (see section 10 of
+`lean/README.md`). The Go candidates for the migration lane are listed in
+`lean/Formal/Migration/README.md`.
 
 ## 3. The data model
 
