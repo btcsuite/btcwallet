@@ -221,6 +221,9 @@ the swarm finds blind.
 
 ## What it has found
 
+The bugs every verification method found, this one included, are listed
+in [verification_findings.md](../docs/developer/verification_findings.md).
+
 Two bugs were found blind, by the generic swarm before their fixes
 existed, on an earlier version of the harness:
 
