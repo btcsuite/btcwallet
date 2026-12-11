@@ -50,6 +50,19 @@ func TestWalletDiffBlockBurst(t *testing.T) {
 	for i, n := range []uint32{150, 300} {
 		chain.mine(n)
 		p.waitSynced(chain)
+
+		// New commits the tip a moment before it marks itself synced,
+		// and with the overflow fix it gets there through a sync loop
+		// restart, so give the flag the ten seconds the fuzzer's state
+		// checks allow. A stopped wallet never reports synced.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			oldR, newR := p.both("is_synced", nil)
+			if equivalent(oldR, newR) {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
 		p.same(fmt.Sprintf("burst/tip-%d/is_synced", i), "is_synced",
 			nil)
 		p.same(fmt.Sprintf("burst/tip-%d/balance", i), "balance",
