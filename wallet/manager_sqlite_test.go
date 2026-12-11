@@ -18,6 +18,7 @@ import (
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -30,7 +31,7 @@ func TestChangeAllocationSQLiteNoChainSync(t *testing.T) {
 	// Arrange: create an excluded account in a real SQLite wallet.
 	m := testSQLiteManager(t)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	chainMock, ok := w.cfg.Chain.(*bwmock.Chain)
@@ -87,7 +88,7 @@ func TestChangeWatchFailureSQLiteKeepsChange(t *testing.T) {
 	chainMock := bwmock.NewGenesisChain(t, true)
 	m := testSQLiteManagerWithChain(t, chainMock)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -232,7 +233,7 @@ func createSQLiteWallet(t *testing.T, chain *bwmock.Chain) *Wallet {
 
 	m := testSQLiteManagerWithChain(t, chain)
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, w.Unlock(t.Context(), UnlockRequest{
 		Passphrase: params.PrivatePassphrase, Timeout: -1,
@@ -341,12 +342,110 @@ func TestManagerCreateUsesCommittedWalletRow(t *testing.T) {
 
 	// Act: Create through Manager, including its mandatory runtime startup,
 	// with a birthday row that cannot supply the committed identity.
-	w, err := testSQLManager(t, store).Create(params)
+	w, err := testSQLManager(t, store).Create(t.Context(), params)
 
 	// Assert: Verify the returned Wallet uses the committed row ID and the
 	// required Store call was consumed exactly once.
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), w.ID())
+}
+
+// TestManagerCreateShellImportsInSQLGenesis verifies that SQL shell imports
+// reach the Store only inside CreateWallet, so none is imported after genesis.
+func TestManagerCreateShellImportsInSQLGenesis(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Expect the prepared import inside the genesis request, and
+	// let the wallet commit and start.
+	key, _ := importAccountTestKey(t, 84)
+	params := managerLifecycleCreateParams("shell-genesis")
+	params.InitialAccounts = []ImportAccountParams{{
+		Name:     "shell-account",
+		XPub:     key,
+		AddrType: waddrmgr.WitnessPubKey,
+	}}
+	prepared, err := importAccountParams(
+		params.InitialAccounts[0], 0, &chainParams, false, true,
+	)
+	require.NoError(t, err)
+
+	genesis := mock.MatchedBy(func(p db.CreateWalletParams) bool {
+		return assert.ObjectsAreEqual(
+			[]db.CreateImportedAccountParams{prepared},
+			p.InitialImportedAccounts,
+		)
+	})
+
+	store := &walletmock.Store{}
+	store.On("CreateWallet", mock.Anything, genesis).
+		Return(&db.WalletInfo{
+			ID:          1,
+			Name:        params.Name,
+			IsWatchOnly: true,
+		}, nil).Once()
+	store.On("GetWallet", mock.Anything, params.Name).
+		Return(&db.WalletInfo{BirthdayBlock: &db.Block{}}, nil).Once()
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID: 1,
+	}).Return([]db.AccountInfo{}, nil).Once()
+	store.On("DeleteExpiredLeases", mock.Anything, uint32(1)).
+		Return(nil).Once()
+	m := testSQLManager(t, store)
+
+	// Act: Create the shell.
+	_, err = m.Create(t.Context(), params)
+
+	// Assert: The import went only through genesis.
+	require.NoError(t, err)
+	store.AssertNotCalled(
+		t, "CreateImportedAccount", mock.Anything, mock.Anything,
+	)
+	store.AssertExpectations(t)
+}
+
+// TestManagerSQLiteShellGenesisRollbackAllowsRetry verifies through a real
+// SQLite Store that a shell whose second import is refused leaves no wallet
+// row or cached Wallet, so the same Manager can create the corrected shell
+// under the same name.
+func TestManagerSQLiteShellGenesisRollbackAllowsRetry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give two distinct XPubs the same account name, so the second
+	// insert fails after the wallet and the first import were written.
+	m := testSQLiteManager(t)
+	firstKey, _ := importAccountTestKey(t, 84)
+	secondKey, _ := importAccountTestKey(t, 49)
+	params := managerLifecycleCreateParams("shell-retry")
+	params.InitialAccounts = []ImportAccountParams{
+		{
+			Name:     "shared",
+			XPub:     firstKey,
+			AddrType: waddrmgr.WitnessPubKey,
+		},
+		{
+			Name:     "shared",
+			XPub:     secondKey,
+			AddrType: waddrmgr.WitnessPubKey,
+		},
+	}
+
+	// Act: Create the shell, then retry it with the name corrected.
+	_, createErr := m.Create(t.Context(), params)
+	params.InitialAccounts[1].Name = "second"
+	w, retryErr := m.Create(t.Context(), params)
+
+	// Assert: The refusal kept neither the wallet name nor a cached Wallet,
+	// so the retry commits the shell with both imports.
+	require.ErrorIs(t, createErr, db.ErrAccountNameConflict)
+	require.NoError(t, retryErr)
+
+	accounts, err := w.ListAccounts(t.Context())
+	require.NoError(t, err)
+	require.Len(t, accounts, 2)
+	require.ElementsMatch(
+		t, []string{"shared", "second"},
+		[]string{accounts[0].AccountName, accounts[1].AccountName},
+	)
 }
 
 // sqliteCreateParams returns a spendable seed-import request with a durable
@@ -380,7 +479,7 @@ func TestSQLiteCreateWalletParamsCreatesSpendableSecrets(t *testing.T) {
 	require.NoError(t, err)
 
 	got, err := sqlCreateWalletParams(
-		params, rootKey, birthdayWithSafetyMargin(params.Birthday),
+		t.Context(), params, rootKey, birthdayWithSafetyMargin(params.Birthday),
 	)
 	require.NoError(t, err)
 
@@ -400,7 +499,7 @@ func TestManagerSQLiteCreatePublishes(t *testing.T) {
 	params := sqliteCreateParams(t)
 	m := testSQLiteManager(t)
 
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	repeated, startErr := m.Start(t.Context())
 
 	require.NoError(t, err)
@@ -451,7 +550,7 @@ func TestManagerSQLiteCreatePersistsDefaultsBeforeSync(t *testing.T) {
 
 	// Act: Create the spendable SQLite wallet and capture the durable
 	// accounts visible when the syncer starts.
-	_, err := m.Create(params)
+	_, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	accounts := <-observed
@@ -491,7 +590,7 @@ func TestManagerSQLiteCreateWatchOnlyStartsEmpty(t *testing.T) {
 	}
 
 	// Act: Create the watch-only wallet and read its persisted accounts.
-	shell, err := m.Create(params)
+	shell, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	accounts, err := shell.ListAccounts(t.Context())
@@ -539,7 +638,7 @@ func TestManagerSQLiteCreateWatchOnlyRejectsEmptyPrivatePassphrase(
 	t.Parallel()
 
 	m := testSQLiteManager(t)
-	w, err := m.Create(CreateWalletParams{
+	w, err := m.Create(t.Context(), CreateWalletParams{
 		Name:      testWalletName,
 		Mode:      ModeShell,
 		WatchOnly: true,
@@ -600,7 +699,7 @@ func TestSQLiteCreateWalletParamsBirthdayVerbatim(t *testing.T) {
 			// Act: build the SQL runtime create params with the
 			// already-resolved birthday.
 			got, err := sqlCreateWalletParams(
-				params, rootKey, tc.birthday,
+				t.Context(), params, rootKey, tc.birthday,
 			)
 			require.NoError(t, err)
 
@@ -640,7 +739,7 @@ func TestManagerSQLiteReopenDerivesAddress(t *testing.T) {
 	m := testSQLiteManagerWithChain(t, chainMock)
 
 	params := sqliteCreateParams(t)
-	original, err := m.Create(params)
+	original, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, m.Stop())
 

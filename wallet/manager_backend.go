@@ -23,9 +23,11 @@ type managerBackend interface {
 	listWallets(ctx context.Context) ([]*walletData, error)
 
 	// create persists only identity and initialization data; runtime policy
-	// remains outside the backend and is applied by Manager assembly.
-	create(ctx context.Context, params CreateWalletParams,
-		rootKey *hdkeychain.ExtendedKey) (*walletData, error)
+	// remains outside the backend and is applied by Manager assembly. A
+	// backend that commits imports with the wallet sets importsCommitted.
+	create(params CreateWalletParams, rootKey *hdkeychain.ExtendedKey,
+		imports []db.CreateImportedAccountParams,
+		admission *db.WalletCreateAdmission) (*walletData, error)
 
 	// close releases the database and any live managers owned by the backend.
 	close() error
@@ -42,6 +44,10 @@ type walletData struct {
 	vault             keyvault.UnsafeVault
 	masterFingerprint uint32
 	isWatchOnly       bool
+
+	// importsCommitted reports that create committed the initial imports
+	// in the wallet's genesis transaction.
+	importsCommitted bool
 }
 
 // masterFingerprint parses a runtime wallet's master HD public key and returns

@@ -315,8 +315,8 @@ func (c *Cache) readCachedAccounts(ctx context.Context, walletID uint32,
 
 	// An unavailable UTXO view fails a balance read even when no account
 	// matches, so an empty result cannot hide a lost commit.
-	if withBalance && c.utxoErr != nil {
-		return nil, false, c.utxoErr
+	if withBalance && c.utxoUnavailable.Load() {
+		return nil, false, ErrUtxoCacheUnavailable
 	}
 
 	view := c.wallets[walletID]

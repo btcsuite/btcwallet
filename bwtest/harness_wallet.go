@@ -137,7 +137,7 @@ func (h *HarnessTest) NewWallet(fixture WalletFixture) (*wallet.Wallet,
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start wallet manager")
 
-	w, err := manager.Create(params)
+	w, err := manager.Create(h.Context(), params)
 	require.NoError(h, err, "failed to create wallet")
 
 	h.RegisterWallet(manager, w)

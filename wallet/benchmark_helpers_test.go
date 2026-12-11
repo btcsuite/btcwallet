@@ -1233,7 +1233,7 @@ func createNodeBenchmarkWallet(tb testing.TB, manager *Manager,
 
 	tb.Helper()
 
-	w, err := manager.Create(params)
+	w, err := manager.Create(tb.Context(), params)
 	require.NoError(tb, err)
 	err = w.Unlock(tb.Context(), UnlockRequest{
 		Passphrase: params.PrivatePassphrase,

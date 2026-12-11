@@ -87,19 +87,19 @@ func TestManagerBuildsWalletsFromRuntimePolicy(t *testing.T) {
 	// Act: Create Wallets with inherited, zero and nonzero lookahead, then
 	// mutate one network snapshot after all three are assembled.
 	params.Name = "first"
-	first, err := manager.Create(params)
+	first, err := manager.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	zero := uint32(0)
 	params.Name = secondWalletName
 	params.RecoveryWindow = &zero
-	second, err := manager.Create(params)
+	second, err := manager.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	window := uint32(32)
 	params.Name = thirdWalletName
 	params.RecoveryWindow = &window
-	third, err := manager.Create(params)
+	third, err := manager.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	first.cfg.ChainParams.Name = "mutated"
@@ -140,13 +140,13 @@ func TestManagerCreateRecoveryValidation(t *testing.T) {
 	params.RecoveryWindow = &window
 
 	// Act: Submit the excessive recovery request through public creation.
-	w, err := manager.Create(params)
+	w, err := manager.Create(t.Context(), params)
 
 	// Assert: Rejection publishes no handle and consumes no durable identity;
 	// corrected input must still create the same name on the same Manager.
 	require.Nil(t, w)
 	require.ErrorIs(t, err, ErrWalletParams)
-	_, err = manager.Create(base)
+	_, err = manager.Create(t.Context(), base)
 	require.NoError(t, err)
 }
 
@@ -238,7 +238,7 @@ func TestManagerCreateSuccess(t *testing.T) {
 			params := tc.params
 			params.Name = testWalletName
 			params.PubPassphrase = []byte("public")
-			w, err := m.Create(params)
+			w, err := m.Create(t.Context(), params)
 
 			// Verify that the wallet was created successfully and returned
 			// without error.
@@ -514,7 +514,7 @@ func TestCreateWalletParamsPolicy(t *testing.T) {
 
 			// Act: Ask Manager to create from the selected parameter shape,
 			// allowing validation to decide whether backend mutation begins.
-			wallet, err := m.Create(params)
+			wallet, err := m.Create(t.Context(), params)
 
 			// Assert: Invalid genesis input stays a validation error, leaves no
 			// published Wallet and never crosses the strict backend boundary.
@@ -717,11 +717,16 @@ func (b *managerBackendMock) listWallets(
 }
 
 // create returns the storage result configured by the current test.
-func (b *managerBackendMock) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey) (
-	*walletData, error) {
+func (b *managerBackendMock) create(params CreateWalletParams,
+	rootKey *hdkeychain.ExtendedKey, imports []db.CreateImportedAccountParams,
+	admission *db.WalletCreateAdmission) (*walletData, error) {
 
-	args := b.Called(ctx, params, rootKey)
+	err := admission.Claim()
+	if err != nil {
+		return nil, err
+	}
+
+	args := b.Called(admission.Context(), params, rootKey, imports)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -948,7 +953,7 @@ func TestManagerStartFailureCleansPartialSet(t *testing.T) {
 	require.Nil(t, terminalWallets)
 	require.ErrorIs(t, terminalErr, ErrManagerStopped)
 
-	w, err := manager.Create(CreateWalletParams{})
+	w, err := manager.Create(t.Context(), CreateWalletParams{})
 	require.Nil(t, w)
 	require.ErrorIs(t, err, ErrManagerStopped)
 }
@@ -1220,7 +1225,7 @@ func TestManagerCreateBeforeStart(t *testing.T) {
 	manager := newManagerLifecycleTest(t, backend, source)
 
 	// Act: Submit creation before any Start has admitted runtime work.
-	w, err := manager.Create(CreateWalletParams{})
+	w, err := manager.Create(t.Context(), CreateWalletParams{})
 
 	// Assert: No Wallet escapes and the lifecycle sentinel takes precedence
 	// over request errors; unexpected backend access fails the strict mock.
@@ -1247,7 +1252,7 @@ func TestManagerCreateAfterStop(t *testing.T) {
 	require.NoError(t, manager.Stop())
 
 	// Act: Submit an empty request after shutdown has released storage.
-	w, err := manager.Create(CreateWalletParams{})
+	w, err := manager.Create(t.Context(), CreateWalletParams{})
 
 	// Assert: Terminal admission returns no Wallet and preserves the stopped
 	// identity instead of reaching validation or closed backend dependencies.
@@ -1304,7 +1309,7 @@ func TestManagerCreateRejectsInvalidInitialAccounts(t *testing.T) {
 			// both unwanted shutdown and a leftover candidate row.
 			m := testSQLiteManager(t)
 			existing, err := m.Create(
-				managerLifecycleCreateParams("existing"),
+				t.Context(), managerLifecycleCreateParams("existing"),
 			)
 			require.NoError(t, err)
 
@@ -1321,7 +1326,7 @@ func TestManagerCreateRejectsInvalidInitialAccounts(t *testing.T) {
 
 			// Act: Request another Wallet with invalid initial account
 			// input while the first Wallet is still in use.
-			candidate, err := m.Create(params)
+			candidate, err := m.Create(t.Context(), params)
 
 			// Assert: The request fails without a handle. A public read
 			// still works, and corrected input can use the same Wallet
@@ -1334,7 +1339,7 @@ func TestManagerCreateRejectsInvalidInitialAccounts(t *testing.T) {
 
 			params.InitialAccounts[0].XPub = key
 			params.InitialAccounts[0].AddrType = waddrmgr.WitnessPubKey
-			candidate, err = m.Create(params)
+			candidate, err = m.Create(t.Context(), params)
 			require.NoError(t, err)
 			require.NotNil(t, candidate)
 		})
@@ -1385,7 +1390,7 @@ func TestManagerCreatePreservesInitialAccountIdentity(t *testing.T) {
 	}
 
 	// Act: Create the shell through Manager admission with all three accounts.
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 
 	// Assert: Creation keeps every account and its effective branch schema;
 	// a reused scope must not replace requested types or collapse omitted
@@ -1441,7 +1446,8 @@ func TestManagerCreateLifecycleSerializesStop(t *testing.T) {
 	backend.On("listWallets", mock.Anything).Return([]*walletData{}, nil).Once()
 
 	params := managerLifecycleCreateParams("created")
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(&walletData{
 			id:    1,
 			name:  params.Name,
@@ -1475,7 +1481,7 @@ func TestManagerCreateLifecycleSerializesStop(t *testing.T) {
 	// Act: Accept creation, start Stop while startup is held, then let the
 	// real chain dependency finish before shutdown can dispose storage.
 	go func() {
-		w, err := manager.Create(params)
+		w, err := manager.Create(t.Context(), params)
 		created <- createOutcome{
 			wallet: w,
 			err:    err,
@@ -1526,7 +1532,8 @@ func TestManagerCreateLifecycleStartFailureStopsManager(t *testing.T) {
 	backend := &managerBackendMock{}
 	backend.On("listWallets", mock.Anything).
 		Return([]*walletData{}, nil).Once()
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(&walletData{
 			id:    1,
 			name:  params.Name,
@@ -1566,7 +1573,7 @@ func TestManagerCreateLifecycleStartFailureStopsManager(t *testing.T) {
 	// Act: Run creation into the held dependency, then observe Stop and
 	// the failing request while storage cleanup is still blocked.
 	go func() {
-		w, err := manager.Create(params)
+		w, err := manager.Create(t.Context(), params)
 		created <- createOutcome{
 			wallet: w,
 			err:    err,
@@ -1747,7 +1754,7 @@ func TestKVDBManagerBackendListsZeroOrOneWallet(t *testing.T) {
 		dbPath := testKVDBPath(t)
 		pubPassphrase := []byte("startup-public")
 		creator := testKVDBManagerAt(t, dbPath)
-		_, err := creator.Create(CreateWalletParams{
+		_, err := creator.Create(t.Context(), CreateWalletParams{
 			Name:              testWalletName,
 			Mode:              ModeShell,
 			WatchOnly:         true,
@@ -1799,7 +1806,7 @@ func TestManagerCreateRejectsMissingIdentityBeforeAssembly(t *testing.T) {
 
 	// Act: Invoke Create without the durable identity required for cache and
 	// Store selection.
-	w, err := manager.Create(CreateWalletParams{})
+	w, err := manager.Create(t.Context(), CreateWalletParams{})
 
 	// Assert: The identity error is primary, no partial Wallet escapes, and
 	// the strict Store confirms validation happened before durable work or
@@ -1912,7 +1919,8 @@ func TestManagerCreateBoundsGenesisSecrets(t *testing.T) {
 			var observedPrivate bool
 
 			backend := &managerBackendMock{}
-			backend.On("create", mock.Anything, params, mock.Anything).
+			backend.On("create", mock.Anything, params, mock.Anything,
+				mock.Anything).
 				Return(&walletData{
 					id:    1,
 					name:  params.Name,
@@ -1935,7 +1943,7 @@ func TestManagerCreateBoundsGenesisSecrets(t *testing.T) {
 
 			// Act: Complete public creation, including private runtime startup,
 			// before examining the captured preparation root and caller input.
-			wallet, err := manager.Create(params)
+			wallet, err := manager.Create(t.Context(), params)
 
 			// Assert: Derived roots no longer expose key material; borrowed
 			// roots and seeds retain their bytes and remain useful to callers.
@@ -1989,7 +1997,8 @@ func TestManagerCreateBoundsGenesisSecretsOnFailure(t *testing.T) {
 			var observedPrivate bool
 
 			backend := &managerBackendMock{}
-			backend.On("create", mock.Anything, params, mock.Anything).
+			backend.On("create", mock.Anything, params, mock.Anything,
+				mock.Anything).
 				Return(nil, errDBMock).Run(func(args mock.Arguments) {
 				observedRoot, _ = args.Get(2).(*hdkeychain.ExtendedKey)
 				observedPrivate = observedRoot != nil &&
@@ -2004,7 +2013,7 @@ func TestManagerCreateBoundsGenesisSecretsOnFailure(t *testing.T) {
 
 			// Act: Let the public request return its backend failure before
 			// inspecting the original root object and borrowed input bytes.
-			wallet, err := manager.Create(params)
+			wallet, err := manager.Create(t.Context(), params)
 
 			// Assert: Failure preserves the original error and borrowed
 			// material, but leaves no usable Manager-derived root or Wallet.
@@ -2107,7 +2116,8 @@ func TestManagerCreateBoundsGenesisSecretsOnPanic(t *testing.T) {
 	var observedRoot *hdkeychain.ExtendedKey
 
 	backend := &managerBackendMock{}
-	backend.On("create", mock.Anything, params, mock.Anything).
+	backend.On("create", mock.Anything, params, mock.Anything,
+		mock.Anything).
 		Return(nil, nil).Run(func(args mock.Arguments) {
 		var ok bool
 		observedRoot, ok = args.Get(2).(*hdkeychain.ExtendedKey)
@@ -2127,7 +2137,12 @@ func TestManagerCreateBoundsGenesisSecretsOnPanic(t *testing.T) {
 	// Act: Recover in the preparation caller so the root-clearing defer has
 	// unwound before inspecting the captured key; no runtime is involved.
 	require.PanicsWithValue(t, errDBMock, func() {
-		_, _ = manager.createWallet(t.Context(), params)
+		admission, release := db.NewWalletCreateAdmission(
+			t.Context(), t.Context(),
+		)
+		defer release()
+
+		_, _, _ = manager.createWallet(t.Context(), params, admission)
 	})
 
 	// Assert: The captured master no longer exposes private material even
@@ -2179,7 +2194,7 @@ func TestManagerKVDBCreateWatchOnlyShell(t *testing.T) {
 		Birthday:      time.Now(),
 	}
 
-	w, err := testKVDBManager(t).Create(params)
+	w, err := testKVDBManager(t).Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NotNil(t, w)
 	require.True(t, w.IsWatchOnly())
@@ -2205,14 +2220,14 @@ func TestManagerKVDBRejectsSecondCreate(t *testing.T) {
 		PrivatePassphrase: []byte("private"),
 		Birthday:          time.Now(),
 	}
-	first, err := m.Create(params)
+	first, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	// Act: Request both the cached name and a different legacy alias.
 	for _, name := range []string{params.Name, "second"} {
 		replacement := params
 		replacement.Name = name
-		duplicate, err := m.Create(replacement)
+		duplicate, err := m.Create(t.Context(), replacement)
 
 		// Assert: Each alias reports the public duplicate identity without
 		// returning another Wallet or replacing the published pointer.
@@ -2253,7 +2268,7 @@ func TestManagerKVDBOpenerStartsWallet(t *testing.T) {
 	require.NoError(t, err)
 
 	pass := []byte("private")
-	_, err = first.Create(CreateWalletParams{
+	_, err = first.Create(t.Context(), CreateWalletParams{
 		Name:              testWalletName,
 		Mode:              ModeGenSeed,
 		PubPassphrase:     cfg.KVDBPubPassphrase,
@@ -2323,13 +2338,13 @@ func TestManagerKVDBCreateMissingNameAfterReopen(t *testing.T) {
 	m := testKVDBManagerAt(t, dbPath)
 	params := managerLifecycleCreateParams("existing")
 	params.PubPassphrase = []byte(InsecurePubPassphrase)
-	_, err := m.Create(params)
+	_, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, m.Stop())
 	m = testKVDBManagerAt(t, dbPath)
 
 	// Act: Request creation without a name while the unnamed entry is cached.
-	duplicate, err := m.Create(CreateWalletParams{})
+	duplicate, err := m.Create(t.Context(), CreateWalletParams{})
 
 	// Assert: Validation keeps its public identity instead of misclassifying
 	// the absent name as a duplicate of the startup entry.
@@ -2359,12 +2374,12 @@ func TestManagerCreateRejectsActiveDuplicate(t *testing.T) {
 	}).Return([]db.AccountInfo{}, nil).Once()
 	store.On("DeleteExpiredLeases", mock.Anything, uint32(1)).Return(nil).Once()
 	m := testSQLManager(t, store)
-	first, err := m.Create(params)
+	first, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	// Act: Ask for the same active name with replacement credentials.
 	params.PrivatePassphrase = []byte("replacement-private")
-	duplicate, err := m.Create(params)
+	duplicate, err := m.Create(t.Context(), params)
 
 	// Assert: The public duplicate identity returns no candidate, leaves the
 	// original pointer published, and permits a public call on that Wallet.
@@ -2409,7 +2424,7 @@ func TestManagerCreateFailureLeavesManagerReusable(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			w, err := m.Create(CreateWalletParams{
+			w, err := m.Create(t.Context(), CreateWalletParams{
 				Name:              testWalletName,
 				Mode:              ModeImportSeed,
 				Seed:              seed[:hdkeychain.MinSeedBytes-1],
@@ -2422,7 +2437,7 @@ func TestManagerCreateFailureLeavesManagerReusable(t *testing.T) {
 
 			// Assert: nothing was published, so the name is free and
 			// a corrected create succeeds over the same database.
-			w, err = m.Create(CreateWalletParams{
+			w, err = m.Create(t.Context(), CreateWalletParams{
 				Name:              testWalletName,
 				Mode:              ModeImportSeed,
 				Seed:              seed,
@@ -2466,7 +2481,7 @@ func TestManagerCreateImportsDeclaredAccount(t *testing.T) {
 
 	// Act: create the shell with its initial imported account before startup,
 	// then inspect the returned account through the started public interface.
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	info, err := w.GetAccount(
 		t.Context(), NewAccountSelectorByName(scope, testAccountName),
@@ -2507,7 +2522,7 @@ func TestManagerCreateImportsDeclaredKVDBAccount(t *testing.T) {
 	}
 
 	// Act: create and start the Wallet with its declared import before startup.
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	info, err := w.GetAccount(
 		t.Context(), NewAccountSelectorByName(scope, testAccountName),
@@ -2553,12 +2568,12 @@ func TestManagerPerWalletEventSubscriptions(t *testing.T) {
 
 	firstParams := sqliteCreateParams(t)
 	firstParams.Name = "wallet-first"
-	first, err := m.Create(firstParams)
+	first, err := m.Create(t.Context(), firstParams)
 	require.NoError(t, err)
 
 	secondParams := sqliteCreateParams(t)
 	secondParams.Name = "wallet-second"
-	second, err := m.Create(secondParams)
+	second, err := m.Create(t.Context(), secondParams)
 	require.NoError(t, err)
 
 	for _, w := range []*Wallet{first, second} {
@@ -2594,7 +2609,7 @@ func TestManagerChainCanceledSourceRejectsCreate(t *testing.T) {
 	manager.cancel()
 
 	// Act: Try creation before the ordinary cleanup owner closes the Store.
-	w, err := manager.Create(CreateWalletParams{Name: "late"})
+	w, err := manager.Create(t.Context(), CreateWalletParams{Name: "late"})
 
 	// Assert: The terminal source rejects this call before validation or
 	// backend preparation; fixture cleanup alone owns the one Store close.
@@ -2624,7 +2639,7 @@ func TestManagerRollbackKvdbAheadOfTip(t *testing.T) {
 
 	params := managerLifecycleCreateParams(testWalletName)
 	params.PubPassphrase = []byte(InsecurePubPassphrase)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		info, readErr := w.SyncInfo(t.Context())
@@ -2842,7 +2857,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 		PrivatePassphrase: firstPass,
 		Birthday:          time.Now(),
 	}
-	first, err := m.Create(firstParams)
+	first, err := m.Create(t.Context(), firstParams)
 	require.NoError(t, err)
 
 	// Wait for first to reach Synced before creating second so subOne
@@ -2864,7 +2879,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(cancelTxSub)
 
-	second, err := m.Create(CreateWalletParams{
+	second, err := m.Create(t.Context(), CreateWalletParams{
 		Name:              "wallet-second",
 		Mode:              ModeGenSeed,
 		PrivatePassphrase: []byte("second-private"),
@@ -2893,7 +2908,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 		require.FailNow(t, "timed out waiting for tx stream to close")
 	}
 
-	duplicate, dupErr := m.Create(firstParams)
+	duplicate, dupErr := m.Create(t.Context(), firstParams)
 
 	// Assert: Only the affected Wallet reached lifecycleStopped with its
 	// vault locked and public calls rejected, duplicate Create returns
@@ -3351,4 +3366,366 @@ func TestManagerStartFailureUnblocksFatalStopSignal(t *testing.T) {
 		require.ErrorIs(t, res.err, startErr)
 		subOne.sub.AssertExpectations(t)
 	})
+}
+
+// TestManagerCreateCancelWhileQueued holds the actor on a previous request so
+// cancellation must release the second caller without a backend call.
+func TestManagerCreateCancelWhileQueued(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Hold the first Create until the second request has settled.
+	first := managerLifecycleCreateParams("first")
+	backend := &managerBackendMock{}
+	backend.On("listWallets", mock.Anything).
+		Return([]*walletData{}, nil).Once()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+
+	var releaseOnce sync.Once
+
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	refused := errors.New("first create refused")
+	backend.On("create", mock.Anything, first, mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			close(entered)
+			<-release
+		}).Return(nil, refused).Once()
+	backend.On("close").Return(nil).Once()
+
+	manager := newManagerLifecycleTest(t, backend, &bwmock.Chain{})
+	_, err := manager.Start(t.Context())
+	require.NoError(t, err)
+
+	initial := make(chan error, 1)
+	go func() {
+		_, err := manager.Create(t.Context(), first)
+		initial <- err
+	}()
+
+	<-entered
+
+	// Act: The actor cannot receive a second request while Create is held.
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+
+	wallet, err := manager.Create(ctx, managerLifecycleCreateParams("queued"))
+
+	// Assert: The strict mock permits only the first request. No candidate
+	// escaped and the Manager remains able to settle admitted work.
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, wallet)
+	unblock()
+	require.ErrorIs(t, <-initial, refused)
+}
+
+// TestManagerCreateIndeterminateCommit verifies an unknown SQL result is
+// translated at the Manager boundary without a retry, readback, or Wallet.
+func TestManagerCreateIndeterminateCommit(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The strict SQL Store allows a single claimed write and no
+	// runtime reads.
+	params := managerLifecycleCreateParams("unknown-commit")
+	store := &walletmock.Store{}
+	store.On("CreateWallet", mock.Anything,
+		mock.AnythingOfType("db.CreateWalletParams")).
+		Run(func(args mock.Arguments) {
+			params, ok := args.Get(1).(db.CreateWalletParams)
+			if !ok {
+				t.Error("missing SQL genesis parameters")
+				return
+			}
+
+			err := params.Admission.Claim()
+			if err != nil {
+				t.Error(err)
+			}
+		}).Return(nil, db.ErrIndeterminateCommit).Once()
+
+	manager := testSQLManager(t, store)
+
+	// Act: Run through the public Create and the SQL backend's wrapping.
+	wallet, err := manager.Create(t.Context(), params)
+
+	// Assert: The Manager owns the public classification, returns no Wallet
+	// for the uncertain identity, and rejects subsequent creation.
+	require.ErrorIs(t, err, ErrIndeterminateCommit)
+	require.NotErrorIs(t, err, db.ErrIndeterminateCommit)
+	require.Nil(t, wallet)
+
+	retry, err := manager.Create(t.Context(), params)
+	require.ErrorIs(t, err, ErrManagerStopped)
+	require.Nil(t, retry)
+	store.AssertExpectations(t)
+}
+
+// TestManagerCreateStartupDeadlineStopsManager verifies that the elapsed
+// work budget after a committed genesis makes startup failure terminal.
+func TestManagerCreateStartupDeadlineStopsManager(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Accept one committed wallet. Its birthday lookup waits
+		// on the Manager work deadline while the caller remains live.
+		params := managerLifecycleCreateParams("startup-deadline")
+		store := &walletmock.Store{}
+		store.On("GetWallet", mock.Anything, params.Name).
+			Run(func(args mock.Arguments) {
+				ctx, ok := args.Get(0).(context.Context)
+				if !ok {
+					t.Error("missing startup context")
+					return
+				}
+
+				<-ctx.Done()
+			}).Return(nil, context.DeadlineExceeded).Once()
+
+		backend := &managerBackendMock{}
+		backend.On("listWallets", mock.Anything).
+			Return([]*walletData{}, nil).Once()
+		backend.On("create", mock.Anything, params, mock.Anything,
+			mock.Anything).Return(&walletData{
+			id: 1, name: params.Name, store: store,
+		}, nil).Once()
+		backend.On("close").Return(nil).Once()
+
+		manager := newManagerLifecycleTest(t, backend, &bwmock.Chain{})
+		_, err := manager.Start(t.Context())
+		require.NoError(t, err)
+
+		// Act: Let the Manager's deadline expire during private startup.
+		wallet, err := manager.Create(t.Context(), params)
+
+		// Assert: The caller saw the startup failure and the failed
+		// candidate remained private while Manager closed its Store.
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, wallet)
+
+		retry, err := manager.Create(t.Context(), params)
+		require.ErrorIs(t, err, ErrManagerStopped)
+		require.Nil(t, retry)
+		store.AssertExpectations(t)
+	})
+}
+
+// createTestKVDB exposes the first legacy write and bucket creation while
+// every actual transaction still belongs to the underlying database.
+type createTestKVDB struct {
+	walletdb.DB
+
+	firstWrite sync.Once
+	onWrite    func()
+	onBucket   func()
+}
+
+// Update reports entry to the first write and wraps its transaction.
+func (d *createTestKVDB) Update(write func(walletdb.ReadWriteTx) error,
+	reset func()) error {
+
+	first := false
+	d.firstWrite.Do(func() { first = true })
+
+	if !first {
+		return d.DB.Update(write, reset)
+	}
+
+	d.onWrite()
+
+	return d.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		return write(&createTestKVDBTx{
+			ReadWriteTx: tx, onBucket: d.onBucket,
+		})
+	}, reset)
+}
+
+// createTestKVDBTx reports when the legacy path reaches its first mutation.
+type createTestKVDBTx struct {
+	walletdb.ReadWriteTx
+
+	onBucket func()
+}
+
+// CreateTopLevelBucket observes the first mutation before forwarding it.
+func (tx *createTestKVDBTx) CreateTopLevelBucket(
+	key []byte) (walletdb.ReadWriteBucket, error) {
+
+	tx.onBucket()
+
+	return tx.ReadWriteTx.CreateTopLevelBucket(key)
+}
+
+// TestManagerKVDBCreateCancelBeforeClaim verifies that a caller canceled while
+// the legacy writer is held gets its error and leaves no durable Wallet.
+func TestManagerKVDBCreateCancelBeforeClaim(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Hold a real legacy writer so Create waits in admission. A
+	// canceled genesis must never reach a bucket.
+	path := testKVDBPath(t)
+	manager := testKVDBManagerAt(t, path)
+	backend, ok := manager.backend.(*kvdbManagerBackend)
+	require.True(t, ok)
+
+	held, err := backend.db.BeginReadWriteTx()
+	require.NoError(t, err)
+
+	defer func() { _ = held.Rollback() }()
+
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	entered := make(chan struct{})
+	backend.db = &createTestKVDB{
+		DB:      backend.db,
+		onWrite: func() { close(entered) },
+		onBucket: func() {
+			t.Error("canceled genesis reached a bucket")
+		},
+	}
+	params := managerLifecycleCreateParams("legacy-genesis")
+	params.PubPassphrase = []byte(InsecurePubPassphrase)
+
+	// Act: Start Create, cancel it while the writer is held, then release
+	// the writer so the legacy write can observe the cancellation.
+	result := make(chan createWalletResp, 1)
+	go func() {
+		w, err := manager.Create(caller, params)
+		result <- createWalletResp{wallet: w, err: err}
+	}()
+
+	<-entered
+	cancel()
+	require.NoError(t, held.Rollback())
+
+	outcome := <-result
+
+	// Assert: The caller won, so no Wallet is returned or durable.
+	require.ErrorIs(t, outcome.err, context.Canceled)
+	require.Nil(t, outcome.wallet)
+	require.NoError(t, manager.Stop())
+
+	reopened := testKVDBManagerAt(t, path)
+	require.Empty(t, reopened.wallets)
+}
+
+// TestManagerKVDBCreateCancelAfterClaim verifies that a caller canceled during
+// the claimed legacy write still gets a running, durable Wallet.
+func TestManagerKVDBCreateCancelAfterClaim(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
+		// Arrange: Cancel the caller at the first bucket mutation, after
+		// the legacy write has claimed genesis.
+		path := testKVDBPath(t)
+		manager := testKVDBManagerAt(t, path)
+		backend, ok := manager.backend.(*kvdbManagerBackend)
+		require.True(t, ok)
+
+		caller, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		backend.db = &createTestKVDB{
+			DB:       backend.db,
+			onWrite:  func() {},
+			onBucket: cancel,
+		}
+		params := managerLifecycleCreateParams("legacy-genesis")
+		params.PubPassphrase = []byte(InsecurePubPassphrase)
+
+		// Act: Create while the caller is canceled mid-genesis, then let
+		// any reaction to that cancellation settle.
+		w, err := manager.Create(caller, params)
+
+		synctest.Wait()
+
+		// Assert: The claim won, so the Wallet is published, still
+		// running after the caller is done, and durable.
+		require.ErrorIs(t, caller.Err(), context.Canceled)
+		require.NoError(t, err)
+		require.Same(t, w, manager.wallets[params.Name])
+		require.NoError(t, w.Lock(t.Context()))
+		require.NoError(t, manager.Stop())
+
+		reopened := testKVDBManagerAt(t, path)
+		require.Len(t, reopened.wallets, 1)
+	})
+}
+
+// TestManagerCreateOwnerRejectsAfterStop verifies that a request the owner
+// receives after Stop cancels the lifetime does no backend work.
+func TestManagerCreateOwnerRejectsAfterStop(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Cancel the lifetime while storage is still open. The strict
+	// backend allows only the fixture's one close.
+	backend := &managerBackendMock{}
+	backend.On("close").Return(nil).Once()
+
+	manager := newManagerLifecycleTest(t, backend, &bwmock.Chain{})
+	manager.started.Store(true)
+	manager.cancel()
+
+	req := createWalletReq{
+		ctx:    t.Context(),
+		params: managerLifecycleCreateParams("late"),
+		resp:   make(chan createWalletResp, 1),
+	}
+
+	// Act: Hand the owner a request that won the queue race with Stop.
+	err := manager.handleCreateWalletReq(req)
+
+	// Assert: The owner keeps running and rejects the request before it
+	// reaches the backend.
+	require.NoError(t, err)
+
+	resp := <-req.resp
+	require.ErrorIs(t, resp.err, ErrManagerStopped)
+	require.Nil(t, resp.wallet)
+}
+
+// TestManagerCreateClaimedFailureKeepsCause verifies that a write failing after
+// the claim returns its own error even when the caller has canceled.
+func TestManagerCreateClaimedFailureKeepsCause(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The Store claims, the caller cancels, then the write fails
+	// for a reason other than the caller.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	writeErr := errors.New("genesis write failed")
+	store := &walletmock.Store{}
+	store.On("CreateWallet", mock.Anything,
+		mock.AnythingOfType("db.CreateWalletParams")).
+		Run(func(args mock.Arguments) {
+			params, ok := args.Get(1).(db.CreateWalletParams)
+			if !ok {
+				t.Error("missing SQL genesis parameters")
+				return
+			}
+
+			err := params.Admission.Claim()
+			if err != nil {
+				t.Error(err)
+			}
+
+			cancel()
+		}).Return(nil, writeErr).Once()
+
+	manager := testSQLManager(t, store)
+
+	// Act: Create through the SQL backend.
+	wallet, err := manager.Create(ctx, managerLifecycleCreateParams("claimed"))
+
+	// Assert: The claimed write's error wins over the caller's.
+	require.ErrorIs(t, err, writeErr)
+	require.NotErrorIs(t, err, context.Canceled)
+	require.Nil(t, wallet)
+	store.AssertExpectations(t)
 }

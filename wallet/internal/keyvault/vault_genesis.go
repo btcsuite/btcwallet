@@ -1,6 +1,7 @@
 package keyvault
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -32,28 +33,34 @@ import (
 // CreateWalletSecrets derives a new SQL wallet's secrets (and, for spendable
 // wallets, encrypted account-zero material for all canonical default scopes)
 // at the production scrypt cost. Tests that cannot afford it call
-// createWalletSecretsWithScrypt directly with cheaper parameters.
-func CreateWalletSecrets(privatePassphrase []byte,
+// createWalletSecretsWithScrypt directly with cheaper parameters. Cancellation
+// is checked before and after scrypt and between default-account derivations.
+func CreateWalletSecrets(ctx context.Context, privatePassphrase []byte,
 	hdRootKey *hdkeychain.ExtendedKey, watchOnly bool) (*db.WalletSecrets,
 	[]db.InitialDerivedAccount, error) {
 
 	return createWalletSecretsWithScrypt(
-		privatePassphrase, hdRootKey, watchOnly,
+		ctx, privatePassphrase, hdRootKey, watchOnly,
 		&waddrmgr.DefaultScryptOptions,
 	)
 }
 
 // createWalletSecretsWithScrypt is CreateWalletSecrets with the key-derivation
 // cost as a parameter, so tests can use FastScryptOptions.
-func createWalletSecretsWithScrypt(privatePassphrase []byte,
-	hdRootKey *hdkeychain.ExtendedKey, watchOnly bool,
-	scrypt *waddrmgr.ScryptOptions) (*db.WalletSecrets,
+func createWalletSecretsWithScrypt(ctx context.Context,
+	privatePassphrase []byte, hdRootKey *hdkeychain.ExtendedKey,
+	watchOnly bool, scrypt *waddrmgr.ScryptOptions) (*db.WalletSecrets,
 	[]db.InitialDerivedAccount, error) {
 
 	// Validate the genesis inputs up front, before any secret material is
 	// derived or persisted. Watch-only wallets accept a nil (or neutered)
 	// root key but still require a passphrase for their script key.
-	err := validateGenesisInputs(privatePassphrase, hdRootKey, watchOnly)
+	err := ctx.Err()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = validateGenesisInputs(privatePassphrase, hdRootKey, watchOnly)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -69,6 +76,13 @@ func createWalletSecretsWithScrypt(privatePassphrase []byte,
 		return nil, nil, fmt.Errorf("new master private key: %w", err)
 	}
 	defer masterKey.Zero()
+
+	// Scrypt runs synchronously. Observe cancellation as soon as it
+	// returns, and let the deferred wipe release the derived key.
+	err = ctx.Err()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Every wallet, watch-only included, protects scripts with a script
 	// crypto key encrypted under the master key.
@@ -94,17 +108,33 @@ func createWalletSecretsWithScrypt(privatePassphrase []byte,
 		return secrets, nil, nil
 	}
 
+	initialAccounts, err := prepareSpendableGenesis(
+		ctx, masterKey, hdRootKey, secrets,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return secrets, initialAccounts, nil
+}
+
+// prepareSpendableGenesis adds the encrypted private root and account-zero
+// material while the caller's master key remains available.
+func prepareSpendableGenesis(ctx context.Context, masterKey *snacl.SecretKey,
+	hdRootKey *hdkeychain.ExtendedKey, secrets *db.WalletSecrets) (
+	[]db.InitialDerivedAccount, error) {
+
 	// A spendable wallet additionally holds a private crypto key protecting
 	// private material, plus the master HD private key encrypted under it.
 	cryptoKeyPrivate, err := snacl.GenerateCryptoKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("generate crypto key private: %w", err)
+		return nil, fmt.Errorf("generate crypto key private: %w", err)
 	}
 	defer cryptoKeyPrivate.Zero()
 
 	encryptedCryptoKeyPrivate, err := masterKey.Encrypt(cryptoKeyPrivate[:])
 	if err != nil {
-		return nil, nil, fmt.Errorf("encrypt crypto key private: %w", err)
+		return nil, fmt.Errorf("encrypt crypto key private: %w", err)
 	}
 
 	// hdRootKey.String() returns an immutable plaintext xprv; that string
@@ -117,7 +147,7 @@ func createWalletSecretsWithScrypt(privatePassphrase []byte,
 		hdRootKeyBytes,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("encrypt master HD private key: %w", err)
+		return nil, fmt.Errorf("encrypt master HD private key: %w", err)
 	}
 
 	secrets.EncryptedCryptoPrivKey = encryptedCryptoKeyPrivate
@@ -127,19 +157,20 @@ func createWalletSecretsWithScrypt(privatePassphrase []byte,
 	// scopes while cryptoKeyPrivate is live in memory so SQL spendable
 	// genesis matches waddrmgr.Create without re-running scrypt.
 	initialAccounts, err := deriveDefaultInitialAccounts(
-		hdRootKey, cryptoKeyPrivate,
+		ctx, hdRootKey, cryptoKeyPrivate,
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	return secrets, initialAccounts, nil
+	return initialAccounts, nil
 }
 
 // deriveDefaultInitialAccounts derives encrypted account-zero material for all
 // canonical default key scopes during spendable SQL wallet creation.
-func deriveDefaultInitialAccounts(hdRootKey *hdkeychain.ExtendedKey,
-	cryptoKeyPrivate *snacl.CryptoKey) ([]db.InitialDerivedAccount, error) {
+func deriveDefaultInitialAccounts(ctx context.Context,
+	hdRootKey *hdkeychain.ExtendedKey, cryptoKeyPrivate *snacl.CryptoKey) (
+	[]db.InitialDerivedAccount, error) {
 
 	// Walk waddrmgr.DefaultKeyScopes to match the legacy genesis scope
 	// inventory and seal each account-zero private key under the live
@@ -148,6 +179,11 @@ func deriveDefaultInitialAccounts(hdRootKey *hdkeychain.ExtendedKey,
 		[]db.InitialDerivedAccount, 0, len(waddrmgr.DefaultKeyScopes),
 	)
 	for _, scope := range waddrmgr.DefaultKeyScopes {
+		err := ctx.Err()
+		if err != nil {
+			return nil, err
+		}
+
 		derived, err := deriveAccountMaterial(
 			hdRootKey, cryptoKeyPrivate, scope,
 			waddrmgr.DefaultAccountNum,

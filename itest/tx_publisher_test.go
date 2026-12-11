@@ -591,7 +591,7 @@ func testCheckMempoolAcceptanceWalletState(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start wallet manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 
 	require.NoError(h, manager.Stop(), "failed to stop wallet manager")
@@ -620,7 +620,7 @@ func testBroadcastWalletState(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start wallet manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 
 	require.NoError(h, manager.Stop(), "failed to stop wallet manager")

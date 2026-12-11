@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	dbruntime "github.com/btcsuite/btcwallet/wallet/internal/db/runtime"
@@ -14,6 +15,9 @@ import (
 	"golang.org/x/sync/semaphore"
 	_ "modernc.org/sqlite" // Import sqlite driver for sqlite database/sql support.
 )
+
+// busyTimeout is SQLite's normal upper bound for native lock waits.
+const busyTimeout = 5 * time.Second
 
 // Store is the SQLite implementation of the WalletStore interface.
 type Store struct {
@@ -54,7 +58,7 @@ func NewStore(ctx context.Context, cfg Config) (*Store,
 
 	dsn := cfg.DBPath + "?_pragma=foreign_keys=on"
 	dsn += "&_txlock=immediate"
-	dsn += "&_pragma=busy_timeout=5000"
+	dsn += fmt.Sprintf("&_pragma=busy_timeout=%d", busyTimeout.Milliseconds())
 	dsn += "&_time_format=sqlite"
 
 	dbConn, err := sql.Open("sqlite", dsn)

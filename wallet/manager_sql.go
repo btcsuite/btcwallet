@@ -53,24 +53,37 @@ func (b *sqlManagerBackend) listWallets(
 	return wallets, nil
 }
 
-// create atomically creates a SQL wallet and returns its committed data.
-func (b *sqlManagerBackend) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey) (
-	*walletData, error) {
+// create atomically creates a SQL wallet with its initial imports and returns
+// its committed data.
+func (b *sqlManagerBackend) create(params CreateWalletParams,
+	rootKey *hdkeychain.ExtendedKey, imports []db.CreateImportedAccountParams,
+	admission *db.WalletCreateAdmission) (*walletData, error) {
 
-	createParams, err := sqlCreateWalletParams(params, rootKey,
-		birthdayWithSafetyMargin(params.Birthday),
+	ctx := admission.Context()
+
+	createParams, err := sqlCreateWalletParams(
+		ctx, params, rootKey, birthdayWithSafetyMargin(params.Birthday),
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	createParams.InitialImportedAccounts = imports
+	createParams.Admission = admission
 
 	info, err := b.store.CreateWallet(ctx, createParams)
 	if err != nil {
 		return nil, fmt.Errorf("create runtime wallet: %w", err)
 	}
 
-	return b.walletData(info)
+	data, err := b.walletData(info)
+	if err != nil {
+		return nil, err
+	}
+
+	data.importsCommitted = true
+
+	return data, nil
 }
 
 // walletData resolves the runtime dependencies for one committed wallet row.
@@ -102,9 +115,14 @@ func (b *sqlManagerBackend) close() error {
 }
 
 // sqlCreateWalletParams converts wallet creation inputs into SQL rows.
-func sqlCreateWalletParams(params CreateWalletParams,
+func sqlCreateWalletParams(ctx context.Context, params CreateWalletParams,
 	rootKey *hdkeychain.ExtendedKey, birthday time.Time) (
 	db.CreateWalletParams, error) {
+
+	err := ctx.Err()
+	if err != nil {
+		return db.CreateWalletParams{}, err
+	}
 
 	createParams := db.CreateWalletParams{
 		Name: params.Name,
@@ -128,7 +146,7 @@ func sqlCreateWalletParams(params CreateWalletParams,
 	}
 
 	secrets, initialAccounts, err := vault.CreateWalletSecrets(
-		params.PrivatePassphrase, rootKey, createParams.IsWatchOnly)
+		ctx, params.PrivatePassphrase, rootKey, createParams.IsWatchOnly)
 	if err != nil {
 		return db.CreateWalletParams{}, fmt.Errorf(
 			"create wallet secrets: %w", err)

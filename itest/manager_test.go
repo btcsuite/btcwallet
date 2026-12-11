@@ -36,7 +36,7 @@ func testManagerStartConcurrent(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to start setup manager")
 	require.Empty(h, loaded, "empty store loaded wallets")
 
-	firstWallet, err := setupManager.Create(firstParams)
+	firstWallet, err := setupManager.Create(h.Context(), firstParams)
 	require.NoError(h, err, "failed to create wallet")
 
 	expectedIDs := []uint32{firstWallet.ID()}
@@ -46,7 +46,7 @@ func testManagerStartConcurrent(h *bwtest.HarnessTest) {
 	if *dbBackend != "kvdb" {
 		secondParams := h.TestWalletParams()
 		secondParams.Name += "-a"
-		secondWallet, err := setupManager.Create(secondParams)
+		secondWallet, err := setupManager.Create(h.Context(), secondParams)
 		require.NoError(h, err, "failed to create second wallet")
 
 		expectedIDs = append(expectedIDs, secondWallet.ID())
@@ -120,7 +120,8 @@ func testManagerStartConcurrent(h *bwtest.HarnessTest) {
 	}
 }
 
-// testCreateWallet verifies a wallet can be created, started, and synced.
+// testCreateWallet verifies a created Wallet syncs independently of the
+// context passed to Manager.Create.
 func testCreateWallet(h *bwtest.HarnessTest) {
 	// This is a manager-focused test, so drive the Manager API directly
 	// rather than the harness's CreateEmptyWallet convenience helper.
@@ -130,12 +131,16 @@ func testCreateWallet(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to start wallet manager")
 	require.Empty(h, loaded, "empty store loaded wallets")
 
-	w, err := manager.Create(params)
+	createCtx, cancel := context.WithCancel(h.Context())
+	defer cancel()
+
+	w, err := manager.Create(createCtx, params)
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
+	cancel()
 
-	// Wait for the wallet to catch up to the existing tip before mining new
-	// blocks.
+	// Prove the independent Wallet runtime can catch up after the caller
+	// cancels the context used for creation.
 	h.AssertWalletSynced(w)
 
 	// Mine a few blocks and require the wallet catches up.
@@ -164,7 +169,7 @@ func testManagerCreateDuplicate(h *bwtest.HarnessTest) {
 		require.Empty(h, peerWallets)
 	}
 
-	w, err := manager.Create(params)
+	w, err := manager.Create(h.Context(), params)
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 
@@ -172,7 +177,7 @@ func testManagerCreateDuplicate(h *bwtest.HarnessTest) {
 	replacement.PrivatePassphrase = []byte("rejected-private")
 
 	// Act: Reject the occupied active name before any new runtime is assembled.
-	duplicate, err := manager.Create(replacement)
+	duplicate, err := manager.Create(h.Context(), replacement)
 
 	// Assert: The existing live Wallet still authenticates with its original
 	// credential, and callers see the wallet-owned duplicate sentinel.
@@ -183,7 +188,7 @@ func testManagerCreateDuplicate(h *bwtest.HarnessTest) {
 	// Only SQL can open a peer handle: kvdb exclusively owns its one database.
 	// The public outcome is identical when the peer must consult durable state.
 	if peer != nil {
-		duplicate, err = peer.Create(replacement)
+		duplicate, err = peer.Create(h.Context(), replacement)
 		require.ErrorIs(h, err, wallet.ErrWalletExists)
 		require.Nil(h, duplicate)
 		require.NoError(h, peer.Stop())
@@ -205,7 +210,7 @@ func testManagerCreateDuplicate(h *bwtest.HarnessTest) {
 	require.Equal(h, w.ID(), loaded[0].ID())
 	h.UnlockWallet(loaded[0])
 
-	duplicate, err = manager.Create(replacement)
+	duplicate, err = manager.Create(h.Context(), replacement)
 	require.ErrorIs(h, err, wallet.ErrWalletExists)
 	require.Nil(h, duplicate, "duplicate create returned a wallet")
 }
@@ -225,7 +230,7 @@ func testManagerStartReopen(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to start wallet manager")
 	require.Empty(h, loaded, "empty store loaded wallets")
 
-	w, err := manager.Create(params)
+	w, err := manager.Create(h.Context(), params)
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 
@@ -305,7 +310,7 @@ func testManagerCreateWatchOnly(h *bwtest.HarnessTest) {
 	require.NoError(h, err, "failed to start wallet manager")
 	require.Empty(h, loaded, "empty store loaded wallets")
 
-	w, err := manager.Create(params)
+	w, err := manager.Create(h.Context(), params)
 	require.NoError(h, err, "failed to create watch-only wallet")
 	h.RegisterWallet(manager, w)
 
@@ -349,7 +354,7 @@ func testManagerLiveWatchReplay(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 
@@ -456,7 +461,7 @@ func testManagerLiveWatchRecoveredSpend(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 
@@ -577,7 +582,7 @@ func testManagerLiveWatchRecoveredAddress(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 	h.FundWalletOfType(w, waddrmgr.WitnessPubKey, oneBTC)
@@ -686,7 +691,7 @@ func testManagerNeutrinoWatchReplay(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 
@@ -860,12 +865,12 @@ func testManagerMultiWalletIsolation(h *bwtest.HarnessTest) {
 	require.NoError(h, err)
 	firstParams := h.TestWalletParams()
 	firstParams.Name += "-first"
-	first, err := manager.Create(firstParams)
+	first, err := manager.Create(h.Context(), firstParams)
 	require.NoError(h, err)
 	h.RegisterWallet(manager, first)
 	secondParams := h.TestWalletParams()
 	secondParams.Name += "-second"
-	second, err := manager.Create(secondParams)
+	second, err := manager.Create(h.Context(), secondParams)
 	require.NoError(h, err)
 	h.RegisterWallet(manager, second)
 
@@ -1128,12 +1133,12 @@ func testManagerMultiWalletRescanIsolation(h *bwtest.HarnessTest) {
 	scannerParams := h.TestWalletParams()
 	scannerParams.Name += "-scanner"
 	scannerParams.Mode, scannerParams.WatchOnly = wallet.ModeShell, true
-	scanner, err := manager.Create(scannerParams)
+	scanner, err := manager.Create(h.Context(), scannerParams)
 	require.NoError(h, err)
 	h.RegisterWallet(manager, scanner)
 	bystanderParams := h.TestWalletParams()
 	bystanderParams.Name += "-bystander"
-	bystander, err := manager.Create(bystanderParams)
+	bystander, err := manager.Create(h.Context(), bystanderParams)
 	require.NoError(h, err)
 	h.RegisterWallet(manager, bystander)
 

@@ -104,9 +104,10 @@ func newKVDBManagerBackend(ctx context.Context, cfg ManagerConfig,
 }
 
 // create initializes and opens the one legacy wallet served by the backend.
-func (b *kvdbManagerBackend) create(ctx context.Context,
-	params CreateWalletParams, rootKey *hdkeychain.ExtendedKey) (
-	*walletData, error) {
+// Manager imports the initial accounts after kvdb genesis commits.
+func (b *kvdbManagerBackend) create(params CreateWalletParams,
+	rootKey *hdkeychain.ExtendedKey, _ []db.CreateImportedAccountParams,
+	admission *db.WalletCreateAdmission) (*walletData, error) {
 
 	if b.store != nil {
 		return nil, fmt.Errorf("%w: kvdb serves one wallet per "+
@@ -125,12 +126,13 @@ func (b *kvdbManagerBackend) create(ctx context.Context,
 		RootKey:           rootKey,
 		PrivatePassphrase: params.PrivatePassphrase,
 		Birthday:          params.Birthday,
+		Admission:         admission,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create legacy wallet: %w", err)
 	}
 
-	return b.open(ctx, params.Name, adapterCfg)
+	return b.open(admission.Context(), params.Name, adapterCfg)
 }
 
 // listWallets loads the sole legacy Wallet once. A pristine database is the

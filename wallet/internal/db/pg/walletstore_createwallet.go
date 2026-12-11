@@ -134,6 +134,23 @@ func (o createWalletOps) InsertInitialAccount(ctx context.Context,
 	return checkAccountIdentity(ctx, o.q, params.WalletID, info)
 }
 
+// ListWalletAccounts implements db.CreateWalletOps.
+func (o createWalletOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]db.AccountInfo, error) {
+
+	return createDerivedAccountOps(o).ListWalletAccounts(ctx, walletID)
+}
+
+// InsertInitialImportedAccount implements db.CreateWalletOps with the shared
+// imported-account workflow in the genesis transaction.
+func (o createWalletOps) InsertInitialImportedAccount(ctx context.Context,
+	params db.CreateImportedAccountParams) (*db.AccountInfo, error) {
+
+	return db.CreateImportedAccountWithOps(
+		ctx, params, createImportedAccountOps(o),
+	)
+}
+
 // GetWalletByID implements db.CreateWalletOps.
 func (o createWalletOps) GetWalletByID(ctx context.Context,
 	walletID int64) (*db.WalletInfo, error) {

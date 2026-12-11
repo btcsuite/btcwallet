@@ -1058,3 +1058,55 @@ func TestPostgresCreateDerivedAccountsSingleCommit(t *testing.T) {
 	require.Equal(t, 8, rowCount)
 	require.Equal(t, 1, xminCount)
 }
+
+// TestCreateWalletCanceledWhilePostgresPoolExhausted verifies that a waiting
+// Create abandons connection admission before it can claim a mutation.
+func TestCreateWalletCanceledWhilePostgresPoolExhausted(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Hold every connection of the Store's actual pgx pool.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+	pool := store.Pool()
+	held := make([]*pgxpool.Conn, 0, pool.Config().MaxConns)
+
+	releasePool := func() {
+		for _, conn := range held {
+			conn.Release()
+		}
+
+		held = nil
+	}
+	defer releasePool()
+
+	for range pool.Config().MaxConns {
+		conn, err := pool.Acquire(t.Context())
+		require.NoError(t, err)
+
+		held = append(held, conn)
+	}
+
+	caller, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	owner, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+
+	admission, release := db.NewWalletCreateAdmission(caller, owner)
+	defer release()
+
+	params := CreateWalletParamsFixture("blocked-create")
+	params.Admission = admission
+
+	// Act: Request creation while the pool stays exhausted.
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	// Assert: The request settles before any held connection is released,
+	// and no wallet or account artifacts survive reopening.
+	require.Nil(t, info)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, admission.CallerError(), context.DeadlineExceeded)
+	releasePool()
+	require.NoError(t, store.Close())
+	store = reopen()
+	assertNoWalletGenesis(t, store.DB())
+}

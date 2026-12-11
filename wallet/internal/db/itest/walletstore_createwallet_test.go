@@ -3,9 +3,15 @@
 package itest
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/require"
@@ -365,4 +371,298 @@ func TestCreateWalletWithInitialAccountsRollback(t *testing.T) {
 
 	_, getErr := store.GetWallet(t.Context(), params.Name)
 	require.ErrorIs(t, getErr, db.ErrWalletNotFound)
+}
+
+// genesisImportKeys returns n distinct account XPubs for genesis imports.
+func genesisImportKeys(t *testing.T, n int) [][]byte {
+	t.Helper()
+
+	master, err := hdkeychain.NewMaster(
+		bytes.Repeat([]byte{0xDD}, 32), &chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+	root, err := master.Neuter()
+	require.NoError(t, err)
+
+	keys := make([][]byte, 0, n)
+	for i := range n {
+		child, err := root.Derive(uint32(i))
+		require.NoError(t, err)
+
+		keys = append(keys, []byte(child.String()))
+	}
+
+	return keys
+}
+
+// TestCreateWalletWithInitialImportedAccounts verifies that a watch-only
+// genesis commits every prepared import with its number, schema and policy,
+// leaves the scope cursors alone, and that a reopened Store reads them back.
+func TestCreateWalletWithInitialImportedAccounts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Mix numberless, numbered, overridden and custom-scope imports
+	// with both NoChainSync values.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+	keys := genesisImportKeys(t, 4)
+	number := uint32(3)
+	fingerprint := uint32(0)
+	witness := db.ScopeAddrMap[db.KeyScopeBIP0084]
+	mixed := db.ScopeAddrMap[db.KeyScopeBIP0049Plus]
+	custom := db.KeyScope{Purpose: 1017, Coin: 0}
+
+	params := CreateWatchOnlyWalletParams("shell-genesis")
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{
+		{
+			Name:      "inferred",
+			Scope:     db.KeyScopeBIP0084,
+			PublicKey: keys[0],
+		},
+		{
+			Name:              "numbered",
+			Scope:             db.KeyScopeBIP0084,
+			AccountNumber:     &number,
+			MasterFingerprint: &fingerprint,
+			PublicKey:         keys[1],
+			NoChainSync:       true,
+		},
+		{
+			Name:       "override",
+			Scope:      db.KeyScopeBIP0084,
+			PublicKey:  keys[2],
+			AddrSchema: &mixed,
+		},
+		{
+			Name:        "custom",
+			Scope:       custom,
+			PublicKey:   keys[3],
+			AddrSchema:  &witness,
+			NoChainSync: true,
+		},
+	}
+
+	// Act: Create the wallet, then read it back through a fresh Store.
+	info, err := store.CreateWallet(t.Context(), params)
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+
+	store = reopen()
+	accounts, err := store.ListAccounts(
+		t.Context(), db.ListAccountsQuery{WalletID: info.ID},
+	)
+	require.NoError(t, err)
+
+	// Assert: Every import persisted exactly as requested.
+	require.Len(t, accounts, len(params.InitialImportedAccounts))
+
+	byName := make(map[string]db.AccountInfo, len(accounts))
+	for _, acct := range accounts {
+		byName[acct.AccountName] = acct
+	}
+
+	for i, want := range params.InitialImportedAccounts {
+		got, ok := byName[want.Name]
+		require.True(t, ok, want.Name)
+		require.True(t, got.IsImported, want.Name)
+		require.Equal(t, want.Scope, got.KeyScope, want.Name)
+		require.Equal(t, keys[i], got.PublicKey, want.Name)
+		require.Equal(t, want.AccountNumber, got.AccountNumber, want.Name)
+		require.Equal(t, want.MasterFingerprint,
+			got.MasterKeyFingerprint, want.Name)
+		require.Equal(t, want.NoChainSync, got.NoChainSync, want.Name)
+	}
+
+	require.Equal(t, witness, byName["inferred"].AddrSchema)
+	require.Equal(t, mixed, byName["override"].AddrSchema)
+	require.Equal(t, witness, byName["custom"].AddrSchema)
+
+	// Imports never advance a scope's derived account cursor.
+	var bip84Next, customNext int64
+
+	err = store.DB().QueryRowContext(t.Context(), `
+		SELECT (SELECT next_account_number FROM key_scopes
+		        WHERE purpose = 84 AND coin_type = 0),
+		       (SELECT next_account_number FROM key_scopes
+		        WHERE purpose = 1017 AND coin_type = 0)
+	`).Scan(&bip84Next, &customNext)
+	require.NoError(t, err)
+	require.Zero(t, bip84Next)
+	require.Zero(t, customNext)
+}
+
+// TestCreateWalletWithInitialImportedAccountsRollback verifies that an import
+// refused after the wallet and an earlier import were inserted rolls back the
+// whole genesis.
+func TestCreateWalletWithInitialImportedAccountsRollback(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Reuse the first import's key, so the second insert fails
+	// inside the genesis transaction after the first one was inserted.
+	store := NewTestStore(t)
+	keys := genesisImportKeys(t, 1)
+	params := CreateWatchOnlyWalletParams("shell-genesis-rollback")
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{
+		{
+			Name:      "owner",
+			Scope:     db.KeyScopeBIP0084,
+			PublicKey: keys[0],
+		},
+		{
+			Name:      "candidate",
+			Scope:     db.KeyScopeBIP0084,
+			PublicKey: keys[0],
+		},
+	}
+
+	// Act: Attempt the genesis.
+	info, err := store.CreateWallet(t.Context(), params)
+
+	// Assert: Creation fails with the refusal's identity and leaves no row
+	// in any table genesis writes.
+	require.ErrorIs(t, err, db.ErrAccountIdentityCollision)
+	require.ErrorContains(t, err, `"candidate"`)
+	require.Nil(t, info)
+
+	_, err = store.GetWallet(t.Context(), params.Name)
+	require.ErrorIs(t, err, db.ErrWalletNotFound)
+
+	assertNoWalletGenesis(t, store.DB())
+}
+
+// assertNoWalletGenesis checks every SQL table the genesis transaction writes.
+func assertNoWalletGenesis(t *testing.T, conn *sql.DB) {
+	t.Helper()
+
+	var counts [6]int64
+
+	err := conn.QueryRowContext(t.Context(), `
+		SELECT (SELECT count(*) FROM wallets),
+		       (SELECT count(*) FROM wallet_secrets),
+		       (SELECT count(*) FROM wallet_sync_states),
+		       (SELECT count(*) FROM key_scopes),
+		       (SELECT count(*) FROM accounts),
+		       (SELECT count(*) FROM account_secrets)
+	`).Scan(
+		&counts[0], &counts[1], &counts[2], &counts[3], &counts[4],
+		&counts[5],
+	)
+	require.NoError(t, err)
+	require.Equal(t, [6]int64{}, counts)
+}
+
+// walletCreateClaimContext cancels the caller when the genesis claim samples
+// its error. With afterSample set, the claim sees the caller still live.
+//
+//nolint:containedctx // Wrap the caller to control its Err observation.
+type walletCreateClaimContext struct {
+	context.Context
+
+	cancel      context.CancelFunc
+	afterSample bool
+	once        sync.Once
+}
+
+// Err measures the caller status on the chosen side of cancellation.
+func (c *walletCreateClaimContext) Err() error {
+	if c.afterSample {
+		err := c.Context.Err()
+		c.once.Do(c.cancel)
+
+		return err
+	}
+
+	c.once.Do(c.cancel)
+
+	return c.Context.Err()
+}
+
+// TestCreateWalletCancelBeforeClaim verifies that a caller canceled at the
+// claim leaves no genesis rows after reopening the Store.
+func TestCreateWalletCancelBeforeClaim(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give a shell wallet one initial import. Cancel the caller
+	// before the claim samples it.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	admission, release := db.NewWalletCreateAdmission(
+		&walletCreateClaimContext{Context: caller, cancel: cancel},
+		t.Context(),
+	)
+	defer release()
+
+	params := CreateWatchOnlyWalletParams("cancel-genesis")
+	params.Admission = admission
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{{
+		Name:        "initial",
+		Scope:       db.KeyScopeBIP0084,
+		PublicKey:   genesisImportKeys(t, 1)[0],
+		NoChainSync: true,
+	}}
+
+	// Act: Run the real write, then reopen the Store.
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	require.ErrorIs(t, caller.Err(), context.Canceled)
+	require.NoError(t, store.Close())
+
+	store = reopen()
+
+	// Assert: The caller won, so no genesis table has a row.
+	require.Nil(t, info)
+	require.ErrorIs(t, err, context.Canceled)
+	assertNoWalletGenesis(t, store.DB())
+}
+
+// TestCreateWalletCancelAfterClaim verifies that a caller canceled after the
+// claim still gets the committed wallet and its initial import.
+func TestCreateWalletCancelAfterClaim(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give a shell wallet one initial import. Cancel the caller
+	// just after the claim samples it.
+	store, reopen := newReopenableTestStore(t, mockDeriveFunc())
+
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	admission, release := db.NewWalletCreateAdmission(
+		&walletCreateClaimContext{
+			Context: caller, cancel: cancel, afterSample: true,
+		},
+		t.Context(),
+	)
+	defer release()
+
+	params := CreateWatchOnlyWalletParams("cancel-genesis")
+	params.Admission = admission
+	params.InitialImportedAccounts = []db.CreateImportedAccountParams{{
+		Name:        "initial",
+		Scope:       db.KeyScopeBIP0084,
+		PublicKey:   genesisImportKeys(t, 1)[0],
+		NoChainSync: true,
+	}}
+
+	// Act: Run the real write, then reopen the Store.
+	info, err := store.CreateWallet(admission.Context(), params)
+
+	require.ErrorIs(t, caller.Err(), context.Canceled)
+	require.NoError(t, store.Close())
+
+	store = reopen()
+
+	// Assert: The claim won, so the wallet and its import committed.
+	require.NoError(t, err)
+
+	reopened, err := store.GetWallet(t.Context(), params.Name)
+	require.NoError(t, err)
+	require.Equal(t, info.ID, reopened.ID)
+
+	accounts, err := store.ListAccounts(t.Context(),
+		db.ListAccountsQuery{WalletID: reopened.ID})
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
 }

@@ -25,12 +25,20 @@ type CreateWalletRequest struct {
 
 	// Birthday is the wallet birthday persisted in waddrmgr.
 	Birthday time.Time
+
+	// Admission claims the mutation after blocking legacy writer acquisition.
+	Admission *db.WalletCreateAdmission
 }
 
 // CreateWallet initializes the walletdb bucket structure for a new wallet on
 // the already-open database in cfg, in a single transaction.
 func CreateWallet(cfg Config, req CreateWalletRequest) error {
 	err := walletdb.Update(cfg.DB, func(tx walletdb.ReadWriteTx) error {
+		err := req.Admission.Claim()
+		if err != nil {
+			return err
+		}
+
 		addrMgrNs, err := tx.CreateTopLevelBucket(waddrmgr.NamespaceKey)
 		if err != nil {
 			return fmt.Errorf("create addr mgr bucket: %w", err)

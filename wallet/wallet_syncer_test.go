@@ -3320,7 +3320,7 @@ func newSQLRecoverySyncer(t *testing.T) (*syncer, []db.AccountInfo, [][]byte) {
 	m := testSQLiteManager(t)
 	params := sqliteCreateParams(t)
 	params.Name = t.Name()
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, w.keyVault.Unlock(t.Context(), params.PrivatePassphrase))
 	// Admit signing requests while background synchronization stays disabled.
@@ -8354,7 +8354,7 @@ func newLiveWatchManager(t *testing.T) (*Manager, *bwmock.Chain, *Wallet) {
 	client.On("NotifySpent", mock.Anything).Unset()
 
 	params := sqliteCreateParams(t)
-	w, err := manager.Create(params)
+	w, err := manager.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	return manager, client, w

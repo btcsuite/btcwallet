@@ -703,7 +703,7 @@ func setupNewWallet(tb testing.TB, seed []byte, chainSource chain.Interface,
 	_, err = manager.Start(tb.Context())
 	require.NoError(tb, err)
 
-	_, err = manager.Create(params)
+	_, err = manager.Create(tb.Context(), params)
 	require.NoError(tb, err)
 
 	// Startup is one-shot, so a fresh owner is required for the timed run.

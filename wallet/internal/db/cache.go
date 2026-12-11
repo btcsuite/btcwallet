@@ -9,6 +9,7 @@ import (
 	"iter"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
@@ -35,12 +36,13 @@ type Cache struct {
 	mu      sync.RWMutex
 	wallets map[uint32]*walletView
 
-	// utxoErr disables UTXO and balance reads and UTXO writes after a UTXO
-	// write whose commit outcome is unknown.
-	utxoErr error
+	// utxoUnavailable disables UTXO and balance reads and UTXO writes after
+	// a UTXO write whose commit outcome is unknown. Writes check it and
+	// closed before locking, since a commit holds mu during driver I/O.
+	utxoUnavailable atomic.Bool
 
 	// closed fails every read and write once the Store closes.
-	closed bool
+	closed atomic.Bool
 
 	// accountsStale sends every account read to SQL after a wallet
 	// creation whose commit outcome is unknown: the wallet may exist
@@ -358,13 +360,22 @@ func (c *Cache) readView(ctx context.Context, walletID uint32) (
 		return nil, err
 	}
 
-	return c.wallets[walletID], c.utxoErr
+	return c.wallets[walletID], c.utxoErr()
+}
+
+// utxoErr reports whether a lost commit disabled the UTXO view.
+func (c *Cache) utxoErr() error {
+	if c.utxoUnavailable.Load() {
+		return ErrUtxoCacheUnavailable
+	}
+
+	return nil
 }
 
 // readable fails reads after Close or the caller's cancellation. The caller
 // holds the cache lock.
 func (c *Cache) readable(ctx context.Context) error {
-	if c.closed {
+	if c.closed.Load() {
 		return dbruntime.ErrStoreUnhealthy
 	}
 
@@ -671,9 +682,8 @@ func WriteWithCache[Tx, Q any](ctx context.Context, cache *Cache,
 func (c *Cache) admitWrite(walletID *uint32, write CacheWrite) (*walletView,
 	error) {
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
+	// Check health without mu so CreateWallet reaches write admission
+	// without waiting for another wallet's commit. commit checks again.
 	err := c.writable(write)
 	if err != nil {
 		return nil, err
@@ -683,21 +693,23 @@ func (c *Cache) admitWrite(walletID *uint32, write CacheWrite) (*walletView,
 	// wallet, which SQL then refuses.
 	var wallet *walletView
 	if walletID != nil {
+		c.mu.RLock()
 		wallet = c.wallets[*walletID]
+		c.mu.RUnlock()
 	}
 
 	return wallet, nil
 }
 
 // writable refuses writes after Close, and UTXO writes once the UTXO view is
-// unavailable. The caller holds the cache lock.
+// unavailable.
 func (c *Cache) writable(write CacheWrite) error {
-	if c.closed {
+	if c.closed.Load() {
 		return dbruntime.ErrStoreUnhealthy
 	}
 
 	if write == UtxoWrite {
-		return c.utxoErr
+		return c.utxoErr()
 	}
 
 	return nil
@@ -754,7 +766,7 @@ func (c *Cache) markUnknown(walletID *uint32, wallet *walletView,
 	write CacheWrite, update CacheUpdate) {
 
 	if write == UtxoWrite {
-		c.utxoErr = ErrUtxoCacheUnavailable
+		c.utxoUnavailable.Store(true)
 	}
 
 	if !update.changesAccounts() {
@@ -849,6 +861,6 @@ func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.closed = true
+	c.closed.Store(true)
 	c.wallets = nil
 }
