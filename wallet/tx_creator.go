@@ -493,7 +493,9 @@ func validateTxIntent(intent *TxIntent) error {
 
 // resolveChangeAccount resolves the account that receives change for
 // transaction authoring and the ChangeScriptInfo of the change scripts it
-// derives. Resolution commits nothing.
+// derives. Resolution commits nothing. The returned account carries no
+// balance: authoring reads only its identity and address schema, and on kvdb
+// the balance would walk every wallet UTXO.
 func (w *Wallet) resolveChangeAccount(ctx context.Context,
 	changeAccount *ScopedAccount) (*db.AccountInfo, txauthor.ChangeScriptInfo,
 	error) {
@@ -520,6 +522,7 @@ func (w *Wallet) resolveChangeAccount(ctx context.Context,
 				WalletID:      w.id,
 				Scope:         db.KeyScope(changeAccount.KeyScope),
 				AccountNumber: &derivedAccount,
+				SkipBalance:   true,
 			},
 		)
 		if errors.Is(err, db.ErrAccountNotFound) {
@@ -545,9 +548,10 @@ func (w *Wallet) resolveChangeAccount(ctx context.Context,
 	default:
 		accountInfo, err := w.cache.GetAccount(
 			ctx, db.GetAccountQuery{
-				WalletID: w.id,
-				Scope:    db.KeyScope(changeAccount.KeyScope),
-				Name:     &accountName,
+				WalletID:    w.id,
+				Scope:       db.KeyScope(changeAccount.KeyScope),
+				Name:        &accountName,
+				SkipBalance: true,
 			},
 		)
 		if errors.Is(err, db.ErrAccountNotFound) {
@@ -1323,6 +1327,7 @@ func (w *Wallet) getEligibleUTXOsFromDefaultAccount(ctx context.Context,
 			WalletID:      w.id,
 			Scope:         db.KeyScope(waddrmgr.KeyScopeBIP0086),
 			AccountNumber: &account,
+			SkipBalance:   true,
 		},
 	)
 	if errors.Is(err, db.ErrAccountNotFound) {
@@ -1355,9 +1360,10 @@ func (w *Wallet) getEligibleUTXOsFromAccount(ctx context.Context,
 	if source.AccountName != db.DefaultImportedAccountName {
 		_, err := w.cache.GetAccount(
 			ctx, db.GetAccountQuery{
-				WalletID: w.id,
-				Scope:    db.KeyScope(source.KeyScope),
-				Name:     &source.AccountName,
+				WalletID:    w.id,
+				Scope:       db.KeyScope(source.KeyScope),
+				Name:        &source.AccountName,
+				SkipBalance: true,
 			},
 		)
 		if errors.Is(err, db.ErrAccountNotFound) {
