@@ -56,6 +56,10 @@ var leanRuleSkips = map[string]string{
 // rule.
 var leanWatchUnchecked = map[string]string{}
 
+// leanMissedDisconnect names both the model's missed-disconnect event and the
+// trace built on it.
+const leanMissedDisconnect = "missedDisconnect"
+
 // leanHeightBase is the real height of the model's block 0. The block below
 // it is recorded before every trace so that a disconnect of the model's first
 // block has a retained fork to rewind to.
@@ -85,13 +89,17 @@ type leanWTx struct {
 	Outs []leanWOut      `json:"outs"`
 }
 
-// leanWEvent is one model event: mempool, block, disconnect, drop or
-// rebroadcast.
+// leanWEvent is one model event. The world's events are mempool, block,
+// disconnect, drop and rebroadcast; the wallet's own are author, sendOk,
+// sendFail (with why), remove, applyVerdict (with missing) and
+// missedDisconnect.
 type leanWEvent struct {
-	Kind string    `json:"kind"`
-	Tx   *leanWTx  `json:"tx"`
-	Txs  []leanWTx `json:"txs"`
-	ID   uint32    `json:"id"`
+	Kind    string    `json:"kind"`
+	Tx      *leanWTx  `json:"tx"`
+	Txs     []leanWTx `json:"txs"`
+	ID      uint32    `json:"id"`
+	Why     string    `json:"why"`
+	Missing bool      `json:"missing"`
 }
 
 // leanWRow is one model store row.
@@ -209,6 +217,9 @@ var leanKnownDivergences = []leanDivergence{
 	{"kvdb|parentDroppedChild|creditsOnly|5|rows", leanKvdbNoFailed},
 	{"kvdb|parentDroppedChild|creditsOnly|6|rows", leanKvdbNoFailed},
 	{"kvdb|recordedParentGuard|creditsOnly|9|rows", leanKvdbNoFailed},
+	{"kvdb|staleVerdict|creditsOnly|5|rows", leanKvdbNoFailed},
+	{"kvdb|ownBump|creditsOnly|9|rows", leanKvdbNoReplaced},
+	{"kvdb|missedDisconnect|creditsOnly|6|rows", leanKvdbNoReplaced},
 }
 
 // leanKvdbNoFailed explains the kvdb row divergences after an invalidation.
@@ -221,6 +232,20 @@ const leanKvdbNoFailed = "backend design, not a bug: kvdb keeps no Failed " +
 	"at :1426), while the model keeps the rows as Failed, transcribing " +
 	"the SQL store (formal/lean/Formal/Wallet/Store.lean:339, " +
 	"Store.invalidate). Coins and balance agree."
+
+// leanKvdbNoReplaced explains the kvdb row divergences after a confirmed
+// replacement. It is neither a model bug nor a code bug: kvdb deletes the
+// losing branch (wtxmgr/unconfirmed.go:117, removeConflict), while the model
+// keeps it as Replaced and Failed rows, transcribing the SQL store's
+// handleTxConflicts (wallet/internal/db/txstore_common.go:1247,
+// formal/lean/Formal/Wallet/Store.lean Store.handleConflicts). Coins and
+// balance agree.
+const leanKvdbNoReplaced = "backend design, not a bug: kvdb keeps no " +
+	"Replaced history. A confirmed replacement deletes the losing " +
+	"branch (wtxmgr/unconfirmed.go:117, removeConflict), while the " +
+	"model keeps it as Replaced and Failed rows, transcribing the SQL " +
+	"store (wallet/internal/db/txstore_common.go:1247, " +
+	"handleTxConflicts). Coins and balance agree."
 
 // leanDivergenceIndex maps each known divergence key to its reason.
 func leanDivergenceIndex() map[string]string {
@@ -314,17 +339,23 @@ type leanHarness struct {
 
 	// txs maps a model id to its real transaction, and ids maps the real
 	// txid back.
-	txs map[uint32]*wire.MsgTx
-	ids map[chainhash.Hash]uint32
+	txs   map[uint32]*wire.MsgTx
+	ids   map[chainhash.Hash]uint32
+	model map[uint32]leanWTx
 
 	// fundOps are the synthetic inputs of the model's input-less funding
 	// transactions; they stand for history the model leaves out.
 	fundOps map[wire.OutPoint]bool
 
 	// base is the block below the model's block 0, and blocks the
-	// connected model blocks, indexed by model height.
+	// world's connected model blocks, indexed by model height.
 	base   db.Block
 	blocks []db.Block
+
+	// orphans are blocks the world disconnected without telling the store
+	// (missedDisconnect), lowest first. The store still holds them as its
+	// history up to its synced tip.
+	orphans []db.Block
 
 	// gen makes a reconnected height's block hash differ from the
 	// disconnected one.
@@ -363,6 +394,7 @@ func newLeanHarness(t *testing.T, backend string,
 		ownedScript: script,
 		ownedAddr:   info.Addr,
 		txs:         make(map[uint32]*wire.MsgTx),
+		model:       make(map[uint32]leanWTx),
 		ids:         make(map[chainhash.Hash]uint32),
 		fundOps:     make(map[wire.OutPoint]bool),
 	}
@@ -441,6 +473,7 @@ func (h *leanHarness) msgTx(tx leanWTx) *wire.MsgTx {
 
 	h.txs[tx.ID] = msg
 	h.ids[msg.TxHash()] = tx.ID
+	h.model[tx.ID] = tx
 
 	return msg
 }
@@ -565,10 +598,81 @@ func (h *leanHarness) disconnectTip() error {
 
 	h.blocks = h.blocks[:len(h.blocks)-1]
 
+	// Every stored height from the tip up to the store's synced tip is off
+	// the source chain, including heights an earlier missed disconnect
+	// left behind, so each gets an explicit nil canonical entry.
+	canonical := map[uint32]*chainhash.Hash{tip.Height: nil}
+	for _, orphan := range h.orphans {
+		canonical[orphan.Height] = nil
+	}
+
+	h.orphans = nil
+
 	return h.store.DisconnectBlock(
-		h.t.Context(), h.walletID, tip, &previous,
-		map[uint32]*chainhash.Hash{tip.Height: nil},
+		h.t.Context(), h.walletID, tip, &previous, canonical,
 	)
+}
+
+// missDisconnect disconnects the world's tip without telling the store: the
+// syncer's stale-event guards or a lost notification, as the model's
+// missedDisconnect. The store keeps the block as an orphan.
+func (h *leanHarness) missDisconnect() {
+	if len(h.blocks) == 0 {
+		return
+	}
+
+	tip := h.blocks[len(h.blocks)-1]
+	h.blocks = h.blocks[:len(h.blocks)-1]
+	h.orphans = append([]db.Block{tip}, h.orphans...)
+}
+
+// leanAuthorRefusals are the CreateTx errors the model's author step
+// swallows (Store.recordUnminedE under Store.swallow): the store is left
+// unchanged and the wallet does not send.
+var leanAuthorRefusals = []error{
+	db.ErrTxInputConflict, db.ErrTxInputInvalidParent,
+	db.ErrTxAlreadyExists,
+}
+
+// author records a wallet-authored transaction before its send, as
+// recordTxAndCredits (tx_publisher.go) does: CreateTx with the owned outputs
+// as credits and a Published status. A refusal leaves the store unchanged.
+func (h *leanHarness) author(id uint32) error {
+	params := h.createParams(id, nil)
+	params.Credits = make(map[uint32]address.Address)
+
+	for index, addrs := range params.CreditCandidates {
+		params.Credits[index] = addrs[0]
+	}
+
+	params.CreditCandidates = nil
+
+	err := h.store.CreateTx(h.t.Context(), params)
+	for _, refusal := range leanAuthorRefusals {
+		if errors.Is(err, refusal) {
+			return nil
+		}
+	}
+
+	return err
+}
+
+// remove deletes an unmined row and its unmined descendants with
+// DeleteUnminedTx, as the broadcast cleanup (deleteUnminedTx) and the user's
+// DeleteUnconfirmedTx do. The model's Store.remove swallows the refusals of
+// Store.removeE: a missing or terminal row, or a confirmed one.
+func (h *leanHarness) remove(id uint32) error {
+	err := h.store.DeleteUnminedTx(h.t.Context(), db.DeleteUnminedTxParams{
+		WalletID: h.walletID,
+		Txid:     h.txs[id].TxHash(),
+	})
+	if errors.Is(err, db.ErrTxNotFound) ||
+		errors.Is(err, db.ErrDeleteRequiresUnmined) {
+
+		return nil
+	}
+
+	return err
 }
 
 // invalidate applies the #1631 invalidation write to one row.
@@ -719,7 +823,7 @@ func (m leanMismatches) compare(field, want, got string) {
 
 // liveStatus reports whether a model status is live (pending or published).
 func liveStatus(s string) bool {
-	return s == "pending" || s == "published"
+	return s == "pending" || s == db.TxStatusPublished.String()
 }
 
 // modelRow finds a model row by id.
@@ -740,6 +844,29 @@ func modelInvalidated(before, after []leanWRow, id uint32) bool {
 	now, _ := modelRow(after, id)
 
 	return ok && liveStatus(was.Status) && now.Status == "failed"
+}
+
+// verdictApplies is the #1631 kernel (Store.shouldInvalidate) evaluated on
+// the model's rows before the event: the row is Published and unmined, the
+// backend's verdict is missing inputs, and every recorded parent is
+// confirmed. The kernel lives in the publisher, not the store, so the test
+// takes it from the model and checks only the store write it leads to.
+func verdictApplies(rows []leanWRow, tx leanWTx, missing bool) bool {
+	row, ok := modelRow(rows, tx.ID)
+	published := row.Status == db.TxStatusPublished.String()
+
+	if !ok || !missing || !published || row.Block != nil {
+		return false
+	}
+
+	for _, in := range tx.Ins {
+		parent, ok := modelRow(rows, in.Txid)
+		if ok && parent.Block == nil {
+			return false
+		}
+	}
+
+	return true
 }
 
 // runStep applies one event to the store, feeding exactly the transactions
@@ -796,12 +923,19 @@ func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
 	step leanWStep) error {
 
 	switch ev.Kind {
-	case "mempool":
+	case "mempool", "sendOk":
+		// A send the backend accepts reaches the wallet as a mempool
+		// notification, delivered or not by the same filter.
 		if len(step.Delivered) > 0 {
 			require.Equal(h.t, []uint32{ev.Tx.ID}, step.Delivered)
 
 			return h.applyMempool(ev.Tx.ID)
 		}
+
+	case "author", "sendFail", "remove", "applyVerdict",
+		leanMissedDisconnect:
+
+		return h.applyWalletEvent(ev, prev)
 
 	case "block":
 		return h.connectBlock(step.Delivered)
@@ -821,6 +955,41 @@ func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
 
 	default:
 		h.t.Fatalf("unknown event kind %q", ev.Kind)
+	}
+
+	return nil
+}
+
+// applyWalletEvent applies one of the wallet's own events: the publisher's
+// record, a failed send, a delete, a verdict applied after it was read, or a
+// disconnect the store never sees.
+func (h *leanHarness) applyWalletEvent(ev leanWEvent, prev []leanWRow) error {
+	switch ev.Kind {
+	case "author":
+		return h.author(ev.Tx.ID)
+
+	case "sendFail":
+		// Only a malformed or script refusal cleans up
+		// (shouldRemoveTx); any other refusal retains the row.
+		if ev.Why == "invalid" {
+			return h.remove(ev.Tx.ID)
+		}
+
+		require.Equal(h.t, "retained", ev.Why)
+
+	case "remove":
+		return h.remove(ev.ID)
+
+	case "applyVerdict":
+		if verdictApplies(prev, h.model[ev.ID], ev.Missing) {
+			return h.invalidate(ev.ID)
+		}
+
+	case leanMissedDisconnect:
+		h.missDisconnect()
+
+	default:
+		h.t.Fatalf("unknown wallet event kind %q", ev.Kind)
 	}
 
 	return nil
@@ -1014,4 +1183,183 @@ func runLeanLate(t *testing.T, backend string, late leanWLate) {
 	}
 
 	checkDivergences(t, prefix, found)
+}
+
+// tryBlock applies delivered transactions confirmed in a fresh block at the
+// next model height and returns the store's error. With tip it is the
+// syncer's batch, which also moves the synced tip; without it, it is the
+// bare write the model's Store.recordMinedE describes. The harness's chain
+// does not advance.
+func (h *leanHarness) tryBlock(delivered []uint32, tip bool) error {
+	block := h.newBlock(uint32(len(h.blocks)) + leanHeightBase)
+
+	txs := make([]db.CreateTxParams, 0, len(delivered))
+	for _, id := range delivered {
+		txs = append(txs, h.createParams(id, &block))
+	}
+
+	params := db.TxBatchParams{WalletID: h.walletID, Transactions: txs}
+	if tip {
+		params.SyncedTo = &block
+	}
+
+	return h.store.ApplyTxBatch(h.t.Context(), params)
+}
+
+// leanBlockErrCase is one claim of the model's Except-valued block path
+// (Sys.blockErr over Store.recordMinedE) after a missed disconnect, with the
+// sentinel Go returns when it differs and the reason.
+type leanBlockErrCase struct {
+	name string
+
+	// skip is how many model heights to pass over first without a store
+	// write, standing for an empty block the store could not take.
+	skip int
+
+	// delivered are the model ids confirmed in the probed block, and tip
+	// whether the batch also moves the synced tip as the syncer's does.
+	delivered []uint32
+	tip       bool
+
+	// modelErr is the model's error and goErr the store's sentinel.
+	modelErr error
+	goErr    error
+
+	// reason explains a goErr that differs from modelErr.
+	reason string
+
+	// kvdb, when set, is kvdb's own outcome where it differs from the
+	// SQL stores'.
+	kvdb *leanBlockErrOutcome
+}
+
+// leanBlockErrOutcome is one backend's sentinel (nil for success) and the
+// reason it differs from the model.
+type leanBlockErrOutcome struct {
+	err    error
+	reason string
+}
+
+// leanKvdbForeignConflict explains kvdb accepting a second confirmed spend
+// of a foreign input.
+const leanKvdbForeignConflict = "kvdb code divergence, reachable only " +
+	"after a missed disconnect: wtxmgr tracks spends of wallet credits " +
+	"only, so its confirmed insert (wtxmgr/tx.go:502, insertMinedTx, " +
+	"via wallet/internal/db/kvdb/txstore.go:490) cannot see that the " +
+	"stale confirmed tx1 already spends the foreign input A. It records " +
+	"tx3 confirmed beside tx1, where SQL returns ErrTxInputConflict " +
+	"(wallet/internal/db/txstore_common.go:1313, the model's " +
+	"Store.validate). The store then holds two confirmed spends of A."
+
+// leanBlockIdentity explains the block-path cases where Go stops at the
+// block before reaching the transaction write the model describes.
+const leanBlockIdentity = "model abstraction, not a code bug: the model " +
+	"has one block per height (Store.recordMinedE, \"Heights stand for " +
+	"block identities\"), so a new block at the orphan's height is the " +
+	"same block to it. Go compares hashes and refuses the block itself " +
+	"with ErrBlockMismatch before any transaction write. The block path " +
+	"stalls either way, as the model's comment on missedTip (5') says."
+
+// leanBlockErrCases are the claims of missed_disconnect_stalls_block_path
+// (Scenarios.lean): after missedTip, tx3 confirmed at height 1 is
+// inputConflict, and after a further empty block, tx1 confirmed at height
+// 2 is alreadyExists. The vectors carry no errors, so these expectations
+// are copied from that theorem. The bare writes probe a fresh height, where
+// block identity cannot interfere.
+var leanBlockErrCases = []leanBlockErrCase{{
+	name: "tx3 at the orphan height", delivered: []uint32{3},
+	tip: true, modelErr: db.ErrTxInputConflict,
+	goErr: db.ErrBlockMismatch, reason: leanBlockIdentity,
+}, {
+	name: "tx3 bare write at a fresh height", skip: 1,
+	delivered: []uint32{3}, modelErr: db.ErrTxInputConflict,
+	goErr: db.ErrTxInputConflict,
+	kvdb:  &leanBlockErrOutcome{reason: leanKvdbForeignConflict},
+}, {
+	name: "empty block at the orphan height", tip: true,
+	modelErr: nil, goErr: db.ErrBlockMismatch, reason: leanBlockIdentity,
+}, {
+	name: "tx1 again one block later", skip: 1, delivered: []uint32{2},
+	tip: true, modelErr: db.ErrTxAlreadyExists,
+	goErr: db.ErrTxAlreadyExists,
+}, {
+	name: "tx1 bare write one block later", skip: 1,
+	delivered: []uint32{2}, modelErr: db.ErrTxAlreadyExists,
+	goErr: db.ErrTxAlreadyExists,
+}}
+
+// TestLeanWalletBlockErrors checks the model's Except-valued block writes
+// after a missed disconnect: the store keeps a row confirmed in a block the
+// chain lost, and a later block that touches it fails, which the syncer
+// retries forever. Each case replays the missedTip prefix of the
+// missedDisconnect vector, probes one block, and checks the sentinel and
+// that the failed batch changed nothing.
+func TestLeanWalletBlockErrors(t *testing.T) {
+	t.Parallel()
+
+	var trace leanWTrace
+	for _, tr := range loadLeanWalletVectors(t).Traces {
+		if tr.Name == leanMissedDisconnect && tr.Rule == leanStoreWatchRule {
+			trace = tr
+		}
+	}
+
+	require.Equal(t, leanMissedDisconnect, trace.Events[3].Kind)
+
+	for _, backend := range leanWalletBackends {
+		for _, tc := range leanBlockErrCases {
+			t.Run(backend+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				runLeanBlockErr(t, backend, trace, tc)
+			})
+		}
+	}
+}
+
+// runLeanBlockErr replays missedTip on one backend and probes one block.
+func runLeanBlockErr(t *testing.T, backend string, trace leanWTrace,
+	tc leanBlockErrCase) {
+
+	t.Helper()
+
+	h := newLeanHarness(t, backend, trace.Owned)
+	h.registerTxs(trace.Events)
+
+	var prev []leanWRow
+	for i := range 4 {
+		mm := h.runStep(trace.Events[i], prev, trace.Steps[i], true)
+		require.Empty(t, mm, "missedTip step %d", i)
+
+		prev = trace.Steps[i].Rows
+	}
+
+	for range tc.skip {
+		h.blocks = append(h.blocks,
+			h.newBlock(uint32(len(h.blocks))+leanHeightBase))
+	}
+
+	want := leanBlockErrOutcome{err: tc.goErr, reason: tc.reason}
+	if tc.kvdb != nil && leanBackendClass(backend) == leanKvdbClass {
+		want = *tc.kvdb
+	}
+
+	err := h.tryBlock(tc.delivered, tc.tip)
+	if want.err == nil {
+		require.NoError(t, err)
+	} else {
+		require.ErrorIs(t, err, want.err)
+	}
+
+	if !errors.Is(want.err, tc.modelErr) {
+		require.NotEmpty(t, want.reason, "a divergence needs a reason")
+		t.Logf("known divergence: model %v, store %v (%s)", tc.modelErr,
+			err, want.reason)
+	}
+
+	// A failed batch is atomic: the rows are still missedTip's.
+	if err != nil {
+		rows := h.rows()
+		require.Equal(t, leanSetString(prev), leanSetString(rows))
+	}
 }
