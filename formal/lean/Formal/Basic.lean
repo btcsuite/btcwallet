@@ -1,13 +1,36 @@
-/-
-Shared primitives: btcd's compact-size length, TxOut serialization size,
-and the txsizes constants (identical in OLD and NEW).
+/-!
+# Transaction-size primitives
 
-Go integer widths: all sizes here are Go `int` (64-bit on every platform lnd
-ships) and are non-negative in every caller, so they are modeled as `Nat`.
-`Formal.Estimator.estimateNew_lt_int64` discharges the overflow side
-condition for the estimator.
+This is the bottom of the transaction-building lane (`Basic`, `Estimator`,
+`Actual`, `UpperBound`, `Lnd`, `Fee`, `Dust`, `Counterexamples`). That lane
+checks three claims about how btcwallet sizes and prices a transaction it
+builds, comparing v0.19.0 (NEW, `wallet/txsizes`, `wallet/txauthor`) with
+v0.18.1 (OLD):
+
+1. `EstimateVirtualSize` never undercounts the signed transaction.
+2. The fee charged for that estimate covers the real weight at lnd's rate.
+3. The change dust rule is unchanged.
+
+This file holds what every later file shares: btcd's compact-size length
+(`wire.VarIntSerializeSize`), the serialized size of a `wire.TxOut`, and the
+per-input constants from `wallet/txsizes/size.go`. `Estimator` builds the two
+estimators on top of them, and `Actual` builds the real serialized size from
+the same primitives, so the bound in `UpperBound` compares like with like.
+
+Go sizes are `int`, which is 64-bit on every platform lnd ships, and every
+caller passes non-negative values. They are modeled as `Nat`.
+`Formal.estimateNew_lt_int64` discharges the overflow side condition for the
+estimator.
 -/
 namespace Formal
+
+/-! ## Compact-size integers
+
+Bitcoin prefixes every variable-length list with a compact-size count. Its
+width jumps at 253, 65536 and 2^32, and those jumps are where estimators go
+wrong: an output count of 252 takes one byte, 253 takes three. The lemmas
+below give monotonicity and the bounds the size proofs need, so later proofs
+can generalize the compact-size term away and finish with `omega`. -/
 
 /-- `wire.VarIntSerializeSize` (btcd wire/common.go, `VarIntSerializeSize`):
 1 byte below 0xfd, 3 up to MaxUint16, 5 up to MaxUint32, 9 otherwise. -/
@@ -38,6 +61,12 @@ theorem varIntSize_le_three {n : Nat} (h : n ≤ 0xffff) : varIntSize n ≤ 3 :=
   unfold varIntSize; repeat' split
   all_goals omega
 
+/-! ## Outputs
+
+An output is an 8-byte value, a compact-size script length and the script.
+Only the script length varies, so a `TxOut` is identified with that length.
+-/
+
 /-- `wire.TxOut.SerializeSize`: 8-byte value, compact-size script length,
 script. A TxOut is identified here with the length of its pkScript. -/
 def txOutSize (scriptLen : Nat) : Nat := 8 + varIntSize scriptLen + scriptLen
@@ -48,9 +77,14 @@ theorem txOutSize_mono {a b : Nat} (h : a ≤ b) : txOutSize a ≤ txOutSize b :
 /-- `txsizes.SumOutputSerializeSizes` (wallet/txsizes/size.go:171). -/
 def sumOutputSerializeSizes (outs : List Nat) : Nat := (outs.map txOutSize).sum
 
-/-! txsizes constants, wallet/txsizes/size.go:14-168 (NEW); byte-identical in
-OLD (.worktrees/old-v0181/wallet/txsizes/size.go:14-168, `diff` shows no
-change in the const block). -/
+/-! ## The txsizes constants
+
+These are the worst-case per-input sizes the estimator charges, from
+`wallet/txsizes/size.go:14-168` (NEW). The const block is byte-identical in
+OLD (`.worktrees/old-v0181/wallet/txsizes/size.go:14-168`; `diff` shows no
+change), so NEW and OLD differ only in how they combine the constants, which
+is what `Estimator` captures. Each definition keeps the Go expression, not
+just its value, so a reader can compare it with the source term by term. -/
 
 /-- size.go:23 `RedeemP2PKHSigScriptSize = 1 + 73 + 1 + 33`. -/
 def RedeemP2PKHSigScriptSize : Nat := 1 + 73 + 1 + 33
@@ -72,11 +106,19 @@ def RedeemP2TRInputWitnessWeight : Nat := 1 + 1 + 65
 /-- `blockchain.WitnessScaleFactor`. -/
 def WitnessScaleFactor : Nat := 4
 
+/-- The constants evaluate to the byte counts quoted in the Go comments. This
+is a cross-check on the transcription, closed by `decide`. -/
 theorem consts :
     RedeemP2PKHInputSize = 149 ∧ RedeemP2WPKHInputSize = 41 ∧
     RedeemP2TRInputSize = 41 ∧ RedeemNestedP2WPKHInputSize = 64 ∧
     RedeemP2WPKHInputWitnessWeight = 109 ∧ RedeemP2TRInputWitnessWeight = 67 ∧
     WitnessScaleFactor = 4 := by decide
+
+/-! ## A list lemma
+
+The size proofs range over every per-input signature length. Each proof
+bounds the sum of a signature list by its length times the largest allowed
+signature, which turns a list into a count that `omega` can handle. -/
 
 /-- Sum of a list bounded elementwise. -/
 theorem sum_le_length_mul (l : List Nat) (m : Nat) (h : ∀ x ∈ l, x ≤ m) :

@@ -1,7 +1,19 @@
 import Formal.Estimator
-/-
-Comparison with lnd's own `input.TxWeightEstimator`
-(lnd-walletdiff-new/input/size.go).
+/-!
+# NEW against lnd's weight estimator
+
+lnd sizes its own transactions (sweeps, channel funding) with
+`input.TxWeightEstimator` (`input/size.go` in lnd, checked against the
+`lnd-walletdiff-new` checkout), and asks btcwallet to fund others. If the two
+estimators disagree, lnd's fee expectations and btcwallet's selection drift
+apart. This file transcribes the estimator's `Weight()` after the `Add*Input`
+and `AddTxOutput` calls lnd makes, and shows NEW agrees with it exactly.
+
+The one free parameter is the taproot key-spend witness: 67 weight units with
+an explicit sighash byte (what NEW's constant assumes), or 66 with the
+default sighash (what lnd adds for its own key-spend inputs).
+`estimateNew_eq_lnd` takes 67 and gets equality; `lnd_default_sighash_le_new`
+takes 66 and gets an upper bound.
 -/
 namespace Formal
 

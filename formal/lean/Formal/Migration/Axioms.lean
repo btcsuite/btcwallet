@@ -1,6 +1,12 @@
 import Formal.Migration.Vectors
-/-! Prints the axioms of every migration theorem; `lake build` output must
-show only `propext`, `Classical.choice` and `Quot.sound`, never `sorryAx`. -/
+/-!
+# Axiom audit for the migration lane
+
+`lake build` prints the axioms of every migration theorem listed below. The
+output must show only `propext`, `Classical.choice` and `Quot.sound`, never
+`sorryAx` (a hole) or `Lean.ofReduceBool` (`native_decide`). Importing
+`Vectors` pulls in every other migration module, so this file is the one
+place to look. -/
 open Formal.Migration
 #print axioms dec32_enc32
 #print axioms readNew_writeNew

@@ -1,7 +1,25 @@
 import Formal.Basic
-/-
-The actual signed transaction, serialized per BIP 141/144.
+/-!
+# The real signed transaction
 
+`Estimator` gives what btcwallet predicts. This file gives what it actually
+produces once the inputs are signed: the BIP 141/144 serialization of the
+transaction, as a function of the input classes, each input's real signature
+length, and the output script lengths. There is no Go counterpart; the
+reference is the consensus serialization that `wire.MsgTx.SerializeSize` and
+`SerializeSizeStripped` compute in btcd. `UpperBound` then proves
+`vsize ≤ estimateNew`.
+
+The model ranges over every combination of per-input signature sizes, not
+only the maximum, because a DER signature's length varies with its R and S
+values. `SigBounds` restricts them to what consensus (73-byte ECDSA, 65-byte
+Schnorr) or policy (72-byte low-S ECDSA) allows. `ChangeFits` ties the real
+change output to the `changeScriptSize` the estimator was given.
+
+The serialization, for reference. Pubkeys are compressed (33 bytes) only,
+because the wallet derives only compressed keys.
+
+```
   non-witness ("base") serialization:
     version(4) | compact(nIn) | inputs | compact(nOut) | outputs | locktime(4)
     input = prevout(36) | compact(len scriptSig) | scriptSig | sequence(4)
@@ -21,13 +39,18 @@ for ECDSA, 64 or 65 for BIP 340 Schnorr):
               base = 36 + 1 + 23 + 4 = 64;  stack = 1 + (1+s) + (1+33) = 36 + s
   P2WPKH      base = 41;  stack = 36 + s
   P2TR key    base = 41;  stack = 1 + (1+t) = 2 + t
-Compressed 33-byte pubkeys only (the wallet derives only compressed keys).
-
-Each signature list carries the actual signature lengths, so the model ranges
-over every combination of per-input signature sizes, not only the maximum.
+```
 -/
 namespace Formal
 
+/-! ## The transaction and its size
+
+An `ActualTx` lists one signature length per input, grouped by class, and the
+script length of each output. `baseSize` is the stripped serialization and
+`witnessSize` the extra BIP 144 bytes; both follow the per-input table in the
+module doc term by term. -/
+
+/-- A signed transaction, reduced to the lengths that determine its size. -/
 structure ActualTx where
   /-- ECDSA signature lengths (incl. sighash byte) of the P2PKH inputs. -/
   p2pkhSigs : List Nat
@@ -81,6 +104,14 @@ def weight (t : ActualTx) : Nat := 4 * t.baseSize + t.witnessSize
 
 /-- BIP 141 virtual size, `ceil(weight / 4)`. -/
 def vsize (t : ActualTx) : Nat := (t.weight + 3) / 4
+
+/-! ## Side conditions
+
+The bound in `UpperBound` needs two facts about the signed transaction that
+the size arithmetic cannot supply: how long the signatures can be, and that
+the change output the builder appends matches the size the estimator was
+told about. Each is a structure or predicate here, so every theorem states
+which version it assumes. -/
 
 /-- Signature size bounds. `ecdsaMax` is 72 for low-S DER (what btcec
 produces, and what policy requires) and 73 for the consensus maximum

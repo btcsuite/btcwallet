@@ -1,16 +1,32 @@
 import Formal.UpperBound
-/-
-Claim 2: fee computation, NEW vs OLD, and coverage of the actual weight.
+/-!
+# Claim 2: the fee
 
-Go `btcutil.Amount` and `int` are int64. Signed arithmetic is modeled with
-`Int` and explicit two's-complement wrapping (`wrapInt64`); Go's `/` on
-signed integers truncates toward zero (`Int.tdiv`); `big.Int.Div` is
-Euclidean (`Int.ediv`, Lean's `/` on `Int`).
+`UpperBound` showed the size estimate is safe. This file asks whether the fee
+computed from it is safe. It has three parts:
+
+1. NEW's `CheckedFeeForSerializeSize` against OLD's `FeeForSerializeSize`:
+   the same result wherever NEW does not report an error, and NEW never
+   errors on the domain the builder admits.
+2. lnd's rate conversion from sat/kw to sat/kvB through
+   `btcunit.NewSatPerKVByte(...).Val()`: exact on the int64 domain.
+3. `fee_covers_actual`: the composition. For lnd's rate, the fee NEW charges
+   on its estimate covers the real transaction's weight at floor rounding.
+
+Integer semantics matter here, so the model is explicit about them. Go
+`btcutil.Amount` and `int` are int64. Signed arithmetic is `Int` with an
+explicit two's-complement wrap (`wrapInt64`). Go's `/` on signed integers
+truncates toward zero (`Int.tdiv`). `big.Int.Div` is Euclidean (`Int.ediv`,
+Lean's `/` on `Int`).
 -/
 set_option linter.deprecated false
 namespace Formal
 
+/-! ## int64 arithmetic -/
+
+/-- 2^63, one past the largest int64. -/
 def two63 : Int := 9223372036854775808
+/-- 2^64, the int64 modulus. -/
 def two64 : Int := 18446744073709551616
 
 /-- Two's-complement wrap of an integer into int64. -/
@@ -20,6 +36,13 @@ def wrapInt64 (z : Int) : Int :=
 
 /-- `btcutil.MaxSatoshi`. -/
 def MaxSatoshi : Int := 2100000000000000
+
+/-! ## The two fee functions
+
+Each line of `checkedFee` carries the line of `amounts.go` it comes from.
+NEW detects multiplication overflow by dividing the wrapped product back by
+the size (`:178`) and errors where OLD would silently clamp to MaxSatoshi.
+-/
 
 /-- NEW `CheckedFeeForSerializeSize`, wallet/txauthor/amounts.go:159-193.
 `feeRateDivisor` is 1000. `none` is any error return. -/
@@ -44,6 +67,15 @@ def feeForSerializeSizeOld (relayFeePerKb txSerializeSize : Int) : Int :=
   let fee := if fee = 0 ∧ relayFeePerKb > 0 then relayFeePerKb else fee  -- :60
   if fee < 0 ∨ fee > MaxSatoshi then MaxSatoshi else fee               -- :64
 
+/-! ## NEW equals OLD on the admitted domain
+
+`overflow_check_exact` shows the divide-back test is exact, so on the
+no-overflow domain `checkedFee` is plain integer arithmetic
+(`checkedFee_spec`). `fee_new_eq_old` compares that with OLD, and
+`fee_domain_no_overflow` shows the domain covers every rate the builder
+accepts. -/
+
+/-- Truncating division of a negative by a positive is non-positive. -/
 theorem tdiv_nonpos_of_neg (p s : Int) (hp : p < 0) (hs : 0 < s) :
     p.tdiv s ≤ 0 := by
   have h : p = -(-p) := by omega
@@ -141,7 +173,7 @@ theorem fee_domain_no_overflow (r s : Int) (hr : 0 < r) (hr' : r ≤ 1000000)
   simp only
   split <;> (rw [if_neg (by unfold MaxSatoshi; omega)]; exact ⟨_, rfl⟩)
 
-/-! ### sat/kw → sat/kvB conversion
+/-! ## The sat/kw to sat/kvB conversion
 
 lnd: `SatPerKWeight.FeePerKVByte() = s * 4` (lnd-walletdiff-new
 lnwallet/chainfee/rates.go:95-97), passed to `btcunit.NewSatPerKVByte`
@@ -170,6 +202,15 @@ theorem val_exact (x : Int) (h1 : -two63 ≤ x * 1000) (h2 : x * 1000 < two63) :
   unfold two63 two64 at *
   simp only
   split <;> omega
+
+/-! ## The composition
+
+lnd's sweeper and funding paths ask for `kw` sat/kw. The theorem below
+follows that rate through the conversion, the estimator and the fee function,
+and compares the result with the real transaction from `Actual`. It is stated
+at floor rounding because that is how lnd itself charges
+(`SatPerKWeight.FeeForWeight`); the exact rational bound fails by under one
+satoshi (`Counterexamples.fee_rational_shortfall`). -/
 
 /-- **Main fee theorem (claim 2).** lnd asks for `kw` sat/kw. NEW converts
 to `4*kw` sat/kvB, takes `Val()`, and charges

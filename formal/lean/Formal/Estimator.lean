@@ -1,13 +1,36 @@
 import Formal.Basic
-/-
-Transcriptions of `txsizes.EstimateVirtualSize`, NEW and OLD.
+/-!
+# The two vsize estimators
 
-Go `changeScriptSize int` may in principle be negative; both versions treat
-any value `<= 0` as "no change output" (`if changeScriptSize > 0`). NEW
-callers range-check it (txauthor/author.go:164, :259), so `Nat` with `0`
-meaning "no change" is faithful.
+This file transcribes `txsizes.EstimateVirtualSize` twice: NEW
+(`wallet/txsizes/size.go:216-272`, v0.19.0) and OLD (v0.18.1,
+`.worktrees/old-v0181/wallet/txsizes/size.go:203-245`). Each Lean line
+carries the Go line it comes from as a comment.
+
+The two versions differ in exactly two places, and the rest of the lane is
+about those two places:
+
+* The output-count compact int. OLD sizes it from `len(txOuts)` and forgets
+  the change output; NEW counts the change. They differ when the change
+  output pushes the count across 253 (`Counterexamples.ce1`).
+* The witness section. OLD adds a compact int of the number of witness inputs
+  and charges nothing for the empty witness stack of a P2PKH input in a
+  segwit transaction. NEW charges one weight unit per P2PKH input and has no
+  global count, which matches BIP 144 serialization.
+
+The estimator takes the four input-class counts that `countInputTypes`
+(`wallet/txauthor/author.go:513`) produces, the caller's output script
+lengths, and the change script size. Go's `changeScriptSize int` could in
+principle be negative; both versions treat any value `<= 0` as "no change
+output" (`if changeScriptSize > 0`), and NEW callers range-check it
+(`txauthor/author.go:164, :259`). So `Nat` with `0` meaning "no change" is
+faithful.
+
+`Actual` defines the real signed size, and `UpperBound` compares the two.
 -/
 namespace Formal
+
+/-! ## NEW and OLD transcriptions -/
 
 /-- NEW `EstimateVirtualSize`, wallet/txsizes/size.go:216-272. -/
 def estimateNew (numP2PKHIns numP2TRIns numP2WPKHIns numNestedP2WPKHIns : Nat)
@@ -69,6 +92,13 @@ def estimateOld (numP2PKHIns numP2TRIns numP2WPKHIns numNestedP2WPKHIns : Nat)
   -- old size.go:244
   baseSize + (witnessWeight + 3) / WitnessScaleFactor
 
+/-! ## The witness terms, named
+
+`UpperBound.new_old_difference` states the exact gap between the two
+estimators. To state it, the witness weight each version accumulates needs a
+name of its own. The literals 109 and 67 are
+`RedeemP2WPKHInputWitnessWeight` and `RedeemP2TRInputWitnessWeight`. -/
+
 /-- The witness weight NEW accumulates (size.go:259-266), named so the
 difference theorem can be stated. -/
 def witnessWeightNew (a b c d : Nat) : Nat :=
@@ -78,6 +108,15 @@ def witnessWeightNew (a b c d : Nat) : Nat :=
 def witnessWeightOld (_a b c d : Nat) : Nat :=
   if c + d + b > 0 then 2 + varIntSize (c + d + b) + c * 109 + b * 67 + d * 109
   else 0
+
+/-! ## No int64 overflow
+
+The model computes in `Nat`, and Go computes in 64-bit `int`. The two agree
+only if no intermediate exceeds 2^63. This theorem shows that for any
+realistic transaction (at most 2^32 inputs, 2^40 output bytes and a change
+script of at most 10,000 bytes) the result stays far below that bound. Every
+intermediate is at most the result plus 3, so the whole computation is
+covered. -/
 
 /-- Overflow side condition for Go `int` (int64): for any input count up to
 2^32 and output bytes up to 2^40 the NEW estimate (and every intermediate,

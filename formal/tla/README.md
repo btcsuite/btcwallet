@@ -1,4 +1,18 @@
-# TxStoreLifecycle: the wallet tx store under reorgs, restarts and rebroadcast
+# TLA+ models: the tx store and the syncer
+
+This directory holds two TLA+ models. Start with `../README.md`, which
+explains how they fit with the Lean and P models: Lean proves what one store
+step does to the transaction graph, and these models check the order in
+which the Go code can make those steps happen.
+
+- `TxStoreLifecycle.tla` (this section): the kvdb transaction store under
+  reorgs, restarts and the unmined-tx rebroadcast. It backs #1620 (F1
+  below) and T1 (#1625, finding 4 below).
+- `syncer/SyncerLifecycle.tla` (last section): the syncer, its controller
+  and chain event delivery. It backs A1 (#1627, #1629), T1 ordering, and
+  the watch-set questions of #1631 and #1632.
+
+## TxStoreLifecycle: the wallet tx store under reorgs, restarts and rebroadcast
 
 A TLA+ model of the btcwallet transaction store (wtxmgr behind the kvdb
 Store, which is what lnd uses by default) against a chain with reorgs, a
@@ -12,7 +26,7 @@ state machine.
 Paths: NEW is the btcwallet main checkout at be578bdda; OLD is
 `.worktrees/old-v0181` (tag v0.18.1). The SQL stores are out of scope.
 
-## Files
+### Files
 
 | File | Purpose |
 |---|---|
@@ -27,7 +41,7 @@ Paths: NEW is the btcwallet main checkout at be578bdda; OLD is
 All four configs use `Txs = {T, Ts, Tw, D, P, Ps, P2}`, `MaxHeight = 3`,
 `MaxReorgs = 2`, `MaxRestarts = 2`.
 
-## The tx graph
+### The tx graph
 
 Outpoints `X`, `Y`, `F` exist at genesis. The wallet owns `X`, `C`, `Q`, `Q2`.
 
@@ -45,7 +59,7 @@ A tx is *dead* on the active chain if a different tx on that chain spends one
 of its inputs, or a parent is dead (`Dead` in the spec). `DeadRel` is the same
 with the confirmed conflict restricted to wallet-relevant txs.
 
-## Abstractions
+### Abstractions
 
 - One tx per block; every mined block gets a fresh id. A reorg is a tip
   disconnect followed by ordinary mining; branch length is not modeled.
@@ -75,7 +89,7 @@ with the confirmed conflict restricted to wallet-relevant txs.
   Mempool replay at subscription open is not modeled (lost events only hide
   txs, they cannot create a dead record).
 
-## Action to code map
+### Action to code map
 
 | Action | OLD (v0.18.1) | NEW (v0.19.0) | Same? |
 |---|---|---|---|
@@ -88,7 +102,7 @@ with the confirmed conflict restricted to wallet-relevant txs.
 | `ResendOne` | `publishTransaction` `wallet.go:4072-4152`: in-mempool keep `:4085-4087`; already known/confirmed -> `RemoveUnminedTx` `:4089-4107`; any other error -> `RemoveUnminedTx` `:4109-4130` | `handleRebroadcast` `tx_publisher.go:118-191`: re-read, skip unless still unmined `:123-147`; `checkMempool` `:450-499`; `publishTx` `:962-1006`; error only logged `wallet_syncer.go:1011-1016` | no (the F1 difference) |
 | `RemoveConflict` | `RemoveUnminedTx` `wtxmgr/tx.go:490` -> `removeConflict` | same function (reached only from explicit delete paths) | yes |
 
-## Properties
+### Properties
 
 | Name | Statement |
 |---|---|
@@ -105,7 +119,7 @@ with the confirmed conflict restricted to wallet-relevant txs.
 events, no rebroadcast round pending or in progress. Liveness is stated as
 these invariants at quiescent points rather than as temporal properties.
 
-## How to run
+### How to run
 
 TLC here is TLA+ Tools 2.19 (2024-08-08) on OpenJDK 17:
 
@@ -139,7 +153,7 @@ one identified blocks by their tx, which let the wallet skip a
 disconnect/reconnect of a block holding the same tx and produced a spurious
 OLD violation of `RelevantConflictRemoved`.
 
-## Results
+### Results
 
 Bounds: 7 txs, `MaxHeight = 3`, `MaxReorgs = 2`, `MaxRestarts = 2` (0 in the
 `_norestart` configs). "holds" means TLC exhausted the reachable state space
@@ -188,13 +202,13 @@ Readings:
    running concurrently with block handling and deleting on "already
    confirmed" or on a mempool-conflict rejection. v0.19.0 does not have them.
 
-## Counterexamples
+### Counterexamples
 
 Notation: `chain=<<"Ts"#1>>` is a chain of one block (id 1) holding Ts;
 `store=T:u D:m` means T unmined and D mined in the wallet store; only changed
 variables are shown per step.
 
-### F1 confirmed: NEW keeps a dead wallet spend forever (`NoLockByDead`, MC_new and MC_new_ordered)
+#### F1 confirmed: NEW keeps a dead wallet spend forever (`NoLockByDead`, MC_new and MC_new_ordered)
 
 ```
  2 WalletAuthor           store=T:u  mempool={"T"}          wallet spends X (+ foreign Y)
@@ -212,7 +226,7 @@ disconnected, Ts mined on the new branch) ends in the same store state, since
 `Rollback` returns T to unmined exactly as before step 4. OLD at step 9 calls
 `RemoveUnminedTx(T)`; `MC_old` proves `NoLockByDead` over the whole space.
 
-### F1 scenario B: phantom incoming credit (`SpendableNotDead`, MC_new)
+#### F1 scenario B: phantom incoming credit (`SpendableNotDead`, MC_new)
 
 ```
  2 Crash / 3 Start
@@ -229,7 +243,7 @@ With ordered events (MC_new_ordered) the shortest `SpendableNotDead` trace is
 the scenario-A trace above (T's change C is listed as spendable); the
 P/Ps variant with P recorded before Ps confirms is the same shape.
 
-### New finding: a stale mempool event resurrects a tx that lost to a relevant conflict (`RelevantConflictRemoved`, MC_new)
+#### New finding: a stale mempool event resurrects a tx that lost to a relevant conflict (`RelevantConflictRemoved`, MC_new)
 
 ```
  2 ThirdPartyBroadcast    mempool={"P"}  notif={"P"}        P pays Q, event queued
@@ -257,7 +271,7 @@ equivalent to OLD; the violation needs the cross-channel reorder.
 `MC_old_reorder` reproduces the identical trace for OLD, which would then heal
 it at the next restart.
 
-### OLD-only: rebroadcast races block processing (`NoRemoveLive`, `NoPhantomSpendable`, MC_old)
+#### OLD-only: rebroadcast races block processing (`NoRemoveLive`, `NoPhantomSpendable`, MC_old)
 
 ```
  2 WalletAuthor           store=T:u  mempool={"T"}
@@ -278,7 +292,7 @@ heals, and v0.19.0 removes them (its rebroadcast never deletes and blocks the
 syncer). Mempool-conflict rejections are a non-race cause of `NoRemoveLive`
 in OLD: T is dropped while a conflicting tx sits unconfirmed in the mempool.
 
-## Gaps and assumptions not checked
+### Gaps and assumptions not checked
 
 - Not run: `NoLockByDead` and `NoPhantomSpendable` on `MC_old_reorder`, and
   `MinedMatchesChain` on that config. The ablation describes OLD only if its
@@ -301,3 +315,69 @@ in OLD: T is dropped while a conflicting tx sits unconfirmed in the mempool.
   fairness.
 - Bounds are small (3 blocks, 2 disconnects, 2 restarts, 7 txs); the
   violations found are short (6-15 steps), well inside them.
+
+## SyncerLifecycle: the syncer, the controller and event delivery
+
+`syncer/SyncerLifecycle.tla` models one wallet's sync goroutine
+(`runSyncStep`, `advanceChainSync`, the batch scan, `ensureSyncedAtTip`,
+`waitForNextEvent`, the disconnect path and the async account rescan), the
+controller that retries or stops it (`runSyncLoop`, `wallet/controller.go`),
+and the chain event stream that feeds it (`chain/chain_events.go`). The
+store is abstract: the committed block chain plus one mempool transaction
+`P` that spends a foreign outpoint `F`, and its conflict `C`. Each store
+step is one atomic action whose effect on the transaction graph is the Lean
+step of the same name (`../lean/Formal/Wallet/Run.lean`). Every action's
+comment in the spec cites the Go function and line it transcribes.
+
+Constants select the code under test: `Version` (`"master"` or `"pr1629"`),
+`SplitChannels` (separate block and mempool channels, or one ordered queue
+as an ablation), `WatchInputs` (#1632) and `HealPass` (#1631). Buffer sizes,
+thresholds and bounds are small on purpose; the configs set them.
+
+| Config | What it checks |
+|---|---|
+| `MC_master`, `MC_pr1629` | Sync safety and liveness on master and on #1629. |
+| `*_single` | Ablation with one ordered event queue. |
+| `*_buf2`, `*_lag` | A 2-slot block buffer; lagging `GetBestBlock` answers. |
+| `MC_pr1629_rescan`, `MC_pr1629_restart` | An account rescan (A2); a process restart. |
+| `MC_watch`, `MC_watch_1632`, `MC_watch_1631`, `MC_watch_1632_1631` | The phantom-coin properties under each combination of #1632 and #1631. |
+
+Properties: `WalletChainLinked`, `IdleSyncedAtTip`, `IdleTipOnChain`,
+`SyncedNotBehindReceived` and `NoSpuriousRewind` are sync safety.
+`NoStaleMempoolApply` and `NoStaleMempoolApplyLive` are the T1 ordering.
+`NoPhantom`, `NoPhantomUnregistered`, `NoPhantomUnseen`, `HealOnLiveEntry`
+and `EventuallyHealed` are the watch set. `NotPermanentlyStopped`,
+`EventuallySyncedAtTip` and `AlwaysEventuallyAvailable` are liveness. The
+spec labels its properties S1 to S5, A2, O1, O2, W1 to W5 and L1 to L3.
+Those labels are local to the spec; its S1 and L1 are not the S1 and L1
+issues in `../README.md`.
+
+Results from a run of `syncer/run.sh` on this tree (TLC 2.19, 4 workers).
+Only the properties below were run; the others have no recorded result.
+
+| Config | Property | Result |
+|---|---|---|
+| `MC_master` | `NotPermanentlyStopped` | VIOLATED (13 states) |
+| `MC_pr1629` | `NotPermanentlyStopped` | holds (4,466,321 states, 181 s) |
+| `MC_master`, `MC_pr1629` | `NoStaleMempoolApply`, `NoStaleMempoolApplyLive` | VIOLATED (10 states) |
+| all four `MC_watch*` | `NoPhantom`, `NoPhantomUnseen`, `EventuallyHealed` | VIOLATED (10 to 15 states) |
+| `MC_watch`, `MC_watch_1631` | `NoPhantomUnregistered` | holds |
+| `MC_watch_1632`, `MC_watch_1632_1631` | `NoPhantomUnregistered` | VIOLATED (11 states) |
+| `MC_watch`, `MC_watch_1632` | `HealOnLiveEntry` | VIOLATED (15, 16 states) |
+| `MC_watch_1631`, `MC_watch_1632_1631` | `HealOnLiveEntry` | holds |
+
+Readings: #1629 removes the permanent stop. The stale-mempool ordering is
+reachable on both versions, so rejecting the late write is the store's job
+(T1, #1626). No watch configuration prevents every phantom, and none heals
+it eventually without a further live-mode entry; #1631 heals it at the next
+one.
+
+Run it from `syncer/`:
+
+```
+JAVA=/path/to/java TLA_JAR=/path/to/tla2tools.jar WORKERS=4 \
+  ONLY="NotPermanentlyStopped" ./run.sh <out-dir> MC_master.cfg MC_pr1629.cfg
+```
+
+`ONLY` restricts the run to the named properties; without it every
+invariant and property in each cfg gets its own TLC run.

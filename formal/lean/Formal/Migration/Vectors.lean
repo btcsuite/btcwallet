@@ -1,11 +1,30 @@
 import Formal.Migration.Mapping
 import Formal.Migration.MigrateDriver
-/-
-Executable reference: every vector below is computed by the model functions,
-and `scripts/EmitMigrationVectors.lean` prints `vectorsJson` for the Go
-conformance tests. Nothing here is hand-written expected output.
+/-!
+# Conformance vectors
+
+The theorems in `Accounts`, `MigrateDriver` and `Mapping` are about Lean
+functions. They say something about the Go code only if those functions
+compute what the Go code computes. This file closes that gap by running the
+model functions on chosen inputs and printing the results as JSON.
+`scripts/EmitMigrationVectors.lean` prints `vectorsJson`; the Go tests on
+branch `lean-migration-conformance`
+(`wallet/testdata/lean_migration_vectors.json`) replay each vector against
+the real stores. Nothing here is hand-written expected output.
+
+The vector families: fingerprint layouts from every writer read by every
+reader, account numbers by backend and scope, account mappings, status
+mappings, and the migrate loop on each driver with each read outcome. The
+inputs are boundary values: absent, zero, a typical value and the maximum
+`uint32` for fingerprints, and the account indices around `MaxAccountNumber`.
 -/
 namespace Formal.Migration
+
+/-! ## JSON helpers
+
+A minimal JSON printer, enough for the flat objects below. Core Lean has no
+JSON library that avoids extra dependencies, and the vectors need nothing
+more. -/
 
 def jNat (n : Nat) : String := toString n
 def jOpt : Option Nat → String
@@ -36,6 +55,8 @@ def jFp (l : KvFp) : String :=
           | none => "null"
           | some bs => jList (bs.map jNat)),
         ("omitted", jBool l.omitted)]
+
+/-! ## Vector families -/
 
 /-- Fingerprints worth testing: absent, zero, a typical value, the maximum. -/
 def fpSamples : List (Option Nat) := [none, some 0, some 3235822814, some 4294967295]
@@ -144,7 +165,12 @@ def vectorsJson : String :=
         ("mapping", jList mappingVectors), ("txStatus", jList statusVectors),
         ("migrate", jList migrateVectors)]
 
-/-! Spot checks that the emitted data says what the theorems say. -/
+/-! ## Spot checks
+
+The emitted data is computed by the same functions the theorems are about.
+These two examples pin that down for the two headline counterexamples: if a
+function changed so that the vectors no longer showed S1 or A6, the build
+would fail here. -/
 
 example : readNew (writeOld 0) = .ok none := s1_counterexample
 example : (up .sqlite .fail latestSQL migrated).1 = ⟨some (1, true), 9⟩ :=

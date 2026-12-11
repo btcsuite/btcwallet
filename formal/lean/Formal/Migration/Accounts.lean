@@ -1,12 +1,40 @@
 import Formal.Migration.Basic
-/-
-Imported-account facts across kvdb writers/readers of three releases and the
-SQL schema: master fingerprint (nil versus `&0`, S1 / ADR 0021) and account
-number (ADR 0013), plus the L1 derivation `Account` field.
+/-!
+# Account facts across backends and releases
+
+An imported account carries two facts that PSBT signing depends on: the
+master key fingerprint, and the account number. This file models how each
+writer stores them and how each reader reports them, on kvdb at OLD, NEW and
+LF and on SQL. It is the home of three findings:
+
+* **S1** (#1628, fixed by #1630 and ADR 0021). OLD stored a fingerprint of 0
+  for lnd remote-signer imports. NEW reads a native 0 with no side-bucket
+  entry as "no fingerprint", so the upgraded wallet cannot build derivation
+  info for those coins.
+* **L1** (unfiled). The meaning of the `Account` field in a derivation path
+  changed from the hardened child index to the plain account number, which
+  changes lnd's key family for every account.
+* **D1** (unfiled). On kvdb, a child address of a derived account without a
+  fingerprint side-bucket entry reports fingerprint 0, while the account
+  itself reports the wallet's root fingerprint.
+
+The approach is the same throughout. Each writer is a function from the
+caller's intent to a storage layout (`KvFp`), and each reader is a function
+from layout to the reported fact. Round trip, cross-backend agreement,
+upgrade and downgrade are then compositions of a writer from one release
+with a reader from another, and each is a short theorem. `Mapping` reuses the
+readers for the importer specification, and `Vectors` emits the same
+compositions as JSON for the Go tests.
 -/
 namespace Formal.Migration
 
-/-! ## Master fingerprint -/
+/-! ## Master fingerprint
+
+kvdb keeps up to three cells per imported account: the native field in
+waddrmgr's watch-only row, NEW's `account-master-fingerprint` side bucket,
+and LF's `account-fingerprint-omitted` marker. SQL keeps one nullable
+column. The question is what "no fingerprint" looks like in each, since
+OLD had no way to express it and wrote 0. -/
 
 /-- The kvdb bytes that decide one imported account's fingerprint.
 
@@ -26,6 +54,12 @@ structure KvFp where
   fpBucket : Option (List Nat)
   omitted : Bool
   deriving DecidableEq, Repr
+
+/-! ### Writers
+
+One function per release, from the caller's optional fingerprint to the
+layout it leaves behind. OLD's API took a plain `uint32`, so its writer takes
+`Nat`. -/
 
 /-- OLD writer: `ScopedKeyManager.NewAccountWatchingOnly` (OLD
 `waddrmgr/scoped_manager.go:1732-1800`) stores the caller's `uint32` in the
@@ -48,6 +82,12 @@ def writeLF (fp : Option Nat) : KvFp := ⟨fp.getD 0, fp.map enc32, fp.isNone⟩
 fingerprint bucket marks omission. -/
 def writeEmptyMarker (fp : Option Nat) : KvFp :=
   ⟨fp.getD 0, some ((fp.map enc32).getD []), false⟩
+
+/-! ### Readers
+
+The NEW and LF readers differ in one branch: what a native 0 with no
+side-bucket entry means. NEW says "absent", LF says "zero, unless the
+omission marker is set". That branch is S1. -/
 
 /-- Parse one side-bucket value: four bytes or a width error (NEW
 `accountstore_fingerprints.go:90-98`, LF `:131-145`). -/
@@ -90,7 +130,11 @@ def sqlReadFp : Option Int → Res (Option Nat)
   | none => .ok none
   | some v => if 0 ≤ v ∧ v < U32 then .ok (some v.toNat) else .err .outOfRange
 
-/-! ### (a) Round trips -/
+/-! ### (a) Round trips
+
+A release reading back what it wrote itself. These hold on every backend
+for every `uint32` fingerprint and for "none", which is the baseline the
+cross-release theorems are compared against. -/
 
 theorem readNew_writeNew {fp : Option Nat} (h : ∀ v, fp = some v → v < U32) :
     readNew (writeNew fp) = .ok fp := by
@@ -113,7 +157,10 @@ theorem sql_roundtrip {fp : Option Nat} (h : ∀ v, fp = some v → v < U32) :
     simp [sqlReadFp, sqlWriteFp]
     omega
 
-/-! ### (b) Cross-backend agreement for fresh writes -/
+/-! ### (b) Cross-backend agreement for fresh writes
+
+A wallet created today on kvdb and one created on SQL report the same
+fingerprint, and both keep nil distinct from `&0`. -/
 
 theorem cross_new_sql {fp : Option Nat} (h : ∀ v, fp = some v → v < U32) :
     readNew (writeNew fp) = sqlReadFp (sqlWriteFp fp) := by
@@ -161,7 +208,12 @@ the layout LF sees is the OLD one. -/
 theorem upgrade_old_new_lf (fp : Nat) :
     readLF (writeOld fp) = .ok (some fp) := upgrade_lf fp
 
-/-! ### (d) Downgrade: LF layouts read by NEW and by OLD -/
+/-! ### (d) Downgrade: LF layouts read by NEW and by OLD
+
+ADR 0021 must not strand a user who rolls back. LF writes only four-byte
+values into the shared bucket and puts the omission in a separate bucket,
+so older readers never see a layout they cannot parse. The empty-marker
+design that ADR 0021 rejected fails exactly here. -/
 
 /-- Every value LF puts in `account-master-fingerprint` is four bytes wide,
 which is the only thing NEW's parser checks. -/
@@ -193,7 +245,16 @@ so the counterexample is specific to the downgrade direction. -/
 theorem empty_marker_value_is_not_four_bytes :
     (writeEmptyMarker none).fpBucket = some [] := rfl
 
-/-! ## Account number (ADR 0013) -/
+/-! ## Account number (ADR 0013)
+
+An imported account's number comes from its xpub: depth 3 and a hardened
+child index `n + 2^31` mean account `n`. kvdb either stores a declared
+number or derives it from the xpub on read; SQL stores what it was given.
+The two can disagree at the Store level, but the wallet's import path
+(`importAccountParams`) always sends SQL the number kvdb would derive, so
+they agree for every import a user can make. The one exception is
+admission: kvdb caps declared numbers at `MaxAccountNumber` and SQL does
+not. -/
 
 /-- An extended public key, reduced to the two fields the number logic reads:
 `Depth()` and the encoded `ChildIndex()`. -/
@@ -241,6 +302,13 @@ Store callers; `importAccountParams` never sends a numberless request to SQL
 theorem store_numberless_diverges :
     kvReadNum ⟨none, ⟨3, H + 5⟩⟩ = some 5 ∧ sqlReadNum none = none := by
   simp [kvReadNum, originNumber, sqlReadNum]
+
+/-! ### Through the wallet
+
+The Store-level divergence above is not reachable from `ImportAccount`.
+`importNumber` is the decision `importAccountParams` makes per backend, and
+`wallet_number_agree` shows the reported numbers agree whenever kvdb admits
+the import. -/
 
 /-- The backends `ManagerConfig.Backend` selects (`wallet/manager_config.go:28-36`). -/
 inductive Backend where
@@ -294,7 +362,13 @@ theorem admission_diverges :
     importNumber .sqlite true ⟨3, U32 - 1⟩ = .ok (some 2147483647) := by
   simp [importNumber, Backend.isSQL, U32_eq, H_eq, Max_eq]
 
-/-! ## (e) L1: the meaning of the derivation `Account` field -/
+/-! ## (e) L1: the meaning of the derivation `Account` field
+
+OLD's `DerivationPath.Account` held the account key's encoded child index,
+so account 0 was `2^31`. NEW's `AddressDerivation.Account` holds the plain
+number. The PSBT path is unaffected because NEW adds `2^31` back when it
+builds the BIP 32 path. lnd, however, reads the raw field as a key family in
+`InternalKeyForAddr`, so its result changes for every account. -/
 
 /-- OLD `DerivationPath.Account` is the account key's encoded child index
 (OLD `waddrmgr/scoped_manager.go:795`, `Account: acctKey.ChildIndex()`). -/
@@ -335,7 +409,14 @@ theorem l1_family_differs (n : Nat) :
 theorem l1_bip86_default_is_multisig_family :
     lndFamily (newDerivAccount 0) = 0 := rfl
 
-/-! ## D1 candidate: derived-account child fingerprint on kvdb -/
+/-! ## D1 candidate: derived-account child fingerprint on kvdb
+
+On kvdb a derived account's children take their fingerprint from the side
+bucket or the native row, and default accounts have neither, so they read 0.
+The account-level read is overridden with the wallet's root fingerprint, the
+address-level read is not. SQL stores the root on the account row, so it
+has no gap. The theorem states the disagreement; the conformance test
+`TestLeanDerivedChildFingerprint` confirms it against the Go code. -/
 
 /-- kvdb derived child fingerprint: the side-bucket value, else the native
 row value, reported as known (`resolveChildMasterFingerprint`, NEW

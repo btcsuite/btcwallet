@@ -1,14 +1,37 @@
 import Formal.Migration.Basic
-/-
-Schema-version bookkeeping (A6) for the SQL stores, and the kvdb version gate.
+/-!
+# Schema-version bookkeeping (A6) and the kvdb version gate
 
-M = `github.com/lightninglabs/migrate/v4@v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789`,
-the `replace` target in btcwallet `go.mod:151-152`. btcwallet calls
-`m.Up()` from `ApplyMigrations` (`internal/sql/sqlite/migrations.go:39-51`,
+The SQL stores run golang-migrate's `Up()` every time a store opens. Up reads
+the current version from `schema_migrations`, then applies each pending
+migration by marking the target version dirty, running its DDL, and marking
+it clean. This file models that loop on each driver to answer one question:
+can a transient failure of the version read damage a healthy database?
+
+On SQLite it can (finding **A6**, unfiled). The SQLite driver's `Version()`
+turns every scan error into "no version", so Up starts again from migration
+1. Migration 1's DDL already exists and fails, leaving `(1, dirty)` in
+`schema_migrations`, and every later start refuses with `ErrDirty`. The
+PostgreSQL driver surfaces the error instead and writes nothing.
+
+M is `github.com/lightninglabs/migrate/v4@v4.18.2-9023d66a-fork-pr-2.0.20251211093704-71c1eef09789`,
+the `replace` target in btcwallet `go.mod:151-152`. btcwallet calls `m.Up()`
+from `ApplyMigrations` (`internal/sql/sqlite/migrations.go:39-51`,
 `internal/sql/pg/migrations.go:84`) when a store opens
 (`internal/db/sqlite/store.go:104`).
+
+The last section models the kvdb side, which has no such loop: a version
+gate that only checks the stored version against the binary's latest.
 -/
 namespace Formal.Migration
+
+/-! ## State and drivers
+
+The state is the `schema_migrations` row plus how much DDL the database
+actually holds. Keeping both lets the model express the bad case: the row
+says one thing and the schema says another. The read outcome is an oracle
+input. The model does not say why a read fails, only what each driver does
+when it does. -/
 
 /-- The `schema_migrations` table (at most one row, because `SetVersion`
 deletes before it inserts) and how many embedded migrations have their DDL in
@@ -32,6 +55,13 @@ inductive Driver where
   | postgres
   | sqliteFixed
   deriving DecidableEq, Repr
+
+/-! ## The migrate loop
+
+`version`, `setVersion`, `runOne`, `runFrom`, `pending` and `up` transcribe
+the M functions named in their docstrings. The non-idempotent DDL is what
+turns a wrong starting point into a failure: re-running an applied
+migration errors after the dirty mark is written. -/
 
 /-- `Version()`.
 
@@ -90,6 +120,13 @@ def latestSQL : Nat := 9
 /-- A fully migrated, clean database. -/
 def migrated : MigState := ⟨some (9, false), 9⟩
 
+/-! ## A6
+
+The concrete counterexample, its generalization to any migrated database,
+and the property that separates the drivers: a failed read must leave the
+state unchanged. PostgreSQL and the proposed SQLite fix satisfy it; the
+current SQLite driver does not. -/
+
 /-- A6 counterexample: one failed `Version()` read on SQLite turns a fully
 migrated database into a dirty one at version 1, and the next start refuses
 to open it. -/
@@ -142,6 +179,12 @@ theorem unsafe_sqlite : ¬ SafeOnReadError .sqlite := by
   revert this
   decide
 
+/-! ## The normal path
+
+Without read failures the loop does what it should on every driver: any
+clean intermediate version, and a fresh database, end at the latest clean
+version. This rules out the model itself being too pessimistic. -/
+
 /-- With normal reads, every clean state at version `k ≤ 9` whose DDL matches
 the recorded version migrates to the clean latest state. -/
 theorem up_normal_clean :
@@ -154,7 +197,13 @@ theorem up_normal_clean :
 theorem up_fresh (d : Driver) : up d .normal latestSQL ⟨none, 0⟩ = (migrated, none) := by
   cases d <;> decide
 
-/-! ## kvdb version gate -/
+/-! ## kvdb version gate
+
+kvdb has no migrate loop on upgrade between these releases. Its gate refuses
+only a stored version above the binary's latest, and the latest versions
+did not change between OLD and NEW, so the gate passes in both directions
+and no migration rewrites OLD rows. `Accounts.upgrade_old_new_lf` relies on
+this. -/
 
 /-- `walletdb/migration.Upgrade` (`walletdb/migration/manager.go:105-150`):
 a stored version above the binary's latest is `ErrReversion`. -/

@@ -1,11 +1,24 @@
 import Formal.Dust
-/-
-Concrete counterexamples. Every number is checked by the kernel (`decide`).
+/-!
+# Counterexamples
+
+Each theorem in `UpperBound`, `Fee` and `Dust` that carries a side condition
+has a matching counterexample here, showing the condition is needed. Each is
+one concrete transaction, and every number is checked by the kernel
+(`decide`), so the file doubles as a set of test vectors:
+
+* CE1 and CE2 show the two hypotheses of `upper_bound_old` are necessary.
+  CE1 is the real OLD bug; NEW fixes it.
+* CE3 shows `fee_covers_actual` cannot be strengthened from floor rounding to
+  the exact rational bound.
+* CE4 shows the int64 wrap in the sat/kvB conversion that `val_exact`
+  excludes.
+* CE5 shows `ChangeFits` is necessary for `upper_bound_new`.
 -/
 namespace Formal
 open ActualTx
 
-/-! ### CE1: OLD underestimates when change is the 253rd output
+/-! ## CE1: OLD underestimates when change is the 253rd output
 
 1 P2TR key-path input, 252 caller outputs paying P2WPKH (22-byte scripts),
 P2TR change (34 bytes) kept. OLD's output compact int is computed from
@@ -25,7 +38,7 @@ on a 7925-7926 vB transaction: the tx is below the requested rate. -/
 theorem ce1_old_fee_below_rate :
     feeForSerializeSizeOld 1000 7924 = 7924 ∧ (7924 : Int) < 7925 := by decide
 
-/-! ### CE2: OLD needs low-S signatures
+/-! ## CE2: OLD needs low-S signatures
 
 5 P2PKH inputs with 73-byte (high-S, consensus-valid but non-standard) ECDSA
 signatures plus 1 P2TR input (65-byte signature): OLD omits the five 1-byte empty stacks of the
@@ -40,7 +53,7 @@ theorem ce2_old_needs_low_s :
     ce2.vsize = 846 ∧ estimateOld 5 1 0 0 [22] 0 = 845 ∧
     estimateNew 5 1 0 0 [22] 0 = 846 := by decide
 
-/-! ### CE3: the fee does not cover `rate × weight / 1000` exactly
+/-! ## CE3: the fee does not cover `rate × weight / 1000` exactly
 
 253 sat/kw (≈ 1.012 sat/vB), 2 P2TR key-path inputs with 64-byte
 (default-sighash) signatures, one P2WPKH output, no change. NEW estimate 157 vB,
@@ -65,7 +78,7 @@ theorem fee_rational_shortfall :
     estimateOld 0 2 0 0 [22] 0 = 158 ∧
     feeForSerializeSizeOld 1012 158 = 159 := by decide
 
-/-! ### CE4: the int64 wrap in `NewSatPerKVByte` defeats the max-rate guard
+/-! ## CE4: the int64 wrap in `NewSatPerKVByte` defeats the max-rate guard
 
 `CalcSatPerKVByte` computes `fee * kilo` in int64 (pkg/btcunit/rates.go:281)
 before the big.Rat is formed, and `validateTxIntent` compares the wrapped
@@ -80,7 +93,7 @@ theorem val_wraps :
     satPerKVByteVal 18446744073709553 = 1 ∧
     satPerKVByteVal 18446744073710000 = 448 := by decide
 
-/-! ### CE5: `ChangeFits` is necessary (legacy `NewUnsignedTransaction`)
+/-! ## CE5: `ChangeFits` is necessary (legacy `NewUnsignedTransaction`)
 
 `NewUnsignedTransaction` with `ChangeSource.ScriptSize = 0` and a NewScript
 that returns an empty script keeps a 9-byte change output the estimate did not

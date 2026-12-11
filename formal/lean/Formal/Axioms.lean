@@ -1,7 +1,15 @@
 import Formal.Counterexamples
 import Formal.Lnd
-/-! Prints the axioms each headline theorem depends on; `lake build` output
-must show only `propext`, `Classical.choice`, `Quot.sound` (no `sorryAx`). -/
+/-!
+# Axiom audit for the transaction-building lane
+
+`lake build` prints the axioms each headline theorem of `UpperBound`, `Lnd`,
+`Fee`, `Dust` and `Counterexamples` depends on. The output must show only
+`propext`, `Classical.choice` and `Quot.sound`. A `sorryAx` in the list means
+a proof has a hole, and `Lean.ofReduceBool` means it relied on
+`native_decide`, which trusts the compiler. Neither is allowed. The list
+names the theorems a reader is asked to trust; helper lemmas are covered
+through them. -/
 open Formal
 #print axioms upper_bound_new
 #print axioms upper_bound_new_slack

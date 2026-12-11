@@ -1,10 +1,40 @@
 import Formal.Estimator
 import Formal.Actual
-/-
-Claim 1: the estimator is an upper bound on the actual signed vsize.
+/-!
+# Claim 1: the estimate bounds the real vsize
+
+btcwallet picks inputs and computes the fee from `EstimateVirtualSize` before
+it has any signatures. If the estimate is ever below the signed transaction's
+real vsize, the wallet pays below the requested rate and may fall under the
+relay minimum. This file compares `Estimator` (the prediction) with `Actual`
+(the signed serialization).
+
+The results, in order:
+
+* `upper_bound_new`: NEW is an upper bound with no side condition beyond the
+  consensus signature limits and `ChangeFits`.
+* `upper_bound_new_slack`: how much NEW over-counts with policy-sized
+  signatures.
+* `upper_bound_old`: OLD is an upper bound only under two extra hypotheses.
+  `Counterexamples.ce1` and `ce2` show that both are needed.
+* `new_old_difference`: the exact algebraic gap between the two estimators.
+* `f7_new_within_one_of_old`, `new_le_old_plus`: the audit finding F7 ("NEW
+  is at most 1 vB lower than OLD") stated precisely, and its converse.
+
+Every proof has the same shape. Bound each signature-list sum by count times
+maximum (`sum_le_length_mul`), unfold both sides into linear arithmetic over
+the counts, generalize the compact-size terms that `omega` cannot see
+through, split on every `if`, and close each branch with `omega`.
 -/
 namespace Formal
 open ActualTx
+
+/-! ## The change output
+
+`ChangeFits` says the change output is present only when the estimator was
+told about one, and its script is no longer than declared. The lemma turns
+that into the three facts the bounds use: the output count, the size of the
+change output, and that a kept change implies `cs > 0`. -/
 
 /-- Facts about the change output shared by both bounds. -/
 theorem change_facts (t : ActualTx) (cs : Nat) (hc : t.ChangeFits cs) :
@@ -22,6 +52,13 @@ theorem change_facts (t : ActualTx) (cs : Nat) (hc : t.ChangeFits cs) :
     simp only [txOutSize] at this
     simp only [txOutSize] at *
     simp [h1]; omega
+
+/-! ## The bounds
+
+NEW is checked against the consensus maximum (73-byte ECDSA, which allows
+high-S), so it holds for any signature btcwallet could produce. OLD needs
+low-S signatures, which btcec always produces, and a change output that does
+not widen the output-count compact int. -/
 
 /-- **NEW is an upper bound.** For every input mix of P2PKH, P2TR key-path,
 P2WPKH and P2SH-P2WPKH inputs (the four classes `countInputTypes`,
@@ -75,10 +112,10 @@ theorem upper_bound_new_slack (t : ActualTx) (cs : Nat)
 
 /-- **OLD is an upper bound, under two side conditions** that NEW does not
 need:
-* `hs : SigBounds 72` — low-S ECDSA. OLD omits the 1-byte empty witness stack
+* `hs : SigBounds 72`: low-S ECDSA. OLD omits the 1-byte empty witness stack
   of each P2PKH input in a segwit transaction and relies on the 1-byte
   over-count in `RedeemP2PKHSigScriptSize` (73 vs 72) to cover it.
-* `hvo` — adding the change output does not widen the output-count compact
+* `hvo`: adding the change output does not widen the output-count compact
   int (false exactly when `len(txOuts) = 252, 65535, ...` and change is kept).
 Both are necessary: see `Counterexamples.lean`. -/
 theorem upper_bound_old (t : ActualTx) (cs : Nat)
@@ -109,6 +146,14 @@ theorem upper_bound_old (t : ActualTx) (cs : Nat)
   generalize (if cs > 0 then 8 + varIntSize cs + cs else 0) = CE at *
   repeat' split
   all_goals omega
+
+/-! ## NEW against OLD
+
+The audit finding F7 says NEW's estimate is up to 1 vB lower than OLD's for
+all-witness transactions. Rather than bound the difference directly, the
+first theorem states an exact identity between the two estimates in which
+only the compact-size and witness terms differ. The two corollaries then
+bound those terms. -/
 
 /-- **Exact NEW vs OLD difference.** For every input mix and output set:
   estOld + vi(nOut incl. change) + ceil(Wnew/4)

@@ -1,18 +1,33 @@
 import Formal.Migration.Accounts
-/-
-A reference kvdb → SQL row mapping.
+/-!
+# A reference kvdb to SQL importer
 
-No such importer exists in the tree: the backend is fixed when a Manager is
+No importer exists in the tree. The backend is fixed when a Manager is
 created (`wallet/manager_config.go:41-59`), kvdb is deprecated pending "kvdb
 wallet migration" (`wallet/manager_kvdb.go:22`,
 `internal/db/kvdb/driver.go:40`), and no code reads a kvdb wallet into a SQL
-store. These functions are therefore the specification such an importer must
-refine. Each one is pure, total on plain records, and named after the Go
-candidate listed in the README.
+store. This file is therefore a specification that such an importer must
+refine, written before the importer.
+
+Each mapping function is pure, total on plain records, and named after the
+Go candidate listed in the README (`MapAccount`, `MapTxStatus`, `MapTx`,
+`MapCredits`, `MapLease`). Three of them already exist as Go functions on
+branch `lean-migration-conformance` and pass the vectors from `Vectors`. For
+each record kind the file states what the mapping preserves and, where it
+loses information, exactly what is lost. The last section shows the import
+is idempotent and resumable after a crash, which is what lets an importer
+run as a sequence of small transactions.
+
+The mapping reuses the readers from `Accounts`, so an importer built on
+NEW's fingerprint rule inherits S1 (`s1_migration`).
 -/
 namespace Formal.Migration
 
-/-! ## Accounts -/
+/-! ## Accounts
+
+The importer maps what the wallet reports for a kvdb account to an SQL row
+that reports the same thing. `kvFacts` and `sqlFacts` are the two reports;
+`mapAccount_facts` says they match after mapping. -/
 
 /-- The kvdb state of one account, as the Store reads it. `slot` is
 waddrmgr's internal account number (the adapter `AccountID`, ADR 0013 "Store
@@ -129,7 +144,12 @@ theorem s1_migration :
     (∃ r, mapAccount .lf 7 a = .ok r ∧ r.masterFingerprint = some 0) := by
   constructor <;> exact ⟨_, rfl, rfl⟩
 
-/-! ## Transactions -/
+/-! ## Transactions
+
+Transaction history is txid, block, status and label. Status codes are
+shared between kvdb's side bucket and the SQL column, so the status mapping
+is the identity with a default. Labels are the one place the stores
+disagree: kvdb limits bytes, SQL limits characters. -/
 
 /-- The kvdb status byte under `db-tx-status` (`kvdb/txstore.go:30-32`), or
 none. kvdb writes only `Pending` there and deletes the entry for `Published`
@@ -241,7 +261,13 @@ theorem downgrade_status_published :
 theorem downgrade_status_pending_differs :
     kvReadStatus (some 0) = .ok 0 ∧ oldReadStatus (some 0) = 1 := by decide
 
-/-! ## Credits, UTXOs, balance and leases -/
+/-! ## Credits, UTXOs, balance and leases
+
+The SQL `utxos` table holds credits, and spending is derived from inputs.
+The mapping keeps the unspent credits, so UTXO set and balance are preserved.
+A lease on an outpoint that is no longer a UTXO cannot be stored in SQL
+because of a foreign key. It is dropped, which is invisible because NEW kvdb
+already hides such leases. -/
 
 /-- A wtxmgr credit: outpoint, value, and whether a recorded spend exists. -/
 structure KvCredit where
@@ -303,7 +329,12 @@ theorem mapLeases_observable (cs : List KvCredit) (ls : List KvLease) :
     · simp only [hc, ite_true, ih]
     · simp only [hc, Bool.false_eq_true, ite_false, ih]
 
-/-! ## Idempotence and resumability -/
+/-! ## Idempotence and resumability
+
+An import that crashes partway must be safe to rerun. Modeling each table as
+a function from key to row and each write as an upsert makes the argument
+short: a rerun overwrites the prefix with the same rows, and with unique
+keys the remaining suffix commutes with the committed prefix. -/
 
 /-- An SQL table as a finite map from a natural key to a row. -/
 abbrev Table (β : Type) := Nat → Option β

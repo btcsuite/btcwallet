@@ -1,5 +1,12 @@
 # Neutrino spend-watch model (P)
 
+Start with `../../README.md` for how this model fits with the Lean and TLA+
+models. This one backs N1 (#1621). Its `OutputsToWatch` is the Lean
+`Store.creditArm` (`../../lean/Formal/Wallet/Store.lean`), and its question
+is whether the outpoints in that set reach neutrino's rescan before the
+block that spends them is scanned. The "A1" below is this model's monotone
+tip assumption, not the A1 issue (#1627) in `../../README.md`.
+
 This P model checks whether the neutrino backend records confirmed spends of
 wallet outputs, comparing btcwallet v0.18.1, v0.19.0 (master), and the
 uncommitted fix in `.worktrees/neutrino-spend-watch`. The fix's diff is
