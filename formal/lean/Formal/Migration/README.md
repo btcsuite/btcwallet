@@ -154,6 +154,7 @@ Importer specification (`Mapping.lean`):
 | `kv_label_fits_sql`, `sql_label_not_kv` | Every kvdb label fits SQL; the converse fails (500 two-byte characters), which the byte-counting wallet gate avoids. |
 | `downgrade_status_pending_differs` | A `Pending` status reads as published on OLD; only Store callers write `Pending`. |
 | `mapCredits_utxos`, `mapCredits_balance` | UTXO set and balance are preserved. |
+| `import_inv0`, `import_confirmed_exact` (`Formal/Wallet/Import.lean`) | The wallet lane's extension of `mapTx` and `mapCredits` to full records: the imported store keeps `Inv0` and confirmed exactness. |
 | `mapLeases_observable` | Leases on non-UTXO outpoints are dropped (foreign key), and `ListLeasedOutputs` is unchanged because NEW kvdb already hides them. |
 | `import_idempotent`, `resume_rerun`, `resume_from_cursor` | Importing twice equals once; a crash after any prefix followed by a full re-run, or by the remaining suffix when keys are unique, gives the uninterrupted result. |
 

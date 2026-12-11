@@ -1,4 +1,4 @@
-import Formal.Wallet.Derive
+import Formal.Wallet.Import
 import Formal.Wallet.Vectors
 /-!
 # Axiom audit for the wallet lane
@@ -6,7 +6,7 @@ import Formal.Wallet.Vectors
 `lake build` prints the axioms of every headline wallet theorem listed
 below. The output must show only `propext`, `Classical.choice` and
 `Quot.sound`, never `sorryAx` (a hole) or `Lean.ofReduceBool`
-(`native_decide`, which trusts the compiler). Importing `Derive` and `Vectors`
+(`native_decide`, which trusts the compiler). Importing `Import` and `Vectors`
 pulls in every other wallet module, so this file is the one place to look. Helper
 lemmas are covered through the theorems that use them. -/
 open Formal.Wallet Formal.Wallet.Scenarios
@@ -57,6 +57,20 @@ open Formal.Wallet Formal.Wallet.Scenarios
 #print axioms revive_fails_child
 #print axioms verdict_death_stays_stale
 #print axioms derive_keeps_dead_rows_unmined
+
+-- The kvdb import.
+#print axioms import_inv0
+#print axioms import_inv
+#print axioms import_ok
+#print axioms import_confirmed_exact
+#print axioms import_confirmedCoins
+#print axioms utxos_eq_utxosKvdb
+#print axioms import_utxos
+#print axioms import_safe
+#print axioms import_keeps_1620
+#print axioms import_hides_dead_loser
+#print axioms import_keeps_orphan_child
+#print axioms import_rejects_double_spend
 
 -- Scenarios (kernel evaluation).
 #print axioms replaced_payment_confirms_master_phantom

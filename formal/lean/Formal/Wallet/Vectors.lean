@@ -196,10 +196,17 @@ def jLate (name : String) (evs : List Event) (t : Tx) : String :=
     ("utxosKvdb", jList (((lateNoticeKvdb x t).store.utxosKvdb owned).map jOutPoint)),
     ("specUtxos", jList ((x.world.specUtxos owned).map jOutPoint))]
 
+def tracesJson : String :=
+  jList (traces.flatMap fun (n, evs) => rules.map fun r => jTrace n r evs)
+
+def lateJson : String :=
+  jList [jLate "ownSpendBumped" ownSpendBumped s1,
+    jLate "paymentBumped" paymentBumped tx1,
+    jLate "unseenKiller" unseenKiller tl]
+
+/-- The traces and late notices. `Import.walletVectorsJson` adds the
+import cases. -/
 def vectorsJson : String :=
-  jObj [("traces", jList (traces.flatMap fun (n, evs) => rules.map fun r => jTrace n r evs)),
-    ("late", jList [jLate "ownSpendBumped" ownSpendBumped s1,
-      jLate "paymentBumped" paymentBumped tx1,
-      jLate "unseenKiller" unseenKiller tl])]
+  jObj [("traces", tracesJson), ("late", lateJson)]
 
 end Formal.Wallet.Vectors

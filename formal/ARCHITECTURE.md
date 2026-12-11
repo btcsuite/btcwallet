@@ -590,6 +590,11 @@ flowchart TB
     rvm["runV_master<br/>harness runs master"]
     ddd["derive_dead<br/>Variant A, no verdicts"]
     rvm -. "experiment" .- ddd
+    kx{{"KX, KInv0<br/>kvdb records"}}
+    ii0["import_inv0, import_xinv0"]
+    ice["import_confirmed_exact"]
+    kx --> ii0 --> ice
+    xi --> ice
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the
@@ -610,7 +615,9 @@ events, through `run_dead` (`:85`); a disconnect breaks it
 `lean/Formal/Wallet/Scenarios.lean:1061`). `derive_dead` (`lean/Formal/Wallet/Derive.lean:267`) is an experiment:
 with the conflict pass replaced by the identity, no row ever has a
 non-live status without a verdict, so `Inv0.dead` survives any disconnect;
-`runV_master` (`:135`) shows the harness runs master unchanged.
+`runV_master` (`:135`) shows the harness runs master unchanged. `import_inv0` and `import_xinv0` (`lean/Formal/Wallet/Import.lean:220`,
+`:312`) carry the kvdb forms of `Inv0` and `XInv0` across a row-copy
+import, and `import_confirmed_exact` (`:332`) then reuses `XInv0.run`.
 
 ## Migration: fingerprint layouts
 

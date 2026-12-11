@@ -3,7 +3,7 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 23 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 24 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
   theorem, the #1631 rebroadcast results, and 33 scenario theorems about
@@ -2393,6 +2393,44 @@ at 334 steps and is phantom-free at 414; `derive` and `revive` both reach
 on traces where a revived root has a Failed child, which no vector has.
 Go writes the `tx_replacements` edges but nothing reads them yet.
 
+### Importing a kvdb wallet (`Import.lean`)
+
+No importer exists in Go; a kvdb wallet stays on kvdb. This file specifies
+the one lnd would need to move kvdb wallets to SQL, and asks whether the
+wallet lane's guarantees hold for the imported store. A record (`KvRec`) is
+the migration lane's `Migration.KvTx` plus the transaction body that
+`mapTx` drops. `importStore` copies each record into a row with the same
+transaction, block and status (`checkRec_mapTx` ties the status and block
+to `mapTx`). It refuses a txid that differs from the body, a status entry
+that does not map or maps to Orphaned, a repeated txid, and two confirmed
+records spending one outpoint (K2).
+
+The preconditions are two record-level invariants against a world. `KInv0`
+is `Inv0` over records, with the kvdb fact that every status entry is none,
+Pending or Published. `KX` is `XInv0` over records: confirmed records sit at
+their block's chain positions and every chain transaction the wallet cares
+about is a confirmed record.
+
+| Theorem | Result |
+|---|---|
+| `import_inv0` | Proved: `KInv0` records import to a store satisfying `Inv0`. `dead` holds because kvdb has no non-live status. |
+| `import_inv`, `import_safe` | Proved: with no unmined record in a chain conflict, the import satisfies `Inv`, and with `Closed` every SQL coin is a spec coin. |
+| `import_ok` | Proved: under `KInv0` the importer's set checks pass, so K2 cannot occur against a valid world. |
+| `import_confirmed_exact` | Proved: from `KX` records, SQL's confirmed coins equal the chain's after the import and after every later trace `confirmed_exact` covers. `import_confirmedCoins` keeps kvdb's confirmed coins at the import. |
+| `import_utxos` | Proved: when every imported row is eligible, SQL lists kvdb's coins and the same balance. |
+| `import_keeps_1620` | The #1620 kvdb state (a payment whose killer kvdb never saw) breaks the `import_inv` precondition. SQL lists the dead `2:0` as kvdb does. |
+| `import_hides_dead_loser` | A loser whose confirmed winner is recorded but conflicts only on a foreign input stays in kvdb, which lists its coin. SQL's eligibility walk hides it, matching the spec. |
+| `import_keeps_orphan_child` | K1: a child of a loser kvdb deleted imports as an eligible row whose parent is missing. Both stores list its dead coin; `Closed` fails. |
+| `import_rejects_double_spend` | K2, a repeated txid, an id mismatch, Orphaned and a bad status byte are each refused. |
+
+Imported rows carry no Replaced or Failed history, but that does not make
+any row eligible that SQL would have marked. SQL's conflict pass marks a row
+only when the confirmed winner is itself a row. The import's eligibility
+walk sees that same recorded confirmed conflict and excludes the loser and
+its descendants, as Variant A in `Derive.lean` does. The import is no worse than kvdb in any
+case above and better in one. A #1631 verdict pass right after the import
+would heal the #1620 and K1 phantoms. The cases are the `imports` vectors.
+
 ### Late mempool notices
 
 Block events and mempool notices arrive on separate channels, so the
@@ -2579,6 +2617,12 @@ def importAll {α β : Type} (key : α → Nat) (f : α → β) : List α → Ta
 the old value), and `import_idempotent`, `resume_rerun` and
 `resume_from_cursor` follow by `funext` and that closed form: rerunning an
 interrupted import gives the same tables.
+
+`mapTx` drops a transaction's inputs and outputs, and `mapCredits` keeps
+credits as bare values, so neither can say whether the imported store keeps
+the wallet lane's guarantees. `Formal/Wallet/Import.lean` extends them to a
+row copy of full records and proves that it does (section 7, "Importing a
+kvdb wallet").
 
 ### Vectors and the Go conformance tests
 
@@ -2788,10 +2832,15 @@ stores and compare.
 * Migration: `scripts/EmitMigrationVectors.lean`, consumed by the tests in
   section 8.
 * Wallet: `scripts/EmitWalletVectors.lean` prints `vectorsJson`
-  (`Formal/Wallet/Vectors.lean:199-203`): 25 traces under three rules
+  (`Formal/Wallet/Vectors.lean:209-210`), extended with the import cases as
+  `walletVectorsJson` (`Formal/Wallet/Import.lean`): 25 traces under three rules
   (`creditsOnly`, `allUnmined`, `ownedBranch`), each step with the watch set
   before the event, the delivered ids, and after the event the rows, both
-  views and the balance on each side; plus three late-notice entries. About
+  views and the balance on each side; three late-notice entries; and four
+  `imports` entries, each with the world's events, the kvdb `records`
+  (`tx`, `block`, `statusEntry`), and either the importer's `error` or the
+  imported `rows`, `utxos`, `utxosKvdb`, `specUtxos`, `confirmedCoins` and
+  `chainCoins`. About
   220 KB. The six traces added for the wallet's own events and the missed
   disconnect use the event kinds `author`, `sendOk`, `sendFail`, `remove`
   and `missedDisconnect`; the first 18 traces are unchanged. Trace
@@ -3248,6 +3297,30 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `revive_fails_child` | Variant B revives a payment but not its Failed child: a phantom. | 302 |
 | `verdict_death_stays_stale` | A verdict's Failed status survives a disconnect under every variant. | 315 |
 | `derive_keeps_dead_rows_unmined` | Variant A keeps 19 dead rows unmined where master keeps none; both variants are exact after the disconnect. | 329 |
+
+### `Formal/Wallet/Import.lean` (19)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `checkRec_mapTx` | A record that passes the checks maps through `Migration.mapTx` with its txid, block and status. | 133 |
+| `importStore_rows` | A successful import is the row copy. | 170 |
+| `rowIds_of_nodup` | Distinct record txids give distinct row ids. | 202 |
+| `rowStatus_live` | None, Pending and Published entries map to live statuses. | 207 |
+| `KInv0.allLive` | The import of `KInv0` records has only live statuses. | 212 |
+| `import_inv0` | `KInv0` records import to a store satisfying `Inv0`. | 220 |
+| `import_inv` | With no unmined record in a chain conflict, the import satisfies `Inv`. | 260 |
+| `doubleSpendOf_none` | Under `KInv0` no two confirmed records conflict. | 272 |
+| `import_ok` | Under `KInv0` the importer succeeds on well-formed records. | 286 |
+| `import_xinv0` | `KX` records import to a store satisfying `XInv0`. | 312 |
+| `import_confirmed_exact` | Confirmed coins equal the chain's after the import and every later covered trace. | 332 |
+| `import_confirmedCoins` | The import keeps kvdb's confirmed coins. | 348 |
+| `utxos_eq_utxosKvdb` | With live statuses and every row eligible, SQL's coins are kvdb's. | 359 |
+| `import_utxos` | The import lists kvdb's coins and balance when every row is eligible. | 378 |
+| `import_safe` | Under `import_inv`'s hypotheses and `Closed`, every SQL coin is a spec coin. | 391 |
+| `import_keeps_1620` | The #1620 kvdb state imports with the dead `2:0` listed. | 431 |
+| `import_hides_dead_loser` | SQL hides a dead loser's coin that kvdb lists. | 454 |
+| `import_keeps_orphan_child` | K1: an orphaned child's dead coin is listed by both stores. | 479 |
+| `import_rejects_double_spend` | The importer refuses K2 and malformed records. | 492 |
 
 ### `Formal/Wallet/Scenarios.lean` (33)
 

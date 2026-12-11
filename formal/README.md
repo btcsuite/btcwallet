@@ -279,7 +279,9 @@ Read the wallet lane first; it is the spec the rest refers to.
    `lean/Formal/Wallet/Exact.lean`: the store's confirmed coins equal the
    chain's under any mempool delivery, with block delivery covering only
    the credits. `lean/Formal/Wallet/Lifecycle.lean`: the wallet's own
-   sends, fee bumps and deletes.
+   sends, fee bumps and deletes. `Interleave.lean` and `Derive.lean`: split
+   verdicts and the derive-or-store experiment. `Import.lean`: what a kvdb
+   import keeps.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -379,6 +381,19 @@ TLA+ results marked "this tree" were rerun on the configs in
 | `derive_dead` (Derive) | Variant A (no conflict pass; the death is derived on read through the confirmed-conflict arm of `eligible_transactions`): after any trace without a #1631 verdict every status is live, so `Inv0.dead` survives disconnects to any depth. Cost: dead losers stay unmined live-status rows the eligibility walk visits (`derive_keeps_dead_rows_unmined`: 19 against master's 0 after 20 replacements). | `handleTxConflicts` `txstore_common.go:1247`; `eligible_transactions` `000006_transactions.up.sql:208` | none |
 | `revive_fails_child` (Derive) | Variant B (replay `tx_replacements` on disconnect) revives a replaced root but not the descendant the same pass failed, which has no edge: the store lists the coin the live child spends, a phantom. | `InsertReplacementEdges` `txstore_common.go:1220`; the edges have no reader | none |
 | `verdict_death_stays_stale` (Derive) | Neither variant repairs a #1631 verdict's Failed status after a disconnect; the verdict is not derivable from the chain. | `invalidateDeadUnminedTx` (#1631 branch) | #1631 |
+
+### I1: importing a kvdb wallet into SQL (specification, no issue)
+
+No importer exists in Go; these theorems specify the one lnd would need if
+kvdb wallets move to SQL.
+
+| Theorem or check | Claim | Code | Issue |
+|---|---|---|---|
+| `import_inv0`, `import_inv`, `import_safe` (Import) | A row copy of kvdb records satisfying `KInv0` satisfies `Inv0`. With no unmined record in a chain conflict it satisfies `Inv`, and with `Closed` the imported store lists no phantom. | `Migration.mapTx` `lean/Formal/Migration/Mapping.lean:235`; kvdb status entries `kvdb/txstore.go:942-962` | none |
+| `import_confirmed_exact`, `import_confirmedCoins` (Import) | From records satisfying `KX`, confirmed coins equal the chain's at the import and after every later trace `confirmed_exact` covers. | `outputs_to_watch` `000007_utxos.up.sql:82` | none |
+| `import_keeps_1620`, `import_keeps_orphan_child` (Import) | The #1620 state and K1 (a child of a loser kvdb deleted) import with the dead coin still listed, as in kvdb; a #1631 verdict pass after the import would clear both. | kvdb `RemoveConflict` walks credits only | #1620, #1631 |
+| `import_hides_dead_loser` (Import) | A loser kvdb kept because it conflicts its recorded winner only on a foreign input is hidden by SQL's eligibility walk: the import fixes kvdb's phantom. | `eligible_transactions` `000006_transactions.up.sql:208` | none |
+| `import_rejects_double_spend`, `import_ok` (Import) | The importer refuses K2 (two confirmed spends of one outpoint) and malformed records; under `KInv0` its checks always pass. | none (no importer) | none |
 
 ### Unfiled: D1, A6, L1
 
