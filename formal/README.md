@@ -372,6 +372,14 @@ TLA+ results marked "this tree" were rerun on the configs in
 | `eventually_released_fails_unconfirmed_parent` (Scenarios) | Refutes "every claim by a transaction the network lacks is eventually released": a retained child of an evicted, still-live parent is skipped by the #1631 guard on every rebroadcast pass. | `invalidateDeadUnminedTx` guard (#1631 branch) | #1631 |
 | `stale_verdict_inv` (Interleave), `stale_verdict_after_disconnect_fails_live_payment` (Scenarios) | The #1631 pass reads the verdict and invalidates in a later write. Across mempool, block and drop events a verdict read while the row was dead stays safe. Across a disconnect it does not: a payment dead at the read is live after its killer's block disconnects, the stale verdict marks it Failed, and the store hides its coin. Vector `staleVerdict`. | `invalidateDeadUnminedTx` `wallet/tx_publisher.go:524` (#1631 branch) reads `rejectErr`, then calls `InvalidateUnminedTx` with no recheck | #1631 |
 
+### X1: derive or store conflict deaths (experiment, no issue)
+
+| Theorem or check | Claim | Code | Issue |
+|---|---|---|---|
+| `derive_dead` (Derive) | Variant A (no conflict pass; the death is derived on read through the confirmed-conflict arm of `eligible_transactions`): after any trace without a #1631 verdict every status is live, so `Inv0.dead` survives disconnects to any depth. Cost: dead losers stay unmined live-status rows the eligibility walk visits (`derive_keeps_dead_rows_unmined`: 19 against master's 0 after 20 replacements). | `handleTxConflicts` `txstore_common.go:1247`; `eligible_transactions` `000006_transactions.up.sql:208` | none |
+| `revive_fails_child` (Derive) | Variant B (replay `tx_replacements` on disconnect) revives a replaced root but not the descendant the same pass failed, which has no edge: the store lists the coin the live child spends, a phantom. | `InsertReplacementEdges` `txstore_common.go:1220`; the edges have no reader | none |
+| `verdict_death_stays_stale` (Derive) | Neither variant repairs a #1631 verdict's Failed status after a disconnect; the verdict is not derivable from the chain. | `invalidateDeadUnminedTx` (#1631 branch) | #1631 |
+
 ### Unfiled: D1, A6, L1
 
 | Theorem or check | Claim | Code |

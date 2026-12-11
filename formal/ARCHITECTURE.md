@@ -360,6 +360,7 @@ stateDiagram-v2
     PubU --> Fail: handleTxConflicts descendant<br/>handleConflicts_inv
     PubU --> Fail: invalidate, #1631 verdict<br/>verdict_dead, rebroadcast_inv
     PubU --> Fail: stale verdict after a disconnect<br/>stale_verdict_after_disconnect_fails_live_payment
+    Repl --> PubU: Variant B only, edge replay on disconnect<br/>revive_fails_child (experiment)
     Repl --> Mined: checkReuseCreateTx reuse<br/>blockTxStepD_inv
     Fail --> Mined: checkReuseCreateTx reuse<br/>heal_on_confirm
     Mined --> PubU: disconnect trigger, height range<br/>disconnect_keeps_status
@@ -586,6 +587,9 @@ flowchart TB
     rd["run_dead"]
     vd --> sv
     rd --> sv
+    rvm["runV_master<br/>harness runs master"]
+    ddd["derive_dead<br/>Variant A, no verdicts"]
+    rvm -. "experiment" .- ddd
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the
@@ -603,7 +607,10 @@ it. `stale_verdict_inv` (`lean/Formal/Wallet/Interleave.lean:104`) extends
 `verdict_dead` to a verdict applied after later mempool, block and drop
 events, through `run_dead` (`:85`); a disconnect breaks it
 (`stale_verdict_after_disconnect_fails_live_payment`,
-`lean/Formal/Wallet/Scenarios.lean:1061`).
+`lean/Formal/Wallet/Scenarios.lean:1061`). `derive_dead` (`lean/Formal/Wallet/Derive.lean:267`) is an experiment:
+with the conflict pass replaced by the identity, no row ever has a
+non-live status without a verdict, so `Inv0.dead` survives any disconnect;
+`runV_master` (`:135`) shows the harness runs master unchanged.
 
 ## Migration: fingerprint layouts
 

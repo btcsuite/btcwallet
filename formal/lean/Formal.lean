@@ -28,5 +28,6 @@ import Formal.Wallet.Errors
 import Formal.Wallet.Exact
 import Formal.Wallet.Lifecycle
 import Formal.Wallet.Interleave
+import Formal.Wallet.Derive
 import Formal.Wallet.Axioms
 import Formal.Migration

@@ -3,7 +3,7 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 22 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 23 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
   theorem, the #1631 rebroadcast results, and 33 scenario theorems about
@@ -2367,6 +2367,32 @@ match. `tv` is live only in the spec's sense that an unconfirmed race is
 undecided, and the hidden coin matters only if `tv` confirms. Reuse then
 heals its row, but not a wallet child the verdict also failed.
 
+### Derive or store conflict deaths (`Derive.lean`)
+
+An experiment, not a model of Go. A confirmation's conflict pass stores
+a judgment (Replaced roots, Failed descendants) that a disconnect leaves
+stale. `stepV` runs three variants on the same events: `master`;
+`derive` (Variant A), where the conflict pass is the identity and the
+store derives the death on every read through the confirmed-conflict arm
+of `eligible_transactions`; and `revive` (Variant B), which replays the
+`tx_replacements` edges (`InsertReplacementEdges`,
+`wallet/internal/db/txstore_common.go:1220`) on disconnect and sets each
+Replaced root whose winner is unmined back to Published. `runV_master`
+checks that the harness runs master unchanged.
+
+| Theorem | Result |
+|---|---|
+| `derive_dead` | Proved: under `derive`, after any trace without a #1631 verdict, every row has a live status, so `Inv0.dead` holds across disconnects to any depth. |
+| `revive_fails_child` | `revive` brings back a replaced payment but not its child, which the same pass failed and which has no edge. The store lists the coin the live child spends, a phantom. Master understates; `derive` is exact. |
+| `verdict_death_stays_stale` | A correct #1631 verdict followed by a disconnect leaves a live payment Failed under all three variants. |
+| `derive_keeps_dead_rows_unmined` | The cost of `derive`: after 20 payer replacements and a confirmation, master has no unmined live-status row and `derive` has 19, each visited by every eligibility walk. After the disconnect master understates and both variants are exact. |
+
+Over every vector trace and rule (471 steps), master agrees with the spec
+at 334 steps and is phantom-free at 414; `derive` and `revive` both reach
+342 and 416, and neither is worse than master at any step. They differ only
+on traces where a revived root has a Failed child, which no vector has.
+Go writes the `tx_replacements` edges but nothing reads them yet.
+
 ### Late mempool notices
 
 Block events and mempool notices arrive on separate channels, so the
@@ -3176,6 +3202,25 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `stale_verdict_inv` | A verdict read while the row was dead preserves `Inv` when applied after any trace of such events. | 104 |
 | `stale_verdict_inv_of_fresh` | The same, for a verdict that was correct when read. | 131 |
 | `record_known_noop` | Recording a known transaction leaves the store unchanged. | 146 |
+
+### `Formal/Wallet/Derive.lean` (14)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `blockTxV_master_fold` | Master's block fold under the harness is `blockTxStepD`'s. | 122 |
+| `stepV_master` | One master step under the harness is `stepD`. | 129 |
+| `runV_master` | A master run under the harness is `Sys.run`. | 135 |
+| `AllLive.push` | Appending a Published row keeps every status live. | 154 |
+| `AllLive.recordUnmined` | The unconfirmed write keeps every status live. | 161 |
+| `AllLive.recordMinedA` | Variant A's block write keeps every status live. | 170 |
+| `AllLive.disconnect` | A disconnect keeps every status live. | 186 |
+| `AllLive.remove` | The delete keeps every status live. | 195 |
+| `AllLive.blockFold` | A block under Variant A keeps every status live. | 206 |
+| `AllLive.stepV` | Every event but a verdict keeps every status live under Variant A. | 222 |
+| `derive_dead` | Under Variant A, `Inv0.dead` holds after any trace without a verdict. | 267 |
+| `revive_fails_child` | Variant B revives a payment but not its Failed child: a phantom. | 302 |
+| `verdict_death_stays_stale` | A verdict's Failed status survives a disconnect under every variant. | 315 |
+| `derive_keeps_dead_rows_unmined` | Variant A keeps 19 dead rows unmined where master keeps none; both variants are exact after the disconnect. | 329 |
 
 ### `Formal/Wallet/Scenarios.lean` (33)
 
