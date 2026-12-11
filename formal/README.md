@@ -8,6 +8,8 @@ SQL schema and the kvdb buckets, and which theorem backs which issue. Each
 model directory has its own README with a line-by-line model-to-code map.
 [ARCHITECTURE.md](ARCHITECTURE.md) maps each model onto the Go code it
 covers, in diagrams.
+[verification_findings.md](../docs/developer/verification_findings.md)
+lists every bug the models and the rest of the verification tooling found.
 
 ```
 formal/
