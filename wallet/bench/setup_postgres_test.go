@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -45,6 +46,18 @@ func setupBenchmarkPostgres(tb testing.TB) (*postgres.PostgresContainer,
 		},
 	)
 
+	// Hosts whose published Docker ports are unreachable can reach the
+	// server by container IP instead; wait for the server log rather than
+	// a SQL probe through the mapped port.
+	viaIP := os.Getenv("BTCWALLET_BENCH_PG_CONTAINER_IP") != ""
+
+	var strategy wait.Strategy = readiness
+	if viaIP {
+		strategy = wait.ForLog(
+			"database system is ready to accept connections",
+		).WithOccurrence(2)
+	}
+
 	container, err := postgres.Run(
 		tb.Context(), benchmarkPostgresImage,
 		postgres.WithDatabase("postgres"),
@@ -54,12 +67,15 @@ func setupBenchmarkPostgres(tb testing.TB) (*postgres.PostgresContainer,
 		// Retain native durability instead of the module's fsync=off default.
 		testcontainers.WithCmd("postgres", "-c", "fsync=on"),
 		testcontainers.WithWaitStrategyAndDeadline(
-			2*time.Minute, readiness,
+			2*time.Minute, strategy,
 		),
 		testcontainers.WithHostConfigModifier(
 			func(config *dockercontainer.HostConfig) {
 				config.NanoCPUs = 1_000_000_000
 				config.Memory = 1 << 30
+				config.CpusetCpus = os.Getenv(
+					"BTCWALLET_BENCH_SERVER_CPUSET",
+				)
 			},
 		),
 	)
@@ -81,6 +97,17 @@ func setupBenchmarkPostgres(tb testing.TB) (*postgres.PostgresContainer,
 	}
 
 	require.NoError(tb, err)
+
+	if viaIP {
+		ip, err := container.ContainerIP(tb.Context())
+		require.NoError(tb, err)
+
+		return container, fmt.Sprintf(
+			"postgres://postgres:postgres@%s/postgres?sslmode=disable",
+			net.JoinHostPort(ip, "5432"),
+		)
+	}
+
 	dsn, err := container.ConnectionString(
 		tb.Context(), "sslmode=disable",
 	)

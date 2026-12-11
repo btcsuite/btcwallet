@@ -91,6 +91,9 @@ func startSyncBenchmarkNode(ctx context.Context, tb testing.TB,
 				config.NanoCPUs = 1_000_000_000
 				config.Memory = syncBenchmarkMemory
 				config.MemorySwap = syncBenchmarkMemory
+				config.CpusetCpus = os.Getenv(
+					"BTCWALLET_BENCH_SERVER_CPUSET",
+				)
 			},
 		),
 		testcontainers.WithLifecycleHooks(withoutPortBindings),
