@@ -12930,3 +12930,81 @@ func TestSyncerReadyNotify(t *testing.T) {
 		t, readyCh, false, "expected empty channel after draining",
 	)
 }
+
+// TestCFilterScanReadsBlocksUntilUnscriptedSpent checks how long a compact
+// filter scan keeps reading blocks for a watched outpoint without a script.
+// No filter can select the block that spends such an outpoint, so the scan
+// must read every block until one spends it, and only matched blocks after
+// that. The test exists so the fallback stays bounded by the spend rather
+// than turning the rest of the catch-up into a full-block scan.
+func TestCFilterScanReadsBlocksUntilUnscriptedSpent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A scan state watching one outpoint without a script, and
+	// three blocks whose filters match nothing it watches. The second
+	// block spends the outpoint.
+	backend := &bwmock.Chain{}
+	s := newTestSyncer(Config{Chain: backend}, nil, nil,
+		&mockTxPublisher{}, nil, 0)
+
+	unscripted := wire.OutPoint{Hash: chainhash.Hash{0xf1}}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(nil, nil, []wtxmgr.Credit{{
+		OutPoint: unscripted,
+	}}))
+
+	other := []byte{txscript.OP_TRUE}
+	blocks := make([]*wire.MsgBlock, 3)
+	hashes := make([]chainhash.Hash, 3)
+	filters := make([]*gcs.Filter, 3)
+	headers := make([]*wire.BlockHeader, 3)
+
+	for i := range blocks {
+		prevOut := wire.OutPoint{Hash: chainhash.Hash{byte(i + 1)}}
+		if i == 1 {
+			prevOut = unscripted
+		}
+
+		tx := wire.NewMsgTx(wire.TxVersion)
+		tx.AddTxIn(wire.NewTxIn(&prevOut, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(1_000, other))
+
+		blocks[i] = wire.NewMsgBlock(&wire.BlockHeader{
+			Timestamp: time.Unix(int64(i+1), 0),
+		})
+		require.NoError(t, blocks[i].AddTransaction(tx))
+		hashes[i] = blocks[i].BlockHash()
+		headers[i] = &blocks[i].Header
+
+		filter, err := builder.BuildBasicFilter(
+			blocks[i], [][]byte{other},
+		)
+		require.NoError(t, err)
+
+		filters[i] = filter
+	}
+
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+
+	for i := range 2 {
+		backend.On("GetBlocks", []chainhash.Hash{hashes[i]}).
+			Return([]*wire.MsgBlock{blocks[i]}, nil).Once()
+	}
+
+	// Act: Scan the three blocks with compact filters.
+	results, err := s.scanBatchWithCFilters(
+		t.Context(), scanState, 1, hashes,
+	)
+
+	// Assert: The first two blocks were read, the second block's spend
+	// was found, and the third block was not read.
+	require.NoError(t, err)
+	require.Len(t, results, 3)
+	require.Empty(t, results[0].RelevantTxs)
+	require.Len(t, results[1].RelevantTxs, 1)
+	require.Empty(t, results[2].RelevantTxs)
+	require.False(t, scanState.watchesUnscripted())
+	backend.AssertExpectations(t)
+}

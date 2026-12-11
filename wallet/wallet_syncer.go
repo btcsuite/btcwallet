@@ -2301,7 +2301,13 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	// that were matched and fetched.
 	for i := range results {
 		res := &results[i]
-		block := blockMap[res.meta.Hash]
+
+		block, err := s.cfilterScanBlock(
+			scanState, blockMap, res.meta.Hash,
+		)
+		if err != nil {
+			return nil, err
+		}
 
 		// If block was not matched/fetched, skip processing.
 		if block == nil {
@@ -2340,6 +2346,36 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	}
 
 	return results, nil
+}
+
+// cfilterScanBlock returns the block a compact filter scan processes at hash:
+// the block its filter matched, or nil to skip it. No filter can select the
+// block that spends a watched outpoint without a script, so while one is
+// watched the block is fetched even when its filter did not match. Once a
+// processed block spends the outpoint, the scan stops watching it and goes
+// back to skipping unmatched blocks.
+func (s *syncer) cfilterScanBlock(scanState *RecoveryState,
+	blockMap map[chainhash.Hash]*wire.MsgBlock,
+	hash chainhash.Hash) (*wire.MsgBlock, error) {
+
+	block := blockMap[hash]
+	if block != nil || !scanState.watchesUnscripted() {
+		return block, nil
+	}
+
+	blocks, err := s.cfg.Chain.GetBlocks([]chainhash.Hash{hash})
+	if err != nil {
+		return nil, fmt.Errorf("get block: %w", err)
+	}
+
+	if len(blocks) != 1 {
+		return nil, fmt.Errorf("get block %v: got %d blocks", hash,
+			len(blocks))
+	}
+
+	blockMap[hash] = blocks[0]
+
+	return blocks[0], nil
 }
 
 // fetchAndFilterBlocks retrieves and processes a batch of blocks from the
