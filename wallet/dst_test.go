@@ -191,7 +191,7 @@ func genDSTSeed(rng *rand.Rand) []byte {
 // TestSyncerDSTSwarm runs -dst.swarm generated seeds and stops at the first
 // failure, printing the seed and its run index.
 //
-//nolint:paralleltest,cyclop // Sets process-wide GOMAXPROCS(1) for determinism.
+//nolint:paralleltest,cyclop,gocognit // Sets process-wide GOMAXPROCS(1).
 func TestSyncerDSTSwarm(t *testing.T) {
 	if *dstSwarm == 0 {
 		t.Skip("set -dst.swarm to run a campaign")
@@ -318,7 +318,7 @@ func TestSyncerDSTSwarm(t *testing.T) {
 func dstOpKind(line string) string {
 	fields := strings.Fields(line)
 
-	var kind []string
+	kind := make([]string, 0, len(fields))
 	for _, f := range fields[1:min(len(fields), 7)] {
 		_, val, isKV := strings.Cut(f, "=")
 		if isKV && (val == "true" || val == "false") {

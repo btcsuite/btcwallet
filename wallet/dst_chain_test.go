@@ -742,9 +742,11 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 	// Record a refusal once its reply is delivered, stamped with the seq
 	// the verdict was computed at.
 	c.mu.Lock()
+
 	for _, txid := range refused {
 		c.refusedAt[txid] = verdictSeq
 	}
+
 	c.mu.Unlock()
 
 	return results, nil

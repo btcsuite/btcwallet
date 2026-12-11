@@ -1082,6 +1082,7 @@ func (r *dstRun) checkDeadDescendants(m *dstModel, unmined []*wire.MsgTx,
 			// ErrTxInputInvalidParent.
 			if r.seed.mode.backend == DBBackendKVDB &&
 				r.late(tx.TxHash(), killer[parent], m) {
+
 				r.excuse("kvdb-dead-descendant")
 
 				continue
@@ -1308,7 +1309,7 @@ func (r *dstRun) enabled(f uint16) bool {
 
 // applyOp decodes and performs one op.
 //
-//nolint:cyclop // One case per op in the seed alphabet.
+//nolint:cyclop,gocognit,gocyclo // One case per op in the seed alphabet.
 func (r *dstRun) applyOp(b byte) error {
 	op, arg := b%16, int(b/16)
 
@@ -1645,6 +1646,38 @@ const (
 	sendExternalBlock
 )
 
+// publishExternal publishes a wallet-authored tx through the backend instead
+// of the wallet, as another device holding the same keys or a PSBT signer
+// that broadcasts on its own would: into the mempool or straight into a block.
+func (r *dstRun) publishExternal(tx *wire.MsgTx, path sendPath, usePsbt bool) {
+	switch path {
+	case sendExternalMempool:
+		r.chain.mu.Lock()
+
+		reason := r.chain.acceptReason(tx)
+		if reason == "" {
+			r.chain.addMempool(tx)
+		}
+
+		r.chain.mu.Unlock()
+
+		r.record("send %v external mempool psbt=%v reason=%q",
+			tx.TxHash().String()[:8], usePsbt, reason)
+
+	case sendExternalBlock:
+		r.mine(1, []*wire.MsgTx{tx})
+
+		r.chain.mu.Lock()
+		_, mined := r.chain.canonicalTxns()[tx.TxHash()]
+		r.chain.mu.Unlock()
+
+		r.record("send %v external block psbt=%v mined=%v",
+			tx.TxHash().String()[:8], usePsbt, mined)
+
+	case sendViaWallet:
+	}
+}
+
 // opSend authors a wallet spend and publishes it, through the wallet with the
 // seed's publish fault or, with faultExternal, through the backend directly.
 func (r *dstRun) opSend(arg int) error {
@@ -1667,33 +1700,10 @@ func (r *dstRun) opSend(arg int) error {
 		return err
 	}
 
-	switch path {
-	case sendExternalMempool:
-		r.chain.mu.Lock()
-		reason := r.chain.acceptReason(tx)
-		if reason == "" {
-			r.chain.addMempool(tx)
-		}
-		r.chain.mu.Unlock()
-
-		r.record("send %v external mempool psbt=%v reason=%q",
-			tx.TxHash().String()[:8], usePsbt, reason)
+	if path != sendViaWallet {
+		r.publishExternal(tx, path, usePsbt)
 
 		return nil
-
-	case sendExternalBlock:
-		r.mine(1, []*wire.MsgTx{tx})
-
-		r.chain.mu.Lock()
-		_, mined := r.chain.canonicalTxns()[tx.TxHash()]
-		r.chain.mu.Unlock()
-
-		r.record("send %v external block psbt=%v mined=%v",
-			tx.TxHash().String()[:8], usePsbt, mined)
-
-		return nil
-
-	case sendViaWallet:
 	}
 
 	fault := sendHonest
@@ -1791,7 +1801,9 @@ func (r *dstRun) authorSend(arg int, usePsbt bool) (*wire.MsgTx, error) {
 	if err != nil {
 		r.record("send author err: %v", dstErrClass(err))
 
-		return nil, nil
+		// An authoring error is an outcome the trace records, not a
+		// harness failure, so the op ends without a tx.
+		return nil, nil //nolint:nilnil,nilerr
 	}
 
 	if changeIndex < 0 {
