@@ -1311,6 +1311,9 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 	}
 	r, err := actor.call("publish", args)
 	require.NoError(f.t, err)
+	if f.staleMempoolSpend(tx) {
+		return
+	}
 	if !r.OK {
 		f.logf("publish by %s rejected: %s", actor.name, summarize(r))
 		f.p.same(f.name("publish", "rejected"), "publish", args)
@@ -1331,6 +1334,65 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 	}
 	f.p.same(f.name("publish", "again"), "publish",
 		map[string]any{"tx": tx.Hex})
+}
+
+// staleMempoolSpend ends the run under WALLETDIFF_FIXED when tx spends a
+// wallet output that a confirmed transaction in old's history already spent.
+// Such a tx reaches btcd's mempool only through B1: btcd keeps a mined
+// parent in its mempool after a reorg and then fills the confirmed-spent
+// input from that stale copy (mempool.go fetchInputUtxos), so it accepts a
+// tx that can never confirm. Old records it as unmined, a phantom spend;
+// the T1 fix makes new's store refuse it with ErrTxInputConflict, which is
+// right. Every later step would only rediscover the phantom.
+func (f *fuzzer) staleMempoolSpend(tx sentTx) bool {
+	f.t.Helper()
+
+	if !fixedBugs() {
+		return false
+	}
+
+	r, err := f.p.old.call("list_txs", map[string]any{
+		"start_height": 0, "end_height": -1, "max": 1000,
+	})
+	require.NoError(f.t, err)
+	if !r.OK {
+		return false
+	}
+	var list struct {
+		Txs []struct {
+			Hash  string `json:"hash"`
+			Confs int64  `json:"confs"`
+			Raw   string `json:"raw"`
+		} `json:"txs"`
+	}
+	require.NoError(f.t, json.Unmarshal(r.Result, &list))
+
+	spentBy := map[wire.OutPoint]string{}
+	for _, c := range list.Txs {
+		if c.Confs <= 0 || c.Raw == "" || c.Hash == tx.Txid {
+			continue
+		}
+		for _, in := range decodeTx(f.t, c.Raw).TxIn {
+			spentBy[in.PreviousOutPoint] = c.Hash
+		}
+	}
+
+	for _, in := range decodeTx(f.t, tx.Hex).TxIn {
+		spender, ok := spentBy[in.PreviousOutPoint]
+		if !ok {
+			continue
+		}
+		f.logf("known B1: %s spends %v, which confirmed tx %s "+
+			"already spent", tx.Txid, in.PreviousOutPoint, spender)
+		f.stopReason = fmt.Sprintf("btcd accepts %s through a stale "+
+			"mempool parent of %v, spent by confirmed %s (B1); old "+
+			"records it, new refuses (T1 fix)", tx.Txid,
+			in.PreviousOutPoint, spender)
+
+		return true
+	}
+
+	return false
 }
 
 // randOutpoint returns one of the old wallet's coins, or rarely an unknown
