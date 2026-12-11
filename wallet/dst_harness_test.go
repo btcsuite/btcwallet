@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -882,6 +883,11 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 		}
 	}
 
+	err = r.checkDeadDescendants(m, unmined)
+	if err != nil {
+		return err
+	}
+
 	utxos, err := r.walletUTXOs(ctx)
 	if err != nil {
 		return r.fail("list utxos: %v", err)
@@ -912,6 +918,75 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 		if _, ok := want[op]; !ok {
 			return r.fail("wallet utxo %v is not a canonical "+
 				"unspent wallet output", op)
+		}
+	}
+
+	return nil
+}
+
+// checkDeadDescendants fails if an active unmined wallet tx descends from a
+// tx that a visible canonical spend conflicts with: such a tx can never
+// confirm, so the wallet must drop it with its ancestor.
+func (r *dstRun) checkDeadDescendants(m *dstModel,
+	unmined []*wire.MsgTx) error {
+
+	r.chain.mu.Lock()
+	known := maps.Clone(r.chain.txns)
+	r.chain.mu.Unlock()
+
+	for _, tx := range unmined {
+		known[tx.TxHash()] = tx
+	}
+
+	dead := make(map[chainhash.Hash]bool)
+
+	var isDead func(chainhash.Hash) bool
+	isDead = func(txid chainhash.Hash) bool {
+		if v, ok := dead[txid]; ok {
+			return v
+		}
+
+		dead[txid] = false
+
+		tx, ok := known[txid]
+		if _, confirmed := m.confirmed[txid]; !ok || confirmed {
+			return false
+		}
+
+		for _, in := range tx.TxIn {
+			spender, spent := m.spends[in.PreviousOutPoint]
+			_, visible := m.relevant[spender]
+			if spent && spender != txid && visible ||
+				isDead(in.PreviousOutPoint.Hash) {
+
+				dead[txid] = true
+
+				return true
+			}
+		}
+
+		return false
+	}
+
+	for _, tx := range unmined {
+		for _, in := range tx.TxIn {
+			parent := in.PreviousOutPoint.Hash
+			if !isDead(parent) {
+				continue
+			}
+
+			// Known gap (btcwallet#1625): kvdb cannot tell that a
+			// late child's parent lost to a confirmed spend once
+			// the block removed the parent.
+			if r.seed.mode.backend == DBBackendKVDB {
+				r.excuse("kvdb-dead-descendant")
+
+				continue
+			}
+
+			return r.fail("unmined wallet tx %v spends %v of tx %v, "+
+				"which conflicts with the canonical chain",
+				tx.TxHash(), in.PreviousOutPoint, parent)
 		}
 	}
 
@@ -1595,6 +1670,8 @@ func (r *dstRun) mine(n int, extra []*wire.MsgTx) {
 	r.chain.mu.Lock()
 	defer r.chain.mu.Unlock()
 
+	r.chain.beginPublish()
+
 	for i := range n {
 		var txns []*wire.MsgTx
 		if i == 0 {
@@ -1851,6 +1928,8 @@ func (c *simChain) evictConfirmed(b *simBlock) {
 func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	c.beginPublish()
 
 	forkHeight := len(c.canon) - 1 - depth
 	fork := c.canon[forkHeight]

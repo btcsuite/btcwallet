@@ -96,6 +96,9 @@ type simChain struct {
 	// mempool holds unconfirmed txns in arrival order.
 	mempool []*wire.MsgTx
 
+	// txns indexes every tx ever mined or sent to the mempool.
+	txns map[chainhash.Hash]*wire.MsgTx
+
 	// prevScripts maps every output ever created (and every faucet
 	// outpoint) to its pkScript, for filters and input matching.
 	prevScripts map[wire.OutPoint][]byte
@@ -190,6 +193,7 @@ func newSimChain(params *chaincfg.Params) *simChain {
 		blocks:      map[chainhash.Hash]*simBlock{genesis.hash: genesis},
 		canon:       []*simBlock{genesis},
 		prevScripts: make(map[wire.OutPoint][]byte),
+		txns:        make(map[chainhash.Hash]*wire.MsgTx),
 	}
 }
 
@@ -489,6 +493,8 @@ func (c *simChain) addMempool(tx *wire.MsgTx) {
 // holds c.mu.
 func (c *simChain) recordOutputs(tx *wire.MsgTx) {
 	txid := tx.TxHash()
+	c.txns[txid] = tx
+
 	for i, out := range tx.TxOut {
 		c.prevScripts[wire.OutPoint{Hash: txid, Index: uint32(i)}] =
 			out.PkScript
@@ -803,6 +809,10 @@ type simSub struct {
 
 	// holdMempool makes new mempool matches wait in held.
 	holdMempool bool
+
+	// queued counts the block events treated as unread in the current
+	// publication step.
+	queued int
 }
 
 // A compile-time assertion that simSub implements chain.EventSubscription.
@@ -984,15 +994,37 @@ func (s *simSub) releaseHeld() bool {
 
 // sendBlock delivers a block event or retires the subscription on overflow.
 // Caller holds chain.mu.
+//
+// The overflow decision counts the events buffered when the harness began
+// publishing plus those it has sent since, as if the syncer read nothing in
+// between. The syncer runs concurrently with a long burst, and under host
+// load the scheduler can preempt the publisher, so counting the live channel
+// length would make the overflow point depend on wall-clock scheduling.
 func (s *simSub) sendBlock(ev chain.Event) {
 	if s.closed {
+		return
+	}
+
+	s.queued++
+	if s.queued > cap(s.blocks) {
+		s.chain.removeSub(s, chain.ErrEventSubscriptionBufferFull)
+
 		return
 	}
 
 	select {
 	case s.blocks <- ev:
 	default:
-		s.chain.removeSub(s, chain.ErrEventSubscriptionBufferFull)
+		panic("dst: block buffer full below the counted depth")
+	}
+}
+
+// beginPublish starts a publication step: each subscription's counted depth
+// restarts from the events still buffered. Caller holds c.mu and every
+// bubble goroutine is idle.
+func (c *simChain) beginPublish() {
+	for _, s := range c.subs {
+		s.queued = len(s.blocks)
 	}
 }
 
