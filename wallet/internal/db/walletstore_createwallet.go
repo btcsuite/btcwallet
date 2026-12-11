@@ -23,6 +23,31 @@ func (p *CreateWalletParams) Validate() error {
 			ErrMissingField)
 	}
 
+	err := p.validateInitialImportedAccounts()
+	if err != nil {
+		return err
+	}
+
+	return p.validateSecretOwnership()
+}
+
+// validateInitialImportedAccounts rejects imports that set fields genesis
+// owns: the wallet ID and the commit decision.
+func (p *CreateWalletParams) validateInitialImportedAccounts() error {
+	for _, acct := range p.InitialImportedAccounts {
+		if acct.WalletID != 0 || acct.DryRun {
+			return fmt.Errorf("wallet %q initial imported account "+
+				"%q: wallet ID and dry run are set by genesis: %w",
+				p.Name, acct.Name, ErrInvalidParam)
+		}
+	}
+
+	return nil
+}
+
+// validateSecretOwnership requires private secrets on spendable wallets and
+// refuses them, including derived initial accounts, on watch-only wallets.
+func (p *CreateWalletParams) validateSecretOwnership() error {
 	if !p.IsWatchOnly {
 		if len(p.EncryptedCryptoPrivKey) == 0 {
 			return fmt.Errorf("wallet %q private crypto key: %w", p.Name,
@@ -63,6 +88,7 @@ func (p *CreateWalletParams) Validate() error {
 //   - insert wallet secrets second using that allocated ID
 //   - insert wallet sync state third using the same ID
 //   - insert any pre-derived initial accounts fourth using that ID
+//   - insert any prepared initial imported accounts fifth using that ID
 //   - fetch the created wallet info last using backend-local row conversion
 //
 // The adapter methods map directly to those transactional stages so the shared
@@ -88,6 +114,17 @@ type CreateWalletOps interface {
 	InsertInitialAccount(ctx context.Context,
 		params CreateDerivedAccountParams,
 		derive AccountDerivationFunc) error
+
+	// ListWalletAccounts lists the wallet's accounts inside the genesis
+	// transaction, so imports can be identity-checked against them.
+	ListWalletAccounts(ctx context.Context, walletID uint32) ([]AccountInfo,
+		error)
+
+	// InsertInitialImportedAccount inserts one prepared imported account
+	// for the allocated wallet ID inside the same genesis transaction and
+	// returns it. The caller checks its XPub identity.
+	InsertInitialImportedAccount(ctx context.Context,
+		params CreateImportedAccountParams) (*AccountInfo, error)
 
 	// GetWalletByID fetches and normalizes the created wallet row using
 	// backend-local query and conversion logic.
@@ -120,6 +157,13 @@ func CreateWalletWithOps(ctx context.Context, params CreateWalletParams,
 	}
 
 	err = insertInitialAccounts(ctx, walletID, params.InitialAccounts, ops)
+	if err != nil {
+		return nil, err
+	}
+
+	err = insertInitialImportedAccounts(
+		ctx, walletID, params.InitialImportedAccounts, ops,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -175,6 +219,49 @@ func insertInitialAccounts(ctx context.Context, walletID int64,
 				"insert initial account %v: %w",
 				acct.Scope, err,
 			)
+		}
+	}
+
+	return nil
+}
+
+// insertInitialImportedAccounts persists prepared imports in request order
+// inside the active genesis transaction, so any refusal rolls back the wallet.
+// It lists the wallet once and checks each import against an index of earlier
+// owners, keeping the work linear in the number of imports.
+func insertInitialImportedAccounts(ctx context.Context, walletID int64,
+	accounts []CreateImportedAccountParams, ops CreateWalletOps) error {
+
+	if len(accounts) == 0 {
+		return nil
+	}
+
+	uid, err := Int64ToUint32(walletID)
+	if err != nil {
+		return fmt.Errorf(
+			"convert wallet ID for initial imported accounts: %w", err,
+		)
+	}
+
+	existing, err := ops.ListWalletAccounts(ctx, uid)
+	if err != nil {
+		return fmt.Errorf("list accounts for initial imports: %w", err)
+	}
+
+	index := NewAccountIdentityIndex(existing, len(accounts))
+	for _, acct := range accounts {
+		acct.WalletID = uid
+
+		// Check after insertion so occupied names and numbers keep
+		// precedence over identity collisions.
+		info, err := ops.InsertInitialImportedAccount(ctx, acct)
+		if err == nil {
+			err = index.Add(*info)
+		}
+
+		if err != nil {
+			return fmt.Errorf("insert initial imported account %q: %w",
+				acct.Name, err)
 		}
 	}
 

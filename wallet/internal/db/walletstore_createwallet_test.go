@@ -16,6 +16,7 @@ var (
 	errTestCreateWallet = errors.New("create wallet")
 	errTestInsertSecret = errors.New("insert secret")
 	errTestSyncState    = errors.New("sync state")
+	errTestImport       = errors.New("import account")
 )
 
 // mockCreateWalletOps is a mock implementation of CreateWalletOps.
@@ -63,6 +64,35 @@ func (m *mockCreateWalletOps) InsertInitialAccount(ctx context.Context,
 
 	args := m.Called(ctx, params, derive)
 	return args.Error(0)
+}
+
+// ListWalletAccounts implements CreateWalletOps.
+func (m *mockCreateWalletOps) ListWalletAccounts(ctx context.Context,
+	walletID uint32) ([]AccountInfo, error) {
+
+	args := m.Called(ctx, walletID)
+
+	accounts, ok := args.Get(0).([]AccountInfo)
+	if !ok && args.Get(0) != nil {
+		return nil, mockTypeError("ListWalletAccounts result")
+	}
+
+	return accounts, args.Error(1)
+}
+
+// InsertInitialImportedAccount implements CreateWalletOps.
+func (m *mockCreateWalletOps) InsertInitialImportedAccount(
+	ctx context.Context,
+	params CreateImportedAccountParams) (*AccountInfo, error) {
+
+	args := m.Called(ctx, params)
+
+	info, ok := args.Get(0).(*AccountInfo)
+	if !ok && args.Get(0) != nil {
+		return nil, mockTypeError("InsertInitialImportedAccount result")
+	}
+
+	return info, args.Error(1)
 }
 
 // GetWalletByID implements CreateWalletOps.
@@ -496,4 +526,257 @@ func TestCreateWalletParamsValidateWatchOnlyInitialAccounts(t *testing.T) {
 	// Assert: Watch-only initial derived accounts are rejected with
 	// ErrWatchOnlyViolation.
 	require.ErrorIs(t, err, ErrWatchOnlyViolation)
+}
+
+// shellGenesisParams returns a valid watch-only request with one numberless
+// and one numbered initial import.
+func shellGenesisParams() CreateWalletParams {
+	accountOne := uint32(1)
+
+	return CreateWalletParams{
+		Name:                     "shell",
+		IsWatchOnly:              true,
+		MasterKeyPrivParams:      []byte{1},
+		EncryptedCryptoScriptKey: []byte{2},
+		InitialImportedAccounts: []CreateImportedAccountParams{
+			{
+				Name:      "inferred",
+				Scope:     KeyScopeBIP0084,
+				PublicKey: []byte("xpub-a"),
+			},
+			{
+				Name:          "numbered",
+				Scope:         KeyScopeBIP0086,
+				AccountNumber: &accountOne,
+				PublicKey:     []byte("xpub-b"),
+				NoChainSync:   true,
+			},
+		},
+	}
+}
+
+// TestCreateWalletWithOpsInitialImportedAccounts verifies that prepared
+// imports run in request order with the allocated wallet ID, after sync state
+// and before the wallet readback.
+func TestCreateWalletWithOpsInitialImportedAccounts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Expect each import with the allocated ID and no other field
+	// changed.
+	params := shellGenesisParams()
+	require.NoError(t, params.Validate())
+
+	wantFirst := params.InitialImportedAccounts[0]
+	wantFirst.WalletID = 42
+	wantSecond := params.InitialImportedAccounts[1]
+	wantSecond.WalletID = 42
+	expectedWallet := &WalletInfo{ID: 42, Name: "shell"}
+
+	ops := &mockCreateWalletOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	createCall := ops.On("CreateWallet", mock.Anything, params).
+		Return(int64(42), nil).Once()
+	secretCall := ops.On(
+		"InsertWalletSecrets", mock.Anything, int64(42), params,
+	).Return(nil).Once()
+	syncCall := ops.On(
+		"InsertWalletSyncState", mock.Anything, int64(42), mock.Anything,
+	).Return(nil).Once()
+	listCall := ops.On("ListWalletAccounts", mock.Anything, uint32(42)).
+		Return(nil, nil).Once()
+	firstCall := ops.On(
+		"InsertInitialImportedAccount", mock.Anything, wantFirst,
+	).Return(&AccountInfo{AccountName: wantFirst.Name}, nil).Once()
+	secondCall := ops.On(
+		"InsertInitialImportedAccount", mock.Anything, wantSecond,
+	).Return(&AccountInfo{AccountName: wantSecond.Name}, nil).Once()
+	fetchCall := ops.On("GetWalletByID", mock.Anything, int64(42)).
+		Return(expectedWallet, nil).Once()
+	mock.InOrder(
+		createCall, secretCall, syncCall, listCall, firstCall,
+		secondCall, fetchCall,
+	)
+
+	// Act: Run the shared genesis workflow.
+	info, err := CreateWalletWithOps(t.Context(), params, ops)
+
+	// Assert: The workflow returns the fetched wallet and leaves the
+	// caller's request unchanged.
+	require.NoError(t, err)
+	require.Equal(t, expectedWallet, info)
+	require.Zero(t, params.InitialImportedAccounts[0].WalletID)
+	ops.AssertNotCalled(t, "InsertInitialAccount")
+}
+
+// TestCreateWalletWithOpsInitialImportedAccountError verifies that an import
+// failure stops genesis before later imports and the wallet readback.
+func TestCreateWalletWithOpsInitialImportedAccountError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Fail the first import.
+	params := shellGenesisParams()
+
+	ops := &mockCreateWalletOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("CreateWallet", mock.Anything, params).
+		Return(int64(42), nil).Once()
+	ops.On("InsertWalletSecrets", mock.Anything, int64(42), params).
+		Return(nil).Once()
+	ops.On(
+		"InsertWalletSyncState", mock.Anything, int64(42), mock.Anything,
+	).Return(nil).Once()
+	ops.On("ListWalletAccounts", mock.Anything, uint32(42)).
+		Return(nil, nil).Once()
+	ops.On("InsertInitialImportedAccount", mock.Anything, mock.Anything).
+		Return(nil, errTestImport).Once()
+
+	// Act: Run the shared genesis workflow.
+	info, err := CreateWalletWithOps(t.Context(), params, ops)
+
+	// Assert: The error names the account and keeps its identity.
+	require.Nil(t, info)
+	require.ErrorIs(t, err, errTestImport)
+	require.ErrorContains(t, err, `initial imported account "inferred"`)
+	ops.AssertNotCalled(t, "GetWalletByID", mock.Anything, mock.Anything)
+}
+
+// TestCreateWalletWithOpsInitialImportedAccountIdentity verifies that genesis
+// lists the wallet once and still rejects an import whose XPub overlaps an
+// existing account or an earlier import, before the wallet readback.
+func TestCreateWalletWithOpsInitialImportedAccountIdentity(t *testing.T) {
+	t.Parallel()
+
+	shared := testAccountXPub(t, 0x01)
+	witness := ScopeAddrMap[KeyScopeBIP0084]
+
+	tests := []struct {
+		name string
+
+		// existing is what the wallet holds before the imports.
+		existing []AccountInfo
+
+		// firstKey is the XPub the first import reports back.
+		firstKey []byte
+	}{
+		{
+			name: "collides with existing account",
+			existing: []AccountInfo{{
+				AccountName: "default",
+				KeyScope:    KeyScopeBIP0084,
+				AddrSchema:  witness,
+				PublicKey:   shared,
+			}},
+			firstKey: testAccountXPub(t, 0x02),
+		},
+		{
+			name:     "collides with earlier import",
+			firstKey: shared,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: The second import reports the shared XPub.
+			params := shellGenesisParams()
+
+			ops := &mockCreateWalletOps{}
+			t.Cleanup(func() {
+				ops.AssertExpectations(t)
+			})
+
+			ops.On("CreateWallet", mock.Anything, params).
+				Return(int64(42), nil).Once()
+			ops.On(
+				"InsertWalletSecrets", mock.Anything, int64(42),
+				params,
+			).Return(nil).Once()
+			ops.On(
+				"InsertWalletSyncState", mock.Anything, int64(42),
+				mock.Anything,
+			).Return(nil).Once()
+			ops.On("ListWalletAccounts", mock.Anything, uint32(42)).
+				Return(tc.existing, nil).Once()
+			ops.On(
+				"InsertInitialImportedAccount", mock.Anything,
+				mock.Anything,
+			).Return(&AccountInfo{
+				AccountName: "inferred",
+				KeyScope:    KeyScopeBIP0084,
+				AddrSchema:  witness,
+				PublicKey:   tc.firstKey,
+			}, nil).Once()
+			ops.On(
+				"InsertInitialImportedAccount", mock.Anything,
+				mock.Anything,
+			).Return(&AccountInfo{
+				AccountName: "numbered",
+				KeyScope:    KeyScopeBIP0084,
+				AddrSchema:  witness,
+				PublicKey:   shared,
+			}, nil).Once()
+
+			// Act: Run the shared genesis workflow.
+			info, err := CreateWalletWithOps(t.Context(), params, ops)
+
+			// Assert: The second import is refused by name and the
+			// wallet is never read back.
+			require.Nil(t, info)
+			require.ErrorIs(t, err, ErrAccountIdentityCollision)
+			require.ErrorContains(
+				t, err, `initial imported account "numbered"`,
+			)
+			ops.AssertNotCalled(
+				t, "GetWalletByID", mock.Anything, mock.Anything,
+			)
+		})
+	}
+}
+
+// TestCreateWalletParamsValidateInitialImportedAccounts verifies that genesis
+// rejects imports that set fields it owns.
+func TestCreateWalletParamsValidateInitialImportedAccounts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// walletID and dryRun are the genesis-owned fields to set.
+		walletID uint32
+		dryRun   bool
+	}{
+		{
+			name:     "wallet ID",
+			walletID: 7,
+		},
+		{
+			name:   "dry run",
+			dryRun: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Set one genesis-owned field on an import.
+			params := shellGenesisParams()
+			params.InitialImportedAccounts[1].WalletID = test.walletID
+			params.InitialImportedAccounts[1].DryRun = test.dryRun
+
+			// Act: Validate the request.
+			err := params.Validate()
+
+			// Assert: Validation refuses it before any write.
+			require.ErrorIs(t, err, ErrInvalidParam)
+			require.ErrorContains(t, err, `"numbered"`)
+		})
+	}
 }
