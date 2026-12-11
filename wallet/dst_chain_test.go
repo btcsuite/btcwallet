@@ -40,6 +40,10 @@ var (
 	// harness models a lost reply: the transaction may or may not have
 	// reached the backend mempool.
 	errSimAmbiguousSend = errors.New("dst: send reply lost")
+
+	// errSimPeerFetch is the error a pruned backend's per-block fallback
+	// returns when no peer serves a pruned block.
+	errSimPeerFetch = errors.New("dst: no peer served the pruned block")
 )
 
 // simBlock is one block of the simulated block tree.
@@ -136,6 +140,19 @@ type simChain struct {
 	// harness releases it, modeling a slow backend reply during which
 	// other events happen.
 	stall *simStall
+
+	// pruneDepth, when positive, makes the backend a pruned node that
+	// keeps only blocks fewer than pruneDepth below the canonical tip.
+	// Block fetches of older blocks take the per-block peer fallback of
+	// BitcoindClient.GetBlocks (btcwallet#1624).
+	pruneDepth int32
+
+	// peerFailures makes the next n per-block peer fetches of pruned
+	// blocks fail.
+	peerFailures int
+
+	// peerFetches counts pruned blocks served through the peer fallback.
+	peerFetches int
 }
 
 // simStall is a one-shot gate on a chain RPC.
@@ -302,7 +319,36 @@ func (c *simChain) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
 		return nil, err
 	}
 
+	err = c.fetchPruned(b)
+	if err != nil {
+		return nil, err
+	}
+
 	return b.msg, nil
+}
+
+// pruned reports whether a pruned backend has discarded b. Caller holds c.mu.
+func (c *simChain) pruned(b *simBlock) bool {
+	return c.pruneDepth > 0 && c.tip().height-b.height >= c.pruneDepth
+}
+
+// fetchPruned models the per-block peer fetch a pruned backend falls back to
+// for a block it discarded: BitcoindConn.GetBlock asks the node's peers, which
+// can fail. A block the node still holds needs no fetch. Caller holds c.mu.
+func (c *simChain) fetchPruned(b *simBlock) error {
+	if !c.pruned(b) {
+		return nil
+	}
+
+	if c.peerFailures > 0 {
+		c.peerFailures--
+
+		return fmt.Errorf("get block %v: %w", b.hash, errSimPeerFetch)
+	}
+
+	c.peerFetches++
+
+	return nil
 }
 
 // GetBlockHash implements chain.Interface.
@@ -618,7 +664,6 @@ func (c *simChain) TestMempoolAccept(txns []*wire.MsgTx,
 	_ float64) ([]*btcjson.TestMempoolAcceptResult, error) {
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	results := make([]*btcjson.TestMempoolAcceptResult, len(txns))
 	for i, tx := range txns {
@@ -738,6 +783,14 @@ func (c *simChain) GetBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock,
 	blocks := make([]*wire.MsgBlock, len(hashes))
 	for i := range hashes {
 		b, err := c.lookup(&hashes[i])
+		if err != nil {
+			return nil, err
+		}
+
+		// The fixed client fetches a batch that holds a pruned block
+		// again block by block, and fails the whole call if any peer
+		// fetch fails.
+		err = c.fetchPruned(b)
 		if err != nil {
 			return nil, err
 		}

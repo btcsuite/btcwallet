@@ -431,7 +431,14 @@ func (r *dstRun) execute() (err error) {
 		return err
 	}
 
-	r.record("final %s", r.observe())
+	r.chain.mu.Lock()
+	peerFetches := r.chain.peerFetches
+	r.chain.mu.Unlock()
+
+	// The number of peer fetches depends on how the wallet batches its
+	// block reads, which scheduling can change, so only whether any
+	// happened is traced.
+	r.record("final %s peer-fetched=%v", r.observe(), peerFetches > 0)
 	r.record("sends:\n%s", r.chain.summarizeSends())
 
 	return nil
@@ -1106,6 +1113,7 @@ func (r *dstRun) heal() error {
 	r.chain.rpcFailures = 0
 	r.chain.nextSend = sendHonest
 	r.chain.rawTxForBlocks = false
+	r.chain.peerFailures = 0
 	r.chain.flushRaw()
 
 	for _, s := range r.chain.subs {
@@ -1286,6 +1294,12 @@ func (r *dstRun) applyOp(b byte) error {
 		r.record("rpc failures %d", 1+arg/2%4)
 
 	case 10:
+		if arg >= 8 && r.enabled(faultPruned) {
+			r.opPrune(arg)
+
+			return nil
+		}
+
 		if !r.enabled(faultLag) {
 			return nil
 		}
@@ -1931,6 +1945,18 @@ func (r *dstRun) opExpire(arg int) {
 
 	r.recordLocked("expire %v and %d descendants", txid.String()[:8],
 		len(removed)-1)
+}
+
+// opPrune makes the backend a pruned node, or changes how deep it prunes, and
+// sets how many of the next per-block peer fetches fail.
+func (r *dstRun) opPrune(arg int) {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+
+	r.chain.pruneDepth = int32(2 + arg%4)
+	r.chain.peerFailures = arg / 4 % 3
+	r.recordLocked("prune depth=%d peer failures=%d", r.chain.pruneDepth,
+		r.chain.peerFailures)
 }
 
 // dstStallMethods are the RPCs a stall op can gate.
