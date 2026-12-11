@@ -303,6 +303,12 @@ func (p *pair) sameNorm(step, op string, args any, reason string,
 		}
 	}
 
+	// A divergence normalization cannot explain may still fall under a
+	// waiver for the whole step, such as a known bug.
+	if d.Waiver == "" {
+		d.Waiver = p.waivers[waiverKey(step)]
+	}
+
 	p.mu.Lock()
 	p.divergences = append(p.divergences, d)
 	p.mu.Unlock()
