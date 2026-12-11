@@ -19,4 +19,4 @@ done
 cd "$here"
 WALLETDIFF_OLD="$OUT/bin/driver-old" WALLETDIFF_NEW="$OUT/bin/driver-new" \
 	WALLETDIFF_OUT="$OUT" go test -tags walletdiff . -count=1 -v \
-	-timeout 30m "$@"
+	-timeout "${TIMEOUT:-30m}" "$@"
