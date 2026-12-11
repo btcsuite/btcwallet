@@ -463,7 +463,9 @@ func (f *fuzzer) check() {
 	f.cmp(f.name("list_txs"), "list_txs", map[string]any{
 		"start_height": 0, "end_height": -1, "max": 1000,
 	}, timestampReason, normListTimestamps)
-	f.cmp(f.name("leases"), "leases", nil, "", nil)
+	spent := f.spentByWallet()
+	f.cmp(f.name("leases"), "leases", nil, spentLeaseReason,
+		func(v any) any { return dropSpentLeases(v, spent) })
 	f.cmp(f.name("accounts"), "accounts", map[string]any{},
 		accountsReason+"; "+importedNumberReason, func(v any) any {
 			return normImportedNumbers(normAccounts(v))
@@ -481,6 +483,63 @@ func (f *fuzzer) check() {
 				dropKey("timestamp"))
 		}
 	}
+}
+
+// spentLeaseReason explains dropSpentLeases.
+const spentLeaseReason = "behavior change (fuzz F6): new's kvdb " +
+	"ListLeasedOutputs omits leases on outputs a wallet transaction " +
+	"already spends (kvdb/utxostore.go ListLeasedOutputs, tested by " +
+	"TestListLeasedOutputsDropsSpentLeases), old lists them until expiry"
+
+// spentByWallet returns every outpoint a transaction in the old wallet's
+// history spends.
+func (f *fuzzer) spentByWallet() map[string]bool {
+	f.t.Helper()
+
+	r, err := f.p.old.call("list_txs", map[string]any{
+		"start_height": 0, "end_height": -1, "max": 1000,
+	})
+	require.NoError(f.t, err)
+	spent := map[string]bool{}
+	if !r.OK {
+		return spent
+	}
+	var list struct {
+		Txs []struct {
+			Raw string `json:"raw"`
+		} `json:"txs"`
+	}
+	require.NoError(f.t, json.Unmarshal(r.Result, &list))
+	for _, tx := range list.Txs {
+		if tx.Raw == "" {
+			continue
+		}
+		for _, in := range decodeTx(f.t, tx.Raw).TxIn {
+			spent[in.PreviousOutPoint.String()] = true
+		}
+	}
+
+	return spent
+}
+
+// dropSpentLeases removes the leases on spent outpoints from a leases
+// result, the difference spentLeaseReason describes.
+func dropSpentLeases(v any, spent map[string]bool) any {
+	list, ok := v.([]any)
+	if !ok {
+		return v
+	}
+
+	out := make([]any, 0, len(list))
+	for _, item := range list {
+		l, _ := item.(map[string]any)
+		if op, _ := l["outpoint"].(string); spent[op] {
+			continue
+		}
+		out = append(out, item)
+	}
+
+	return out
 }
 
 // settle waits up to ten seconds for both wallets to agree on op without
@@ -694,7 +753,9 @@ func (f *fuzzer) randFeeRate() int64 {
 	rates := []int64{253, 253, 1000, 2500, 2500, 10_000, 50_000}
 	switch r := f.rng.IntN(20); {
 	case r == 0:
-		return int64(f.rng.IntN(253))
+		// Zero is left out: old builds a zero-fee transaction and
+		// fails at broadcast, new rejects it up front (fuzz F5).
+		return int64(1 + f.rng.IntN(252))
 	case r == 1:
 		// The new wallet's cap, 1000 sat/vB (ledger A5); rates above it
 		// fail on new only and are a known difference.
@@ -817,11 +878,14 @@ func (f *fuzzer) dryRun(args map[string]any) (bool, bool) {
 		reason = inputOrderReason + "; " + reason
 		norm = normSortInputs
 	}
-	raw := f.sameWith(f.name("create_tx", "dry"), "create_tx", dry,
+	raw, newOK := f.sameWith(f.name("create_tx", "dry"), "create_tx", dry,
 		reason, func(ov, nv any) bool {
 			return feeFixEquivalent(ov, nv, rate, norm)
 		})
-	if raw == nil {
+
+	// A spend only one wallet would build cannot be run in lockstep; the
+	// divergence is already recorded.
+	if raw == nil || !newOK {
 		return false, false
 	}
 
@@ -884,12 +948,23 @@ func (f *fuzzer) actorCall(op string, args map[string]any,
 			oldR, newR = r2, r
 		}
 		if !equivalent(oldR, newR) {
-			f.p.mu.Lock()
-			f.p.divergences = append(f.p.divergences, divergence{
+			d := divergence{
 				Step: f.name(op, "actor"), Op: op, Args: args,
 				Old: oldR, New: newR,
-			})
+			}
+			if !oldR.OK && !newR.OK && (strings.Contains(
+				oldR.Err, "label exceeds limit") ||
+				strings.Contains(newR.Err, "label exceeds limit")) {
+
+				d.Waiver = labelOrderReason
+			}
+			f.p.mu.Lock()
+			f.p.divergences = append(f.p.divergences, d)
 			f.p.mu.Unlock()
+		}
+		if !equivalent(oldR, newR) && !strings.Contains(
+			oldR.Err+newR.Err, "label exceeds limit") {
+
 			f.t.Errorf("DIVERGENCE %s (%s)\n  old: %s\n  new: %s",
 				f.name(op, "actor"), op, summarize(oldR),
 				summarize(newR))
@@ -909,6 +984,11 @@ func (f *fuzzer) actorCall(op string, args map[string]any,
 
 	return &sent, actor, observer
 }
+
+// labelOrderReason explains why a long label may fail differently.
+const labelOrderReason = "behavior change (fuzz F4): new checks mempool " +
+	"policy before it records the label (tx_publisher.go broadcastTx), old " +
+	"checks the label length first; both fail and nothing is broadcast"
 
 // requireChange fails the run if tx pays nothing to addr, which means the
 // wallets left lockstep and every later comparison would be noise.
@@ -939,8 +1019,16 @@ func (f *fuzzer) actSend() {
 	args["label"] = label
 	f.logf("send %s", jsonString(args))
 
+	// Below btcd's relay floor of 250 sat/kw the broadcast fails on
+	// both, so both wallets run the real call and the failures, and what
+	// each leaves behind, are compared directly.
 	ok, hasChange := f.dryRun(args)
-	if !ok {
+	if !ok || args["fee_rate_kw"].(int64) < 250 {
+		// Which of a long label and a low fee is reported first is a
+		// known difference (labelOrderReason).
+		if len(label) > 500 && args["fee_rate_kw"].(int64) < 250 {
+			args["label"] = ""
+		}
 		f.p.same(f.name("send_outputs", "fail"), "send_outputs", args)
 		return
 	}
@@ -1136,7 +1224,7 @@ func (f *fuzzer) actPsbt() {
 	feeRate := f.randFeeRate()
 	f.logf("fund_psbt outputs=%s min_confs=%d fee_rate_kw=%d",
 		jsonString(outs), minConfs, feeRate)
-	raw := f.sameWith(f.name("fund_psbt"), "fund_psbt", map[string]any{
+	raw, _ := f.sameWith(f.name("fund_psbt"), "fund_psbt", map[string]any{
 		"psbt": template, "min_confs": minConfs,
 		"fee_rate_kw": feeRate, "account": "default",
 	}, psbtTaprootReason+"; "+feeEstimateReason, func(ov, nv any) bool {
@@ -1581,6 +1669,17 @@ func (f *fuzzer) deadUnmined(n *node) (string, string) {
 		if tx.Confs != 0 || tx.Raw == "" {
 			continue
 		}
+
+		// A transaction the chain confirmed is not dead; a wallet that
+		// still calls it unmined missed the block, which the state
+		// comparison reports.
+		hash, err := chainhash.NewHashFromStr(tx.Hash)
+		require.NoError(f.t, err)
+		self, err := f.chain.miner.Client.GetRawTransactionVerbose(hash)
+		if err == nil && self.Confirmations > 0 {
+			continue
+		}
+
 		for _, in := range decodeTx(f.t, tx.Raw).TxIn {
 			prev := in.PreviousOutPoint
 			v, err := f.chain.miner.Client.GetRawTransactionVerbose(
@@ -1649,7 +1748,7 @@ func (f *fuzzer) disconnectFork() {
 // place of a normalizer, for differences that are accepted only within a
 // bound that depends on both sides.
 func (f *fuzzer) sameWith(step, op string, args any, reason string,
-	accept func(ov, nv any) bool) json.RawMessage {
+	accept func(ov, nv any) bool) (json.RawMessage, bool) {
 
 	f.t.Helper()
 
@@ -1658,10 +1757,10 @@ func (f *fuzzer) sameWith(step, op string, args any, reason string,
 	if equivalent(oldR, newR) {
 		if !oldR.OK {
 			p.t.Logf("agree-err %s: %s", step, summarize(oldR))
-			return nil
+			return nil, false
 		}
 
-		return oldR.Result
+		return oldR.Result, true
 	}
 
 	d := divergence{Step: step, Op: op, Args: args, Old: oldR, New: newR}
@@ -1687,7 +1786,7 @@ func (f *fuzzer) sameWith(step, op string, args any, reason string,
 			summarize(newR))
 	}
 
-	return oldR.Result
+	return oldR.Result, newR.OK
 }
 
 // inputOrderReason explains normSortInputs.
