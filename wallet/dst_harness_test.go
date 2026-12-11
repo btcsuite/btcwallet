@@ -757,6 +757,21 @@ func (r *dstRun) buildModel() *dstModel {
 	return m
 }
 
+// visible reports whether the wallet can know about canonical tx txid: it
+// pays an owned script or spends an owned output, or the wallet recorded it as
+// mined anyway, as it does for a confirmed spend of a watched foreign input.
+func (m *dstModel) visible(txid chainhash.Hash,
+	mined map[chainhash.Hash]*db.Block) bool {
+
+	if _, ok := m.relevant[txid]; ok {
+		return true
+	}
+
+	_, ok := mined[txid]
+
+	return ok
+}
+
 // walletUTXOs returns the wallet's confirmed unspent outputs.
 func (r *dstRun) walletUTXOs(ctx context.Context) (map[wire.OutPoint]int64,
 	error) {
@@ -864,24 +879,25 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 	}
 
 	// No active unmined tx may be confirmed or conflict with a canonical
-	// spend the wallet can see.
+	// spend the wallet can see. A spend is visible when it is relevant to
+	// the model or when the wallet recorded it as mined, as it does for a
+	// confirmed spend of a watched foreign input. Two unmined txns may
+	// share an input: ADR 0018 keeps every unconfirmed claimant until a
+	// competitor confirms.
 	unminedSpends := make(map[wire.OutPoint]struct{})
 	for _, tx := range unmined {
 		txid := tx.TxHash()
 		if _, ok := m.confirmed[txid]; ok {
-			return r.fail("unmined wallet tx %v is confirmed",
-				txid)
+			return r.fail("unmined wallet tx %v is confirmed "+
+				"(touches wallet coins: %v)", txid,
+				r.touchesWallet(tx))
 		}
 
 		for _, in := range tx.TxIn {
 			unminedSpends[in.PreviousOutPoint] = struct{}{}
 
 			spender, ok := m.spends[in.PreviousOutPoint]
-			if !ok || spender == txid {
-				continue
-			}
-
-			if _, visible := m.relevant[spender]; !visible {
+			if !ok || spender == txid || !m.visible(spender, mined) {
 				continue
 			}
 
@@ -903,7 +919,7 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 		}
 	}
 
-	err = r.checkDeadDescendants(m, unmined)
+	err = r.checkDeadDescendants(m, unmined, mined)
 	if err != nil {
 		return err
 	}
@@ -949,8 +965,8 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 // confirm, so the wallet must drop it with its ancestor.
 //
 //nolint:cyclop // Each branch is one invariant against the model.
-func (r *dstRun) checkDeadDescendants(m *dstModel,
-	unmined []*wire.MsgTx) error {
+func (r *dstRun) checkDeadDescendants(m *dstModel, unmined []*wire.MsgTx,
+	mined map[chainhash.Hash]*db.Block) error {
 
 	r.chain.mu.Lock()
 	known := maps.Clone(r.chain.txns)
@@ -979,7 +995,7 @@ func (r *dstRun) checkDeadDescendants(m *dstModel,
 		for _, in := range tx.TxIn {
 			spender, spent := m.spends[in.PreviousOutPoint]
 
-			_, visible := m.relevant[spender]
+			visible := m.visible(spender, mined)
 			if spent && spender != txid && visible ||
 				isDead(in.PreviousOutPoint.Hash) {
 
@@ -1015,6 +1031,25 @@ func (r *dstRun) checkDeadDescendants(m *dstModel,
 	}
 
 	return nil
+}
+
+// touchesWallet reports whether tx pays an owned script or spends an owned
+// output. A tx that does neither is one the wallet recorded only because it
+// spent a watched foreign input.
+func (r *dstRun) touchesWallet(tx *wire.MsgTx) bool {
+	for _, out := range tx.TxOut {
+		if _, ok := r.owned[string(out.PkScript)]; ok {
+			return true
+		}
+	}
+
+	for _, in := range tx.TxIn {
+		if r.ownedOutput(in.PreviousOutPoint) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ownedOutput reports whether op is an output paying a wallet script.

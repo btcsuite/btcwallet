@@ -71,7 +71,54 @@ var dstCorpus = []string{
 		"f976642487d",
 
 	// The same late loser with a sender-owned input, excused on kvdb.
-	"b977d530881136",
+	"b9771530881136",
+}
+
+// dstKnownFailures holds minimized seeds of open production bugs, each with
+// the failure it must still produce. When a fix lands the seed passes, and
+// TestSyncerDSTKnownFailures asks for it to move to dstCorpus.
+var dstKnownFailures = []struct {
+	seed string
+	want string
+}{
+	// A confirmed competitor that the wallet recorded only because it
+	// spent a watched foreign input (btcwallet#1632) returns to unmined
+	// when a reorg disconnects its block, and no watch matches it when
+	// the new branch confirms it again, so it stays listed as unmined.
+	// One seed per mode: kvdb/full, kvdb/cfilter, sqlite/full,
+	// sqlite/cfilter.
+	{"0006000001060215", "is confirmed (touches wallet coins: false)"},
+	{"0106000001060215", "is confirmed (touches wallet coins: false)"},
+	{"0206000001060215", "is confirmed (touches wallet coins: false)"},
+	{"0306000001060215", "is confirmed (touches wallet coins: false)"},
+}
+
+// TestSyncerDSTKnownFailures checks that each open bug still reproduces, so a
+// fix is noticed and its seed promoted to the regression corpus.
+//
+//nolint:paralleltest // Sets process-wide GOMAXPROCS(1) for determinism.
+func TestSyncerDSTKnownFailures(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	for _, known := range dstKnownFailures {
+		raw, err := hex.DecodeString(known.seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = runDSTSeed(t, raw, nil)
+		if err == nil {
+			t.Errorf("seed %s passes: if its bug is fixed, move it "+
+				"to dstCorpus", known.seed)
+
+			continue
+		}
+
+		if !strings.Contains(err.Error(), known.want) {
+			t.Errorf("seed %s: got %v, want an error containing %q",
+				known.seed, err, known.want)
+		}
+	}
 }
 
 // TestSyncerDSTCorpus runs the corpus seeds twice each and compares traces.
