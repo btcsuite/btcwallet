@@ -1,5 +1,29 @@
 package wallet
 
+// The syncer DST (deterministic simulation test) runs the production Manager,
+// Wallet, controller loop and syncer over the real kvdb and SQLite stores
+// inside a testing/synctest bubble with GOMAXPROCS(1). Only the chain backend
+// is simulated (dst_chain_test.go); the runner and oracle live in
+// dst_harness_test.go.
+//
+// Seed format: byte 0 selects the mode (store backend and scan method), bytes
+// 1..2 are a little-endian fault mask with one bit per fault class, and each
+// further byte is an op (byte % 16) with an argument (byte / 16). An op whose
+// fault class is masked off performs an honest action. After every op the
+// runner waits for the bubble to go idle and checks the safety invariants; a
+// heal phase then turns faults off and requires the wallet to converge on the
+// canonical tip within bounded virtual time without restarting it.
+//
+// Entry points:
+//
+//	go test ./wallet -run '^TestSyncerDSTSmoke$'
+//	go test ./wallet -run '^TestSyncerDSTSwarm$' -dst.swarm=5000 -dst.seed=1
+//	go test ./wallet -run '^TestSyncerDSTReplay$' -dst.replay=<hex> -v
+//
+// The swarm stops at the first failure and prints the seed and its run index.
+// -dst.keepgoing logs every failing seed instead, and -dst.double runs each
+// seed twice and compares the traces.
+
 import (
 	"encoding/hex"
 	"flag"

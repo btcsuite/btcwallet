@@ -1369,28 +1369,35 @@ func (r *dstRun) opReorg(depth, extra int) {
 	r.record("reorg depth=%d new=%d", depth, depth+extra%3)
 }
 
-// opDoubleSpend confirms a conflicting spend of a faucet-funded mempool tx,
-// paying another issued address when arg is odd.
+// opDoubleSpend confirms a tx that spends the first input of a mempool tx,
+// paying another issued address when arg is odd. Any mempool tx whose first
+// input is confirmed or a faucet outpoint can be the victim, including a
+// wallet send, whose contested input is then a wallet output.
 func (r *dstRun) opDoubleSpend(arg int) {
 	r.chain.mu.Lock()
-	var victim *wire.MsgTx
+	confirmed := r.chain.canonicalTxns()
+
+	var victims []*wire.MsgTx
 	for _, tx := range r.chain.mempool {
 		in := tx.TxIn[0].PreviousOutPoint
-		if in.Hash[0] == simFaucetTag && in.Hash[1] == simFaucetTag {
-			victim = tx
-			if arg%3 == 0 {
-				break
-			}
+		_, onChain := confirmed[in.Hash]
+		isFaucet := in.Hash[0] == simFaucetTag &&
+			in.Hash[1] == simFaucetTag
+
+		if onChain || isFaucet {
+			victims = append(victims, tx)
 		}
 	}
 	r.chain.mu.Unlock()
 
-	if victim == nil {
+	if len(victims) == 0 {
 		r.mine(1, nil)
 		r.record("mine 1 (no double-spend victim)")
 
 		return
 	}
+
+	victim := victims[arg%len(victims)]
 
 	script := dstExternalScript
 	if arg%2 == 1 && len(r.issued) > 0 {
