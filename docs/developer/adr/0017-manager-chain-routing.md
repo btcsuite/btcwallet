@@ -75,13 +75,18 @@ backoff, or full rewind:
   mid-batch during catch-up or rescan is deferred to a dedicated follow-up.
   Pre-existing history for imported keys continues to follow
   [ADR 0005](0005-no-auto-rescan-on-import.md).
-- On block-stream overflow or unexpected subscription closure observed while
-  relying on an active live subscription, the syncer retires its subscription
-  and returns `ErrEventSubscriptionClosed` to the controller loop, which routes
-  a single-Wallet fatal stop signal to Manager's actor loop so only the
-  affected Wallet stops cleanly while sibling Wallets remain unaffected.
-  Retiring an existing subscription to enter large-gap catch-up or full rewind
-  simply cancels it and catches up from persisted state.
+- On unexpected subscription closure observed while relying on an active live
+  subscription, the syncer retires its subscription and returns
+  `ErrEventSubscriptionClosed` to the controller loop, which routes a
+  single-Wallet fatal stop signal to Manager's actor loop so only the affected
+  Wallet stops cleanly while sibling Wallets remain unaffected. When the
+  wrapped cause is a block-stream buffer overflow
+  (`chain.ErrEventSubscriptionBufferFull`), the syncer still aborts without
+  committing past dropped events, and the controller restarts the sync loop
+  with backoff so the Wallet catches up from persisted state and opens a fresh
+  subscription at the tip. Retiring an existing subscription to enter large-gap
+  catch-up or full rewind simply cancels it and catches up from persisted
+  state.
 - Decoupling targeted account rescans from the single live-event goroutine so
   account rescans do not block live block processing or other accounts'
   operations is deferred to a dedicated follow-up.
@@ -156,10 +161,10 @@ recover out-of-order history, reducing storage savings and adding joins.
 
 - Each Wallet matches events, manages its own subscription lifecycle, and
   recovers independently. A rewind or block-stream overflow affects only that
-  Wallet; if its live subscription overflows or closes unexpectedly, the
-  syncer retires its subscription and returns `ErrEventSubscriptionClosed` to
-  the controller loop, which routes single-Wallet shutdown through Manager's
-  actor loop while sibling Wallets keep running.
+  Wallet: on block-stream overflow, the syncer retires its subscription and the
+  controller retries into batch catch-up; on unexpected subscription closure,
+  the controller routes single-Wallet shutdown through Manager's actor loop
+  while sibling Wallets keep running.
 - Initial block download, large-gap historical catch-up, and full rescans run
   with zero live subscription buffer pressure.
 - Mempool bursts drop best-effort notifications without disrupting ordered
@@ -182,7 +187,8 @@ recover out-of-order history, reducing storage savings and adding joins.
 - **Wallet layer**: Removes Manager's shared router and legacy notification
   drain; each Wallet's sync worker owns sync-scoped subscription lifecycle,
   split event handling, and subscription retirement returning
-  `ErrEventSubscriptionClosed` to the controller loop, which routes
+  `ErrEventSubscriptionClosed` to the controller loop, which retries the sync
+  loop on `chain.ErrEventSubscriptionBufferFull` and otherwise routes
   single-Wallet teardown to Manager's actor loop.
 - **Storage layer**: Stores Wallet-scoped SQL block observations,
   confirmations, and checkpoints with atomic per-Wallet rewind.
