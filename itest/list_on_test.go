@@ -330,6 +330,10 @@ var allTestCases = []*testCase{
 		TestFunc: testAccountManagerEnforceAccountImportLifecycle,
 	},
 	{
+		Name:     "unmined replaced payment cleared",
+		TestFunc: testUnminedReplacedPaymentCleared,
+	},
+	{
 		Name:     "controller unlock lock",
 		TestFunc: testControllerUnlockLock,
 	},
