@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -749,6 +750,95 @@ func testManagerNeutrinoWatchReplay(h *bwtest.HarnessTest) {
 	got, err := w.GetTx(h.Context(), *payment)
 	require.NoError(h, err, "persisted address missed confirmed payment")
 	require.NotNil(h, got.Block, "payment was not recorded as confirmed")
+}
+
+// testManagerConfirmedSpendAfterRestart proves a reopened wallet records the
+// confirmed spend of a coin it held before the restart, when the spend pays
+// nothing back to the wallet. Only the coin's outpoint can identify such a
+// spend, so the chain source must be watching the outpoints the wallet held
+// at startup, not only its addresses.
+func testManagerConfirmedSpendAfterRestart(h *bwtest.HarnessTest) {
+	// Arrange: Fund the wallet, then discard both consumers so the reopened
+	// wallet cannot inherit an in-memory outpoint watch.
+	manager := h.NewWalletManager()
+	_, err := manager.Start(h.Context())
+	require.NoError(h, err, "failed to start manager")
+
+	w, err := manager.Create(h.TestWalletParams())
+	require.NoError(h, err, "failed to create wallet")
+	h.RegisterWallet(manager, w)
+
+	// Taproot key-path spends carry no public key in the witness, so input
+	// address matching cannot stand in for the outpoint watch.
+	funding := h.FundWalletOfType(w, waddrmgr.TaprootPubKey, oneBTC)
+
+	require.NoError(h, manager.Stop(), "failed to stop initial manager")
+	require.True(h, h.DeregisterWallet(w), "failed to deregister wallet")
+	require.True(h, h.ReleaseManager(manager), "failed to release manager")
+	h.ChainClient.Stop()
+
+	client, cleanup, err := h.Backend.NewChainClient(h.Context())
+	require.NoError(h, err, "failed to create fresh chain client")
+	h.Cleanup(cleanup)
+	h.ChainClient = client
+
+	manager = h.NewWalletManager()
+	wallets, err := manager.Start(h.Context())
+	require.NoError(h, err, "failed to reopen manager")
+	require.Len(h, wallets, 1, "unexpected reopened wallet count")
+
+	w = wallets[0]
+	h.RegisterWallet(manager, w)
+	h.AssertWalletSynced(w)
+	h.UnlockWallet(w)
+
+	// Join live delivery with an empty block, so the spend below is seen
+	// through the live path rather than through catch-up scanning.
+	// MineBlocks already waits for every registered wallet to sync.
+	h.MineBlocks(1)
+
+	external, err := address.NewAddressWitnessPubKeyHash(
+		make([]byte, 20), h.NetParams(),
+	)
+	require.NoError(h, err, "failed to construct external address")
+
+	externalScript, err := txscript.PayToAddrScript(external)
+	require.NoError(h, err, "failed to construct external script")
+
+	tx := h.SignSpend(w, bwtest.SpendFixture{
+		Inputs: funding.WalletOutpoints,
+		Outputs: []wire.TxOut{
+			{
+				Value:    oneBTC - spendFee,
+				PkScript: externalScript,
+			},
+		},
+	})
+
+	// Act: Broadcast outside the Wallet and confirm the spend, so only
+	// block delivery of the watched outpoint can record it.
+	// MineBlockWithTx already waits for the registered wallet to sync.
+	_, err = h.ChainClient.SendRawTransaction(tx, false)
+	require.NoError(h, err, "failed to broadcast external spend")
+	h.MineBlockWithTx(h.AssertTxInMempool(tx.TxHash()))
+
+	// Assert: The wallet recorded the spend as confirmed and no longer
+	// offers the spent coin.
+	spent, err := w.GetTx(h.Context(), tx.TxHash())
+	require.NoError(h, err, "wallet missed confirmed external spend")
+	require.NotNil(h, spent.Block, "spend was not recorded as confirmed")
+
+	utxos, err := w.ListUnspent(h.Context(), wallet.UtxoQuery{
+		MinConfs: 0, MaxConfs: math.MaxInt32,
+	})
+	require.NoError(h, err, "failed to list unspent outputs")
+
+	for _, utxo := range utxos {
+		for _, op := range funding.WalletOutpoints {
+			require.NotEqual(h, op, utxo.OutPoint,
+				"spent coin is still listed as unspent")
+		}
+	}
 }
 
 // testManagerMultiWalletIsolation verifies one Manager's Wallets share the

@@ -118,6 +118,10 @@ var allTestCases = []*testCase{
 		TestFunc: testManagerNeutrinoWatchReplay,
 	},
 	{
+		Name:     "manager confirmed spend after restart",
+		TestFunc: testManagerConfirmedSpendAfterRestart,
+	},
+	{
 		Name:     "manager live watch replay",
 		TestFunc: testManagerLiveWatchReplay,
 	},
