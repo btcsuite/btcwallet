@@ -64,6 +64,16 @@ func TestGetUtxosMatchesGetUtxo(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// Lease the second credit so the comparison also covers IsLocked, the
+	// verdict explicit coin selection rejects a leased outpoint on.
+	_, err = store.LeaseOutput(t.Context(), db.LeaseOutputParams{
+		WalletID: walletID,
+		OutPoint: op1,
+		ID:       db.LockID{1},
+		Duration: 30 * time.Minute,
+	})
+	require.NoError(t, err)
+
 	change := wire.OutPoint{Hash: spend.TxHash(), Index: 0}
 	query := []wire.OutPoint{change, randomOutPoint(), op1, op0, op1}
 
@@ -99,4 +109,7 @@ func TestGetUtxosMatchesGetUtxo(t *testing.T) {
 	require.Nil(t, got[1])
 	require.NotNil(t, got[2])
 	require.Nil(t, got[3])
+	require.False(t, got[0].IsLocked)
+	require.True(t, got[2].IsLocked)
+	require.True(t, got[4].IsLocked)
 }

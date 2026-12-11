@@ -2025,6 +2025,15 @@ func TestGetUtxosMatchesGetUtxo(t *testing.T) {
 	params.Tx = independent
 	require.NoError(t, store.CreateTx(t.Context(), params))
 
+	// Lease the confirmed credit so the comparison also covers IsLocked,
+	// the verdict explicit coin selection rejects a leased outpoint on.
+	_, err = store.LeaseOutput(t.Context(), db.LeaseOutputParams{
+		ID:       db.LockID{1},
+		OutPoint: funding,
+		Duration: time.Minute,
+	})
+	require.NoError(t, err)
+
 	// The query mixes current, spent and unknown outpoints and repeats one,
 	// so the result must follow query order rather than store order.
 	query := []wire.OutPoint{
@@ -2067,6 +2076,9 @@ func TestGetUtxosMatchesGetUtxo(t *testing.T) {
 	require.True(t, got[5].HasConflictingTx)
 	require.False(t, got[2].HasConflictingTx)
 	require.False(t, got[4].HasConflictingTx)
+	require.True(t, got[2].IsLocked)
+	require.True(t, got[6].IsLocked)
+	require.False(t, got[4].IsLocked)
 }
 
 // TestGetUtxosEmpty verifies that an empty query returns an empty result
