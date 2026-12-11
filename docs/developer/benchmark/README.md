@@ -1,8 +1,8 @@
 # Benchmarks
 
-This directory covers Wallet read and startup synchronization benchmarks,
+This directory covers Wallet read, write, and startup synchronization benchmarks,
 their datasets, and how to collect and report results. Run `make bench` from
-the repository root. See the [read commands](reproducibility.md#run-and-repeat)
+the repository root. See the [commands](reproducibility.md#run-and-repeat)
 and [startup commands](reproducibility.md#run-startup-benchmarks).
 
 ---
@@ -42,6 +42,8 @@ A short API report with measured sources, results and comparison notes.
 
 ## API reports
 
+### Read APIs
+
 - [ListUnspent](list_unspent.md)
 - [GetUtxo](get_utxo.md)
 - [ListAddresses](list_addresses.md)
@@ -50,6 +52,20 @@ A short API report with measured sources, results and comparison notes.
 - [ListTxns](list_txns.md)
 - [GetAccount](get_account.md)
 - [ListAccounts](list_accounts.md)
+
+### Write APIs
+
+- [Broadcast](broadcast.md)
+- [NewAddress](new_address.md)
+- [AllocateNextKey](allocate_next_key.md)
+- [LeaseOutput](lease_output.md)
+- [ReleaseOutput](release_output.md)
+- [CreateTransaction](create_transaction.md)
+- [FundPsbt](fund_psbt.md)
+- [LabelTx](label_tx.md)
+- [DeleteUnconfirmedTx](delete_unconfirmed_tx.md)
+- [NewAccount](new_account.md)
+- [ImportAccount](import_account.md)
 
 ## Startup-to-synced
 

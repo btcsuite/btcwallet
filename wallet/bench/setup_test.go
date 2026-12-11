@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/stretchr/testify/require"
@@ -115,6 +116,20 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 
 	tb.Helper()
 
+	_, w := setupSQLBenchmarkWalletWithChain(tb, workload, nil)
+
+	return w
+}
+
+// setupSQLBenchmarkWalletWithChain restores private storage and attaches
+// chainSource after restoration when provided so cache-miss seed validation
+// never consumes live readiness signals from chainSource.
+func setupSQLBenchmarkWalletWithChain(tb testing.TB,
+	workload bwtest.NodeBenchmarkWorkload,
+	chainSource chain.Interface) (*sqlBenchmarkFixture, *wallet.Wallet) {
+
+	tb.Helper()
+
 	fixtureDir := os.Getenv("BTCWALLET_BENCH_FIXTURE_DIR")
 	if fixtureDir == "" {
 		fixtureDir = tb.TempDir()
@@ -171,6 +186,13 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 
 	native.restore(tb, fixture)
 	tb.Logf("fixture restoration: %s", time.Since(restoreStarted))
+
+	// Bind the measured write chain source only after fixture restoration so
+	// cache-miss seed startup cannot consume its live readiness signal.
+	if chainSource != nil {
+		config.ChainSource = chainSource
+	}
+
 	_, wallets := startSQLBenchmarkManager(tb.Context(), tb, config)
 
 	w := wallets[0]
@@ -179,7 +201,7 @@ func setupSQLBenchmarkWallet(tb testing.TB,
 		Timeout:    -1,
 	}))
 
-	return w
+	return native, w
 }
 
 // startSQLBenchmarkManager registers shutdown before startup can fail. Stop
@@ -242,6 +264,9 @@ func saveSQLBenchmarkFixture(tb testing.TB,
 	require.NoError(tb, os.Rename(pending, fixture))
 }
 
+// sqlDerivedBranchBaseline and sqlAccountScopeBaseline live in the backend
+// fixture files so each SQL driver owns its single reset connection directly.
+
 // RunSQLBenchmark restores each shared case using the build-selected backend:
 // SQLite by default, or PostgreSQL with test_db_postgres. Callers prepare the
 // request outside measurement and return only the native read operation.
@@ -258,6 +283,40 @@ func RunSQLBenchmark(b *testing.B,
 			read := prepare(b, w, workload)
 
 			bwtest.BenchmarkRead(b, read)
+		})
+	}
+}
+
+// RunSQLWriteBenchmark restores each shared case with a live-synced benchmark
+// chain source, waits until startup rebroadcast reaches live event wait, and
+// executes the caller's write workload through BenchmarkWrite.
+func RunSQLWriteBenchmark(b *testing.B,
+	prepare func(*testing.B, *sqlBenchmarkFixture, *wallet.Wallet,
+		*bwtest.NodeBenchmarkChain,
+		bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps) {
+
+	b.Helper()
+
+	for _, workload := range bwtest.NodeBenchmarkCases() {
+		b.Run(workload.ID, func(b *testing.B) {
+			chainSource := bwtest.NewNodeBenchmarkChain(workload)
+			fixture, w := setupSQLBenchmarkWalletWithChain(
+				b, workload, chainSource,
+			)
+
+			// Wait for the syncer's first live block-event poll so
+			// startup rollback checks and rebroadcast finish
+			// before workload preparation touches mempool or DB.
+			waitTimeout := bwtest.NodeBenchmarkLiveWaitTimeout
+
+			waitCtx, cancel := context.WithTimeout(
+				b.Context(), waitTimeout,
+			)
+			defer cancel()
+
+			require.NoError(b, chainSource.WaitLive(waitCtx))
+			ops := prepare(b, fixture, w, chainSource, workload)
+			bwtest.BenchmarkWrite(b, ops)
 		})
 	}
 }

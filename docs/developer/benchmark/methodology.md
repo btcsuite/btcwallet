@@ -1,7 +1,8 @@
 # Benchmark methodology
 
 Wallet reads are the priority because writes occur less often. This suite
-measures repeated read operations alongside separate startup synchronization
+measures repeated read operations, matched write operations described under
+[Write benchmarks](#write-benchmarks), and separate startup synchronization
 lifecycle benchmarks described under
 [Chain synchronization](#chain-synchronization).
 
@@ -112,3 +113,31 @@ heap profiles captured in separate invocations; the read API suite keeps its
 eight-sample serial schedule. See
 [reproducibility](reproducibility.md#run-startup-benchmarks) for the measured
 datasets, fixture layout, commands, and output verification.
+
+## Write benchmarks
+
+Write benchmarks extend the same matched four-backend methodology to persistent
+Wallet mutations while keeping fixture state steady across iterations.
+
+- **Measurement boundary:** Snapshot restoration, Wallet startup, unlock,
+  live chain-readiness waiting (`WaitLive` after startup rebroadcast enters
+  its live event wait), one untimed `Prepare -> Write -> Reset` warmup cycle,
+  per-iteration `Prepare` and `Reset` callbacks, and cleanup stay outside the
+  measured timer. `ns/op` measures the completed native write call including
+  durable database persistence (`fsync=on` on PostgreSQL and native
+  `synchronous=FULL` WAL on SQLite).
+- **Reset strategies:** Public API inverses restore idempotent state where
+  possible (`Broadcast`/`DeleteUnconfirmedTx` and `LeaseOutput`/`ReleaseOutput`
+  pairs). Address, key-allocation, change-output, and SQL account-scope writes
+  restore rows and cursor columns in dedicated private SQL cleanup handles
+  outside timing. Because kvdb exposes no account deletion API, `NewAccount`
+  and `ImportAccount` pre-format distinct account names and regtest XPubs
+  before each call and bound iterations via fixed `duration=20x`.
+- **Maintained-only baseline:** `AllocateNextKey` and `DeleteUnconfirmedTx` have
+  no legacy kvdb counterpart (`RemoveDescendants` has distinct confirmation
+  semantics and is excluded), so they run only on `kvdb`, `postgres`, and
+  `sqlite` and use **Maintained kvdb** as their baseline (`⚪ 1.00`).
+- **Profiling policy:** Go CPU/heap profiles capture process-wide activity and
+  cannot pause across untimed `Prepare`/`Reset` callbacks, so profiling is
+  permitted only on reset-free `LabelTx` and rejected on callback-bearing
+  write selectors.
