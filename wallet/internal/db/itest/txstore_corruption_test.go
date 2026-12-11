@@ -203,9 +203,11 @@ func TestInvalidateUnminedTxRejectsCorruptedStatus(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-invalidate-corrupted-status")
 
+	// The tx pays an owned output because the store deletes unanchored
+	// foreign unmined rows.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 2400, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 2400)},
 	)
 	err := store.CreateTx(
 		t.Context(),
@@ -214,6 +216,7 @@ func TestInvalidateUnminedTxRejectsCorruptedStatus(t *testing.T) {
 			Tx:       tx,
 			Received: time.Unix(1710000901, 0),
 			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
 		},
 	)
 	require.NoError(t, err)
@@ -238,9 +241,11 @@ func TestListTxnsRejectsCorruptedUnminedHash(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-corrupted-unmined-hash")
 
+	// The tx pays an owned output because the store deletes unanchored
+	// foreign unmined rows.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 2700, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 2700)},
 	)
 	err := store.CreateTx(
 		t.Context(),
@@ -249,6 +254,7 @@ func TestListTxnsRejectsCorruptedUnminedHash(t *testing.T) {
 			Tx:       tx,
 			Received: time.Unix(1710001400, 0),
 			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
 		},
 	)
 	require.NoError(t, err)

@@ -107,9 +107,12 @@ func TestDeleteTxRejectsNonLeafExternalChild(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// The child spends the parent's foreign output, so the parent-child
+	// edge is not a wallet credit edge. The child pays an owned output
+	// because the store deletes unanchored foreign unmined rows.
 	childTx := newRegularTx(
 		[]wire.OutPoint{{Hash: parentTx.TxHash(), Index: 1}},
-		[]*wire.TxOut{{Value: 300, PkScript: []byte{0x52}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 300)},
 	)
 	err = store.CreateTx(
 		t.Context(),
@@ -118,6 +121,7 @@ func TestDeleteTxRejectsNonLeafExternalChild(t *testing.T) {
 			Tx:       childTx,
 			Received: time.Unix(1710001010, 0),
 			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
 		},
 	)
 	require.NoError(t, err)
@@ -210,9 +214,11 @@ func TestUpdateTxRejectsTooLongLabel(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-update-label-too-long")
 
+	// The tx pays an owned output because the store deletes unanchored
+	// foreign unmined rows.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 9100, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 9100)},
 	)
 	err := store.CreateTx(
 		t.Context(),
@@ -221,6 +227,7 @@ func TestUpdateTxRejectsTooLongLabel(t *testing.T) {
 			Tx:       tx,
 			Received: time.Unix(1710001600, 0),
 			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
 		},
 	)
 	require.NoError(t, err)

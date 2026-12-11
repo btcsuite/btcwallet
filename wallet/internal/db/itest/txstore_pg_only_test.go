@@ -621,16 +621,6 @@ func TestConcurrentTxAdmissionPostgres(t *testing.T) {
 
 			t.Cleanup(cancel)
 
-			barrier, err := store.Pool().Begin(ctx)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = barrier.Rollback(ctx) })
-
-			queries := store.Queries().WithTx(barrier)
-			_, err = queries.GetWalletForAccountCreation(
-				ctx, int64(walletID),
-			)
-			require.NoError(t, err)
-
 			tx := newRegularTx(
 				[]wire.OutPoint{randomOutPoint()},
 				[]*wire.TxOut{
@@ -640,6 +630,33 @@ func TestConcurrentTxAdmissionPostgres(t *testing.T) {
 					},
 				},
 			)
+
+			// The store deletes an unmined transaction that creates
+			// and spends no credit unless an owned transaction
+			// anchors it, so record a wallet child of tx first. The
+			// child puts tx on its owned branch once tx is written.
+			child := newRegularTx(
+				[]wire.OutPoint{{Hash: tx.TxHash()}},
+				[]*wire.TxOut{ownedOutput(t, store, walletID, 900)},
+			)
+			err := store.CreateTx(t.Context(), db.CreateTxParams{
+				WalletID: walletID,
+				Tx:       child,
+				Received: time.Unix(1710005900, 0).UTC(),
+				Status:   db.TxStatusPending,
+				Credits:  map[uint32]address.Address{0: nil},
+			})
+			require.NoError(t, err)
+
+			barrier, err := store.Pool().Begin(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = barrier.Rollback(ctx) })
+
+			queries := store.Queries().WithTx(barrier)
+			_, err = queries.GetWalletForAccountCreation(
+				ctx, int64(walletID),
+			)
+			require.NoError(t, err)
 
 			var raw bytes.Buffer
 			require.NoError(t, tx.Serialize(&raw))

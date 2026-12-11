@@ -138,10 +138,9 @@ func TestCreateTxDuplicateReturnsStoreError(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{61},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 61)
 	txMsg.AddTxOut(&wire.TxOut{Value: 8_000, PkScript: []byte{0x51}})
 
 	params := db.CreateTxParams{
@@ -169,10 +168,9 @@ func TestCreateTxPersistsPendingStatus(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{77},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 77)
 	txMsg.AddTxOut(&wire.TxOut{Value: 8_000, PkScript: []byte{0x51}})
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -314,10 +312,9 @@ func TestCreateTxCreditlessSucceeds(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{64},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 64)
 	txMsg.AddTxOut(&wire.TxOut{Value: 6_000, PkScript: []byte{0x51}})
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1632,6 +1629,57 @@ func insertConfirmedTxWithSeed(t *testing.T, dbConn walletdb.DB,
 	return rec
 }
 
+// insertOwnedConfirmedTxWithSeed inserts one mined transaction like
+// insertConfirmedTxWithSeed and credits its output to the wallet. A disconnect
+// keeps such a record as unmined history, while it removes a rewound record
+// that has no credits or debits and that no unmined wallet record spends from.
+func insertOwnedConfirmedTxWithSeed(t *testing.T, dbConn walletdb.DB,
+	txStore *wtxmgr.Store, height int32, seed byte) *wtxmgr.TxRecord {
+
+	t.Helper()
+
+	rec := insertConfirmedTxWithSeed(t, dbConn, txStore, height, seed)
+	block := &wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{
+			Height: height,
+			Hash:   chainhash.Hash{31, seed},
+		},
+		Time: time.Unix(1710002000, 0),
+	}
+
+	err := walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		require.NotNil(t, ns)
+
+		return txStore.AddCredit(ns, rec, block, 0, false)
+	})
+	require.NoError(t, err)
+
+	return rec
+}
+
+// newOwnedSpendTx seeds one mined transaction at height 100 whose output 0 is a
+// wallet credit and returns an unsigned transaction that spends that credit and
+// has no outputs yet. The store deletes an unmined record with no credits, no
+// debits, and no owned anchor, so a fixture that records an unmined
+// transaction without credits spends a wallet credit to keep it
+// wallet-relevant.
+func newOwnedSpendTx(t *testing.T, dbConn walletdb.DB,
+	txStore *wtxmgr.Store, seed byte) *wire.MsgTx {
+
+	t.Helper()
+
+	funding := insertOwnedConfirmedTxWithSeed(t, dbConn, txStore, 100, seed)
+
+	txMsg := &wire.MsgTx{Version: 1}
+	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
+		Hash:  funding.Hash,
+		Index: 0,
+	}})
+
+	return txMsg
+}
+
 // txHashes returns transaction hashes in result order.
 func txHashes(infos []db.TxInfo) []chainhash.Hash {
 	hashes := make([]chainhash.Hash, 0, len(infos))
@@ -1842,10 +1890,9 @@ func TestApplyTxBatchConfirmedDuplicatePreservesUnminedLabel(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{69},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 69)
 	txMsg.AddTxOut(&wire.TxOut{Value: 10_000, PkScript: []byte{0x51}})
 
 	const originalLabel = "original"
@@ -1911,10 +1958,9 @@ func TestApplyTxBatchPromotesPendingDuplicate(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{71},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 71)
 	txMsg.AddTxOut(&wire.TxOut{Value: 10_000, PkScript: []byte{0x51}})
 
 	const originalLabel = "original"
@@ -2028,10 +2074,9 @@ func TestApplyTxBatchPreservesOmittedLabel(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{71},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 71)
 	txMsg.AddTxOut(&wire.TxOut{Value: 10_000, PkScript: []byte{0x51}})
 	params := db.CreateTxParams{
 		Tx:       txMsg,
@@ -2222,10 +2267,9 @@ func TestApplyTxBatchDuplicateUnminedRejectsMutation(t *testing.T) {
 	addrStore.On("ChainParams").Return(&chaincfg.RegressionNetParams).Maybe()
 	store := NewStore(dbConn, txStore, addrStore)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{65},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 65)
 	txMsg.AddTxOut(&wire.TxOut{Value: 10_000, PkScript: []byte{0x51}})
 
 	const originalLabel = "original"
@@ -2699,10 +2743,9 @@ func TestApplyTxBatchCreditlessNoAddrStore(t *testing.T) {
 	txStore := newTxStore(t, dbConn)
 	store := NewStore(dbConn, txStore, nil)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{87},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 87)
 	txMsg.AddTxOut(&wire.TxOut{Value: 1_000, PkScript: []byte{0x51}})
 	txHash := txMsg.TxHash()
 
@@ -3377,10 +3420,9 @@ func TestApplyTxBatchPersistsPendingStatus(t *testing.T) {
 	addrStore.On("ChainParams").Return(&chaincfg.RegressionNetParams).Maybe()
 	store := NewStore(dbConn, txStore, addrStore)
 
-	txMsg := &wire.MsgTx{Version: 1}
-	txMsg.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
-		Hash: chainhash.Hash{76},
-	}})
+	// The transaction spends a wallet credit so the store keeps it, since
+	// it deletes unanchored foreign unmined records.
+	txMsg := newOwnedSpendTx(t, dbConn, txStore, 76)
 	txMsg.AddTxOut(&wire.TxOut{Value: 1_000, PkScript: []byte{0x51}})
 
 	err := store.ApplyTxBatch(t.Context(), db.TxBatchParams{
@@ -4754,9 +4796,11 @@ func TestDisconnectBlockIdentities(t *testing.T) {
 			}
 			writeSyncedTo(t, conn, mgr, tip)
 
+			// Credit each record so a detached one stays as unmined
+			// history rather than being removed as foreign.
 			records := make([]*wtxmgr.TxRecord, len(tc.history))
 			for i, item := range tc.history {
-				records[i] = insertConfirmedTxWithSeed(
+				records[i] = insertOwnedConfirmedTxWithSeed(
 					t, conn, txs, item.height, item.seed,
 				)
 			}
@@ -5177,4 +5221,97 @@ func TestApplyTxBatchRejectsUnminedCompetitorOfConfirmedSpend(t *testing.T) {
 	txInfo, err = store.GetTx(ctx, db.GetTxQuery{Txid: loser.TxHash()})
 	require.NoError(t, err)
 	require.Nil(t, txInfo.Block)
+}
+
+// TestRewindRemovesForeignTx verifies that a disconnect and a manual rewind
+// remove a rewound record that has no credits or debits and that no unmined
+// wallet record spends from. The watch set covers neither its outputs nor its
+// inputs, so kept as unmined it would stay unmined after it confirms again.
+func TestRewindRemovesForeignTx(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		rewind func(t *testing.T, store *Store, previous db.Block,
+			tip db.Block)
+	}{{
+		name: "disconnect",
+		rewind: func(t *testing.T, store *Store, previous db.Block,
+			tip db.Block) {
+
+			t.Helper()
+
+			err := store.DisconnectBlock(
+				t.Context(), 0, tip, &previous,
+				map[uint32]*chainhash.Hash{tip.Height: nil},
+			)
+			require.NoError(t, err)
+		},
+	}, {
+		name: "manual rewind",
+		rewind: func(t *testing.T, store *Store, previous db.Block,
+			_ db.Block) {
+
+			t.Helper()
+
+			err := store.RewindWallet(
+				t.Context(), db.RewindWalletParams{
+					Block: previous,
+				},
+			)
+			require.NoError(t, err)
+		},
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Sync to height 2 and record a mined
+			// transaction there that pays and spends nothing the
+			// wallet owns.
+			conn, cleanup := newTestDB(t)
+			t.Cleanup(cleanup)
+			mgr := newAddrStore(t, conn)
+			t.Cleanup(mgr.Close)
+			txs := newTxStore(t, conn)
+
+			previous := waddrmgr.BlockStamp{
+				Height:    1,
+				Hash:      chainhash.Hash{31, 1},
+				Timestamp: time.Unix(123, 0).UTC(),
+			}
+			writeSyncedTo(t, conn, mgr, previous)
+
+			tipStamp := waddrmgr.BlockStamp{
+				Height:    2,
+				Hash:      chainhash.Hash{31, 2},
+				Timestamp: time.Unix(456, 0).UTC(),
+			}
+			writeSyncedTo(t, conn, mgr, tipStamp)
+
+			foreign := insertConfirmedTxWithSeed(t, conn, txs, 2, 2)
+
+			retained, err := db.BlockFromBlockStamp(previous)
+			require.NoError(t, err)
+			tip, err := db.BlockFromBlockStamp(tipStamp)
+			require.NoError(t, err)
+
+			store := NewStore(conn, txs, mgr)
+
+			// Act: Rewind the block that holds the record.
+			test.rewind(t, store, *retained, *tip)
+
+			// Assert: The record is gone rather than unmined.
+			err = walletdb.View(conn, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(wtxmgrNamespaceKey)
+				detail, err := txs.TxDetails(ns, &foreign.Hash)
+				require.NoError(t, err)
+				require.Nil(t, detail)
+
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
 }

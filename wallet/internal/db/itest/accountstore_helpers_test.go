@@ -3,9 +3,12 @@
 package itest
 
 import (
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/require"
 )
@@ -184,4 +187,30 @@ func requireAccountPropertiesMatches(t *testing.T, props *db.AccountInfo,
 	require.False(t, props.CreatedAt.IsZero(), "CreatedAt should be set")
 	require.False(t, props.CreatedAt.After(time.Now().Add(5*time.Second)),
 		"CreatedAt should not be in the future")
+}
+
+// ownedAccountSeq numbers the accounts ownedOutput creates, so one test can
+// call it more than once for the same wallet.
+var ownedAccountSeq atomic.Uint64
+
+// ownedOutput returns an output of the given value that pays a fresh derived
+// address of the wallet. A transaction recorded with such an output and a
+// matching Credits entry is owned, so the store keeps it as unmined. The store
+// deletes an unmined transaction that creates and spends no credit and that no
+// live wallet transaction anchors, so fixtures that need an unmined row use
+// this instead of a script the wallet does not own.
+func ownedOutput(t *testing.T, store interface {
+	db.AccountStore
+	db.AddressStore
+}, walletID uint32, value int64) *wire.TxOut {
+
+	t.Helper()
+
+	name := fmt.Sprintf("owned-%d", ownedAccountSeq.Add(1))
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, name)
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, name, false,
+	)
+
+	return &wire.TxOut{Value: value, PkScript: addr.ScriptPubKey}
 }

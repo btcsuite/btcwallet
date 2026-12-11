@@ -8955,9 +8955,11 @@ func TestScanBatchAncestry(t *testing.T) {
 	record, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	require.NoError(t, err)
 
+	// Credit the payment so the rewind keeps it as unmined history.
 	matches := TxEntries{
 		{
-			Rec: record,
+			Rec:     record,
+			Entries: extractAddrEntries(tx.TxOut, &chainParams),
 		},
 	}
 	oldBlock := &db.Block{
@@ -9022,12 +9024,19 @@ func TestScanBatchAncestry(t *testing.T) {
 		Return([]*wire.MsgBlock{first, connected}, nil).Once()
 
 	// The first advance rewinds the old branch, which re-registers the
-	// watch set on the active subscription, and the connected retry commits
-	// a credit and refreshes its live watch again; the fixture verifies these
-	// calls on cleanup.
+	// watch set on the active subscription: the unmined payment's credit
+	// and its foreign input. The connected retry commits the payment again
+	// and refreshes its live watch, which now holds only the credit; the
+	// fixture verifies these calls on cleanup.
 	attachTestSubscription(t, s, client)
 	client.On("WatchAddrsFromTip", mock.Anything, mock.Anything).
 		Return(nil).Twice()
+	client.On("NotifySpent", []*wire.OutPoint{
+		{
+			Hash: tx.TxHash(),
+		},
+		&tx.TxIn[0].PreviousOutPoint,
+	}).Return(nil).Once()
 	client.On("NotifySpent", []*wire.OutPoint{
 		{
 			Hash: tx.TxHash(),
@@ -9239,12 +9248,20 @@ func TestManagerRollbackKvdbSparseFork(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Credit the record so the disconnect keeps it as unmined history. A
+	// rewound record that pays and spends nothing the wallet owns is removed
+	// instead, since no watch would see it confirm again.
 	old := reorgBlock(2)
 	record := reorgRecord(t, 82)
 	err = walletdb.Update(conn, func(tx walletdb.ReadWriteTx) error {
-		return s.txStore.InsertTx(
-			tx.ReadWriteBucket(wtxmgrNamespaceKey), record, &old,
-		)
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+		err := s.txStore.InsertTx(ns, record, &old)
+		if err != nil {
+			return err
+		}
+
+		return s.txStore.AddCredit(ns, record, &old, 0, false)
 	})
 	require.NoError(t, err)
 
@@ -9366,6 +9383,7 @@ func TestManagerRollbackKvdbEmptyAboveTip(t *testing.T) {
 		Hash:      chainhash.Hash{1},
 		Timestamp: time.Unix(1, 0).UTC(),
 	}
+	// Credit the record so the disconnect keeps it as unmined history.
 	old := reorgBlock(2)
 	record := reorgRecord(t, 83)
 	err := walletdb.Update(conn, func(tx walletdb.ReadWriteTx) error {
@@ -9376,9 +9394,14 @@ func TestManagerRollbackKvdbEmptyAboveTip(t *testing.T) {
 			return err
 		}
 
-		return s.txStore.InsertTx(
-			tx.ReadWriteBucket(wtxmgrNamespaceKey), record, &old,
-		)
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+		err = s.txStore.InsertTx(ns, record, &old)
+		if err != nil {
+			return err
+		}
+
+		return s.txStore.AddCredit(ns, record, &old, 0, false)
 	})
 	require.NoError(t, err)
 
@@ -10049,7 +10072,7 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 // seedStartupRewardHistory seeds a height-2 checkpoint with an orphaned
 // height-1 payment and a canonical reward confirmed at rewardHeight, wiring the
 // mock chain expectations for startup rollback.
-func seedStartupRewardHistory(t *testing.T, s *syncer,
+func seedStartupRewardHistory(t *testing.T, s *syncer, paymentScript []byte,
 	rewardHeight uint32) (db.Block, db.Block, chainhash.Hash,
 	chainhash.Hash) {
 
@@ -10068,13 +10091,17 @@ func seedStartupRewardHistory(t *testing.T, s *syncer,
 		Height: 2, Hash: chainhash.Hash{22},
 		Timestamp: time.Unix(2, 0),
 	}
-	payment := reorgRecord(t, 21)
+	// The payment credits the wallet, so the rewind keeps it as unmined
+	// history rather than deleting it as a foreign transaction.
+	payment := spendTx(paymentScript, wire.OutPoint{Hash: chainhash.Hash{21}})
 	err := s.store.ApplyScanBatch(ctx, db.ScanBatchParams{
 		WalletID: s.walletID, SyncedBlocks: []db.Block{fork, old, tip},
 		Transactions: []db.CreateTxParams{
 			{
-				WalletID: s.walletID, Tx: &payment.MsgTx, Block: &old,
-				Status: db.TxStatusPublished, Received: payment.Received,
+				WalletID: s.walletID, Tx: payment, Block: &old,
+				Status:   db.TxStatusPublished,
+				Received: old.Timestamp,
+				Credits:  map[uint32]address.Address{0: nil},
 			},
 		},
 	})
@@ -10108,7 +10135,7 @@ func seedStartupRewardHistory(t *testing.T, s *syncer,
 	source.On("GetBlockHashes", int64(1), int64(3)).Return(hashes, nil).Once()
 	source.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
 
-	return fork, valid, payment.Hash, reward.Hash
+	return fork, valid, payment.TxHash(), reward.Hash
 }
 
 // TestSyncerRestartPreservesReplacementReward verifies SQL startup fork
@@ -10119,12 +10146,19 @@ func TestSyncerRestartPreservesReplacementReward(t *testing.T) {
 	// Arrange: Seed a SQLite syncer at an orphaned height-2 checkpoint with
 	// a height-3 reward already recorded on the winning branch.
 	ctx := t.Context()
-	store, _, id := newSQLScriptVault(t)
+	store, vault, id := newSQLScriptVault(t)
+	vector := sqlScriptVectors(t)[0]
+	importSQLScript(
+		t, store, vault, id, vector.addrType, vector.scriptPubKey,
+		vector.stored,
+	)
 	s := newTestSyncer(
 		Config{Name: "sql-watch-only-scripts"},
 		nil, nil, nil, store, id,
 	)
-	fork, valid, paymentHash, rewardHash := seedStartupRewardHistory(t, s, 3)
+	fork, valid, paymentHash, rewardHash := seedStartupRewardHistory(
+		t, s, vector.scriptPubKey, 3,
+	)
 
 	// Act: Run the saved-checkpoint comparison used on restart.
 	err := s.checkRollback(ctx)
@@ -10162,7 +10196,12 @@ func newDisconnectProofWallet(t *testing.T, source *bwmock.Chain,
 	const height = recoveryBatchSize + 3
 
 	ctx := t.Context()
-	store, _, id := newSQLScriptVault(t)
+	store, vault, id := newSQLScriptVault(t)
+	vector := sqlScriptVectors(t)[0]
+	importSQLScript(
+		t, store, vault, id, vector.addrType, vector.scriptPubKey,
+		vector.stored,
+	)
 
 	fork := db.Block{
 		Height: 1, Hash: hashes[1], Timestamp: headers[1].Timestamp,
@@ -10171,7 +10210,11 @@ func newDisconnectProofWallet(t *testing.T, source *bwmock.Chain,
 		Height: 2, Hash: hashes[2], Timestamp: headers[2].Timestamp,
 	}
 	reward := reorgCoinbase(t, 7)
-	spend := reorgSpend(t, reward, 800)
+
+	// The spend pays an imported script, so the store keeps it as an
+	// unmined wallet transaction. The store deletes unanchored foreign
+	// unmined rows, which a spend paying no wallet script would be.
+	spend := spendTx(vector.scriptPubKey, wire.OutPoint{Hash: reward.Hash})
 	err := store.ApplyScanBatch(ctx, db.ScanBatchParams{
 		WalletID: id, SyncedBlocks: []db.Block{fork, old},
 		Transactions: []db.CreateTxParams{
@@ -10183,8 +10226,9 @@ func newDisconnectProofWallet(t *testing.T, source *bwmock.Chain,
 	})
 	require.NoError(t, err)
 	require.NoError(t, store.CreateTx(ctx, db.CreateTxParams{
-		WalletID: id, Tx: &spend.MsgTx, Status: db.TxStatusPublished,
-		Received: spend.Received,
+		WalletID: id, Tx: spend, Status: db.TxStatusPublished,
+		Received: reward.Received,
+		Credits:  map[uint32]address.Address{0: nil},
 	}))
 
 	t.Cleanup(func() { source.AssertExpectations(t) })
@@ -10207,7 +10251,7 @@ func newDisconnectProofWallet(t *testing.T, source *bwmock.Chain,
 		Block: wtxmgr.Block{Height: 2, Hash: old.Hash},
 	}
 
-	return s, event, reward.Hash, spend.Hash
+	return s, event, reward.Hash, spend.TxHash()
 }
 
 // checkRetainedProofHistory compares the checkpoint, reward, and pending spend
