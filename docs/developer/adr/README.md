@@ -93,3 +93,9 @@ relationship metadata, but do not rewrite its historical decision body.
   credit, plus their recorded unmined ancestors) to the live and catch-up
   watch sets, so a confirmed competitor reaches the ADR 0018 conflict rule. It
   amends ADR 0018.
+- [ADR 0023: A Functional Core for the Transaction
+  Lifecycle](./0023-functional-core-transaction-state-machine.md) moves the
+  transaction lifecycle's decisions into a pure state machine,
+  `txgraph.Step(State, Event) -> (State, []Effect)`, transcribed from the Lean
+  model and kept in a Goose-translatable Go subset, with an imperative shell
+  that reads views and performs the effects.
