@@ -197,39 +197,39 @@ an owned branch).
 
 ## Scenario theorems (`Scenarios.lean`, all by `decide`)
 
-* `u1_master_phantom`: #1620 on master, the store keeps `2:0` spendable after
+* `replaced_payment_confirms_master_phantom`: #1620 on master, the store keeps `2:0` spendable after
   the replacement confirms, the spec has nothing.
-* `u1_fixed_by_input_watch`, `u1_master_overselects_before_confirm`.
-* `cascade_growth`, `cascade_growth_20`: under #1632 each RBF hop
+* `replaced_payment_confirms_input_watch_exact`, `replacement_in_mempool_master_overselects`.
+* `rbf_cascade_grows_only_1632`, `rbf_cascade_20_hops`: under #1632 each RBF hop
   `c i = {B(i-1), B i}` is recorded and extends the watch set (21 rows and 22
   watched outpoints after 20 hops); depth 1 and owned branches stay at 2 rows,
   owned branches plus conflicters at 3.
-* `case5_depth1_conservative`, `case5_depth1_healed_by_1631`: a direct
+* `conflicter_dies_by_other_input_depth1_understates`, `conflicter_dies_by_other_input_verdict_heals`: a direct
   conflicter that dies through its other input keeps the payment contested
   under depth 1 and owned branches (understates); #1632 and owned branches
   plus conflicters are exact.
-* `residue_agrees`: the `tx2{O,P}, tx3{P,R}, tx4{R,S}` residue matches the
+* `two_hop_residue_all_exact`: the `tx2{O,P}, tx3{P,R}, tx4{R,S}` residue matches the
   spec under every input-watching rule.
-* `case6_all_conservative`: the conflicter dies through a foreign unconfirmed
+* `conflicter_parent_dies_all_understate`: the conflicter dies through a foreign unconfirmed
   parent; every rule understates.
-* `u2_all_unsound`: the payment dies through a foreign unconfirmed parent;
+* `payment_parent_dies_all_overstate`: the payment dies through a foreign unconfirmed parent;
   every rule overstates; only #1631 heals it.
-* `u3_depth1_unsound`, `u3_depth1_healed_by_1631`: depth 1 overstates when an
+* `owned_parent_dies_depth1_overstates`, `owned_parent_dies_verdict_on_parent_heals`: depth 1 overstates when an
   owned row's recorded non-owned parent dies through an unwatched input.
-* `u4_owned_branch_misses_unrecorded_parent`: owned branches are not
+* `unrecorded_parent_dies_owned_branch_overstates`: owned branches are not
   equivalent to #1632 in general; #1632 records an unrecorded foreign parent
   of an owned row only because it happens to spend a watched outpoint.
-* `orphan_verdict_unsound_then_heals`: a missing-inputs verdict on a row
+* `parent_dropped_verdict_fails_payment_then_confirm_heals`: a missing-inputs verdict on a row
   whose parent is still live (an orphan) makes #1631 drop a coin that later
   confirms; the confirmation heals it.
-* `payChain_growth_equal`: a chain of 20 self-payments grows every
+* `payer_rbf_chain_grows_all_rules_equally`: a chain of 20 self-payments grows every
   input-watching rule equally (20 rows, 41 outpoints), so growth alone does
   not separate the rules.
-* `cascade_confirm_leaves_foreign_rows`: after the last RBF hop confirms,
+* `rbf_cascade_confirms_1632_keeps_foreign_rows`: after the last RBF hop confirms,
   #1632 keeps the foreign rows `c1..c(n-2)` eligible (ids 11 to 16) while
   owned branches keep only the payment and the last hop; both views agree
   with the spec.
-* `conflicting_block_tx_dropped`: a block tx that spends a confirmed coin a
+* `double_spend_block_tx_rejected`: a block tx that spends a confirmed coin a
   second time is rejected at ingest.
 
 ## Invariant and safety theorems
@@ -279,14 +279,19 @@ condition under which #1631's invalidation is not needed.
 
 ## Open items
 
-* Disconnect and rebroadcast events are outside `Event.basic`; the reorg
-  theorems (a Replaced row is not revived when its replacer is disconnected,
-  and `has_invalid_parent` then rejects a new child) and #1631 soundness
-  (invalidate only when the row is dead) are not proved yet.
-* `Closed` is not shown to be maintained by any rule, nor reached after an
-  invalidate pass.
-* `Inv0` alone (confirmed completeness) under `CreditDelivery` for the block
-  step is not separated from the `Inv` proof, so `creditsOnly` has no run
-  theorem.
-* Balance (sum over live coins, no double count), T1 late mempool event,
-  kvdb refinement, JSON vectors and the Go conformance test are not done.
+See `formal/README.md` for the full list. In short:
+
+* `PoolOk` and `ParentsPooled`, the hypotheses behind #1631's soundness
+  (`Formal/Wallet/Rebroadcast.lean`), are assumed, not shown to hold after
+  the steps.
+* `Closed` is not reached by an invalidate pass in general
+  (`recorded_parent_guard_keeps_phantom`); the safety theorem factors
+  through `OwnedLive` instead.
+* Reorgs are covered by traces (`Formal/Wallet/Reorg.lean`), not by a
+  general convergence theorem, and `Inv0.dead` does not survive a
+  disconnect.
+* `creditsOnly` (master's rule) has no run-level theorem; the kvdb
+  refinement models the insert and coin view but not hard delete.
+* The JSON vectors exist (`scripts/EmitWalletVectors.lean`); the Go
+  conformance test that consumes them, the mathlib pin, the `GoProof`
+  library and the Goose kernel signatures are not done.
