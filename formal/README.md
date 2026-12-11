@@ -266,7 +266,10 @@ Read the wallet lane first; it is the spec the rest refers to.
 7. `MempoolStep`, `Weakens`, `BlockStep`, `BlockInv`: each step preserves
    `Inv`. `BlockInv.run_inv` is the result.
 8. `lean/Formal/Wallet/Safety.lean`: `Inv` implies no phantom coin.
-9. `lean/Formal/Wallet/Rebroadcast.lean`: when the #1631 verdict is sound.
+9. `lean/Formal/Wallet/Rebroadcast.lean`: when the #1631 verdict is sound
+   and complete.
+   `lean/Formal/Wallet/Balance.lean`: each coin counted once, and the
+   balance comparison.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -300,11 +303,13 @@ TLA+ results marked "this tree" were rerun on the configs in
 | `covers_allUnmined`, `covers_ownedBranch`, `covers_ownedBranchConflicts` (StoreInv) | #1632's rule and the two narrower owned-branch rules all satisfy the coverage `run_inv` needs. Master's credits-only rule has no such theorem, and `replaced_payment_confirms_master_phantom` shows why. | `LoadWatchSet` `queries/addresses.sql:405` | #1632 |
 | `Inv.spendable_safe`, `runD_safe` (Safety) | Under `Inv` and `Closed`, every coin the store offers is a spec coin: `store.spendable ⊆ world.specUtxos`. | `LoadUtxoCacheRows` `queries/utxos.sql:70`; `Balance` `:158` | #1620 |
 | `Inv0.not_spent` (Safety) | A coin the store lists as unclaimed is unspent in the spec, with no watch-rule hypothesis. | `queries/utxos.sql:70` | #1620 |
+| `Inv0.utxos_safe`, `Inv.ownedLive_of_closed` (Safety) | Safety factors through `OwnedLive` (every eligible unmined owned row is live), which `Closed` implies under `Inv`. | `queries/utxos.sql:70` | #1620 |
+| `Inv0.spendable_nodup`, `specUtxos_nodup`, `balance_eq_of_views`, `utxoValue_le` (Balance) | Both sides list each coin once; the balances agree when the spendable views have the same members; under `OwnedLive` the store's coin value is at most the spec's. | `Balance` `queries/utxos.sql:158` | #1620 |
 | `rbf_cascade_20_hops`, `rbf_cascade_confirms_1632_keeps_foreign_rows`, `payer_rbf_chain_grows_all_rules_equally` (Scenarios) | Under #1632 each RBF hop adds a row and a watched outpoint (21 rows, 22 outpoints after 20 hops); owned-branch rules stay at 2 or 3 rows. A chain of self-payments grows every rule equally. | `outputs_to_watch` `000007_utxos.up.sql:82` | #1632 |
 | `conflicter_dies_by_other_input_depth1_understates`, `conflicter_parent_dies_all_understate`, `owned_parent_dies_depth1_overstates`, `unrecorded_parent_dies_owned_branch_overstates`, `two_hop_residue_all_exact` (Scenarios) | Where the five watch rules differ: which understate and which overstate. Owned branches overstate when an unrecorded parent dies, where #1632 is exact. | `eligible_transactions` `000006_transactions.up.sql:208` | #1632 |
 | `payment_parent_dies_all_overstate` (Scenarios) | A payment that dies through a foreign unconfirmed parent is overstated by every watch rule; only #1631's invalidation heals it. | `InvalidateUnminedTxWithOps` `txstore_invalidateunmined_common.go:99` | #1631 |
-| `verdict_dead`, `rebroadcast_inv`, `stepD_rebroadcast_inv` (Rebroadcast) | A missing-inputs verdict on a row whose recorded parents are confirmed means the transaction is dead, provided every live unrecorded parent is still in the backend mempool (`ParentsPooled`). Under that condition the verdict preserves `Inv`. | `handleRebroadcast` `wallet/tx_publisher.go:118`; `checkMempool` `:450`; `invalidateDeadUnminedTx` is on the #1631 branch | #1631 |
-| `parent_dropped_verdict_fails_payment_then_confirm_heals`, `parent_dropped_verdict_frees_spent_coin`, `parent_dropped_child_stays_failed_after_heal` (Scenarios); `heal_on_confirm` (Rebroadcast) | Without `ParentsPooled` the verdict can fail a live transaction. Its confirmation heals the row itself through reuse of the Failed row, but a Failed wallet child stays Failed until it confirms. | `checkReuseCreateTx` `txstore_common.go:1057` | #1631 |
+| `verdict_dead`, `verdict_complete`, `rebroadcast_inv`, `stepD_rebroadcast_inv` (Rebroadcast) | A missing-inputs verdict on a row whose recorded parents are confirmed means the transaction is dead, provided every live unrecorded parent is still in the backend mempool (`ParentsPooled`). Under that condition the verdict preserves `Inv`. Conversely a dead unconfirmed transaction always reads as missing inputs when the mempool holds only live transactions. | `handleRebroadcast` `wallet/tx_publisher.go:118`; `checkMempool` `:450`; `invalidateDeadUnminedTx` is on the #1631 branch | #1631 |
+| `parent_dropped_verdict_fails_payment_then_confirm_heals`, `parent_dropped_verdict_frees_spent_coin`, `parent_dropped_child_stays_failed_after_heal`, `recorded_parent_guard_keeps_phantom` (Scenarios); `heal_on_confirm` (Rebroadcast) | Without `ParentsPooled` the verdict can fail a live transaction. Its confirmation heals the row itself through reuse of the Failed row, but a Failed wallet child stays Failed until it confirms. In the other direction, the guard skips a dead payment with a live recorded unconfirmed parent, which stays a phantom until the parent confirms. | `checkReuseCreateTx` `txstore_common.go:1057` | #1631 |
 | `NoPhantom`, `HealOnLiveEntry`, `EventuallyHealed` (SyncerLifecycle, `MC_watch*`) | With real event ordering, a phantom arises under every rule combination, including a conflict mined before the payment is seen. #1631's pass clears phantoms at live-mode entry (`HealOnLiveEntry` holds with #1631, this tree). `EventuallyHealed` fails under every combination, #1632 and #1631 together included (this tree). | `refreshLiveWatches` `wallet/wallet_syncer.go:443`; `broadcastUnminedTxns` `:1002` | #1631, #1632 |
 | `NoLockByDead`, `SpendableNotDead` (TxStoreLifecycle) | On kvdb, v0.19.0 keeps a dead wallet spend after a restart rebroadcast, which v0.18.1 removed. | `handleRebroadcast` `wallet/tx_publisher.go:118` | #1620 |
 
@@ -366,11 +371,14 @@ goroutine and each `ApplyTxBatch` is one database transaction, so this
 holds by construction there, but nothing in Lean checks it. The TLA+ model
 treats each store call as atomic for the same reason.
 
-**`Closed` is assumed, not proved.** The safety theorem needs every
-unconfirmed parent of an eligible unmined row to be a row.
+**`Closed` and `OwnedLive` are assumed, not proved.** The safety theorem
+needs every eligible unmined owned row to be live (`OwnedLive`), and the
+route to that through `Inv` needs every unconfirmed parent of an eligible
+unmined row to be a row (`Closed`).
 `payment_parent_dies_all_overstate` and the `parent_dropped_*` scenarios
-violate it. No watch rule is shown to maintain it, and no
-proof shows an invalidate pass restores it.
+violate it. No watch rule is shown to maintain either, and
+`recorded_parent_guard_keeps_phantom` shows no verdict pass restores
+`OwnedLive` in general.
 
 **`ParentsPooled` is assumed for #1631.** The verdict is sound only when
 every live unrecorded parent is still in the backend's mempool. A parent
@@ -384,17 +392,22 @@ mempool event is applied; the conflict is not wallet-relevant, so it is not
 recorded, and the late payment is recorded live. #1631 clears it only at
 the next live-mode entry, which needs a disconnect, a retry or a restart.
 
-**Disconnect and rebroadcast in the invariant.** `Store.disconnect` exists,
-but disconnect events are outside `Event.basic`, so the reorg theorems (a
-Replaced row is not revived when its replacer is disconnected, and
-`has_invalid_parent` then rejects a new child) are not proved.
+**Disconnects.** `Store.disconnect` exists, but disconnect events are
+outside `Event.basic`, so no run theorem covers a reorg. A disconnect only
+unmines the block's rows and keeps their status
+(`000006_transactions.up.sql:166-170`); nothing revives a row that the
+block's transactions had Replaced. That row stays Replaced while its
+transaction is live again, and `has_invalid_parent`
+(`queries/tx_inputs.sql:58`) then refuses its children. The invariant has to be weakened or healed across a reorg;
+neither is proved.
 
 **Confirmed completeness without branch coverage.** `Inv0` under
 `CreditDelivery` for the block step is not separated from the `Inv` proof,
 so master's credits-only rule has no run theorem of its own.
 
-**Balance.** The balance theorem (sum over live coins, each counted once)
-is not stated.
+**Balance.** `utxoValue_le` bounds the store's coin value by the spec's
+only under `OwnedLive`, and `balance_eq_of_views` needs the two spendable
+views to have the same members. Neither is a run theorem.
 
 **kvdb refinement.** The wallet lane models the SQL store. kvdb deletes
 replaced rows instead of marking them, has no `eligible_transactions`, and
