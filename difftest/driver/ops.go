@@ -56,6 +56,11 @@ type openArgs struct {
 	RPCUser string `json:"rpc_user"`
 	RPCPass string `json:"rpc_pass"`
 	RPCCert string `json:"rpc_cert"`
+
+	// WatchOnly creates or opens the wallet in remote-signer mode: the
+	// wallet holds only account xpubs derived from Seed, imported the way
+	// the lnd version under test imports them.
+	WatchOnly bool `json:"watch_only"`
 }
 
 // args is the union of every operation's parameters. Each operation reads

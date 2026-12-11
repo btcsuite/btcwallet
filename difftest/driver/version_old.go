@@ -54,7 +54,15 @@ func (d *driver) open(a *openArgs) error {
 		return err
 	}
 
+	if a.WatchOnly {
+		err := createOldWatchOnly(d.params, a, seed)
+		if err != nil {
+			return err
+		}
+	}
+
 	cfg := &btcwallet.Config{
+		WatchOnly:      a.WatchOnly,
 		PrivatePass:    []byte(a.PrivPass),
 		HdSeed:         seed,
 		Birthday:       time.Unix(a.Birthday, 0),
@@ -303,3 +311,109 @@ func (d *driver) opCreateAccount(a *args) (any, error) {
 
 // keep lnwallet referenced for parity with the new build's imports.
 var _ lnwallet.AddressType
+
+// watchOnlyScopes are the account xpubs a remote signer exports for
+// createwatchonly: the three on-chain scopes plus every lnd key family.
+func watchOnlyScopes() []waddrmgr.ScopedIndex {
+	scopes := []waddrmgr.ScopedIndex{
+		{Scope: waddrmgr.KeyScopeBIP0049Plus},
+		{Scope: waddrmgr.KeyScopeBIP0084},
+		{Scope: waddrmgr.KeyScopeBIP0086},
+	}
+	lnScope := waddrmgr.KeyScope{
+		Purpose: keychain.BIP0043Purpose,
+		Coin:    keychain.CoinTypeTestnet,
+	}
+	for family := uint32(0); family <= 255; family++ {
+		scopes = append(scopes, waddrmgr.ScopedIndex{
+			Scope: lnScope, Index: family,
+		})
+	}
+
+	return scopes
+}
+
+// accountXpub derives the neutered account key m/purpose'/coin'/index'.
+func accountXpub(master *hdkeychain.ExtendedKey,
+	s waddrmgr.ScopedIndex) (*hdkeychain.ExtendedKey, error) {
+
+	key := master
+	for _, idx := range []uint32{s.Scope.Purpose, s.Scope.Coin, s.Index} {
+		var err error
+		key, err = key.Derive(idx + hdkeychain.HardenedKeyStart)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return key.Neuter()
+}
+
+// createOldWatchOnly creates a watch-only wallet the way lnd before the
+// rewrite did for createwatchonly (config_builder.go
+// importWatchOnlyAccounts): an empty watch-only wallet, then one
+// ImportAccountWithScope per exported account in purpose order. lnd never
+// set WatchOnlyMasterFingerprint, so every account is imported with a zero
+// master key fingerprint. An existing wallet is left alone.
+func createOldWatchOnly(params *chaincfg.Params, a *openArgs,
+	seed []byte) error {
+
+	loader, err := btcwallet.NewWalletLoader(
+		params, a.RecoveryWindow,
+		btcwallet.LoaderWithLocalWalletDB(a.Dir, false, time.Minute),
+	)
+	if err != nil {
+		return err
+	}
+
+	exists, err := loader.WalletExists()
+	if err != nil || exists {
+		return err
+	}
+
+	w, err := loader.CreateNewWatchingOnlyWallet(
+		lnwallet.DefaultPublicPassphrase, time.Unix(a.Birthday, 0),
+	)
+	if err != nil {
+		return err
+	}
+
+	master, err := hdkeychain.NewMaster(seed, params)
+	if err != nil {
+		return errors.Join(err, loader.UnloadWallet())
+	}
+
+	scopes := watchOnlyScopes()
+	sort.SliceStable(scopes, func(i, j int) bool {
+		return scopes[i].Scope.Purpose < scopes[j].Scope.Purpose ||
+			scopes[i].Index < scopes[j].Index
+	})
+
+	for _, s := range scopes {
+		xpub, err := accountXpub(master, s)
+		if err != nil {
+			return errors.Join(err, loader.UnloadWallet())
+		}
+
+		addrSchema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0084]
+		switch s.Scope.Purpose {
+		case waddrmgr.KeyScopeBIP0049Plus.Purpose,
+			waddrmgr.KeyScopeBIP0086.Purpose:
+
+			addrSchema = waddrmgr.ScopeAddrMap[s.Scope]
+		}
+
+		name := fmt.Sprintf("%s/%d'", s.Scope.String(), s.Index)
+		if s.Index == 0 {
+			name = "default"
+		}
+
+		_, err = w.ImportAccountWithScope(name, xpub, 0, s.Scope, addrSchema)
+		if err != nil {
+			return errors.Join(fmt.Errorf("import %v: %w", name, err),
+				loader.UnloadWallet())
+		}
+	}
+
+	return loader.UnloadWallet()
+}

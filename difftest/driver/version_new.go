@@ -112,6 +112,7 @@ func (d *driver) open(a *openArgs) error {
 	}
 
 	bw, err := btcwallet.New(btcwallet.Config{
+		WatchOnly:      a.WatchOnly,
 		PrivatePass:    []byte(a.PrivPass),
 		NetParams:      d.params,
 		ChainSource:    client,
