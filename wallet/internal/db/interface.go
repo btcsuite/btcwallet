@@ -500,6 +500,16 @@ type AddressStore interface {
 
 // TxStore defines the database actions for managing transaction records.
 //
+// Every write that changes the transaction graph (CreateTx, UpdateTx,
+// ApplyTxBatch, ApplyScanBatch, DeleteTx, DeleteUnminedTx,
+// InvalidateUnminedTx, RewindWallet and DisconnectBlock) keeps the anchor
+// invariant in the same database transaction: an unmined transaction that
+// creates and spends no credit stays recorded only while it is on the owned
+// branch of LoadWatchSet or shares an input with a transaction on it. Such a
+// transaction is recorded because it spends a watched foreign input, and once
+// the write ends that anchor the watch set can no longer see it confirm, so
+// the write deletes it rather than leave it unmined for good.
+//
 //nolint:interfacebloat // Transitional tx migration keeps routes grouped.
 type TxStore interface {
 	// CreateTx atomically records a transaction row and its associated credits
