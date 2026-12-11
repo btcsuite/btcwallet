@@ -1695,7 +1695,8 @@ func (f *fuzzer) checkDeadUnmined() {
 }
 
 // deadUnmined returns the first unconfirmed transaction n holds that spends
-// an output already spent on chain, with that outpoint.
+// an output already spent on chain, or a wallet output whose unconfirmed
+// parent n no longer holds, with that outpoint.
 func (f *fuzzer) deadUnmined(n *node) (string, string) {
 	f.t.Helper()
 
@@ -1711,9 +1712,18 @@ func (f *fuzzer) deadUnmined(n *node) (string, string) {
 			Hash  string `json:"hash"`
 			Confs int64  `json:"confs"`
 			Raw   string `json:"raw"`
+			Prev  []struct {
+				IsOurs   bool   `json:"is_ours"`
+				Outpoint string `json:"outpoint"`
+			} `json:"prev"`
 		} `json:"txs"`
 	}
 	require.NoError(f.t, json.Unmarshal(r.Result, &list))
+
+	held := make(map[string]bool, len(list.Txs))
+	for _, tx := range list.Txs {
+		held[tx.Hash] = true
+	}
 
 	for _, tx := range list.Txs {
 		if tx.Confs != 0 || tx.Raw == "" {
@@ -1728,6 +1738,22 @@ func (f *fuzzer) deadUnmined(n *node) (string, string) {
 		self, err := f.chain.miner.Client.GetRawTransactionVerbose(hash)
 		if err == nil && self.Confirmations > 0 {
 			continue
+		}
+
+		// An unconfirmed transaction that spends a wallet output whose
+		// unconfirmed parent the wallet no longer holds descends from a
+		// dropped, double-spent transaction.
+		for _, p := range tx.Prev {
+			op, err := wire.NewOutPointFromString(p.Outpoint)
+			if !p.IsOurs || err != nil || held[op.Hash.String()] {
+				continue
+			}
+			v, err := f.chain.miner.Client.GetRawTransactionVerbose(
+				&op.Hash,
+			)
+			if err != nil || v.Confirmations == 0 {
+				return tx.Hash, p.Outpoint
+			}
 		}
 
 		for _, in := range decodeTx(f.t, tx.Raw).TxIn {
