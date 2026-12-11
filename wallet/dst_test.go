@@ -201,8 +201,24 @@ func TestSyncerDSTReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = runDSTSeed(t, raw, t.Logf)
+	first, err := runDSTSeed(t, raw, t.Logf)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !*dstDouble {
+		return
+	}
+
+	// With -dst.double, run the seed again and compare traces, so that a
+	// NONDET report from the swarm can be checked in isolation.
+	second, err := runDSTSeed(t, raw, nil)
+	if err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+
+	if !slices.Equal(first, second) {
+		t.Fatalf("seed is not deterministic: %s",
+			dstTraceDiff(first, second))
 	}
 }

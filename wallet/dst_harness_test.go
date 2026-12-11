@@ -1766,9 +1766,19 @@ func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 
 	if withMempool {
 		// Repeat until no progress so children follow parents.
+		// Visit the mempool in txid order rather than arrival order:
+		// the wallet's rebroadcast order is map order, so arrival
+		// order among independent txns is not a function of the
+		// seed.
+		pool := slices.Clone(c.mempool)
+		slices.SortFunc(pool, func(a, b *wire.MsgTx) int {
+			ah, bh := a.TxHash(), b.TxHash()
+			return bytes.Compare(ah[:], bh[:])
+		})
+
 		for progress := true; progress; {
 			progress = false
-			for _, tx := range c.mempool {
+			for _, tx := range pool {
 				if add(tx) {
 					progress = true
 				}
@@ -2057,5 +2067,12 @@ func (c *simChain) summarizeSends() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	return strings.Join(c.sends, "\n")
+	// The wallet rebroadcasts its unmined set in map order
+	// (wtxmgr.DependencySort), so independent sends arrive in a
+	// nondeterministic order. Sorting keeps the trace comparable across
+	// runs.
+	sends := slices.Clone(c.sends)
+	slices.Sort(sends)
+
+	return strings.Join(sends, "\n")
 }
