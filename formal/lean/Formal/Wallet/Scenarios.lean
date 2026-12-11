@@ -836,4 +836,53 @@ theorem double_spend_block_tx_rejected :
         (·.id)) = [1, 3] := by
   decide +kernel
 
+/-! ## 8. A disconnect the store never applied
+
+`DisconnectBlockWithOps` (`wallet/internal/db/txstore_common.go:1987`)
+returns nil without a write when the notified block is not the stored one
+or is still canonical. Both guards are right for a delayed event, and the
+height-range removal that follows catches every orphaned height above the
+proven fork. The model's `missedDisconnect` is the case the guards exist to
+rule out: the world loses its tip and the store keeps the rows confirmed in
+it. Those rows are confirmed but off the chain, which breaks `Inv0.conf`,
+the one fact `Errors.recordMined_ok` needs. The block path then fails, and
+in Go a failing block is retried forever.
+
+1. `fund 0` confirms.
+2. tx1 pays the wallet from `A`; recorded.
+3. tx1 confirms at height 1.
+4. The tip disconnects, and the store is not told. tx1 is back in the
+   mempool; its row still says height 1.
+5. The new height 1 carries `tx3 = {A}`, which also pays the wallet. It is
+   delivered, and the store refuses it: the stale confirmed tx1 already
+   spends `A` (`ErrTxInputConflict`).
+
+5'. Alternatively the new chain re-mines tx1 one block later, at height 2.
+   The store holds it confirmed at height 1, a different block
+   (`ErrTxAlreadyExists`). In Go the block hashes differ even at the same
+   height, and the block write itself fails with `ErrBlockMismatch`.
+
+5''. If a disconnect does reach the store before that, at any height at or
+   below the orphan, the range removal unmines tx1 and the store agrees
+   with the spec again. -/
+
+/-- The payer's replacement of tx1 that still pays the wallet. -/
+def tx3 : Tx := ⟨3, [A], [⟨1, 950⟩]⟩
+
+/-- Steps 1 to 4. -/
+def missedTip : List Event :=
+  [.block [fund 0], .mempool tx1, .block [tx1], .missedDisconnect]
+
+theorem missed_disconnect_stalls_block_path :
+    (Sys.run .ownedBranch owned missedTip).store.rows =
+      [⟨tx1, .published, some 1⟩] ∧
+    (Sys.run .ownedBranch owned missedTip).world.chain = [fund 0] ∧
+    (Sys.run .ownedBranch owned missedTip).blockErr
+      (ruleDelivery .ownedBranch owned) 1 [tx3] = some .inputConflict ∧
+    (Sys.run .ownedBranch owned (missedTip ++ [.block []])).blockErr
+      (ruleDelivery .ownedBranch owned) 2 [tx1] = some .alreadyExists ∧
+    (Sys.run .ownedBranch owned (missedTip ++ [.disconnect])).agrees owned = true ∧
+    (Sys.run .ownedBranch owned (missedTip ++ [.disconnect, .block [fund 0], .block [tx3]])).agrees owned = true := by
+  decide +kernel
+
 end Formal.Wallet.Scenarios

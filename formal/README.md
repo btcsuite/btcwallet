@@ -153,7 +153,9 @@ same shape). The Lean model keeps only the columns the views read.
 | `Store.creditArm` | `outputs_to_watch` view | `000007_utxos.up.sql:82` |
 | `Store.watchSet` | `LoadWatchSet` query | `queries/addresses.sql:405` |
 | `Store.utxos`, `Store.spendable` | `LoadUtxoCacheRows`, `Balance` | `queries/utxos.sql:70`, `:158` |
-| `Store.disconnect` | `trg_disconnect_transactions_before_block_delete` | `000006_transactions.up.sql:156` |
+| `Store.disconnect` | `trg_disconnect_transactions_before_block_delete`, over the height range `DisconnectBlockWithOps` removes | `000006_transactions.up.sql:156`; `txstore_common.go:1987` |
+| `Store.recordMinedE`, `recordUnminedE` | `CreateTxWithOps` and `ApplyBatchTxWithOps` with their errors | `txstore_common.go:1368`, `:1297` |
+| `Store.removeE` | `DeleteUnminedTxWithOps` | `txstore_deleteunminedtx_common.go:36` |
 
 There is no status table. The status is an inline column, and "spent" is
 never stored: a credit is spent when some counting row's `tx_inputs` claims
@@ -272,7 +274,8 @@ Read the wallet lane first; it is the spec the rest refers to.
    and complete.
    `lean/Formal/Wallet/Balance.lean`: each coin counted once, and the
    balance comparison. `lean/Formal/Wallet/Reorg.lean`: what a disconnect
-   does to Replaced rows.
+   does to Replaced rows. `lean/Formal/Wallet/Errors.lean`: which store
+   writes can fail, and why the block path cannot in a reachable state.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -344,6 +347,14 @@ TLA+ results marked "this tree" were rerun on the configs in
 | Theorem or check | Claim | Code | Issue |
 |---|---|---|---|
 | `NotPermanentlyStopped` (SyncerLifecycle) | On `MC_master` a full block buffer retires the subscription and the controller stops the wallet for good (violated, 13 states, this tree). With #1629 an overflow takes the retry path, and the property holds over 4,466,321 states (`MC_pr1629`, this tree). | `sendBlockEvent` `chain/chain_events.go:755-764`; `runSyncLoop` fatal stop `wallet/controller.go:290-303` | #1627, #1629 |
+
+### B1: the block path and store errors (no issue)
+
+| Theorem or check | Claim | Code | Issue |
+|---|---|---|---|
+| `recordUnmined_swallow` (Errors) | The Lean unconfirmed write is exactly the Go write with its stale-mempool errors swallowed. | `processMempoolTx` `wallet/wallet_syncer.go:2616`; `isStaleMempoolTxErr` `:2643` | none |
+| `recordMined_ok`, `Inv0.recordMined_ok` (Errors) | When every confirmed row is on the chain, a valid block transaction is recorded without error, with the plain write's result; the reuse-path replay of `validateCreateTxInputs` never fires. | `handleExistingCreateTx` `txstore_common.go:1368`; `checkReuseCreateTx` `:1057` | none |
+| `missed_disconnect_stalls_block_path` (Scenarios) | A disconnect that reaches the world but not the store leaves a confirmed row off the chain; the next block then fails with `ErrTxInputConflict` or `ErrTxAlreadyExists`, a permanent stall. A later disconnect at or below the orphan heals it through the range removal. Needs an upstream fault; not a Go bug on its own. | `DisconnectBlockWithOps` guards `txstore_common.go:2000-2011`; range removal `disconnectStoredHistory` `:2084` | none |
 
 ### Unfiled: D1, A6, L1
 

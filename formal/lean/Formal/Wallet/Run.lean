@@ -34,13 +34,34 @@ namespace Formal.Wallet
 
 /-! ## Events
 
-Five things can happen. Mempool arrivals and blocks are the backend's
-notifications. A disconnect is a reorg of depth one. A drop is the backend
-losing a mempool transaction without a replacement (an eviction or a
-restart); the spec ignores it, because a dropped transaction can still
-confirm, but the backend's rebroadcast verdict does not. A rebroadcast is
-the wallet's periodic retry of one unmined row, judged against the current
-mempool (#1631). -/
+Five things can happen in the world. Mempool arrivals and blocks are the
+backend's notifications. A disconnect is a reorg of depth one; a deeper
+reorg is a run of them. A drop is the backend losing a mempool transaction
+without a replacement (an eviction or a restart); the spec ignores it,
+because a dropped transaction can still confirm, but the backend's
+rebroadcast verdict does not. A rebroadcast is the wallet's periodic retry
+of one unmined row, judged against the current mempool (#1631).
+
+The wallet acts too. `Wallet.Broadcast` (`wallet/tx_publisher.go:343`)
+records its own transaction as a Published row before it sends it
+(`author`), then the send either lands (`sendOk`, which is the backend
+accepting it) or fails (`sendFail`). A refusal that proves the transaction
+malformed removes the row and its descendants (`shouldRemoveTx`, `:1062`);
+any other refusal keeps the row and returns `ErrTxRetained`. The user can
+delete an unmined row (`remove`). The rebroadcast verdict can be split
+from its application (`applyVerdict` carries a verdict computed earlier),
+and a disconnect can reach the world without reaching the store
+(`missedDisconnect`), which is what a stale-guarded or lost notification
+does. -/
+
+/-- Why a send failed: a malformed or script rejection, which the wallet
+cleans up, or any other refusal, which it retains. -/
+inductive SendFail
+  /-- `shouldRemoveTx`: the backend proved the transaction invalid. -/
+  | invalid
+  /-- Policy or an uncertain outcome: the row is kept (`ErrTxRetained`). -/
+  | retained
+deriving DecidableEq, Repr
 
 /-- What happens in the world. -/
 inductive Event
@@ -54,6 +75,19 @@ inductive Event
   | drop (id : TxId)
   /-- The rebroadcast pass judges unmined row `id` (#1631). -/
   | rebroadcast (id : TxId)
+  /-- The wallet records its own transaction before sending it. -/
+  | author (t : Tx)
+  /-- The backend accepts the wallet's send of `t`. -/
+  | sendOk (t : Tx)
+  /-- The backend refuses the wallet's send of `t`. -/
+  | sendFail (t : Tx) (why : SendFail)
+  /-- `DeleteUnminedTx` on row `id`: the broadcast cleanup or the user. -/
+  | remove (id : TxId)
+  /-- The second half of a rebroadcast: a verdict computed earlier is
+  applied to row `id` now. -/
+  | applyVerdict (id : TxId) (missing : Bool)
+  /-- The tip block disconnects, and the store is not told. -/
+  | missedDisconnect
 deriving DecidableEq, Repr
 
 /-- World plus store. -/
@@ -138,16 +172,50 @@ def disconnectStep (x : Sys) : Sys :=
       blocks := w.blocks.dropLast }
     ⟨w', x.store.disconnect h⟩
 
-/-- One event under a delivery. -/
-def stepD (deliver : Delivery) (x : Sys) : Event → Sys
-  | .mempool t => x.mempoolStepD deliver t
+/-- The backend already has `t`: `checkMempool` reports it known or
+confirmed, and `broadcastTx` returns without recording. -/
+def knows (x : Sys) (t : Tx) : Bool :=
+  x.world.pool.any (·.id == t.id) || x.world.confirmed t.id
+
+/-- One event, with separate deliveries for mempool notifications (`md`)
+and block transactions (`bd`). The backend pushes the two through
+different channels, and `Exact` assumes nothing about the first. -/
+def stepMB (md bd : Delivery) (x : Sys) : Event → Sys
+  | .mempool t | .sendOk t => x.mempoolStepD md t
   | .block txs =>
     addBlockSize x.world.chain.length
-      (txs.foldl (blockTxStepD deliver x.world.blocks.length) x)
+      (txs.foldl (blockTxStepD bd x.world.blocks.length) x)
   | .disconnect => x.disconnectStep
   | .drop id => { x with world := { x.world with pool := x.world.poolDrop id } }
   | .rebroadcast id =>
     { x with store := x.store.rebroadcast x.world.missingInputs id }
+  | .author t =>
+    if x.knows t then x
+    else { x with store := x.store.swallow (x.store.recordUnminedE t) }
+  | .sendFail t .invalid => { x with store := x.store.remove t.id }
+  | .sendFail _ .retained => x
+  | .remove id => { x with store := x.store.remove id }
+  | .applyVerdict id missing =>
+    { x with store := x.store.rebroadcast (fun _ => missing) id }
+  | .missedDisconnect => { x with world := x.disconnectStep.world }
+
+/-- The first error the block path would hit: each valid, delivered block
+transaction runs the `Except` write (`Store.recordMinedE`) against the store
+the previous one produced. In Go an error aborts the batch, and the syncer
+retries the same block, so `some _` is a permanent stall. -/
+def blockErr (bd : Delivery) (h : Nat) : Sys → List Tx → Option Store.StoreErr
+  | _, [] => none
+  | x, c :: cs =>
+    let rest := blockErr bd h (x.blockTxStepD bd h c) cs
+    if x.world.acceptsBlockTx c && bd x c then
+      match x.store.recordMinedE c h with
+      | .error e => some e
+      | .ok _ => rest
+    else rest
+
+/-- One event under one delivery for both channels. -/
+def stepD (deliver : Delivery) (x : Sys) (ev : Event) : Sys :=
+  x.stepMB deliver deliver ev
 
 /-- One event under a rule's exact filter. -/
 abbrev step (rule : WatchRule) (owned : List Script) : Sys → Event → Sys :=

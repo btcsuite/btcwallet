@@ -74,6 +74,14 @@ def jEvent : Event → String
   | .disconnect => jObj [("kind", jStr "disconnect")]
   | .drop id => jObj [("kind", jStr "drop"), ("id", jNat id)]
   | .rebroadcast id => jObj [("kind", jStr "rebroadcast"), ("id", jNat id)]
+  | .author t => jObj [("kind", jStr "author"), ("tx", jTx t)]
+  | .sendOk t => jObj [("kind", jStr "sendOk"), ("tx", jTx t)]
+  | .sendFail t why => jObj [("kind", jStr "sendFail"), ("tx", jTx t),
+      ("why", jStr (match why with | .invalid => "invalid" | .retained => "retained"))]
+  | .remove id => jObj [("kind", jStr "remove"), ("id", jNat id)]
+  | .applyVerdict id m => jObj [("kind", jStr "applyVerdict"), ("id", jNat id),
+      ("missing", if m then "true" else "false")]
+  | .missedDisconnect => jObj [("kind", jStr "missedDisconnect")]
 
 def jStatus : Status → String
   | .pending => jStr "pending"
@@ -105,7 +113,8 @@ def deliveredBlock (deliver : Delivery) (h : Nat) :
     mine ++ deliveredBlock deliver h (x.blockTxStepD deliver h c) cs
 
 def delivered (deliver : Delivery) (x : Sys) : Event → List Nat
-  | .mempool t => if x.world.acceptsMempool t && deliver x t then [t.id] else []
+  | .mempool t | .sendOk t =>
+    if x.world.acceptsMempool t && deliver x t then [t.id] else []
   | .block txs => deliveredBlock deliver x.world.blocks.length x txs
   | _ => []
 

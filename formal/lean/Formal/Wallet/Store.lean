@@ -364,11 +364,129 @@ def rebroadcast (s : Store) (missing : Tx → Bool) (id : TxId) : Store :=
   | some r => if s.shouldInvalidate missing r then s.invalidate id else s
   | none => s
 
-/-- Disconnect the block at height `h`: its rows become unmined with their
-status kept (`trg_disconnect_transactions_before_block_delete`, sqlite
-migration 000006). Coinbase orphaning is out of scope. -/
+/-- Disconnect from height `h` up: every row confirmed at `h` or above
+becomes unmined with its status kept
+(`trg_disconnect_transactions_before_block_delete`, sqlite migration
+000006). `DisconnectBlockWithOps` (`txstore_common.go:1987`) removes every
+stored height from the proven fork up whose hash is not canonical, not just
+the notified block, so the removal is a range. In an in-order run no row
+sits above the tip, and the range is the tip block. Coinbase orphaning is
+out of scope. -/
 def disconnect (s : Store) (h : Nat) : Store :=
-  ⟨s.rows.map fun r => if r.block == some h then { r with block := none } else r⟩
+  ⟨s.rows.map fun r => if r.block.any (h ≤ ·) then { r with block := none } else r⟩
+
+/-! ## Writes that can fail (`CreateTxWithOps`, `DeleteUnminedTxWithOps`)
+
+The writes above return a store. The Go writes return an error as well, and
+what the caller does with it differs by path. On the mempool path
+`processMempoolTx` (`wallet/wallet_syncer.go:2616`) swallows
+`ErrTxAlreadyExists`, `ErrTxInputConflict` and `ErrTxInputInvalidParent`
+(`isStaleMempoolTxErr`, `:2643`), so a refused notice leaves the store as
+it was. On the block and scan-batch path the same errors abort the batch,
+and the syncer retries the same block: an error there is a permanent stall.
+The `E` variants below return `Except StoreErr Store` and follow
+`handleExistingCreateTx` (`txstore_common.go:1368`) branch by branch:
+
+* An unmined echo of a confirmed or terminal row returns nil unchanged.
+* A duplicate with the same block (or, unmined, the same live row) replays
+  `recordCreateTxEdges`, which reruns `validateCreateTxInputs` (`:1297`).
+* A confirmed observation of a row confirmed in a different block is
+  `ErrTxAlreadyExists` (`checkReuseCreateTx`, `:1057`).
+* A confirmed observation of an unmined row confirms it in place, then
+  replays the edges, so a confirmed conflict is `ErrTxInputConflict` on the
+  reuse path too.
+* A new row is validated (`invalidParent` only without a block), then
+  inserted.
+
+`Errors` proves that the plain writes are the swallowed form of the mempool
+variant, and that under the invariant the block variant never fails. -/
+
+/-- The store errors the writes can return. -/
+inductive StoreErr
+  /-- `ErrTxInputConflict`: a confirmed row already spends an input. -/
+  | inputConflict
+  /-- `ErrTxInputInvalidParent`: a recorded parent is ineligible. -/
+  | invalidParent
+  /-- `ErrTxAlreadyExists`: the row is confirmed in another block. -/
+  | alreadyExists
+  /-- `ErrTxNotFound`: no unmined live row with this id. -/
+  | notFound
+  /-- `ErrDeleteRequiresUnmined`: the row to delete is confirmed. -/
+  | requiresUnmined
+deriving DecidableEq, Repr
+
+/-- `validateCreateTxInputs`: the parent check applies only without a block,
+the confirmed-conflict check always. -/
+def validate (s : Store) (t : Tx) (mined : Bool) : Except StoreErr Unit :=
+  if !mined && s.invalidParent t then .error .invalidParent
+  else if s.confirmedConflict t then .error .inputConflict
+  else .ok ()
+
+/-- `CreateTx` of an unconfirmed observation, with its error. -/
+def recordUnminedE (s : Store) (t : Tx) : Except StoreErr Store :=
+  match s.find t.id with
+  | some r =>
+    if r.block.isSome || !r.status.isLive then .ok s
+    else (s.validate t false).map fun _ => s
+  | none =>
+    (s.validate t false).map fun _ => ⟨s.rows ++ [⟨t, .published, none⟩]⟩
+
+/-- The row of `t` confirmed in place at height `h`. -/
+def confirmInPlace (s : Store) (t : Tx) (h : Nat) : Store :=
+  ⟨s.rows.map fun x => if x.tx.id == t.id then
+    { x with status := .published, block := some h } else x⟩
+
+/-- `CreateTx` of a confirmed observation at height `h`, with its error.
+Heights stand for block identities: the model has one block per height. -/
+def recordMinedE (s : Store) (t : Tx) (h : Nat) : Except StoreErr Store :=
+  match s.find t.id with
+  | some r =>
+    if r.block.isSome then
+      if r.block == some h then
+        (s.validate t true).map fun _ => s.handleConflicts t
+      else .error .alreadyExists
+    else
+      let s' := s.confirmInPlace t h
+      (s'.validate t true).map fun _ => s'.handleConflicts t
+  | none =>
+    (s.validate t true).map fun _ =>
+      (⟨s.rows ++ [⟨t, .published, some h⟩]⟩ : Store).handleConflicts t
+
+/-- What the mempool path keeps: the new store, or the old one when the
+write failed (`isStaleMempoolTxErr`). -/
+def swallow (s : Store) : Except StoreErr Store → Store
+  | .ok s' => s'
+  | .error _ => s
+
+/-- The unmined descendants of `roots`, whatever their status, with fuel:
+`CollectDescendantTxIDs` over `ListTransactionsWithoutBlock`, as
+`DeleteUnminedTxWithOps` walks it. -/
+def unminedDescF : Nat → Store → List TxId → List TxId
+  | 0, _, ids => ids
+  | n + 1, s, ids =>
+    let next := (s.rows.filter fun r =>
+      r.block.isNone && !ids.contains r.tx.id &&
+        r.tx.ins.any fun op => ids.contains op.txid).map (·.tx.id)
+    if next.isEmpty then ids else unminedDescF n s (ids ++ next)
+
+/-- `DeleteUnminedTxWithOps`
+(`wallet/internal/db/txstore_deleteunminedtx_common.go:36`): the root must
+be an unmined row with a live status; it and every unmined descendant are
+hard-deleted, with the credits they created. Called by the broadcast
+cleanup (`deleteUnminedTx`, `wallet/tx_publisher.go:1020`) and by the user
+(`handleDeleteUnconfirmedTx`, `wallet/tx_writer.go:177`). -/
+def removeE (s : Store) (id : TxId) : Except StoreErr Store :=
+  match s.find id with
+  | some r =>
+    if r.block.isSome then .error .requiresUnmined
+    else if !r.status.isLive then .error .notFound
+    else
+      let gone := unminedDescF s.fuel s [id]
+      .ok ⟨s.rows.filter fun x => !gone.contains x.tx.id⟩
+  | none => .error .notFound
+
+/-- The delete as an event: a refused delete leaves the store unchanged. -/
+def remove (s : Store) (id : TxId) : Store := s.swallow (s.removeE id)
 
 /-! ## kvdb's unmined insert (branch `kvdb-stale-mempool`)
 

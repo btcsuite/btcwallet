@@ -174,7 +174,7 @@ spent on chain. The SQL store refuses it, and the syncer drops the error;
    when the block is mined: `Mine` stamps the notification with
    `r = c /\ watched` (`tla/syncer/SyncerLifecycle.tla:355`). In Lean the
    decision is the `Delivery` parameter of `Sys.stepD`
-   (`lean/Formal/Wallet/Run.lean:74`), and `ruleDelivery` is the exact
+   (`lean/Formal/Wallet/Run.lean:108`), and `ruleDelivery` is the exact
    filter `relevant owned (watchSet owned rule)`.
 2. **Publish to the subscription.** `chainEventStream.publish`
    (`chain/chain_events.go:845`) runs under `chainEventStream.mu` and
@@ -196,13 +196,13 @@ spent on chain. The SQL store refuses it, and the syncer drops the error;
    (`SyncerLifecycle.tla:252`) holds this step, marked by the comment
    "StoreApplyBlock" at `:258`, and `LearnC` (`:184`) records whether the
    delivered block carried `C`. The Lean step is `Sys.blockTxStepD`
-   (`Run.lean:104`), folded over the block in `Sys.stepD`.
+   (`Run.lean:138`), folded over the block in `Sys.stepMB`.
 5. **Apply a mempool transaction.** `processMempoolTx`
    (`wallet_syncer.go:2616`) calls `putTxNotifications` (`:1106`), and
    `isStaleMempoolTxErr` (`:2643`) swallows `ErrTxAlreadyExists`,
    `ErrTxInputConflict` and `ErrTxInputInvalidParent`. TLA+
    `StoreApplyMempoolTx` (`SyncerLifecycle.tla:169`) is this step; the
-   Lean step is `Sys.mempoolStepD` (`Run.lean:95`).
+   Lean step is `Sys.mempoolStepD` (`Run.lean:129`).
 6. **Catch up.** Outside live mode, `advanceChainSync`
    (`wallet_syncer.go:2189`) scans blocks and `putSyncBatch` (`:1350`)
    commits them with `ApplyScanBatch` (`:1391`). TLA+ `AdvScan`
@@ -217,8 +217,13 @@ spent on chain. The SQL store refuses it, and the syncer drops the error;
    `trg_disconnect_transactions_before_block_delete`
    (`wallet/internal/sql/sqlite/migrations/000006_transactions.up.sql:156`).
    TLA+ `ProcD` (`SyncerLifecycle.tla:243`) calls `StoreRewind` (`:201`);
-   Lean has `Sys.disconnectStep` (`Run.lean:127`) and `Store.disconnect`
-   (`lean/Formal/Wallet/Store.lean:370`).
+   Lean has `Sys.disconnectStep` (`Run.lean:161`) and `Store.disconnect`
+   (`lean/Formal/Wallet/Store.lean:375`), which unmines the height range
+   from the disconnected block up, as `disconnectStoredHistory` does. The
+   guards that return nil for a stale or still-canonical event
+   (`txstore_common.go:2000-2011`) have the Lean counterpart
+   `missedDisconnect`, a disconnect the store never applies; the block path
+   then fails (`missed_disconnect_stalls_block_path`).
 8. **Commit.** `Store.ApplyTxBatch`
    (`wallet/internal/db/sqlite/txstore_batch.go:16`) runs the whole batch
    in one database transaction and calls `ApplyBatchTxWithOps`
@@ -355,7 +360,11 @@ stateDiagram-v2
     PubU --> Fail: invalidate, #1631 verdict<br/>verdict_dead, rebroadcast_inv
     Repl --> Mined: checkReuseCreateTx reuse<br/>blockTxStepD_inv
     Fail --> Mined: checkReuseCreateTx reuse<br/>heal_on_confirm
-    Mined --> PubU: disconnect trigger<br/>disconnect_keeps_status
+    Mined --> PubU: disconnect trigger, height range<br/>disconnect_keeps_status
+    PubU --> [*]: DeleteUnminedTx root<br/>removeE
+    Pend --> [*]: DeleteUnminedTx root<br/>removeE
+    Repl --> [*]: DeleteUnminedTx descendant<br/>removeE
+    Fail --> [*]: DeleteUnminedTx descendant<br/>removeE
 ```
 
 Read the diagram with three rules it cannot show.
@@ -363,7 +372,14 @@ Read the diagram with three rules it cannot show.
 - **Confirmed rows are stable.** `Store.recordMined` (`Store.lean:325`) is
   a no-op on a row that already has a block, and `Store.handleConflicts`
   touches only unmined rows. `Inv0.conf` records that every mined row is
-  Published and on the chain.
+  Published and on the chain. Go's `recordMinedE` (`Store.lean:441`)
+  returns `ErrTxAlreadyExists` for a row confirmed in another block;
+  `recordMined_ok` (`lean/Formal/Wallet/Errors.lean:87`) shows that branch
+  and the reuse-path conflict check are unreachable while `Inv0.conf`
+  holds.
+- **Delete is a hard delete.** `removeE` (`Store.lean:478`) transcribes
+  `DeleteUnminedTxWithOps`: the root must be unmined with a live status,
+  and every unmined descendant goes with it whatever its status.
 - **A disconnect keeps every status.** The trigger clears `block_height`
   and keeps `tx_status` for non-coinbase rows
   (`000006_transactions.up.sql:166-171`). A row the disconnected block had
@@ -373,7 +389,7 @@ Read the diagram with three rules it cannot show.
   (`lean/Formal/Wallet/Reorg.lean:39`, `:48`) state this, and the traces
   `replacement_disconnected_payment_stays_replaced` and
   `replacement_disconnected_revived_spend_phantom`
-  (`lean/Formal/Wallet/Scenarios.lean:659`, `:696`) show the result. Go's
+  (`lean/Formal/Wallet/Scenarios.lean:660`, `:697`) show the result. Go's
   `invalidateRollbackDescendants` (`txstore_common.go:1919`) fails
   descendants of orphaned coinbase roots only, which Lean does not model.
 - **Reuse is unconditional.** `checkReuseCreateTx`
@@ -381,7 +397,7 @@ Read the diagram with three rules it cannot show.
   non-coinbase unmined row to Published, Replaced and Failed included
   (`:1087-1090`). Lean `recordMined` does the same. A Failed descendant of
   the reused row is not revisited; `parent_dropped_child_stays_failed_after_heal`
-  (`Scenarios.lean:573`) is that trace.
+  (`Scenarios.lean:574`) is that trace.
 
 Lean never creates Pending. Both Lean inserts write Published, so the
 Pending transitions are Go-only: a caller passes `TxStatusPending` to
@@ -502,16 +518,16 @@ flowchart TB
     cl --> rs
 ```
 
-`Inv0` (`lean/Formal/Wallet/StoreInv.lean:147`) is the part of the
+`Inv0` (`lean/Formal/Wallet/StoreInv.lean:150`) is the part of the
 invariant that holds under any delivery covering wallet credits. `Inv`
-(`:172`) adds `main`: an eligible unmined row on an owned branch has no
-confirmed conflict. That field needs `BranchDelivery` (`:118`), which is
+(`:175`) adds `main`: an eligible unmined row on an owned branch has no
+confirmed conflict. That field needs `BranchDelivery` (`:121`), which is
 why the block step needs it and the mempool step needs only
-`CreditDelivery` (`:114`). `runD_safe`
+`CreditDelivery` (`:117`). `runD_safe`
 (`lean/Formal/Wallet/Safety.lean:261`) takes three hypotheses:
 `BranchDelivery`, every event satisfying `Event.basic`
-(`lean/Formal/Wallet/BlockInv.lean:751`, which excludes `.disconnect` and
-`.rebroadcast`), and `Closed` (`Safety.lean:41`) on the final state.
+(`lean/Formal/Wallet/BlockInv.lean:752`, which excludes every event but
+mempool, block and drop), and `Closed` (`Safety.lean:41`) on the final state.
 `Closed` gives `OwnedLive` (`Safety.lean:208`) through
 `Inv.ownedLive_of_closed`; `OwnedLive` is the weaker hypothesis that
 `Inv0.utxos_safe` actually uses.
@@ -536,6 +552,9 @@ flowchart TB
     be["balance_eq_of_views<br/>needs equal spendable views"]
     uv["utxoValue_le<br/>uses Inv0.utxos_safe"]
     rg["disconnect_keeps_status,<br/>invalidParent_refuses,<br/>confirmedConflict_refuses"]
+    cf{{"Inv0.conf"}}
+    rmo["recordMined_ok<br/>block path never errors"]
+    rus["recordUnmined_swallow"]
 
     pp --> vd --> ri
     ii --> ri --> sr
@@ -543,6 +562,7 @@ flowchart TB
     bd --> hoc
     nd --> be
     ol --> uv
+    cf --> rmo
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the

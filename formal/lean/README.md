@@ -3,10 +3,10 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 17 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 19 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
-  theorem, the #1631 rebroadcast results, and 27 scenario theorems about
+  theorem, the #1631 rebroadcast results, and 28 scenario theorems about
   #1620, #1631 and #1632.
 * **Migration** (`Formal/Migration/`, 6 Lean files): fingerprint and
   account-number storage across releases, the importer mapping, and the
@@ -25,8 +25,7 @@ code and have not written much Lean.
 Build from this directory with `lake build`. The toolchain is pinned in
 `lean-toolchain` (`leanprover/lean4:v4.36.0`) and the project uses Lean core
 only, with no Mathlib. The build reports `Build completed successfully (70
-jobs)` with no `sorry` and one linter warning, an unused `simp` argument at
-`Formal/Wallet/Safety.lean:63`.
+jobs)` with no `sorry` and no linter warnings.
 
 Contents:
 
@@ -144,7 +143,7 @@ theorem is about the set before that filter, which is a superset.
 
 ### Transactions (`Formal/Wallet/Basic.lean`)
 
-`Formal/Wallet/Basic.lean:47-65`
+`Formal/Wallet/Basic.lean:53-71`
 
 ```lean
 structure OutPoint where
@@ -180,7 +179,7 @@ computation.
 
 Two transactions conflict when they are different and share an input:
 
-`Formal/Wallet/Basic.lean:79-81`
+`Formal/Wallet/Basic.lean:85-87`
 
 ```lean
 /-- Two distinct transactions conflict when they spend a common outpoint. -/
@@ -195,7 +194,7 @@ writes the same guard as `claim.tx_id != other.tx_id`.
 
 The wallet's outputs are found by script:
 
-`Formal/Wallet/Basic.lean:83-88`
+`Formal/Wallet/Basic.lean:89-94`
 
 ```lean
 /-- The outpoints created by `t` whose script is in `owned`. -/
@@ -404,7 +403,7 @@ invariant field `rowIds`), which stands for `uidx_transactions_hash`
 
 ### Events and the step function (`Formal/Wallet/Run.lean`)
 
-`Formal/Wallet/Run.lean:46-63`
+`Formal/Wallet/Run.lean:67-97`
 
 ```lean
 inductive Event
@@ -418,6 +417,19 @@ inductive Event
   | drop (id : TxId)
   /-- The rebroadcast pass judges unmined row `id` (#1631). -/
   | rebroadcast (id : TxId)
+  /-- The wallet records its own transaction before sending it. -/
+  | author (t : Tx)
+  /-- The backend accepts the wallet's send of `t`. -/
+  | sendOk (t : Tx)
+  /-- The backend refuses the wallet's send of `t`. -/
+  | sendFail (t : Tx) (why : SendFail)
+  /-- `DeleteUnminedTx` on row `id`: the broadcast cleanup or the user. -/
+  | remove (id : TxId)
+  /-- The second half of a rebroadcast: a verdict computed earlier is
+  applied to row `id` now. -/
+  | applyVerdict (id : TxId) (missing : Bool)
+  /-- The tip block disconnects, and the store is not told. -/
+  | missedDisconnect
 deriving DecidableEq, Repr
 
 /-- World plus store. -/
@@ -431,7 +443,7 @@ The step function updates the world on every valid event and writes the
 store only for what the backend delivers. Which transactions are delivered
 is a parameter:
 
-`Formal/Wallet/Run.lean:73-78`
+`Formal/Wallet/Run.lean:107-112`
 
 ```lean
 /-- Which transactions the backend delivers to the syncer in a state. -/
@@ -449,7 +461,7 @@ than the filter asks for (`filterTx` at `chain/bitcoind_client.go:1363`
 delivers a previously seen mempool transaction again when it confirms), or
 about neutrino, which matches scripts.
 
-`Formal/Wallet/Run.lean:93-110`
+`Formal/Wallet/Run.lean:127-144`
 
 ```lean
 /-- Accept one mempool transaction: the world records it, and the store
@@ -475,19 +487,53 @@ def blockTxStepD (deliver : Delivery) (h : Nat) (x : Sys) (c : Tx) : Sys :=
 Delivery is evaluated against the system just before the transaction is
 applied, which models the syncer reading its watch set, then recording.
 
-`Formal/Wallet/Run.lean:141-150`
+`Formal/Wallet/Run.lean:175-218`
 
 ```lean
-/-- One event under a delivery. -/
-def stepD (deliver : Delivery) (x : Sys) : Event → Sys
-  | .mempool t => x.mempoolStepD deliver t
+/-- The backend already has `t`: `checkMempool` reports it known or
+confirmed, and `broadcastTx` returns without recording. -/
+def knows (x : Sys) (t : Tx) : Bool :=
+  x.world.pool.any (·.id == t.id) || x.world.confirmed t.id
+
+/-- One event, with separate deliveries for mempool notifications (`md`)
+and block transactions (`bd`). The backend pushes the two through
+different channels, and `Exact` assumes nothing about the first. -/
+def stepMB (md bd : Delivery) (x : Sys) : Event → Sys
+  | .mempool t | .sendOk t => x.mempoolStepD md t
   | .block txs =>
     addBlockSize x.world.chain.length
-      (txs.foldl (blockTxStepD deliver x.world.blocks.length) x)
+      (txs.foldl (blockTxStepD bd x.world.blocks.length) x)
   | .disconnect => x.disconnectStep
   | .drop id => { x with world := { x.world with pool := x.world.poolDrop id } }
   | .rebroadcast id =>
     { x with store := x.store.rebroadcast x.world.missingInputs id }
+  | .author t =>
+    if x.knows t then x
+    else { x with store := x.store.swallow (x.store.recordUnminedE t) }
+  | .sendFail t .invalid => { x with store := x.store.remove t.id }
+  | .sendFail _ .retained => x
+  | .remove id => { x with store := x.store.remove id }
+  | .applyVerdict id missing =>
+    { x with store := x.store.rebroadcast (fun _ => missing) id }
+  | .missedDisconnect => { x with world := x.disconnectStep.world }
+
+/-- The first error the block path would hit: each valid, delivered block
+transaction runs the `Except` write (`Store.recordMinedE`) against the store
+the previous one produced. In Go an error aborts the batch, and the syncer
+retries the same block, so `some _` is a permanent stall. -/
+def blockErr (bd : Delivery) (h : Nat) : Sys → List Tx → Option Store.StoreErr
+  | _, [] => none
+  | x, c :: cs =>
+    let rest := blockErr bd h (x.blockTxStepD bd h c) cs
+    if x.world.acceptsBlockTx c && bd x c then
+      match x.store.recordMinedE c h with
+      | .error e => some e
+      | .ok _ => rest
+    else rest
+
+/-- One event under one delivery for both channels. -/
+def stepD (deliver : Delivery) (x : Sys) (ev : Event) : Sys :=
+  x.stepMB deliver deliver ev
 ```
 
 A block is a left fold of `blockTxStepD` over its transactions, so each
@@ -498,7 +544,7 @@ under `ruleDelivery rule owned` from the empty system.
 
 The comparisons between store and spec:
 
-`Formal/Wallet/Run.lean:174-193`
+`Formal/Wallet/Run.lean:242-261`
 
 ```lean
 /-- The store agrees with the spec on both views: the wallet coins
@@ -927,6 +973,36 @@ def rebroadcast (s : Store) (missing : Tx → Bool) (id : TxId) : Store :=
   | none => s
 ```
 
+Each write also has an `Except`-valued transcription that returns the Go
+error, following `handleExistingCreateTx` (`txstore_common.go:1368`) branch
+by branch. The confirmed one:
+
+`Formal/Wallet/Store.lean:441-453`
+
+```lean
+def recordMinedE (s : Store) (t : Tx) (h : Nat) : Except StoreErr Store :=
+  match s.find t.id with
+  | some r =>
+    if r.block.isSome then
+      if r.block == some h then
+        (s.validate t true).map fun _ => s.handleConflicts t
+      else .error .alreadyExists
+    else
+      let s' := s.confirmInPlace t h
+      (s'.validate t true).map fun _ => s'.handleConflicts t
+  | none =>
+    (s.validate t true).map fun _ =>
+      (⟨s.rows ++ [⟨t, .published, some h⟩]⟩ : Store).handleConflicts t
+```
+
+It differs from `recordMined` in two places. A row already confirmed in
+another block is `ErrTxAlreadyExists` rather than a no-op, and the reuse
+path replays `validateCreateTxInputs` after confirming in place, so a
+confirmed conflict is `ErrTxInputConflict` there too. `recordUnminedE` is
+the mempool counterpart, `removeE` transcribes `DeleteUnminedTxWithOps`
+(`txstore_deleteunminedtx_common.go:36`), and `swallow` is what the mempool
+path keeps after an error. Section 7 shows when the two forms agree.
+
 The kvdb store is modelled only for late notices: its unmined insert
 (`recordUnminedKvdb` in `Formal/Wallet/Store.lean`) refuses a
 transaction only when an input is a confirmed wallet credit that a confirmed
@@ -967,7 +1043,7 @@ Script 1 is the wallet's, 2 the payer's, 3 a third party's.
 
 ### Example 1: the replaced payment on master (#1620)
 
-`Formal/Wallet/Scenarios.lean:72-83`
+`Formal/Wallet/Scenarios.lean:73-84`
 
 ```lean
 /-- tx2: the replacement that pays the payer back. -/
@@ -1013,7 +1089,7 @@ input-watching rules.
 
 ### Example 2: depth 1 misses a recorded parent (U3)
 
-`Formal/Wallet/Scenarios.lean:403-427`
+`Formal/Wallet/Scenarios.lean:404-428`
 
 ```lean
 /-- The first payment. -/
@@ -1080,7 +1156,7 @@ forbids.
 
 ### Example 3: a rebroadcast verdict that is wrong, then heals
 
-`Formal/Wallet/Scenarios.lean:494-510`
+`Formal/Wallet/Scenarios.lean:495-511`
 
 ```lean
 /-- The foreign unconfirmed parent. -/
@@ -1159,7 +1235,7 @@ shows the failure mode: a literal like 2^31 next to a free variable makes
 the kernel unfold `Nat.sub` one unit at a time, and `Formal/Migration/Basic.lean`
 seals such constants behind `opaque` to avoid it (section 8).
 
-The whole of `Scenarios.lean`, 27 theorems over all rules, elaborates in
+The whole of `Scenarios.lean`, 28 theorems over all rules, elaborates in
 about 1.7 seconds. The largest single declaration takes about 0.6 seconds
 of kernel checking. `native_decide` would be faster still, but it trusts the
 compiler (`Lean.ofReduceBool`), and the tree does not use it.
@@ -1357,7 +1433,7 @@ restates it for the proofs).
 
 ### The store invariant: `Inv0` and `Inv`
 
-`Formal/Wallet/StoreInv.lean:146-174`
+`Formal/Wallet/StoreInv.lean:149-177`
 
 ```lean
 /-- The store invariant that holds under every rule. -/
@@ -1573,7 +1649,7 @@ statements, then `obtain` destructures them.
 
 `handleConflicts_inv` has this signature:
 
-`Formal/Wallet/BlockInv.lean:218-225`
+`Formal/Wallet/BlockInv.lean:219-226`
 
 ```lean
 /-- After `c` is recorded as a confirmed row (store `s1`), handling its
@@ -1589,7 +1665,7 @@ theorem handleConflicts_inv {w' : World} {s1 : Store} {c : Tx}
 The whole block-transaction step then splits on the same cases the Go code
 does:
 
-`Formal/Wallet/BlockInv.lean:698-736`
+`Formal/Wallet/BlockInv.lean:699-737`
 
 ```lean
 theorem blockTxStepD_inv {deliver : Delivery} (hD : BranchDelivery owned deliver)
@@ -1652,7 +1728,7 @@ rewriting.
 
 ### Lifting to runs
 
-`Formal/Wallet/BlockInv.lean:755-784`
+`Formal/Wallet/BlockInv.lean:756-784`
 
 ```lean
 /-- One basic event preserves the invariant. -/
@@ -1663,13 +1739,12 @@ theorem stepD_inv {deliver : Delivery} (hD : BranchDelivery owned deliver)
   | mempool t => exact mempoolStepD_inv hD.credit h t
   | block txs =>
     have := blockStepD_inv hD x.world.blocks.length txs x h
-    simp only [Sys.stepD, Sys.addBlockSize]
+    simp only [Sys.stepD, Sys.stepMB, Sys.addBlockSize]
     exact Inv.congr_world (w := (txs.foldl (Sys.blockTxStepD deliver x.world.blocks.length) x).world) rfl rfl this
   | drop id =>
-    simp only [Sys.stepD]
+    simp only [Sys.stepD, Sys.stepMB]
     exact Inv.congr_world (w := x.world) rfl rfl h
-  | disconnect => cases hev
-  | rebroadcast _ => cases hev
+  | _ => cases hev
 
 /-- Every trace of basic events preserves the invariant, from any system
 that satisfies it. -/
@@ -1826,7 +1901,7 @@ transaction spending a confirmed coin twice is ignored.
 
 ### `CreditDelivery`
 
-`Formal/Wallet/StoreInv.lean:112-119`
+`Formal/Wallet/StoreInv.lean:115-122`
 
 ```lean
 /-- A delivery covers the credit arm: every transaction that pays an owned
@@ -2114,8 +2189,45 @@ live again in the spec, which breaks the `dead` field of `Inv0`. That is why
   revived spend spends is listed, a phantom, until either side confirms.
   This is the one way a reorg makes the store overstate.
 
+`Store.disconnect h` unmines every row confirmed at height `h` or above, not
+only at `h`: `DisconnectBlockWithOps` (`txstore_common.go:1987`) removes
+every stored height from the proven fork up whose hash is not canonical.
+In an in-order run no row sits above the tip, so the range is the tip block,
+and the vectors are unchanged by the range form.
+
 Not proved: a convergence theorem after a reorg, or an invariant weaker
 than `Inv0` that survives a disconnect.
+
+### Store errors and the stall (`Errors.lean`)
+
+On the mempool path the syncer swallows `ErrTxAlreadyExists`,
+`ErrTxInputConflict` and `ErrTxInputInvalidParent` (`isStaleMempoolTxErr`,
+`wallet/wallet_syncer.go:2643`). On the block path the same errors abort the
+batch, and the syncer retries the same block, so any error there is a
+permanent stall. Two theorems relate the `Except` writes to the plain ones:
+
+* `recordUnmined_swallow`: `recordUnmined` is exactly
+  `swallow (recordUnminedE t)`.
+* `recordMined_ok`: if every confirmed row is on the chain (`Inv0.conf`) and
+  the block transaction is valid, `recordMinedE` returns `.ok` with
+  `recordMined`'s result. A valid block transaction spends only unspent
+  confirmed outputs, so no confirmed row conflicts it, and it cannot
+  already have a confirmed row. `Inv0.recordMined_ok` is the same under
+  `Inv0`.
+
+The hypothesis is the point. `missed_disconnect_stalls_block_path`
+(`Scenarios.lean`, section 8) runs a disconnect that reaches the world and
+not the store (`missedDisconnect`), which is what a stale-guarded or lost
+notification would do. The store keeps tx1 confirmed at a height the chain
+no longer has. A new block whose replacement of tx1 pays the wallet then
+fails with `inputConflict`, and re-mining tx1 one block later fails with
+`alreadyExists` (in Go the block write itself fails first, with
+`ErrBlockMismatch`). A disconnect that does reach the store, at any height
+at or below the orphan, unmines it through the range removal and the store
+agrees with the spec again. The Go guards in `DisconnectBlockWithOps` skip
+only events whose block the store does not hold or that are still
+canonical, so this trace needs an upstream fault; it is not a Go bug on its
+own.
 
 ### Late mempool notices
 
@@ -2287,12 +2399,13 @@ dropped (`mapAccount_drops`, `mapLeases_observable`), where it fails
 `sql_label_not_kv` the other). The import is modelled as upserts into a
 table seen as a function from key to row:
 
-`Formal/Migration/Mapping.lean:348-353`
+`Formal/Migration/Mapping.lean:349-355`
 
 ```lean
-/-- Import a list of records. Later records are applied last, so on a
-duplicate key the first one in the list wins here; kvdb keys are unique, which
-`resume_from_cursor` assumes. -/
+/-- Import a list of records. The list is applied from its end, so the head
+is written last and on a duplicate key the first record in the list wins
+(`importAll_apply`); kvdb keys are unique, which `resume_from_cursor`
+assumes. -/
 def importAll {α β : Type} (key : α → Nat) (f : α → β) : List α → Table β → Table β
   | [], t => t
   | a :: as, t => upsert key f a (importAll key f as t)
@@ -2602,6 +2715,8 @@ See `../README.md` for the full list. For the Lean models:
 * Reorgs are covered by traces (`Formal/Wallet/Reorg.lean`), not by a
   general convergence theorem, and `Inv0.dead` does not survive a
   disconnect.
+* The block-path stall needs a confirmed row off the chain; no theorem yet
+  shows `Inv0.conf` survives every disconnect.
 * `creditsOnly` (master's rule) has no run-level theorem, and no theorem
   proves the block step under `CreditDelivery` alone. The kvdb model covers
   the insert check and the coin view, not hard delete.
@@ -2632,9 +2747,9 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `World.find_of_mem` | With unique ids, looking up a world transaction's id returns it. | 103 |
 | `World.liveF_stable` | In an ordered world any fuel above the id gives the same `liveF` answer. | 112 |
 | `World.live_unfold` | `live` satisfies its one-step defining equation, with `live` on the parents. | 136 |
-| `Store.find_spec` | A successful store lookup returns a row with that id. | 172 |
-| `Store.find_none` | A failed store lookup means no row has that id. | 178 |
-| `Store.find_of_mem` | With unique ids, looking up a row's id returns that row. | 184 |
+| `Store.find_spec` | A successful store lookup returns a row with that id. | 91 |
+| `Store.find_none` | A failed store lookup means no row has that id. | 97 |
+| `Store.find_of_mem` | With unique ids, looking up a row's id returns that row. | 103 |
 | `Store.badAncF_stable` | In an ordered store any fuel above the id gives the same `badAncF` answer. | 193 |
 | `Store.bad_unfold` | `bad` satisfies the one-step equation of the `eligible_transactions` walk. | 220 |
 | `Store.eligible_eq` | `eligible` is "live status, and confirmed or not `bad`" (by `rfl`). | 242 |
@@ -2680,29 +2795,29 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 
 | Theorem | Meaning | Line |
 |---|---|---|
-| `Store.confirmedConflict_iff` | Propositional form of `confirmedConflict`. | 38 |
-| `Store.mem_eligibleRows` | Membership in `eligibleRows`. | 42 |
-| `Store.mem_ownedUnmined` | Membership in `ownedUnmined`: an eligible unmined row that owns something. | 46 |
-| `Store.onOwnedBranch_iff` | `onOwnedBranch` iff some owned unmined row's ancestor walk contains a row with the same id. | 51 |
-| `Store.mem_foreignArm` | Membership in `foreignArm` for a claimant predicate. | 56 |
-| `Store.mem_creditArm` | Membership in `creditArm`: an owned output of an eligible row that no confirmed row spends. | 62 |
-| `covers_ownedBranch` | The owned-branch rule covers `branchArm` (it is `branchArm`). | 89 |
-| `covers_allUnmined` | The #1632 rule covers `branchArm`. | 92 |
-| `covers_ownedBranchConflicts` | The owned-branch-plus-conflicters rule covers `branchArm`. | 102 |
-| `relevant_mono` | `relevant` is monotone in the watched outpoint list. | 121 |
-| `BranchDelivery.credit` | `BranchDelivery` implies `CreditDelivery`. | 129 |
-| `ruleDelivery_branch` | A rule that covers branches gives a `BranchDelivery` exact filter. | 133 |
-| `ruleDelivery_credit` | Every rule's exact filter is a `CreditDelivery`. | 137 |
-| `inv_empty` | The empty world and empty store satisfy `Inv`. | 176 |
-| `Inv0.ordered` | Under `Inv0` the store is topologically ordered. | 188 |
-| `Inv0.ins_lt` | Under `Inv0` every input of a row names a smaller id. | 191 |
-| `Inv0.find_world` | Under `Inv0` a recorded row's transaction is the world's transaction with that id. | 195 |
-| `Inv0.not_bad_of_confirmed` | Under `Inv0` a confirmed row is never `bad`. | 201 |
-| `Inv0.dead_of_not_eligible` | Under `Inv0` an ineligible row is dead in the spec (induction on an id bound). | 210 |
-| `Inv0.dead_of_not_eligible'` | `dead_of_not_eligible` for a single row. | 258 |
-| `Inv0.creditArm_of_live_spender` | A wallet coin spent by a live unconfirmed transaction is in the credit arm. | 264 |
-| `Inv0.live_unminedAnc` | Every unmined ancestor row of a live row is live. | 289 |
-| `Inv0.mem_unminedAnc_rows` | Every row of an unmined ancestor walk is a store row. | 305 |
+| `Store.confirmedConflict_iff` | Propositional form of `confirmedConflict`. | 41 |
+| `Store.mem_eligibleRows` | Membership in `eligibleRows`. | 45 |
+| `Store.mem_ownedUnmined` | Membership in `ownedUnmined`: an eligible unmined row that owns something. | 49 |
+| `Store.onOwnedBranch_iff` | `onOwnedBranch` iff some owned unmined row's ancestor walk contains a row with the same id. | 54 |
+| `Store.mem_foreignArm` | Membership in `foreignArm` for a claimant predicate. | 59 |
+| `Store.mem_creditArm` | Membership in `creditArm`: an owned output of an eligible row that no confirmed row spends. | 65 |
+| `covers_ownedBranch` | The owned-branch rule covers `branchArm` (it is `branchArm`). | 92 |
+| `covers_allUnmined` | The #1632 rule covers `branchArm`. | 95 |
+| `covers_ownedBranchConflicts` | The owned-branch-plus-conflicters rule covers `branchArm`. | 105 |
+| `relevant_mono` | `relevant` is monotone in the watched outpoint list. | 124 |
+| `BranchDelivery.credit` | `BranchDelivery` implies `CreditDelivery`. | 132 |
+| `ruleDelivery_branch` | A rule that covers branches gives a `BranchDelivery` exact filter. | 136 |
+| `ruleDelivery_credit` | Every rule's exact filter is a `CreditDelivery`. | 140 |
+| `inv_empty` | The empty world and empty store satisfy `Inv`. | 179 |
+| `Inv0.ordered` | Under `Inv0` the store is topologically ordered. | 191 |
+| `Inv0.ins_lt` | Under `Inv0` every input of a row names a smaller id. | 194 |
+| `Inv0.find_world` | Under `Inv0` a recorded row's transaction is the world's transaction with that id. | 198 |
+| `Inv0.not_bad_of_confirmed` | Under `Inv0` a confirmed row is never `bad`. | 204 |
+| `Inv0.dead_of_not_eligible` | Under `Inv0` an ineligible row is dead in the spec (induction on an id bound). | 213 |
+| `Inv0.dead_of_not_eligible'` | `dead_of_not_eligible` for a single row. | 261 |
+| `Inv0.creditArm_of_live_spender` | A wallet coin spent by a live unconfirmed transaction is in the credit arm. | 267 |
+| `Inv0.live_unminedAnc` | Every unmined ancestor row of a live row is live. | 292 |
+| `Inv0.mem_unminedAnc_rows` | Every row of an unmined ancestor walk is a store row. | 308 |
 
 ### `Formal/Wallet/MempoolStep.lean` (15)
 
@@ -2766,22 +2881,22 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 |---|---|---|
 | `Inv0.branchArm_of_branch` | Every input of an eligible unmined owned-branch row is in `branchArm`. | 44 |
 | `rows_addChain` | After `addChain c` every row's transaction is still in the world. | 108 |
-| `dead_addChain` | A world transaction dead before a block transaction is dead after it. | 114 |
-| `blockTx_not_delivered` | The block step preserves `Inv` when the backend does not deliver `c`. | 123 |
-| `descendantsF_sub` | The descendant walk contains its start ids. | 206 |
-| `handleConflicts_inv` | After `c`'s row is written (a weakening with only `c.id` newly confirmed), the conflict pass yields a store satisfying `Inv`. | 220 |
-| `Tx.paysOwned_of_mem` | A transaction with an owned outpoint pays an owned script. | 364 |
-| `same_id_of_accepts` | A world transaction with the id of an accepted block transaction is that transaction. | 372 |
-| `recordMined_existing` | `recordMined` on an existing unmined row is `mapRows (confirmRow ..)` then `handleConflicts`. | 383 |
-| `recordMined_new` | `recordMined` of a new transaction without a confirmed conflict is a push then `handleConflicts`. | 391 |
-| `confirm_existing` | Case E: confirming an existing unmined row in place gives `Inv0` in the new world and a weakening. | 400 |
-| `no_spender_of_new` | Case N: no world transaction spends an owned output of a block transaction that has no row. | 527 |
-| `confirm_new` | Case N: pushing a confirmed row for `c` gives `Inv0` in the new world and a weakening. | 542 |
-| `liveF_congr` | `liveF` depends only on the chain and the seen set. | 658 |
-| `Inv.congr_world` | `Inv` depends only on the chain and the seen set, not on `pool` or `blocks`. | 669 |
-| `blockTxStepD_inv` | One valid block transaction preserves `Inv` under any `BranchDelivery`. | 698 |
-| `blockStepD_inv` | A whole block (a fold of block transactions) preserves `Inv`. | 739 |
-| `stepD_inv` | One mempool, block or drop event preserves `Inv` under any `BranchDelivery`. | 756 |
+| `dead_addChain` | A world transaction dead before a block transaction is dead after it. | 115 |
+| `blockTx_not_delivered` | The block step preserves `Inv` when the backend does not deliver `c`. | 124 |
+| `descendantsF_sub` | The descendant walk contains its start ids. | 207 |
+| `handleConflicts_inv` | After `c`'s row is written (a weakening with only `c.id` newly confirmed), the conflict pass yields a store satisfying `Inv`. | 221 |
+| `Tx.paysOwned_of_mem` | A transaction with an owned outpoint pays an owned script. | 365 |
+| `same_id_of_accepts` | A world transaction with the id of an accepted block transaction is that transaction. | 373 |
+| `recordMined_existing` | `recordMined` on an existing unmined row is `mapRows (confirmRow ..)` then `handleConflicts`. | 384 |
+| `recordMined_new` | `recordMined` of a new transaction without a confirmed conflict is a push then `handleConflicts`. | 392 |
+| `confirm_existing` | Case E: confirming an existing unmined row in place gives `Inv0` in the new world and a weakening. | 401 |
+| `no_spender_of_new` | Case N: no world transaction spends an owned output of a block transaction that has no row. | 528 |
+| `confirm_new` | Case N: pushing a confirmed row for `c` gives `Inv0` in the new world and a weakening. | 543 |
+| `liveF_congr` | `liveF` depends only on the chain and the seen set. | 659 |
+| `Inv.congr_world` | `Inv` depends only on the chain and the seen set, not on `pool` or `blocks`. | 670 |
+| `blockTxStepD_inv` | One valid block transaction preserves `Inv` under any `BranchDelivery`. | 699 |
+| `blockStepD_inv` | A whole block (a fold of block transactions) preserves `Inv`. | 740 |
+| `stepD_inv` | One mempool, block or drop event preserves `Inv` under any `BranchDelivery`. | 757 |
 | `runD_inv` | Every trace of basic events preserves `Inv` from any state that has it. | 773 |
 | `run_inv` | `Inv` holds after every basic trace from empty, under every rule that covers branches. | 788 |
 
@@ -2843,37 +2958,48 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `invalidParent_refuses` | A new transaction spending an output of an ineligible recorded row is refused (`has_invalid_parent`). | 48 |
 | `confirmedConflict_refuses` | A new transaction that conflicts a recorded confirmed row is refused. | 67 |
 
-### `Formal/Wallet/Scenarios.lean` (27)
+### `Formal/Wallet/Errors.lean` (5)
 
 | Theorem | Meaning | Line |
 |---|---|---|
-| `Scenarios.replaced_payment_confirms_master_phantom` | #1620 on master: after the replacement confirms, the store lists `2:0` and the spec lists nothing. | 80 |
-| `Scenarios.replaced_payment_confirms_input_watch_exact` | The same trace under the four input-watching rules agrees with the spec. | 88 |
-| `Scenarios.replacement_in_mempool_master_overselects` | Before the replacement confirms, master has no phantom but oversells the contested `2:0`; depth 1 agrees. | 98 |
-| `Scenarios.replacement_first_every_rule_overselects` | When the replacement arrives first, every rule oversells `2:0` and none lists a phantom. | 119 |
-| `Scenarios.rbf_cascade_grows_only_1632` | An 8-hop foreign RBF cascade grows #1632 to 9 rows and 10 watched outpoints; the other rules stay at 1 to 3. | 166 |
-| `Scenarios.rbf_cascade_20_hops` | At 20 hops #1632 holds 21 rows and watches 22 outpoints; the owned rules stay at 2 or 3 rows. | 179 |
-| `Scenarios.rbf_cascade_all_exact` | The 8-hop cascade agrees with the spec under every input-watching rule. | 190 |
-| `Scenarios.rbf_cascade_confirms_1632_keeps_foreign_rows` | After the last hop confirms, #1632 keeps ids 2 and 11 to 16 eligible, owned branches keep 2 and 11; both agree with the spec. | 213 |
-| `Scenarios.payer_rbf_chain_grows_all_rules_equally` | A payer that replaces its own payment 20 times grows depth 1, owned branches and #1632 equally (20 rows, 41 outpoints). | 239 |
-| `Scenarios.conflicter_dies_by_other_input_depth1_understates` | A conflicter that dies through its other input: #1632 and owned-branch-conflicters exact; depth 1 and owned branches understate. | 276 |
-| `Scenarios.conflicter_dies_by_other_input_verdict_heals` | A #1631 verdict on that conflicter makes depth 1 exact. | 290 |
-| `Scenarios.two_hop_residue_all_exact` | A two-hop residue that stays live agrees with the spec under every input-watching rule. | 314 |
-| `Scenarios.conflicter_parent_dies_all_understate` | A conflicter that dies through a foreign unconfirmed parent: every input-watching rule understates. | 345 |
-| `Scenarios.payment_parent_dies_all_overstate` | A payment that dies through a foreign unconfirmed parent: every rule lists a phantom; the #1631 verdict heals depth 1. | 379 |
-| `Scenarios.owned_parent_dies_depth1_overstates` | U3: depth 1 overstates when an owned row's recorded non-owned parent dies; the branch rules and #1632 are exact. | 421 |
-| `Scenarios.owned_parent_dies_verdict_on_parent_heals` | The verdict on the dead parent `d1` heals depth 1 (the guard skips the child). | 432 |
-| `Scenarios.unrecorded_parent_dies_owned_branch_overstates` | Owned branches overstate when an unrecorded parent dies; #1632 is exact by luck; a verdict heals owned branches. | 468 |
-| `Scenarios.parent_dropped_verdict_fails_payment_then_confirm_heals` | A verdict after the backend dropped a live parent fails a live payment; its confirmation heals the row. | 504 |
-| `Scenarios.parent_dropped_verdict_frees_spent_coin` | A wrong verdict frees a wallet coin the live joint transaction spends: a phantom under owned branches and #1632. | 540 |
-| `Scenarios.parent_dropped_child_stays_failed_after_heal` | After a wrong verdict, the parent's confirmation does not revive a Failed wallet child; its own confirmation does. | 573 |
-| `Scenarios.recorded_parent_guard_keeps_phantom` | The guard skips a dead child of a live recorded unconfirmed parent: a phantom until the parent confirms. | 620 |
-| `Scenarios.replacement_disconnected_payment_stays_replaced` | A disconnect leaves a revived payment Replaced: its coin is hidden, its child refused; confirmation heals. | 659 |
-| `Scenarios.replacement_disconnected_revived_spend_phantom` | A disconnect revives a spend the store marked Replaced: the wallet coin it spends is a phantom until either side confirms. | 696 |
-| `Scenarios.late_notice_own_spend_both_refuse` | A late notice for the wallet's own bumped spend is refused by both SQL and kvdb. | 753 |
-| `Scenarios.late_notice_bumped_payment_kvdb_phantom` | A late notice for a bumped incoming payment: SQL refuses it, kvdb lists the dead `2:0`; a verdict clears kvdb. | 779 |
-| `Scenarios.late_notice_unseen_killer_both_phantom` | A late notice whose killer was never delivered: SQL and kvdb both list the dead `160:0`; a verdict clears SQL. | 809 |
-| `Scenarios.double_spend_block_tx_rejected` | A block transaction that double-spends a confirmed coin is rejected at ingest. | 832 |
+| `recordUnmined_swallow` | The plain unconfirmed write is the swallowed `Except` write. | 30 |
+| `no_confirmed_conflict` | If confirmed rows are on the chain, none conflicts a valid block transaction. | 54 |
+| `no_confirmed_conflict_confirmInPlace` | The same after confirming the row of the block transaction in place. | 69 |
+| `recordMined_ok` | If confirmed rows are on the chain, the block write of a valid transaction succeeds with `recordMined`'s result. | 87 |
+| `Inv0.recordMined_ok` | The same under `Inv0`. | 110 |
+
+### `Formal/Wallet/Scenarios.lean` (28)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `Scenarios.replaced_payment_confirms_master_phantom` | #1620 on master: after the replacement confirms, the store lists `2:0` and the spec lists nothing. | 81 |
+| `Scenarios.replaced_payment_confirms_input_watch_exact` | The same trace under the four input-watching rules agrees with the spec. | 89 |
+| `Scenarios.replacement_in_mempool_master_overselects` | Before the replacement confirms, master has no phantom but oversells the contested `2:0`; depth 1 agrees. | 99 |
+| `Scenarios.replacement_first_every_rule_overselects` | When the replacement arrives first, every rule oversells `2:0` and none lists a phantom. | 120 |
+| `Scenarios.rbf_cascade_grows_only_1632` | An 8-hop foreign RBF cascade grows #1632 to 9 rows and 10 watched outpoints; the other rules stay at 1 to 3. | 167 |
+| `Scenarios.rbf_cascade_20_hops` | At 20 hops #1632 holds 21 rows and watches 22 outpoints; the owned rules stay at 2 or 3 rows. | 180 |
+| `Scenarios.rbf_cascade_all_exact` | The 8-hop cascade agrees with the spec under every input-watching rule. | 191 |
+| `Scenarios.rbf_cascade_confirms_1632_keeps_foreign_rows` | After the last hop confirms, #1632 keeps ids 2 and 11 to 16 eligible, owned branches keep 2 and 11; both agree with the spec. | 214 |
+| `Scenarios.payer_rbf_chain_grows_all_rules_equally` | A payer that replaces its own payment 20 times grows depth 1, owned branches and #1632 equally (20 rows, 41 outpoints). | 240 |
+| `Scenarios.conflicter_dies_by_other_input_depth1_understates` | A conflicter that dies through its other input: #1632 and owned-branch-conflicters exact; depth 1 and owned branches understate. | 277 |
+| `Scenarios.conflicter_dies_by_other_input_verdict_heals` | A #1631 verdict on that conflicter makes depth 1 exact. | 291 |
+| `Scenarios.two_hop_residue_all_exact` | A two-hop residue that stays live agrees with the spec under every input-watching rule. | 315 |
+| `Scenarios.conflicter_parent_dies_all_understate` | A conflicter that dies through a foreign unconfirmed parent: every input-watching rule understates. | 346 |
+| `Scenarios.payment_parent_dies_all_overstate` | A payment that dies through a foreign unconfirmed parent: every rule lists a phantom; the #1631 verdict heals depth 1. | 380 |
+| `Scenarios.owned_parent_dies_depth1_overstates` | U3: depth 1 overstates when an owned row's recorded non-owned parent dies; the branch rules and #1632 are exact. | 422 |
+| `Scenarios.owned_parent_dies_verdict_on_parent_heals` | The verdict on the dead parent `d1` heals depth 1 (the guard skips the child). | 433 |
+| `Scenarios.unrecorded_parent_dies_owned_branch_overstates` | Owned branches overstate when an unrecorded parent dies; #1632 is exact by luck; a verdict heals owned branches. | 469 |
+| `Scenarios.parent_dropped_verdict_fails_payment_then_confirm_heals` | A verdict after the backend dropped a live parent fails a live payment; its confirmation heals the row. | 505 |
+| `Scenarios.parent_dropped_verdict_frees_spent_coin` | A wrong verdict frees a wallet coin the live joint transaction spends: a phantom under owned branches and #1632. | 541 |
+| `Scenarios.parent_dropped_child_stays_failed_after_heal` | After a wrong verdict, the parent's confirmation does not revive a Failed wallet child; its own confirmation does. | 574 |
+| `Scenarios.recorded_parent_guard_keeps_phantom` | The guard skips a dead child of a live recorded unconfirmed parent: a phantom until the parent confirms. | 621 |
+| `Scenarios.replacement_disconnected_payment_stays_replaced` | A disconnect leaves a revived payment Replaced: its coin is hidden, its child refused; confirmation heals. | 660 |
+| `Scenarios.replacement_disconnected_revived_spend_phantom` | A disconnect revives a spend the store marked Replaced: the wallet coin it spends is a phantom until either side confirms. | 697 |
+| `Scenarios.late_notice_own_spend_both_refuse` | A late notice for the wallet's own bumped spend is refused by both SQL and kvdb. | 754 |
+| `Scenarios.late_notice_bumped_payment_kvdb_phantom` | A late notice for a bumped incoming payment: SQL refuses it, kvdb lists the dead `2:0`; a verdict clears kvdb. | 780 |
+| `Scenarios.late_notice_unseen_killer_both_phantom` | A late notice whose killer was never delivered: SQL and kvdb both list the dead `160:0`; a verdict clears SQL. | 810 |
+| `Scenarios.double_spend_block_tx_rejected` | A block transaction that double-spends a confirmed coin is rejected at ingest. | 833 |
+| `Scenarios.missed_disconnect_stalls_block_path` | After a disconnect the store never applied, the block path fails (`inputConflict`, `alreadyExists`); a disconnect at or below the orphan heals it. | 876 |
 
 ### `Formal/Migration/Basic.lean` (5)
 
@@ -2942,18 +3068,18 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `mapTxStatus_preserves` | The status a kvdb reader reports is the mapped code (by `rfl`). | 167 |
 | `length_le_bytes` | A label of valid UTF-8 widths has at most as many characters as bytes. | 200 |
 | `kv_label_fits_sql` | Every label kvdb accepts fits the SQL constraint. | 211 |
-| `labelBytes_replicate` | A label of `n` characters of width `w` has `n * w` bytes. | 220 |
-| `sql_label_not_kv` | 500 two-byte characters pass SQL and fail kvdb. | 227 |
-| `mapTx_history` | A successful transaction mapping keeps txid, block, status and label. | 240 |
-| `downgrade_status_published` | OLD reads a missing status entry as published, as NEW does. | 258 |
-| `downgrade_status_pending_differs` | A `Pending` entry reads as pending on NEW and as published on OLD. | 261 |
-| `mapCredits_utxos` | Mapping credits keeps the UTXO set. | 295 |
-| `mapCredits_balance` | Mapping credits keeps the balance. | 298 |
-| `mapLeases_observable` | Dropping leases on non-UTXO outpoints leaves the listed leases unchanged. | 321 |
-| `importAll_apply` | A table after `importAll` maps a key to the first record with that key, or to the old value. | 355 |
-| `import_idempotent` | Importing twice equals importing once. | 370 |
-| `resume_rerun` | A crash after any prefix followed by a full rerun equals an uninterrupted import. | 378 |
-| `resume_from_cursor` | With unique keys, resuming from a cursor equals an uninterrupted import. | 394 |
+| `labelBytes_replicate` | A label of `n` characters of width `w` has `n * w` bytes. | 218 |
+| `sql_label_not_kv` | 500 two-byte characters pass SQL and fail kvdb. | 228 |
+| `mapTx_history` | A successful transaction mapping keeps txid, block, status and label. | 241 |
+| `downgrade_status_published` | OLD reads a missing status entry as published, as NEW does. | 259 |
+| `downgrade_status_pending_differs` | A `Pending` entry reads as pending on NEW and as published on OLD. | 262 |
+| `mapCredits_utxos` | Mapping credits keeps the UTXO set. | 296 |
+| `mapCredits_balance` | Mapping credits keeps the balance. | 299 |
+| `mapLeases_observable` | Dropping leases on non-UTXO outpoints leaves the listed leases unchanged. | 322 |
+| `importAll_apply` | A table after `importAll` maps a key to the first record with that key, or to the old value. | 357 |
+| `import_idempotent` | Importing twice equals importing once. | 372 |
+| `resume_rerun` | A crash after any prefix followed by a full rerun equals an uninterrupted import. | 380 |
+| `resume_from_cursor` | With unique keys, resuming from a cursor equals an uninterrupted import. | 396 |
 
 ### `Formal/Basic.lean` (8)
 

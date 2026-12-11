@@ -761,13 +761,12 @@ theorem stepD_inv {deliver : Delivery} (hD : BranchDelivery owned deliver)
   | mempool t => exact mempoolStepD_inv hD.credit h t
   | block txs =>
     have := blockStepD_inv hD x.world.blocks.length txs x h
-    simp only [Sys.stepD, Sys.addBlockSize]
+    simp only [Sys.stepD, Sys.stepMB, Sys.addBlockSize]
     exact Inv.congr_world (w := (txs.foldl (Sys.blockTxStepD deliver x.world.blocks.length) x).world) rfl rfl this
   | drop id =>
-    simp only [Sys.stepD]
+    simp only [Sys.stepD, Sys.stepMB]
     exact Inv.congr_world (w := x.world) rfl rfl h
-  | disconnect => cases hev
-  | rebroadcast _ => cases hev
+  | _ => cases hev
 
 /-- Every trace of basic events preserves the invariant, from any system
 that satisfies it. -/
