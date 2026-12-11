@@ -544,7 +544,11 @@ and kvdb walks the same branch (`removeUnanchoredForeignTxns`,
 after every event;
 `Anchor` proves that the result is anchored, that it changes no coin view
 and no part of the owned-branch watch set, and that every invariant of the
-raw step survives it. -/
+raw step survives it.
+
+The model's `ownsSomething` reads owned scripts, where SQL reads utxos rows.
+The two differ only for a row that pays an owned script recorded without its
+credits, which the publisher and the syncer never write. -/
 
 /-- `r` has an anchor: it is on an owned branch, or it directly conflicts
 a row on one. -/
