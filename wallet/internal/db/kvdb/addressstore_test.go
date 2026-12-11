@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
@@ -2093,4 +2094,157 @@ func TestSameEncodedAddress(t *testing.T) {
 			)
 		})
 	}
+}
+
+// noMasterPubKeyAddrStore wraps a real AddrStore to simulate a legacy
+// pre-master-key wallet that has no persisted master HD public key.
+type noMasterPubKeyAddrStore struct {
+	waddrmgr.AddrStore
+}
+
+// MasterHDPubKey returns ErrNoExist to emulate a pre-master-key wallet.
+func (s *noMasterPubKeyAddrStore) MasterHDPubKey(
+	_ walletdb.ReadBucket) ([]byte, error) {
+
+	return nil, waddrmgr.ManagerError{
+		ErrorCode: waddrmgr.ErrNoExist,
+	}
+}
+
+// TestAddressStoreDerivedChildMasterFingerprint verifies that kvdb child
+// addresses of a default seed-derived account (which has no side-bucket entry)
+// report the wallet's real BIP32 root fingerprint across allocation, point
+// lookup, batch ownership resolution, and account listing, while a derived
+// account with a side-bucket entry preserves its stored fingerprint.
+func TestAddressStoreDerivedChildMasterFingerprint(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a spendable kvdb store and derive the expected BIP32
+	// root fingerprint from its persisted master HD public key.
+	store, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	walletInfo, err := store.GetWallet(t.Context(), "default")
+	require.NoError(t, err)
+	require.NotEmpty(t, walletInfo.MasterPubKey)
+
+	rootKey, err := hdkeychain.NewKeyFromString(
+		string(walletInfo.MasterPubKey),
+	)
+	require.NoError(t, err)
+
+	rootPubKey, err := rootKey.ECPubKey()
+	require.NoError(t, err)
+
+	wantRootFP := db.MasterKeyFingerprint(rootPubKey)
+	require.NotZero(t, wantRootFP)
+
+	// Create a second derived account with a distinct side-bucket
+	// fingerprint to verify side-bucket precedence over the wallet fallback.
+	_, err = store.CreateDerivedAccount(
+		t.Context(),
+		db.CreateDerivedAccountParams{
+			Scope: db.KeyScopeBIP0084,
+			Name:  fpDerivedAccountName,
+		},
+		fingerprintDeriveFnFixture(t, mgr),
+	)
+	require.NoError(t, err)
+
+	// Act: Allocate a child on the default account and on the side-bucket
+	// derived account, then read the default child back through GetAddress,
+	// ResolveOwnedAddresses, and ListAddresses.
+	defaultChild, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: waddrmgr.DefaultAccountName,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	readDefaultChild, err := store.GetAddress(
+		t.Context(), db.GetAddressQuery{
+			ScriptPubKey: defaultChild.ScriptPubKey,
+		},
+	)
+	require.NoError(t, err)
+
+	resolved, err := store.ResolveOwnedAddresses(
+		t.Context(), db.ResolveOwnedAddressesQuery{
+			ScriptPubKeys: [][]byte{defaultChild.ScriptPubKey},
+		},
+	)
+	require.NoError(t, err)
+
+	scope := db.KeyScopeBIP0084
+	defaultName := waddrmgr.DefaultAccountName
+	pageReq, err := page.NewRequest[uint32](10)
+	require.NoError(t, err)
+
+	listed, err := store.ListAddresses(t.Context(), db.ListAddressesQuery{
+		Scope:       &scope,
+		AccountName: &defaultName,
+		Page:        pageReq,
+	})
+	require.NoError(t, err)
+
+	customChild, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: fpDerivedAccountName,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	// Assert: Default derived children report the wallet's real root
+	// fingerprint on every read path, while the side-bucket account keeps
+	// its explicit side-bucket fingerprint.
+	require.Equal(t, &wantRootFP, defaultChild.MasterKeyFingerprint)
+	require.Equal(t, &wantRootFP, readDefaultChild.MasterKeyFingerprint)
+	require.Contains(t, resolved, string(defaultChild.ScriptPubKey))
+	require.Equal(
+		t, &wantRootFP,
+		resolved[string(defaultChild.ScriptPubKey)].MasterKeyFingerprint,
+	)
+	require.Len(t, listed.Items, 1)
+	require.Equal(t, &wantRootFP, listed.Items[0].MasterKeyFingerprint)
+
+	wantSideBucketFP := testFingerprintValue
+	require.Equal(t, &wantSideBucketFP, customChild.MasterKeyFingerprint)
+}
+
+// TestAddressStoreDerivedChildNoMasterPubKeyFallback verifies that a legacy
+// pre-master-key wallet without a persisted master HD public key falls back
+// to the native zero fingerprint without failing child address reads.
+func TestAddressStoreDerivedChildNoMasterPubKeyFallback(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Wrap a spendable kvdb address store so MasterHDPubKey
+	// reports ErrNoExist as a legacy pre-master-key wallet would.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	addrStore := newSpendableAddrMgr(t, dbConn)
+	store := NewStore(dbConn, nil, &noMasterPubKeyAddrStore{
+		AddrStore: addrStore,
+	})
+
+	// Act: Allocate and read back a child address under the default account.
+	child, err := store.NewDerivedAddress(
+		t.Context(), db.NewDerivedAddressParams{
+			AccountName: waddrmgr.DefaultAccountName,
+			Scope:       db.KeyScopeBIP0084,
+		},
+	)
+	require.NoError(t, err)
+
+	readChild, err := store.GetAddress(t.Context(), db.GetAddressQuery{
+		ScriptPubKey: child.ScriptPubKey,
+	})
+	require.NoError(t, err)
+
+	// Assert: Both allocation and lookup fall back cleanly to zero.
+	var zero uint32
+	require.Equal(t, &zero, child.MasterKeyFingerprint)
+	require.Equal(t, &zero, readChild.MasterKeyFingerprint)
 }

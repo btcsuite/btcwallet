@@ -2,6 +2,7 @@ package kvdb
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -32,6 +33,13 @@ type Config struct {
 	PubPassphrase []byte
 }
 
+// cachedMasterFingerprint caches the wallet's optional root fingerprint
+// derived from waddrmgr's immutable master HD public key.
+type cachedMasterFingerprint struct {
+	fingerprint uint32
+	known       bool
+}
+
 // Store is the kvdb (walletdb) implementation of the db.Store interface.
 //
 // NOTE: This is a partial implementation that will be expanded as the wallet
@@ -48,6 +56,11 @@ type Store struct {
 	// before walletdb commit, keeping commit-failure restores ordered with the
 	// next Store write.
 	writeMu sync.Mutex
+
+	// masterFingerprint caches the immutable wallet root fingerprint on
+	// first read so repeated address reads avoid re-decrypting the master
+	// HD public key.
+	masterFingerprint atomic.Pointer[cachedMasterFingerprint]
 }
 
 // A compile-time assertion to ensure that Store implements the db.Store

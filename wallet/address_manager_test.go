@@ -3501,13 +3501,15 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		t.Helper()
 
-		// Arrange: Create a real legacy wallet whose ordinary address metadata
-		// leaves the root fingerprint at zero; key allocation must preserve it.
+		// Arrange: Create a real legacy wallet whose default account has no
+		// side-bucket fingerprint entry; key allocation must report the
+		// wallet's root fingerprint, matching the account level.
 		dbPath := testKVDBPath(t)
 		manager := testKVDBManagerAt(t, dbPath)
 		params := sqliteCreateParams(t)
 		w, err := manager.Create(params)
 		require.NoError(t, err)
+		require.NotZero(t, w.masterFingerprint)
 
 		scope := waddrmgr.KeyScopeBIP0084
 		selectors := []AccountSelector{
@@ -3552,7 +3554,10 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 			require.Equal(t, scope, result.key.Origin.KeyScope)
 			require.Zero(t, result.key.Origin.Account)
 			require.Equal(t, uint32(i/perBranch), result.key.Branch)
-			require.Zero(t, result.key.Origin.MasterKeyFingerprint)
+			require.Equal(
+				t, w.masterFingerprint,
+				result.key.Origin.MasterKeyFingerprint,
+			)
 			require.Less(t, result.key.Index, uint32(perBranch))
 			locator := [2]uint32{result.key.Branch, result.key.Index}
 			require.False(t, seenPaths[locator])
@@ -3611,7 +3616,10 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint32(perBranch), key.Index)
 			require.Equal(t, uint32(branch), key.Branch)
-			require.Zero(t, key.Origin.MasterKeyFingerprint)
+			require.Equal(
+				t, w.masterFingerprint,
+				key.Origin.MasterKeyFingerprint,
+			)
 			require.False(t, seenKeys[string(key.PubKey.SerializeCompressed())])
 		}
 	})
