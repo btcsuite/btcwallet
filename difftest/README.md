@@ -27,3 +27,24 @@ OUT=/tmp/walletdiff ./difftest/run.sh -run TestWalletDiffBasic
 
 `btcd` must be on `PATH`. `OUT` keeps each run's wallets, driver logs and the
 divergence report.
+
+## Fuzzing
+
+`TestWalletDiffFuzz` runs a seeded random sequence of lnd-level operations
+(addresses, deposits, mining, sends, PSBT flows, leases, labels, key
+derivation, imports, restarts and reorgs) against both wallets and compares
+their state after every step.
+
+```sh
+WALLETDIFF_SEED=42 WALLETDIFF_STEPS=200 LND_OLD=... LND_NEW=... \
+OUT=/tmp/walletdiff ./difftest/run.sh -run TestWalletDiffFuzz
+```
+
+The seed is logged when it is not set. Each step draws from its own
+generator seeded by the seed and the step number, so `WALLETDIFF_ONLY=3,7,12`
+replays only those steps with the same choices, which is how a failing
+sequence is minimized. The run stops at the first divergence no waiver
+explains (`WALLETDIFF_CONTINUE=1` keeps going) and dumps both wallets' coins,
+leases and known transactions to `actions.log`; `WALLETDIFF_DUMP=1` dumps them
+at the end of a passing run too. `fuzz-report.json` holds the seed, the action
+log and every divergence.
