@@ -147,6 +147,7 @@ type simStall struct {
 // called without c.mu held.
 func (c *simChain) stallPoint(method string) {
 	c.mu.Lock()
+
 	g := c.stall
 	if g == nil || g.hit || (g.method != "*" && g.method != method) {
 		c.mu.Unlock()
@@ -155,6 +156,7 @@ func (c *simChain) stallPoint(method string) {
 	}
 
 	g.hit = true
+
 	c.mu.Unlock()
 
 	<-g.release
@@ -172,6 +174,7 @@ func (c *simChain) releaseStall() bool {
 	}
 
 	c.stall = nil
+
 	close(g.release)
 
 	return g.hit
@@ -230,7 +233,8 @@ func (c *simChain) GetBestBlock() (*chainhash.Hash, int32, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, 0, err
 	}
 
@@ -256,7 +260,8 @@ func (c *simChain) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -275,7 +280,8 @@ func (c *simChain) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -297,7 +303,8 @@ func (c *simChain) GetBlockHeader(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -346,7 +353,8 @@ func (c *simChain) GetCFilter(hash *chainhash.Hash,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -526,6 +534,8 @@ func (c *simChain) SendRawTransaction(tx *wire.MsgTx,
 		}
 
 		return nil, errSimAmbiguousSend
+
+	case sendHonest:
 	}
 
 	if reason != "" {
@@ -611,7 +621,7 @@ func (c *simChain) MapRPCErr(rpcErr error) error {
 		}
 	}
 
-	return fmt.Errorf("%w: %v", chain.ErrUndefined, rpcErr)
+	return fmt.Errorf("%w: %w", chain.ErrUndefined, rpcErr)
 }
 
 // GetBlockHashes implements chain.Interface.
@@ -623,7 +633,8 @@ func (c *simChain) GetBlockHashes(startHeight,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -651,7 +662,8 @@ func (c *simChain) GetCFilters(hashes []chainhash.Hash,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -680,7 +692,8 @@ func (c *simChain) GetBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -706,7 +719,8 @@ func (c *simChain) GetBlockHeaders(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.failRPC(); err != nil {
+	err := c.failRPC()
+	if err != nil {
 		return nil, err
 	}
 
@@ -740,7 +754,8 @@ func (c *simChain) SubscribeChainEvents(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		s.close(err)
 
 		return s
@@ -765,6 +780,7 @@ func (c *simChain) removeSub(s *simSub, err error) {
 	}
 
 	c.subs = slices.Delete(c.subs, idx, idx+1)
+
 	if s.stop != nil {
 		s.stop()
 	}
@@ -865,7 +881,8 @@ func (s *simSub) Cancel() {
 func (s *simSub) WatchAddrs(ctx context.Context,
 	addrs []address.Address) error {
 
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return err
 	}
 
@@ -877,7 +894,8 @@ func (s *simSub) WatchAddrs(ctx context.Context,
 	}
 
 	// Registration delegates to the backend's WatchAddrsFromTip RPC.
-	if err := s.chain.failRPC(); err != nil {
+	err = s.chain.failRPC()
+	if err != nil {
 		return fmt.Errorf("register address watches: %w", err)
 	}
 
@@ -897,7 +915,8 @@ func (s *simSub) WatchAddrs(ctx context.Context,
 func (s *simSub) WatchOutputs(ctx context.Context,
 	points []*wire.OutPoint) error {
 
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err != nil {
 		return err
 	}
 

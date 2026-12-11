@@ -126,14 +126,14 @@ func decodeDSTSeed(raw []byte) dstSeed {
 	return s
 }
 
-// dstFailure is a failed check with the step it was observed at.
-type dstFailure struct {
+// dstFailureError is a failed check with the step it was observed at.
+type dstFailureError struct {
 	step int
 	msg  string
 }
 
 // Error implements error.
-func (f *dstFailure) Error() string {
+func (f *dstFailureError) Error() string {
 	return fmt.Sprintf("step %d: %s", f.step, f.msg)
 }
 
@@ -261,6 +261,7 @@ func dstTemplate(backend DBBackend) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	ctx := context.Background()
@@ -325,12 +326,16 @@ func dstTemplate(backend DBBackend) (map[string][]byte, error) {
 func runDSTSeed(t *testing.T, raw []byte,
 	logf func(string, ...any)) ([]string, error) {
 
+	t.Helper()
+
 	var (
 		trace []string
 		fail  error
 	)
 
 	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+
 		r := &dstRun{
 			seed:      decodeDSTSeed(raw),
 			owned:     make(map[string]struct{}),
@@ -353,6 +358,8 @@ func runDSTSeed(t *testing.T, raw []byte,
 }
 
 // execute runs the setup, scripted, heal and final check phases.
+//
+//nolint:cyclop // Setup, op loop, heal and final record read best in one place.
 func (r *dstRun) execute() (err error) {
 	defer func() {
 		if r.chain != nil {
@@ -410,7 +417,7 @@ func (r *dstRun) execute() (err error) {
 
 // fail builds a failure at the current step.
 func (r *dstRun) fail(format string, args ...any) error {
-	return &dstFailure{step: r.step, msg: fmt.Sprintf(format, args...)}
+	return &dstFailureError{step: r.step, msg: fmt.Sprintf(format, args...)}
 }
 
 // record appends a trace line.
@@ -499,6 +506,7 @@ func (r *dstRun) restart(offline func()) error {
 
 	r.mgr = nil
 	r.w = nil
+
 	synctest.Wait()
 
 	// The chain may move while the process is down.
@@ -553,6 +561,8 @@ func (r *dstRun) settle() error {
 }
 
 // syncer returns the wallet's production syncer.
+//
+//nolint:forcetypeassert // The DST always runs the production syncer.
 func (r *dstRun) syncer() *syncer {
 	return r.w.sync.(*syncer)
 }
@@ -745,6 +755,7 @@ func (r *dstRun) walletUTXOs(ctx context.Context) (map[wire.OutPoint]int64,
 	error) {
 
 	one := int32(1)
+
 	infos, err := r.w.store.ListUTXOs(ctx, db.ListUtxosQuery{
 		WalletID: r.w.id,
 		MinConfs: &one,
@@ -789,7 +800,7 @@ func (r *dstRun) walletTxns(ctx context.Context) ([]*wire.MsgTx,
 		return nil, nil, err
 	}
 
-	var unmined []*wire.MsgTx
+	unmined := make([]*wire.MsgTx, 0, len(unminedInfos))
 	for _, info := range unminedInfos {
 		if info.Block != nil || !db.IsUnminedStatus(info.Status) {
 			continue
@@ -812,6 +823,8 @@ func (r *dstRun) walletTxns(ctx context.Context) ([]*wire.MsgTx,
 const math32Max = 1<<31 - 1
 
 // checkModel compares the converged wallet against the reference model.
+//
+//nolint:cyclop,gocognit // Each branch is one invariant against the model.
 func (r *dstRun) checkModel(ctx context.Context) error {
 	m := r.buildModel()
 
@@ -927,6 +940,8 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 // checkDeadDescendants fails if an active unmined wallet tx descends from a
 // tx that a visible canonical spend conflicts with: such a tx can never
 // confirm, so the wallet must drop it with its ancestor.
+//
+//nolint:cyclop // Each branch is one invariant against the model.
 func (r *dstRun) checkDeadDescendants(m *dstModel,
 	unmined []*wire.MsgTx) error {
 
@@ -941,6 +956,7 @@ func (r *dstRun) checkDeadDescendants(m *dstModel,
 	dead := make(map[chainhash.Hash]bool)
 
 	var isDead func(chainhash.Hash) bool
+
 	isDead = func(txid chainhash.Hash) bool {
 		if v, ok := dead[txid]; ok {
 			return v
@@ -955,6 +971,7 @@ func (r *dstRun) checkDeadDescendants(m *dstModel,
 
 		for _, in := range tx.TxIn {
 			spender, spent := m.spends[in.PreviousOutPoint]
+
 			_, visible := m.relevant[spender]
 			if spent && spender != txid && visible ||
 				isDead(in.PreviousOutPoint.Hash) {
@@ -1033,11 +1050,13 @@ func (r *dstRun) heal() error {
 	r.chain.nextSend = sendHonest
 	r.chain.rawTxForBlocks = false
 	r.chain.flushRaw()
+
 	for _, s := range r.chain.subs {
 		s.holdMempool = false
 		for s.releaseHeld() {
 		}
 	}
+
 	r.chain.mu.Unlock()
 
 	// A source shutdown in the last step is followed by the process
@@ -1065,6 +1084,7 @@ func (r *dstRun) heal() error {
 		}
 
 		_ = why
+
 		time.Sleep(time.Second)
 	}
 
@@ -1080,6 +1100,8 @@ func (r *dstRun) enabled(f uint16) bool {
 }
 
 // applyOp decodes and performs one op.
+//
+//nolint:cyclop // One case per op in the seed alphabet.
 func (r *dstRun) applyOp(b byte) error {
 	op, arg := b%16, int(b/16)
 
@@ -1173,6 +1195,7 @@ func (r *dstRun) applyOp(b byte) error {
 		r.record("source shutdown and restart")
 		r.chain.closeAllSubs()
 		r.sourceClosed = true
+
 		synctest.Wait()
 
 		return r.restart(nil)
@@ -1220,6 +1243,7 @@ func (r *dstRun) call(name string, f func()) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+
 		f()
 	}()
 
@@ -1257,18 +1281,20 @@ func (r *dstRun) opNewAddress() error {
 		info AddressInfo
 		err  error
 	)
-	if callErr := r.call("new address", func() {
+
+	callErr := r.call("new address", func() {
 		info, err = r.w.NewAddress(
 			context.Background(), dstAccount(), false,
 		)
-	}); callErr != nil {
+	})
+	if callErr != nil {
 		return callErr
 	}
 
 	if err != nil {
 		r.record("new address err: %v", err)
 
-		return nil
+		return nil //nolint:nilerr // API errors are trace, not failures.
 	}
 
 	script, err := txscript.PayToAddrScript(info.Addr)
@@ -1288,6 +1314,7 @@ func (r *dstRun) faucetOutpoint() wire.OutPoint {
 	r.faucetCount++
 
 	var hash chainhash.Hash
+
 	hash[0], hash[1] = simFaucetTag, simFaucetTag
 	binary.LittleEndian.PutUint32(hash[2:], r.faucetCount)
 
@@ -1323,6 +1350,7 @@ func (r *dstRun) opDeposit(arg int, direct bool) error {
 	}
 
 	addr := r.issued[arg%len(r.issued)]
+
 	script, err := txscript.PayToAddrScript(addr)
 	if err != nil {
 		return r.fail("deposit script: %v", err)
@@ -1368,10 +1396,12 @@ func (r *dstRun) opSend(arg int) error {
 	}
 
 	ctx := context.Background()
+
 	var (
 		authored *txauthor.AuthoredTx
 		err      error
 	)
+
 	callErr := r.call("create tx", func() {
 		authored, err = r.w.CreateTransaction(ctx, &TxIntent{
 			Outputs: []wire.TxOut{{
@@ -1394,7 +1424,7 @@ func (r *dstRun) opSend(arg int) error {
 	if err != nil {
 		r.record("send author err: %v", dstErrClass(err))
 
-		return nil
+		return nil //nolint:nilerr // API errors are trace, not failures.
 	}
 
 	tx := authored.Tx
@@ -1483,6 +1513,7 @@ func (r *dstRun) opDoubleSpend(arg int) {
 			victims = append(victims, tx)
 		}
 	}
+
 	r.chain.mu.Unlock()
 
 	if len(victims) == 0 {
@@ -1573,7 +1604,9 @@ func (r *dstRun) opLease(arg int) error {
 	if arg%2 == 1 && len(r.leases) > 0 {
 		op := r.leases[0]
 		r.leases = r.leases[1:]
+
 		var err error
+
 		callErr := r.call("release", func() {
 			err = r.w.ReleaseOutput(ctx, id, op)
 		})
@@ -1586,9 +1619,10 @@ func (r *dstRun) opLease(arg int) error {
 		return nil
 	}
 
+	// A failed read only skips the lease; the next check reports it.
 	utxos, err := r.walletUTXOs(ctx)
 	if err != nil || len(utxos) == 0 {
-		return nil
+		return nil //nolint:nilerr // The op is skipped, not failed.
 	}
 
 	ops := make([]wire.OutPoint, 0, len(utxos))
@@ -1601,6 +1635,7 @@ func (r *dstRun) opLease(arg int) error {
 	})
 
 	op := ops[arg%len(ops)]
+
 	callErr := r.call("lease", func() {
 		_, err = r.w.LeaseOutput(
 			ctx, id, op, time.Duration(1+arg)*time.Minute,
@@ -1691,6 +1726,8 @@ func (r *dstRun) nextNonce() uint32 {
 
 // buildBlock builds a block on parent containing extra and, when
 // withMempool is set, every mineable mempool tx. Caller holds c.mu.
+//
+//nolint:cyclop,gocognit // Block validity rules are checked inline.
 func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 	withMempool bool, r *dstRun) *simBlock {
 
@@ -1706,6 +1743,7 @@ func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 		SignatureScript:  script,
 		Sequence:         wire.MaxTxInSequenceNum,
 	})
+
 	payout := dstExternalScript
 	if r.coinbaseScript != nil {
 		payout, r.coinbaseScript = r.coinbaseScript, nil
@@ -1755,6 +1793,7 @@ func (c *simChain) buildBlock(parent *simBlock, extra []*wire.MsgTx,
 		}
 
 		created[txid] = struct{}{}
+
 		txns = append(txns, tx)
 
 		return true
@@ -1830,6 +1869,7 @@ func (c *simChain) branchState(tip *simBlock) (map[wire.OutPoint]struct{},
 	for b := tip; b.height > 0; {
 		for i, tx := range b.msg.Transactions {
 			txns[tx.TxHash()] = struct{}{}
+
 			if i == 0 {
 				continue
 			}
@@ -1853,7 +1893,6 @@ func (c *simChain) connect(b *simBlock) {
 
 	for _, s := range slices.Clone(c.subs) {
 		s.publishConnected(b)
-
 	}
 
 	// The rawtx copies are published after the block events settle, so
@@ -1882,11 +1921,15 @@ func (c *simChain) flushRaw() bool {
 
 // evictConfirmed removes b's txns, their conflicts, and the descendants of
 // conflicts from the mempool. Caller holds c.mu.
+//
+//nolint:cyclop // Descendant eviction walks the mempool to a fixpoint.
 func (c *simChain) evictConfirmed(b *simBlock) {
 	spent := make(map[wire.OutPoint]chainhash.Hash)
+
 	confirmed := make(map[chainhash.Hash]struct{})
 	for _, tx := range b.msg.Transactions {
 		txid := tx.TxHash()
+
 		confirmed[txid] = struct{}{}
 		for _, in := range tx.TxIn {
 			spent[in.PreviousOutPoint] = txid
@@ -1896,6 +1939,7 @@ func (c *simChain) evictConfirmed(b *simBlock) {
 	removed := make(map[chainhash.Hash]struct{})
 	for changed := true; changed; {
 		changed = false
+
 		kept := c.mempool[:0]
 		for _, tx := range c.mempool {
 			txid := tx.TxHash()
@@ -1935,6 +1979,8 @@ func (c *simChain) evictConfirmed(b *simBlock) {
 // reorg disconnects the top depth blocks and connects a new branch of
 // newLen blocks. Disconnected txns that remain valid return to the mempool
 // without a notification, as on Bitcoin Core.
+//
+//nolint:cyclop,gocognit // Disconnect, connect and mempool repair in one step.
 func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1982,6 +2028,7 @@ func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 	}
 
 	branch := make([]*simBlock, 0, newLen)
+
 	parent := fork
 	for range newLen {
 		var extra []*wire.MsgTx
@@ -2029,6 +2076,7 @@ func (c *simChain) reorg(depth, newLen int, r *dstRun) {
 
 			isFaucet := in.PreviousOutPoint.Hash[0] == simFaucetTag &&
 				in.PreviousOutPoint.Hash[1] == simFaucetTag
+
 			_, parentOK := txns[in.PreviousOutPoint.Hash]
 			if !isFaucet && !parentOK &&
 				c.mempoolIndex(in.PreviousOutPoint.Hash) < 0 {
@@ -2052,6 +2100,7 @@ func (c *simChain) reorgVictim(displaced []*wire.MsgTx,
 	_, below := c.branchState(fork)
 	for _, tx := range displaced {
 		in := tx.TxIn[0].PreviousOutPoint
+
 		isFaucet := in.Hash[0] == simFaucetTag &&
 			in.Hash[1] == simFaucetTag
 		if _, ok := below[in.Hash]; ok || isFaucet {

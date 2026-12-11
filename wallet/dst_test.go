@@ -68,6 +68,8 @@ var dstCorpus = []string{
 }
 
 // TestSyncerDSTCorpus runs the corpus seeds twice each and compares traces.
+//
+//nolint:paralleltest // Sets process-wide GOMAXPROCS(1) for determinism.
 func TestSyncerDSTCorpus(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 
@@ -107,6 +109,8 @@ func genDSTSeed(rng *rand.Rand) []byte {
 
 // TestSyncerDSTSwarm runs -dst.swarm generated seeds and stops at the first
 // failure, printing the seed and its run index.
+//
+//nolint:paralleltest,cyclop // Sets process-wide GOMAXPROCS(1) for determinism.
 func TestSyncerDSTSwarm(t *testing.T) {
 	if *dstSwarm == 0 {
 		t.Skip("set -dst.swarm to run a campaign")
@@ -117,6 +121,7 @@ func TestSyncerDSTSwarm(t *testing.T) {
 	rng := rand.New(rand.NewPCG(*dstGen, 0x5eed))
 
 	failures := 0
+
 	excuses := make(map[string]int)
 	for i := range *dstSwarm {
 		raw := genDSTSeed(rng)
@@ -135,6 +140,7 @@ func TestSyncerDSTSwarm(t *testing.T) {
 
 		if err != nil && *dstKeep {
 			failures++
+
 			t.Logf("FAILSEED run=%d seed=%x err=%v", i+1, raw, err)
 
 			continue
@@ -161,6 +167,7 @@ func TestSyncerDSTSwarm(t *testing.T) {
 				}
 
 				failures++
+
 				t.Logf("NONDET run=%d seed=%x %s", i+1, raw, diff)
 			}
 		}
@@ -189,6 +196,8 @@ func dstTraceDiff(a, b []string) string {
 }
 
 // TestSyncerDSTReplay replays one seed with its trace.
+//
+//nolint:paralleltest // Sets process-wide GOMAXPROCS(1) for determinism.
 func TestSyncerDSTReplay(t *testing.T) {
 	if *dstReplay == "" {
 		t.Skip("set -dst.replay to replay a seed")
