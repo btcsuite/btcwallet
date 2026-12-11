@@ -112,9 +112,11 @@ func (w *Wallet) rebroadcast(ctx context.Context, tx *wire.MsgTx) error {
 	return <-r.respErrChan
 }
 
-// handleRebroadcast retries current Published intent without changing history.
-// Deletion after its read may allow late relay; a late refusal must not delete
-// a newer explicit submission with the same txid and different witness.
+// handleRebroadcast retries current Published intent without changing history,
+// except when the backend reports the tx's inputs missing or spent. Deletion
+// after its read may allow late relay; a late refusal must not delete a newer
+// explicit submission with the same txid and different witness, so only input
+// evidence, which holds for every witness of the txid, invalidates a branch.
 func (w *Wallet) handleRebroadcast(r rebroadcastReq) {
 	// A snapshot is not fresh submission authority: deletion, confirmation,
 	// status or witness replacement can make it ineligible before this read.
@@ -148,14 +150,21 @@ func (w *Wallet) handleRebroadcast(r rebroadcastReq) {
 
 	// Known results need no repair on this path. Unsupported preflight still
 	// permits relay, while policy refusal preserves existing tracked history.
+	// Missing inputs are the one refusal that says the tx can no longer
+	// confirm, so that branch is invalidated instead of retried forever.
 	err = w.checkMempool(r.ctx, r.tx)
-	if errors.Is(err, errAlreadyBroadcasted) {
+	switch {
+	case errors.Is(err, errAlreadyBroadcasted):
 		r.respErrChan <- nil
 
 		return
-	}
 
-	if err != nil {
+	case missingInputsErr(err) != nil:
+		r.respErrChan <- w.invalidateDeadUnminedTx(r.ctx, r.tx, err)
+
+		return
+
+	case err != nil:
 		r.respErrChan <- err
 
 		return
@@ -347,14 +356,10 @@ func (w *Wallet) broadcastTx(ctx context.Context, tx *wire.MsgTx,
 	// block metadata required to record confirmation, so leave that history
 	// to block processing instead of inventing an unconfirmed row.
 	mempoolErr := w.checkMempool(ctx, tx)
-	if errors.Is(mempoolErr, chain.ErrTxAlreadyKnown) ||
-		errors.Is(mempoolErr, chain.ErrTxAlreadyConfirmed) {
 
-		return nil
-	}
-
-	if mempoolErr != nil && !errors.Is(mempoolErr, errAlreadyBroadcasted) {
-		return mempoolErr
+	settled, err := w.settlePreflight(ctx, tx, mempoolErr)
+	if settled {
+		return err
 	}
 
 	// Record first so even an uncertain send result leaves enough durable
@@ -444,6 +449,120 @@ var (
 	// publish a tx whose only stored row is invalid and untracked.
 	ErrTxRetainedInvalid = errors.New("tx exists in a retained invalid state")
 )
+
+// settlePreflight resolves preflight outcomes that end an explicit Broadcast
+// before recording: already-mined verdicts succeed, tracked missing-input
+// refusals invalidate the dead branch and return the mapped refusal without
+// ErrTxRetained, and other refusals abort submission.
+func (w *Wallet) settlePreflight(ctx context.Context, tx *wire.MsgTx,
+	mempoolErr error) (bool, error) {
+
+	switch {
+	case errors.Is(mempoolErr, chain.ErrTxAlreadyKnown),
+		errors.Is(mempoolErr, chain.ErrTxAlreadyConfirmed):
+
+		return true, nil
+
+	case mempoolErr == nil, errors.Is(mempoolErr, errAlreadyBroadcasted):
+		return false, nil
+
+	case errors.Is(mempoolErr, ErrTxRetained) &&
+		missingInputsErr(mempoolErr) != nil:
+
+		err := w.invalidateDeadUnminedTx(ctx, tx, mempoolErr)
+		if err != nil {
+			return true, err
+		}
+
+		return true, fmt.Errorf("tx rejected by mempool: %w",
+			missingInputsErr(mempoolErr))
+
+	default:
+		return true, mempoolErr
+	}
+}
+
+// missingInputsErr returns the matched chain missing-inputs sentinel when a
+// mempool acceptance refusal reports that one of the tx's inputs is spent or
+// unknown to the backend, or nil otherwise.
+func missingInputsErr(err error) error {
+	switch {
+	case errors.Is(err, chain.ErrMissingInputsOrSpent):
+		return chain.ErrMissingInputsOrSpent
+
+	case errors.Is(err, chain.ErrMissingInputs):
+		return chain.ErrMissingInputs
+
+	default:
+		return nil
+	}
+}
+
+// invalidateDeadUnminedTx marks an unmined tx and its descendants Failed after
+// the backend refused it for missing inputs, so a tx whose competitor
+// confirmed without touching any watched output stops claiming wallet coins
+// and stops reporting phantom unconfirmed outputs.
+//
+// A missing input means the outpoint is spent in the backend's chain or its
+// parent is unknown to the backend. The verdict is skipped when a parent the
+// wallet knows is still unconfirmed, so a wallet-built chain is judged by its
+// parent rather than by the parent's mempool eviction. The evidence depends
+// only on the inputs, which the txid fixes, so it holds for every witness of
+// this txid, including one submitted after the snapshot was read.
+//
+// A foreign parent the backend has lost from its mempool also reads as a
+// missing input, so the verdict can be wrong for a tx that may still confirm.
+// That heals only on confirmation: SQL reuses the retained Failed row and
+// refuses a re-broadcast or a new child until then, while kvdb, which removes
+// the branch, records it again through the watch set. v0.18.1 removed such a
+// tx on any rebroadcast error.
+func (w *Wallet) invalidateDeadUnminedTx(ctx context.Context,
+	tx *wire.MsgTx, rejectErr error) error {
+
+	txHash := tx.TxHash()
+
+	for _, txIn := range tx.TxIn {
+		parent, err := w.store.GetTx(ctx, db.GetTxQuery{
+			WalletID: w.id,
+			Txid:     txIn.PreviousOutPoint.Hash,
+		})
+
+		switch {
+		case errors.Is(err, db.ErrTxNotFound):
+			continue
+
+		case err != nil:
+			return errors.Join(rejectErr, err)
+
+		// The parent's own fate decides this tx's.
+		case parent.Block == nil:
+			return rejectErr
+		}
+	}
+
+	err := w.store.InvalidateUnminedTx(ctx, db.InvalidateUnminedTxParams{
+		WalletID: w.id,
+		Txid:     txHash,
+	})
+
+	switch {
+	// The row was confirmed, removed or made terminal after the snapshot
+	// was read, so there is nothing left to invalidate.
+	case errors.Is(err, db.ErrInvalidateTx),
+		errors.Is(err, db.ErrTxNotFound):
+
+		return nil
+
+	case err != nil:
+		return errors.Join(rejectErr, fmt.Errorf("invalidate tx %v: %w",
+			txHash, err))
+	}
+
+	log.Infof("Marked unmined tx %v failed: backend reports its inputs "+
+		"missing or spent: %v", txHash, rejectErr)
+
+	return nil
+}
 
 // checkMempool checks acceptance before recording and reports any active
 // unconfirmed spend claims left in place when preflight refuses a retry.
