@@ -171,13 +171,30 @@ func TestWatchQueryPlansProbeBranchInputs(t *testing.T) {
 
 			// Assert: Every input lookup binds more than the wallet,
 			// so a branch row probes its own inputs by key.
+			var branchWalks, ancestorWalks int
 			for _, detail := range details {
 				walletRange := strings.HasPrefix(
 					detail, "SEARCH claim ",
 				) && strings.HasSuffix(detail, "(wallet_id=?)")
 				require.False(t, walletRange,
 					"wallet-wide input range: %s", detail)
+
+				switch detail {
+				case "MATERIALIZE owned_branch":
+					branchWalks++
+
+				case "MATERIALIZE ancestors",
+					"CO-ROUTINE ancestors":
+
+					ancestorWalks++
+				}
 			}
+
+			// Assert: Both arms read one materialized owned_branch,
+			// so the eligibility ancestor walk appears once. A
+			// second walk would double the cost of every refresh.
+			require.Equal(t, 1, branchWalks)
+			require.Equal(t, 1, ancestorWalks)
 		})
 	}
 }
