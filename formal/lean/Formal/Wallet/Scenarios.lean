@@ -1021,4 +1021,58 @@ theorem eventually_released_fails_unconfirmed_parent :
       (Sys.run .ownedBranch owned retainedChild).store := by
   decide +kernel
 
+/-! ## 10. A stale verdict across a disconnect
+
+The #1631 pass reads the backend's verdict, then invalidates in a later
+store write (`invalidateDeadUnminedTx`, `wallet/tx_publisher.go:524` on
+`origin/pr/1631`). `applyVerdict id m` applies a verdict `m` read earlier.
+Under master's rule:
+
+1. `fund 0` confirms.
+2. `tv` pays the wallet from `A`; recorded.
+3. `kv` spends `A` and pays the payer; not delivered (nothing watches `A`).
+4. `kv` confirms. `tv` is dead, still Published: the #1620 phantom.
+5. The rebroadcast pass reads `tv`'s verdict: missing inputs, rightly.
+6. `kv`'s block disconnects before the pass writes. `tv` is live again, in
+   a race with `kv`, and its input `A` is available again.
+7. The pass applies the verdict it read at step 5 and fails `tv`.
+
+After step 7 a Failed row holds a live transaction, which breaks
+`Inv0.dead`, and the store hides `tv`'s coin `220:0` while the spec lists
+it. A fresh verdict at step 7 finds `A` available and leaves `tv` alone.
+`stale_verdict_inv` (`Interleave`) shows the window needs the disconnect:
+across mempool, block and drop events a stale verdict is as safe as a fresh
+one. -/
+
+/-- A payment to the wallet from `A`. -/
+def tv : Tx := ⟨220, [A], [⟨1, 900⟩]⟩
+/-- The payer's undelivered double spend of `A`. -/
+def kv : Tx := ⟨221, [A], [⟨2, 950⟩]⟩
+
+/-- Steps 1 to 4. -/
+def staleVerdictPre : List Event := [.block [fund 0], .mempool tv, .mempool kv, .block [kv]]
+
+/-- A verdict read before a disconnect and applied after it fails a live
+payment and hides its coin; a fresh verdict leaves the payment Published
+with its coin listed. -/
+theorem stale_verdict_after_disconnect_fails_live_payment :
+    (Sys.run .creditsOnly owned staleVerdictPre).world.missingInputs tv = true ∧
+    (Sys.run .creditsOnly owned staleVerdictPre).world.live tv = false ∧
+    (Sys.run .creditsOnly owned (staleVerdictPre ++ [.disconnect])).world.live tv = true ∧
+    (Sys.run .creditsOnly owned (staleVerdictPre ++ [.disconnect])).world.missingInputs tv
+      = false ∧
+    (Sys.run .creditsOnly owned
+      (staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true])).store.rows =
+      [⟨tv, .failed, none⟩] ∧
+    (Sys.run .creditsOnly owned
+      (staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true])).store.utxos owned = [] ∧
+    (Sys.run .creditsOnly owned
+      (staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true])).world.specUtxos owned =
+      [⟨220, 0⟩] ∧
+    (Sys.run .creditsOnly owned (staleVerdictPre ++ [.disconnect, .rebroadcast tv.id])).store.rows
+      = [⟨tv, .published, none⟩] ∧
+    (Sys.run .creditsOnly owned (staleVerdictPre ++ [.disconnect, .rebroadcast tv.id])).store.utxos
+      owned = [⟨220, 0⟩] := by
+  decide +kernel
+
 end Formal.Wallet.Scenarios

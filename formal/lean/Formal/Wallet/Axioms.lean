@@ -1,4 +1,4 @@
-import Formal.Wallet.Lifecycle
+import Formal.Wallet.Interleave
 import Formal.Wallet.Vectors
 /-!
 # Axiom audit for the wallet lane
@@ -6,7 +6,7 @@ import Formal.Wallet.Vectors
 `lake build` prints the axioms of every headline wallet theorem listed
 below. The output must show only `propext`, `Classical.choice` and
 `Quot.sound`, never `sorryAx` (a hole) or `Lean.ofReduceBool`
-(`native_decide`, which trusts the compiler). Importing `Lifecycle` and `Vectors`
+(`native_decide`, which trusts the compiler). Importing `Interleave` and `Vectors`
 pulls in every other wallet module, so this file is the one place to look. Helper
 lemmas are covered through the theorems that use them. -/
 open Formal.Wallet Formal.Wallet.Scenarios
@@ -47,6 +47,10 @@ open Formal.Wallet Formal.Wallet.Scenarios
 #print axioms no_self_double_spend
 #print axioms rbf_bounds
 
+-- Interleaving.
+#print axioms stale_verdict_inv
+#print axioms record_known_noop
+
 -- Scenarios (kernel evaluation).
 #print axioms replaced_payment_confirms_master_phantom
 #print axioms replacement_first_every_rule_overselects
@@ -61,3 +65,4 @@ open Formal.Wallet Formal.Wallet.Scenarios
 #print axioms claim_release_sound_fails_on_user_remove
 #print axioms own_bump_replaces_only_its_branch
 #print axioms eventually_released_fails_unconfirmed_parent
+#print axioms stale_verdict_after_disconnect_fails_live_payment

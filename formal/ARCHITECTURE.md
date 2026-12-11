@@ -359,6 +359,7 @@ stateDiagram-v2
     PubU --> Repl: handleTxConflicts root<br/>handleConflicts_inv
     PubU --> Fail: handleTxConflicts descendant<br/>handleConflicts_inv
     PubU --> Fail: invalidate, #1631 verdict<br/>verdict_dead, rebroadcast_inv
+    PubU --> Fail: stale verdict after a disconnect<br/>stale_verdict_after_disconnect_fails_live_payment
     Repl --> Mined: checkReuseCreateTx reuse<br/>blockTxStepD_inv
     Fail --> Mined: checkReuseCreateTx reuse<br/>heal_on_confirm
     Mined --> PubU: disconnect trigger, height range<br/>disconnect_keeps_status
@@ -581,6 +582,10 @@ flowchart TB
     nsd["no_self_double_spend"]
     rbb["rbf_bounds<br/>uses descendantsF_unmined"]
     xi -. "same walk lemmas" .- rbb
+    sv["stale_verdict_inv<br/>basic events only"]
+    rd["run_dead"]
+    vd --> sv
+    rd --> sv
 ```
 
 `verdict_dead` (`lean/Formal/Wallet/Rebroadcast.lean:209`) is the
@@ -594,7 +599,11 @@ balance lemmas live in `lean/Formal/Wallet/Balance.lean`:
 same members, and `utxoValue_le` (`:174`) needs `OwnedLive`. The reorg
 facts in `Reorg.lean` have no invariant hypothesis; they state what a
 disconnect does, and the Scenarios traces show that `Inv` does not survive
-it.
+it. `stale_verdict_inv` (`lean/Formal/Wallet/Interleave.lean:104`) extends
+`verdict_dead` to a verdict applied after later mempool, block and drop
+events, through `run_dead` (`:85`); a disconnect breaks it
+(`stale_verdict_after_disconnect_fails_live_payment`,
+`lean/Formal/Wallet/Scenarios.lean:1058`).
 
 ## Migration: fingerprint layouts
 

@@ -183,7 +183,8 @@ def traces : List (String × List Event) :=
    ("userRemoveSent", [.block [wa], .author a1, .sendOk a1, .remove a1.id]),
    ("ownBump", ownBump),
    ("retainedChild", retainedChild ++ [.rebroadcast k2.id, .rebroadcast pp.id]),
-   ("missedDisconnect", missedTip ++ [.disconnect, .block [fund 0], .block [tx3]])]
+   ("missedDisconnect", missedTip ++ [.disconnect, .block [fund 0], .block [tx3]]),
+   ("staleVerdict", staleVerdictPre ++ [.disconnect, .applyVerdict tv.id true])]
 
 def rules : List WatchRule := [.creditsOnly, .allUnmined, .ownedBranch]
 

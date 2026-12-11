@@ -3,10 +3,10 @@
 This directory holds the Lean 4 half of the btcwallet formal models. It has
 three lanes:
 
-* **Wallet** (`Formal/Wallet/`, 21 files): a sequential, executable model of
+* **Wallet** (`Formal/Wallet/`, 22 files): a sequential, executable model of
   what the wallet's SQL store records and lists, checked against an ideal
   spec of which coins the wallet owns. It carries the run-level safety
-  theorem, the #1631 rebroadcast results, and 32 scenario theorems about
+  theorem, the #1631 rebroadcast results, and 33 scenario theorems about
   #1620, #1631 and #1632.
 * **Migration** (`Formal/Migration/`, 6 Lean files): fingerprint and
   account-number storage across releases, the importer mapping, and the
@@ -2344,6 +2344,24 @@ row is a world transaction, so `run_inv` covers the old events only.
 `confirmed_exact` covers the new events without that field, because it
 identifies transactions through `U` rather than through the world.
 
+### A stale verdict across a disconnect (`Interleave.lean`)
+
+The #1631 pass reads the backend's verdict and invalidates in a later
+store write (`invalidateDeadUnminedTx`, `wallet/tx_publisher.go:524` on
+`origin/pr/1631`), with no recheck in between. `applyVerdict id m` applies
+a verdict `m` read earlier, so a trace can put events between the read and
+the write.
+
+| Theorem | Result |
+|---|---|
+| `step_dead`, `run_dead` | A dead transaction stays dead across mempool, block and drop events. |
+| `stale_verdict_inv` | Proved: if the row was dead when the verdict was read, applying it after any such events preserves `Inv`. |
+| `record_known_noop` | Proved: the broadcast's record step leaves the store unchanged for a known transaction, so splitting record from send adds no state. |
+| `stale_verdict_after_disconnect_fails_live_payment` | Fails across a disconnect: a payment that was dead when read is live again after its killer's block disconnects, and the stale verdict marks it Failed. The store hides `220:0`, the spec lists it, and `Inv0.dead` breaks. A fresh verdict leaves it Published. |
+
+The trace is vector `staleVerdict`. Go has the same window: a disconnect
+can land between the verdict and `InvalidateUnminedTx`.
+
 ### Late mempool notices
 
 Block events and mempool notices arrive on separate channels, so the
@@ -2739,13 +2757,15 @@ stores and compare.
 * Migration: `scripts/EmitMigrationVectors.lean`, consumed by the tests in
   section 8.
 * Wallet: `scripts/EmitWalletVectors.lean` prints `vectorsJson`
-  (`Formal/Wallet/Vectors.lean:198-202`): 24 traces under three rules
+  (`Formal/Wallet/Vectors.lean:199-203`): 25 traces under three rules
   (`creditsOnly`, `allUnmined`, `ownedBranch`), each step with the watch set
   before the event, the delivered ids, and after the event the rows, both
   views and the balance on each side; plus three late-notice entries. About
   220 KB. The six traces added for the wallet's own events and the missed
   disconnect use the event kinds `author`, `sendOk`, `sendFail`, `remove`
-  and `missedDisconnect`; the first 18 traces are unchanged. The Go test
+  and `missedDisconnect`; the first 18 traces are unchanged. Trace
+  `staleVerdict` uses `applyVerdict` with a verdict read before a
+  disconnect (section 7). The Go test
   that consumes them is `wallet/lean_wallet_conformance_test.go` (commit
   `ca2c754df` on branch `lean-wallet-conformance`, not yet merged).
 
@@ -3142,7 +3162,17 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `rbf_bounds` | The conflict pass changes the status only of unmined direct conflicters and their unmined descendants, and keeps transactions and blocks. | 60 |
 | `mem_roots_iff` | The conflict pass's roots are the unmined live-status rows that conflict the confirmed transaction. | 89 |
 
-### `Formal/Wallet/Scenarios.lean` (32)
+### `Formal/Wallet/Interleave.lean` (5)
+
+| Theorem | Meaning | Line |
+|---|---|---|
+| `step_dead` | A dead transaction stays dead across a mempool, block or drop event. | 40 |
+| `run_dead` | A dead transaction stays dead across a trace of such events. | 85 |
+| `stale_verdict_inv` | A verdict read while the row was dead preserves `Inv` when applied after any trace of such events. | 104 |
+| `stale_verdict_inv_of_fresh` | The same, for a verdict that was correct when read. | 131 |
+| `record_known_noop` | Recording a known transaction leaves the store unchanged. | 146 |
+
+### `Formal/Wallet/Scenarios.lean` (33)
 
 | Theorem | Meaning | Line |
 |---|---|---|
@@ -3178,6 +3208,7 @@ the file's namespace (`Formal.Wallet`, `Formal.Wallet.Scenarios`,
 | `Scenarios.own_bump_replaces_only_its_branch` | The wallet's confirmed fee bump replaces its original and fails the original's child, and leaves an unrelated spend Published. | 983 |
 | `Scenarios.eventually_released_fails_unconfirmed_parent` | A retained child of an evicted live parent keeps its claim through every rebroadcast pass. | 1016 |
 | `Scenarios.missed_disconnect_stalls_block_path` | After a disconnect the store never applied, the block path fails (`inputConflict`, `alreadyExists`); a disconnect at or below the orphan heals it. | 876 |
+| `Scenarios.stale_verdict_after_disconnect_fails_live_payment` | A verdict read before a disconnect and applied after it fails a live payment and hides `220:0`; a fresh verdict leaves it Published. | 1058 |
 
 ### `Formal/Migration/Basic.lean` (5)
 
