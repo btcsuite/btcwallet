@@ -3,6 +3,7 @@
 package difftest
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -462,7 +463,9 @@ func (f *fuzzer) check() {
 	}
 	f.cmp(f.name("list_txs"), "list_txs", map[string]any{
 		"start_height": 0, "end_height": -1, "max": 1000,
-	}, timestampReason, normListTimestamps)
+	}, timestampReason+"; "+lowFeeSendReason, func(v any) any {
+		return normStripWitness(normListTimestamps(v))
+	})
 	spent := f.spentByWallet()
 	f.cmp(f.name("leases"), "leases", nil, spentLeaseReason,
 		func(v any) any { return dropSpentLeases(v, spent) })
@@ -479,8 +482,11 @@ func (f *fuzzer) check() {
 		}
 		for i, txid := range picks {
 			f.cmp(f.name("tx_details", i), "tx_details",
-				map[string]any{"txid": txid}, timestampReason,
-				dropKey("timestamp"))
+				map[string]any{"txid": txid},
+				timestampReason+"; "+lowFeeSendReason,
+				func(v any) any {
+					return normStripWitness(dropKey("timestamp")(v))
+				})
 		}
 	}
 }
@@ -997,6 +1003,60 @@ const labelOrderReason = "behavior change (fuzz F4): new checks mempool " +
 	"policy before it records the label (tx_publisher.go broadcastTx), old " +
 	"checks the label length first; both fail and nothing is broadcast"
 
+// lowFeeSendReason explains normStripWitness.
+const lowFeeSendReason = "harness: a send below the relay floor runs on " +
+	"both wallets, and when btcd still accepts it both publish the same " +
+	"transaction with different taproot signatures, so each wallet keeps " +
+	"its own witness; the transactions are compared without witnesses"
+
+// normStripWitness replaces every raw transaction encoding under the raw
+// and hex keys with its serialization without witness data.
+func normStripWitness(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		c := make(map[string]any, len(t))
+		for k, val := range t {
+			str, ok := val.(string)
+			if (k == "raw" || k == "hex") && ok {
+				c[k] = stripWitnessHex(str)
+				continue
+			}
+			c[k] = normStripWitness(val)
+		}
+
+		return c
+
+	case []any:
+		c := make([]any, len(t))
+		for i, val := range t {
+			c[i] = normStripWitness(val)
+		}
+
+		return c
+	}
+
+	return v
+}
+
+// stripWitnessHex returns a hex transaction without its witness data, or
+// the input unchanged when it does not decode as a transaction.
+func stripWitnessHex(s string) string {
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return s
+	}
+	tx := wire.NewMsgTx(2)
+	if tx.Deserialize(bytes.NewReader(raw)) != nil {
+		return s
+	}
+	var buf bytes.Buffer
+	if tx.SerializeNoWitness(&buf) != nil {
+		return s
+	}
+
+	return hex.EncodeToString(buf.Bytes())
+}
+
 // conflictMappingReason explains a mempool conflict reported under
 // different errors.
 const conflictMappingReason = "behavior change (fuzz F8): a send whose " +
@@ -1043,7 +1103,8 @@ func (f *fuzzer) actSend() {
 		if len(label) > 500 && args["fee_rate_kw"].(int64) < 250 {
 			args["label"] = ""
 		}
-		f.p.same(f.name("send_outputs", "fail"), "send_outputs", args)
+		f.p.sameNorm(f.name("send_outputs", "fail"), "send_outputs",
+			args, lowFeeSendReason, normStripWitness)
 		return
 	}
 
