@@ -128,6 +128,23 @@ func (s *syncer) stopAccountRescan() {
 	<-scan.done
 }
 
+// dropAccountRescan stops any active account rescan when the sync loop exits.
+// A targeted rescan has no caller waiting on its result, so a rescan dropped
+// here, for example when the controller restarts the loop after a block
+// stream overflow, is logged so the operator knows to request it again.
+func (s *syncer) dropAccountRescan() {
+	if s.activeAccountRescan != nil &&
+		!s.activeAccountRescan.stopping {
+
+		log.Warnf("Dropping account rescan from height %d to %d: sync "+
+			"loop exiting, request it again once synced",
+			s.activeAccountRescan.startHeight,
+			s.activeAccountRescan.endHeight)
+	}
+
+	s.stopAccountRescan()
+}
+
 // cancelAccountRescan applies account-rescan error policy for a pre-commit
 // validation failure while a next-batch RPC may be in flight: shutdown errors
 // delegate to finishAccountRescanErr to join and escalate, while invalid-tail
