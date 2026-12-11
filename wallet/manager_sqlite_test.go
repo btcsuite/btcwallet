@@ -230,8 +230,30 @@ func TestFundPsbtReservationSQLite(t *testing.T) {
 func createSQLiteWallet(t *testing.T, chain *bwmock.Chain) *Wallet {
 	t.Helper()
 
-	m := testSQLiteManagerWithChain(t, chain)
+	return createFundingWallet(t, DBBackendSQLite, chain)
+}
+
+// createFundingWallet creates and unlocks a real wallet on backend over the
+// supplied chain and adds the BIP84 "funding" account used by funding tests.
+func createFundingWallet(t *testing.T, backend DBBackend,
+	chain *bwmock.Chain) *Wallet {
+
+	t.Helper()
+
+	var m *Manager
+	switch backend {
+	case DBBackendKVDB:
+		m = testKVDBManagerAtWithChain(t, testKVDBPath(t), chain)
+	case DBBackendSQLite:
+		m = testSQLiteManagerWithChain(t, chain)
+	case DBBackendPostgres:
+		t.Fatalf("unsupported test backend %q", backend)
+	default:
+		t.Fatalf("unsupported test backend %q", backend)
+	}
+
 	params := sqliteCreateParams(t)
+	params.PubPassphrase = []byte(InsecurePubPassphrase)
 	w, err := m.Create(params)
 	require.NoError(t, err)
 	require.NoError(t, w.Unlock(t.Context(), UnlockRequest{
