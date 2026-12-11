@@ -23,6 +23,10 @@ The traces answer three questions, in this order:
 4. What does a reorg do? It revives transactions the store marked Replaced,
    which the store never revisits: a revived payment is hidden, its child
    refused, and a wallet coin it spends listed as a phantom.
+5. What does a late mempool notice do? SQL refuses the loser of a double
+   spend when the winner is a recorded confirmed row; kvdb only when the
+   contested input is a wallet credit. Neither refuses when the winner was
+   never delivered.
 
 ## Cast
 
@@ -697,7 +701,124 @@ theorem replacement_disconnected_revived_spend_phantom :
     (Sys.run .ownedBranch owned (revivedSpend ++ [.block [j2]])).agrees owned = true := by
   decide +kernel
 
-/-! ## 6. Ingest validity
+/-! ## 6. Late mempool notices
+
+Block events and mempool notices reach the syncer on separate channels, so
+the notice for the losing side of a double spend can arrive after the block
+that confirmed the winner. The model delays a notice by running the trace
+with a delivery that withholds one transaction (`delayed`), then applies the
+store's unmined insert to it on its own (`lateNotice`, `lateNoticeKvdb`).
+The world is unchanged by the late notice: the transaction was seen before
+the block, and is dead now.
+
+The SQL insert refuses a transaction that conflicts any recorded confirmed
+row. The kvdb insert refuses one only when a contested input is a confirmed
+wallet credit (`Store.creditSpentConfirmed`). kvdb's coins are read with
+`Store.utxosKvdb`, which has no eligibility walk. -/
+
+/-- A delivery that withholds transaction `id` and otherwise follows `rule`. -/
+def delayed (rule : WatchRule) (id : Nat) : Delivery :=
+  fun x t => t.id != id && ruleDelivery rule owned x t
+
+/-- Run a trace under a delivery. -/
+def runD (d : Delivery) (evs : List Event) : Sys := evs.foldl (Sys.stepD d) Sys.empty
+
+/-- The SQL store after a late notice for `t`. -/
+def lateNotice (x : Sys) (t : Tx) : Sys := { x with store := x.store.recordUnmined t }
+
+/-- The kvdb store after a late notice for `t`. -/
+def lateNoticeKvdb (x : Sys) (t : Tx) : Sys :=
+  { x with store := x.store.recordUnminedKvdb owned t }
+
+/-! ### The wallet's own spend is bumped
+
+1. `fund 0` and `wc` (a wallet coin `150:0`) confirm.
+2. `s1 = {150:0}` pays a third party; its notice is delayed.
+3. `s2 = {150:0}` replaces it with a higher fee; recorded.
+4. `s2` confirms.
+5. The notice for `s1` arrives.
+
+The contested input is a wallet credit, so both stores refuse `s1`. -/
+
+/-- A confirmed wallet coin `150:0`. -/
+def wc : Tx := ⟨150, [], [⟨1, 1000⟩]⟩
+/-- The wallet's first spend. -/
+def s1 : Tx := ⟨151, [⟨150, 0⟩], [⟨3, 900⟩]⟩
+/-- Its fee bump. -/
+def s2 : Tx := ⟨152, [⟨150, 0⟩], [⟨3, 850⟩]⟩
+
+/-- The trace up to the late notice. -/
+def ownSpendBumped : List Event := [.block [fund 0, wc], .mempool s1, .mempool s2, .block [s2]]
+
+theorem late_notice_own_spend_both_refuse :
+    (lateNotice (runD (delayed .ownedBranch s1.id) ownSpendBumped) s1).store =
+      (runD (delayed .ownedBranch s1.id) ownSpendBumped).store ∧
+    (lateNoticeKvdb (runD (delayed .ownedBranch s1.id) ownSpendBumped) s1).store =
+      (runD (delayed .ownedBranch s1.id) ownSpendBumped).store := by
+  decide +kernel
+
+/-! ### An incoming payment is bumped
+
+1. `fund 0` confirms.
+2. tx1 = `{A}` pays the wallet; its notice is delayed.
+3. `tx1b = {A}` pays the wallet more; recorded.
+4. `tx1b` confirms.
+5. The notice for tx1 arrives.
+
+The contested input `A` is the payer's, not a wallet credit. SQL refuses
+tx1 (it conflicts the confirmed `tx1b` row); kvdb records it and lists the
+dead `2:0`. A rebroadcast verdict on tx1 (missing inputs, no recorded
+parent) removes it. -/
+
+/-- The payer's fee bump of tx1. -/
+def tx1b : Tx := ⟨5, [A], [⟨1, 950⟩]⟩
+
+/-- The trace up to the late notice. -/
+def paymentBumped : List Event := [.block [fund 0], .mempool tx1, .mempool tx1b, .block [tx1b]]
+
+theorem late_notice_bumped_payment_kvdb_phantom :
+    (lateNotice (runD (delayed .ownedBranch tx1.id) paymentBumped) tx1).store.utxos owned
+      = [⟨5, 0⟩] ∧
+    (lateNoticeKvdb (runD (delayed .ownedBranch tx1.id) paymentBumped) tx1).store.utxosKvdb
+      owned = [⟨5, 0⟩, ⟨2, 0⟩] ∧
+    (runD (delayed .ownedBranch tx1.id) paymentBumped).world.specUtxos owned = [⟨5, 0⟩] ∧
+    ((lateNoticeKvdb (runD (delayed .ownedBranch tx1.id) paymentBumped) tx1).stepD
+      (ruleDelivery .ownedBranch owned) (.rebroadcast tx1.id)).store.utxosKvdb owned
+      = [⟨5, 0⟩] := by
+  decide +kernel
+
+/-! ### The killer was never delivered
+
+1. `fund 1` confirms.
+2. `tl = {A, B1}` pays the wallet; its notice is delayed.
+3. `kl = {B1}` pays the payer. Nothing watches `B 1`: `tl` is not recorded.
+4. `kl` confirms, killing `tl`. It is not delivered either.
+5. The notice for `tl` arrives.
+
+No recorded confirmed row conflicts `tl`, so both stores record it and list
+the dead `160:0`, under every rule. A rebroadcast verdict heals it. -/
+
+/-- The delayed payment. -/
+def tl : Tx := ⟨160, [A, B 1], [⟨1, 1900⟩]⟩
+/-- Its unseen killer. -/
+def kl : Tx := ⟨161, [B 1], [⟨2, 900⟩]⟩
+
+/-- The trace up to the late notice. -/
+def unseenKiller : List Event := [.block [fund 1], .mempool tl, .mempool kl, .block [kl]]
+
+theorem late_notice_unseen_killer_both_phantom :
+    (lateNotice (runD (delayed .ownedBranch tl.id) unseenKiller) tl).store.utxos owned
+      = [⟨160, 0⟩] ∧
+    (lateNotice (runD (delayed .allUnmined tl.id) unseenKiller) tl).store.utxos owned
+      = [⟨160, 0⟩] ∧
+    (lateNoticeKvdb (runD (delayed .ownedBranch tl.id) unseenKiller) tl).store.utxosKvdb
+      owned = [⟨160, 0⟩] ∧
+    (runD (delayed .ownedBranch tl.id) unseenKiller).world.specUtxos owned = [] ∧
+    ((lateNotice (runD (delayed .ownedBranch tl.id) unseenKiller) tl).stepD
+      (ruleDelivery .ownedBranch owned) (.rebroadcast tl.id)).store.utxos owned = [] := by
+  decide +kernel
+
+/-! ## 7. Ingest validity
 
 1. `fund 0` confirms.
 2. tx1 pays the wallet from `A`.

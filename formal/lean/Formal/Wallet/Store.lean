@@ -370,5 +370,43 @@ migration 000006). Coinbase orphaning is out of scope. -/
 def disconnect (s : Store) (h : Nat) : Store :=
   ⟨s.rows.map fun r => if r.block == some h then { r with block := none } else r⟩
 
+/-! ## kvdb's unmined insert (branch `kvdb-stale-mempool`)
+
+The kvdb store hard-deletes a replaced transaction instead of keeping it as
+Replaced history, so a late mempool notice for the loser of a double spend
+finds no row and is inserted again. `checkConfirmedSpendConflict`
+(`wallet/internal/db/kvdb/txstore.go:824` on `kvdb-stale-mempool`,
+f9ab1778e) refuses the insert when an input is a confirmed wallet credit
+that a confirmed transaction spent. It cannot see an input that is not a
+wallet credit, because wtxmgr only tracks spends of wallet outputs. The SQL
+store's `confirmedConflict` check sees every input of every recorded
+confirmed row. `Scenarios`, section 6, compares the two on late notices. -/
+
+/-- Some input of `t` is a confirmed wallet credit that a confirmed row
+spends. -/
+def creditSpentConfirmed (s : Store) (owned : List Script) (t : Tx) : Bool :=
+  t.ins.any fun op =>
+    (match s.find op.txid with
+      | some p => p.block.isSome && (p.tx.ownedOutPoints owned).contains op
+      | none => false) &&
+    s.rows.any fun c => c.block.isSome && c.tx.spends op
+
+/-- kvdb's unmined insert: a known txid is left as is, and a new one is
+refused only by the credit check. -/
+def recordUnminedKvdb (s : Store) (owned : List Script) (t : Tx) : Store :=
+  match s.find t.id with
+  | some _ => s
+  | none =>
+    if s.creditSpentConfirmed owned t then s
+    else ⟨s.rows ++ [⟨t, .published, none⟩]⟩
+
+/-- kvdb's wallet coins (`wtxmgr` `UnspentOutputs`): owned outputs of
+stored transactions that no stored transaction spends. kvdb has no
+eligibility walk; a stored row is a live claim until it is deleted. -/
+def utxosKvdb (s : Store) (owned : List Script) : List OutPoint :=
+  (s.rows.filter (·.status.isLive)).flatMap fun r =>
+    (r.tx.ownedOutPoints owned).filter fun op =>
+      !s.rows.any fun c => c.status.isLive && c.tx.spends op
+
 end Store
 end Formal.Wallet

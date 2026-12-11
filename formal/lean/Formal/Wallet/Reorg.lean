@@ -1,6 +1,6 @@
 import Formal.Wallet.Balance
 /-!
-# 16. Reorgs
+# 16. Reorgs and late notices
 
 The invariant files cover mempool, block and drop events; this file says
 what a disconnect does to the store and why the invariant does not survive
@@ -54,5 +54,20 @@ theorem invalidParent_refuses {t : Tx} {op : OutPoint} {p : Row} (hop : op ∈ t
   unfold recordUnmined
   rw [hf]
   simp [hip]
+
+/-! ## Late notices
+
+The SQL insert refuses a late notice exactly when the store holds a
+confirmed row that conflicts it (or a recorded parent is ineligible); the
+kvdb insert needs the contested input to be a confirmed wallet credit.
+`Scenarios`, section 6, shows the gap between the two, and the case neither
+covers, a winner that was never delivered. -/
+
+/-- A new transaction that conflicts a recorded confirmed row is refused. -/
+theorem confirmedConflict_refuses {t : Tx} (hc : s.confirmedConflict t = true)
+    (hf : s.find t.id = none) : s.recordUnmined t = s := by
+  unfold recordUnmined
+  rw [hf]
+  simp [hc]
 
 end Formal.Wallet
