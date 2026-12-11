@@ -216,6 +216,39 @@ func (c *Cache) GetUtxo(ctx context.Context, query GetUtxoQuery,
 	return nil, fmt.Errorf("utxo %s: %w", query.OutPoint, ErrUtxoNotFound)
 }
 
+// GetUtxos returns a copy of each queried output from one view, in query
+// order. An entry is nil where GetUtxo would report ErrUtxoNotFound.
+func (c *Cache) GetUtxos(ctx context.Context, query GetUtxosQuery,
+	now time.Time) ([]*UtxoInfo, error) {
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	view, err := c.readView(ctx, query.WalletID)
+	if err != nil {
+		return nil, fmt.Errorf("get utxos: %w", err)
+	}
+
+	utxos := make([]*UtxoInfo, len(query.OutPoints))
+	if view == nil {
+		return utxos, nil
+	}
+
+	for i, outPoint := range query.OutPoints {
+		row, ok := view.points[outPoint]
+		if !ok {
+			continue
+		}
+
+		info := new(UtxoInfo)
+		view.rows[row].copyUtxoInfo(info, view.tip, now)
+		info.setOutputScript(slices.Clone(info.PkScript))
+		utxos[i] = info
+	}
+
+	return utxos, nil
+}
+
 // attachAccountBalances sets each account's balance from the view's totals.
 // A wallet without a view and an account without counted credits both get
 // zero.

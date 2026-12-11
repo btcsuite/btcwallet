@@ -1389,20 +1389,26 @@ func (w *Wallet) getEligibleUTXOsFromList(ctx context.Context,
 	source *CoinSourceUTXOs, minconf uint32, bs *waddrmgr.BlockStamp) (
 	[]db.UtxoInfo, error) {
 
+	// Resolve every listed outpoint from one view of the UTXO set rather
+	// than one store read per outpoint.
+	credits, err := w.store.GetUtxos(
+		ctx, db.GetUtxosQuery{
+			WalletID:  w.id,
+			OutPoints: source.UTXOs,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUtxoNotEligible, err)
+	}
+
 	// Create a slice to hold the eligible UTXOs.
 	eligible := make([]db.UtxoInfo, 0, len(source.UTXOs))
 
-	// Iterate through the manually specified UTXOs and ensure that each
-	// one is eligible for spending.
-	for _, outpoint := range source.UTXOs {
-		// Fetch the UTXO from the database.
-		credit, err := w.store.GetUtxo(
-			ctx, db.GetUtxoQuery{
-				WalletID: w.id,
-				OutPoint: outpoint,
-			},
-		)
-		if err != nil {
+	// Iterate through the manually specified UTXOs in order and ensure
+	// that each one is eligible for spending.
+	for i, outpoint := range source.UTXOs {
+		credit := credits[i]
+		if credit == nil {
 			return nil, fmt.Errorf("%w: %v",
 				ErrUtxoNotEligible, outpoint)
 		}

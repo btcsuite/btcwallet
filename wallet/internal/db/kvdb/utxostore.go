@@ -111,6 +111,115 @@ func (s *Store) getUtxoInView(tx walletdb.ReadTx,
 	return info, nil
 }
 
+// GetUtxos resolves several current wallet-owned UTXOs in one walletdb read
+// transaction. Each entry matches what GetUtxo returns for its outpoint, and
+// is nil where GetUtxo would report db.ErrUtxoNotFound.
+func (s *Store) GetUtxos(_ context.Context,
+	query db.GetUtxosQuery) ([]*db.UtxoInfo, error) {
+
+	var utxos []*db.UtxoInfo
+
+	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
+		got, err := s.getUtxosInView(tx, query.OutPoints)
+		if err != nil {
+			return err
+		}
+
+		utxos = got
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("kvdb.Store.GetUtxos: %w", err)
+	}
+
+	return utxos, nil
+}
+
+// getUtxosInView resolves each outpoint as getUtxoInView does, inside one open
+// walletdb read transaction. Account names are memoized across the outpoints,
+// and the unmined conflict graph is derived once for the whole list rather
+// than once per unmined credit.
+func (s *Store) getUtxosInView(tx walletdb.ReadTx,
+	outPoints []wire.OutPoint) ([]*db.UtxoInfo, error) {
+
+	txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
+	if txmgrNs == nil {
+		return nil, errMissingTxmgrNamespace
+	}
+
+	accounts := &committedAccountCache{
+		names:         make(map[ownerAccountKey]string),
+		importedFlags: make(map[ownerAccountKey]bool),
+	}
+
+	utxos := make([]*db.UtxoInfo, len(outPoints))
+	credits := make([]wtxmgr.Credit, 0, len(outPoints))
+
+	for i, outPoint := range outPoints {
+		info, credit, err := s.loadOwnedUtxo(
+			tx, txmgrNs, outPoint, accounts,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		if info == nil {
+			continue
+		}
+
+		utxos[i] = info
+
+		credits = append(credits, *credit)
+	}
+
+	// The conflict graph covers every unmined transaction, so one
+	// derivation answers each credit in this snapshot. It stays empty
+	// unless some returned credit is unmined.
+	conflicted, err := s.unminedConflictSet(txmgrNs, credits)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, info := range utxos {
+		if info == nil || info.Height != db.UnminedHeight {
+			continue
+		}
+
+		_, info.HasConflictingTx = conflicted[info.OutPoint.Hash]
+	}
+
+	return utxos, nil
+}
+
+// loadOwnedUtxo loads and enriches one current wallet-owned credit without
+// its conflict metadata. It returns nil for both results, and no error, where
+// GetUtxo would report db.ErrUtxoNotFound.
+func (s *Store) loadOwnedUtxo(tx walletdb.ReadTx,
+	txmgrNs walletdb.ReadBucket, outPoint wire.OutPoint,
+	accounts *committedAccountCache) (*db.UtxoInfo, *wtxmgr.Credit, error) {
+
+	credit, err := s.loadCurrentCredit(txmgrNs, outPoint)
+	if errors.Is(err, db.ErrUtxoNotFound) {
+		return nil, nil, nil
+	}
+
+	if err != nil {
+		return nil, nil, err
+	}
+
+	info, err := s.enrichOwnedCreditWith(tx, credit, accounts)
+	if errors.Is(err, db.ErrUtxoNotFound) {
+		return nil, nil, nil
+	}
+
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return info, credit, nil
+}
+
 // loadCurrentCredit fetches one credit by outpoint and checks its creating
 // transaction's credit records for an unspent entry, returning
 // db.ErrUtxoNotFound for unknown or non-current (spent-by-unmined) outputs.
@@ -163,6 +272,16 @@ func (s *Store) loadCurrentCredit(txmgrNs walletdb.ReadBucket,
 func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 	credit *wtxmgr.Credit) (*db.UtxoInfo, error) {
 
+	return s.enrichOwnedCreditWith(tx, credit, nil)
+}
+
+// enrichOwnedCreditWith is enrichOwnedCredit with an optional per-snapshot
+// account cache, so callers that enrich several credits read each owning
+// account once.
+func (s *Store) enrichOwnedCreditWith(tx walletdb.ReadTx,
+	credit *wtxmgr.Credit,
+	accounts *committedAccountCache) (*db.UtxoInfo, error) {
+
 	addrmgrNs := tx.ReadBucket(waddrmgr.NamespaceKey)
 	if addrmgrNs == nil {
 		return nil, errMissingAddrmgrNamespace
@@ -171,7 +290,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 	chainParams := s.addrStore.ChainParams()
 
 	owner, class, payload, err := s.resolveAccountAndScript(
-		addrmgrNs, credit.PkScript, chainParams, nil,
+		addrmgrNs, credit.PkScript, chainParams, accounts,
 	)
 	if err != nil {
 		if errors.Is(err, errUnownedScript) {
@@ -182,7 +301,7 @@ func (s *Store) enrichOwnedCredit(tx walletdb.ReadTx,
 	}
 
 	info, err := s.enrichCredit(
-		addrmgrNs, credit, owner, class, payload, nil,
+		addrmgrNs, credit, owner, class, payload, accounts,
 	)
 	if err != nil {
 		return nil, err

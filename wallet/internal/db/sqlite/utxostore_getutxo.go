@@ -24,6 +24,20 @@ func (s *Store) GetUtxo(ctx context.Context,
 	return s.cache.GetUtxo(ctx, query, time.Now().UTC())
 }
 
+// GetUtxos retrieves several current wallet-owned UTXOs by outpoint from one
+// view of the UTXO cache. An entry is nil where GetUtxo would report
+// db.ErrUtxoNotFound.
+func (s *Store) GetUtxos(ctx context.Context,
+	query db.GetUtxosQuery) ([]*db.UtxoInfo, error) {
+
+	err := s.CheckHealthy()
+	if err != nil {
+		return nil, fmt.Errorf("check store health: %w", err)
+	}
+
+	return s.cache.GetUtxos(ctx, query, time.Now().UTC())
+}
+
 // utxoInfoFromRow converts one normalized sqlite query row into the public
 // UtxoInfo shape by value to avoid per-row heap allocations during slice scans.
 func utxoInfoFromRow(hash []byte, outputIndex int64, amount int64,

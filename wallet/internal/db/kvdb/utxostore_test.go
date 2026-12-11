@@ -1973,3 +1973,111 @@ func newPurpose1017DerivedFixture(t *testing.T) (*Store, *waddrmgr.Manager,
 
 	return store, mgr, txStore, derived
 }
+
+// TestGetUtxosMatchesGetUtxo verifies that the batched read answers every
+// outpoint exactly as GetUtxo does, in query order, including the conflict
+// metadata it now derives once per call rather than once per unmined credit.
+// Outpoints GetUtxo reports as not found must come back as nil entries.
+func TestGetUtxosMatchesGetUtxo(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: A confirmed credit, two unmined attempts that share a foreign
+	// input, a child that spends the first attempt, and an independent
+	// unmined credit that conflicts with nothing.
+	store, mgr, txStore, cleanup := newCreditedFixture(t)
+	t.Cleanup(cleanup)
+	funding := creditAccountAddressAtHeight(
+		t, store.db, mgr, txStore, waddrmgr.KeyScopeBIP0084, 0,
+		btcutil.Amount(1000), 1, false,
+	)
+	credit, err := store.GetUtxo(
+		t.Context(), db.GetUtxoQuery{OutPoint: funding},
+	)
+	require.NoError(t, err)
+
+	a := wire.NewMsgTx(wire.TxVersion)
+	a.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: [32]byte{99}}, nil, nil))
+	a.AddTxOut(wire.NewTxOut(6000, credit.PkScript))
+	params := db.CreateTxParams{
+		Tx:       a,
+		Received: time.Now(),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	}
+	require.NoError(t, store.CreateTx(t.Context(), params))
+
+	b := a.Copy()
+	b.TxOut[0].Value = 5000
+	params.Tx = b
+	require.NoError(t, store.CreateTx(t.Context(), params))
+
+	child := wire.NewMsgTx(wire.TxVersion)
+	child.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: a.TxHash()}, nil, nil))
+	child.AddTxOut(wire.NewTxOut(4000, credit.PkScript))
+	params.Tx = child
+	require.NoError(t, store.CreateTx(t.Context(), params))
+
+	independent := wire.NewMsgTx(wire.TxVersion)
+	independent.AddTxIn(
+		wire.NewTxIn(&wire.OutPoint{Hash: [32]byte{98}}, nil, nil),
+	)
+	independent.AddTxOut(wire.NewTxOut(3000, credit.PkScript))
+	params.Tx = independent
+	require.NoError(t, store.CreateTx(t.Context(), params))
+
+	// The query mixes current, spent and unknown outpoints and repeats one,
+	// so the result must follow query order rather than store order.
+	query := []wire.OutPoint{
+		{Hash: child.TxHash()},
+		{Hash: [32]byte{7}},
+		funding,
+		{Hash: a.TxHash()},
+		{Hash: independent.TxHash()},
+		{Hash: b.TxHash()},
+		funding,
+	}
+
+	// Act: Resolve the whole list in one call.
+	got, err := store.GetUtxos(
+		t.Context(), db.GetUtxosQuery{OutPoints: query},
+	)
+
+	// Assert: Each entry equals the point read of its outpoint.
+	require.NoError(t, err)
+	require.Len(t, got, len(query))
+
+	for i, outPoint := range query {
+		want, err := store.GetUtxo(
+			t.Context(), db.GetUtxoQuery{OutPoint: outPoint},
+		)
+		if errors.Is(err, db.ErrUtxoNotFound) {
+			require.Nil(t, got[i], "outpoint %v", outPoint)
+
+			continue
+		}
+
+		require.NoError(t, err)
+		require.Equal(t, want, got[i], "outpoint %v", outPoint)
+	}
+
+	// The scenario must exercise every outcome the comparison relies on.
+	require.Nil(t, got[1])
+	require.Nil(t, got[3])
+	require.True(t, got[0].HasConflictingTx)
+	require.True(t, got[5].HasConflictingTx)
+	require.False(t, got[2].HasConflictingTx)
+	require.False(t, got[4].HasConflictingTx)
+}
+
+// TestGetUtxosEmpty verifies that an empty query returns an empty result
+// rather than an error.
+func TestGetUtxosEmpty(t *testing.T) {
+	t.Parallel()
+
+	store, _, _, cleanup := newCreditedFixture(t)
+	t.Cleanup(cleanup)
+
+	got, err := store.GetUtxos(t.Context(), db.GetUtxosQuery{})
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
