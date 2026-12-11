@@ -1337,7 +1337,8 @@ func (f *fuzzer) publish(tx sentTx, label string) {
 }
 
 // staleMempoolSpend ends the run under WALLETDIFF_FIXED when tx spends a
-// wallet output that a confirmed transaction in old's history already spent.
+// wallet output that a confirmed transaction in old's history already spent,
+// and btcd still holds that output's confirmed parent in its mempool.
 // Such a tx reaches btcd's mempool only through B1: btcd keeps a mined
 // parent in its mempool after a reorg and then fills the confirmed-spent
 // input from that stale copy (mempool.go fetchInputUtxos), so it accepts a
@@ -1377,9 +1378,19 @@ func (f *fuzzer) staleMempoolSpend(tx sentTx) bool {
 		}
 	}
 
+	// A stash tx that lost its coin to a later confirmed spend is an
+	// ordinary double spend btcd rejects. Only a parent btcd still holds
+	// in its mempool after it confirmed marks the B1 case.
+	pool, err := f.chain.miner.Client.GetRawMempool()
+	require.NoError(f.t, err)
+	inPool := make(map[chainhash.Hash]bool, len(pool))
+	for _, h := range pool {
+		inPool[*h] = true
+	}
+
 	for _, in := range decodeTx(f.t, tx.Hex).TxIn {
 		spender, ok := spentBy[in.PreviousOutPoint]
-		if !ok {
+		if !ok || !inPool[in.PreviousOutPoint.Hash] {
 			continue
 		}
 		f.logf("known B1: %s spends %v, which confirmed tx %s "+
