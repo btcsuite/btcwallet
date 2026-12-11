@@ -2802,7 +2802,7 @@ func mockGenesisWalletData(t *testing.T, id uint32, name string,
 	}, store, vault
 }
 
-// TestManagerFatalSubLossStopsOnlyAffectedWallet verifies that overflowing one
+// TestManagerFatalSubLossStopsOnlyAffectedWallet verifies that losing one
 // Wallet's chain event subscription stops only that Wallet via Manager's main
 // loop, locking its live key vault, closing its transaction subscriptions,
 // transitioning to lifecycleStopped, and keeping duplicate Create rejected
@@ -2819,7 +2819,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 
 	subOne := newMockEventSub(source)
 	subOne.sub.On("Err").Unset()
-	subOne.sub.On("Err").Return(chain.ErrEventSubscriptionBufferFull).Once()
+	subOne.sub.On("Err").Return(errTestSubLost).Once()
 	subOne.sub.On("Cancel").Unset()
 	subOne.sub.On("Cancel").Return().Once()
 
@@ -2877,7 +2877,7 @@ func TestManagerFatalSubLossStopsOnlyAffectedWallet(t *testing.T) {
 		return infoErr == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
-	// Act: Overflow only the first Wallet's subscription following the real
+	// Act: End only the first Wallet's subscription following the real
 	// chain contract (close both delivery channels before Done), wait for
 	// its transaction stream to close, then issue a duplicate Create as a
 	// synchronous barrier proving Manager.mainLoop finished first.stop().
@@ -2978,7 +2978,7 @@ func TestManagerStopJoinsInFlightFatalWalletTeardown(t *testing.T) {
 		sub := newMockEventSub(source)
 		sub.sub.On("Err").Unset()
 		sub.sub.On("Err").
-			Return(chain.ErrEventSubscriptionBufferFull).Once()
+			Return(errTestSubLost).Once()
 		sub.sub.On("Cancel").Unset()
 		sub.sub.On("Cancel").Return().Once()
 		source.On("SubscribeChainEvents", mock.Anything).
@@ -3099,8 +3099,8 @@ func TestManagerStartImmediateFatalSubLossSuccess(t *testing.T) {
 		t.Helper()
 
 		// Arrange: Load two in-memory Wallets where the first receives
-		// an already-overflowed subscription (both delivery channels
-		// and Done closed, WatchAddrs returning the overflow error)
+		// an already-failed subscription (both delivery channels
+		// and Done closed, WatchAddrs returning the source error)
 		// and durably blocks on fatalStopChan while the second Wallet's
 		// birthday read is paused. Three GetWallet reads occur on first
 		// (verifyBirthday, initChainSync, advanceChainSync before
@@ -3158,10 +3158,10 @@ func TestManagerStartImmediateFatalSubLossSuccess(t *testing.T) {
 		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
 			Unset()
 		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
-			Return(chain.ErrEventSubscriptionBufferFull).Once()
+			Return(errTestSubLost).Once()
 		subOne.sub.On("Err").Unset()
 		subOne.sub.On("Err").
-			Return(chain.ErrEventSubscriptionBufferFull).Once()
+			Return(errTestSubLost).Once()
 		subOne.sub.On("Cancel").Unset()
 		subOne.sub.On("Cancel").Return().Once()
 
@@ -3246,9 +3246,9 @@ func TestManagerStartFailureUnblocksFatalStopSignal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		t.Helper()
 
-		// Arrange: Start the first Wallet with an already-overflowed
+		// Arrange: Start the first Wallet with an already-failed
 		// subscription (delivery channels and Done closed, WatchAddrs
-		// failing with overflow) so its sync loop durably blocks on
+		// failing with the source error) so its sync loop durably blocks on
 		// fatalStopChan before releasing the second Wallet's GetWallet
 		// mock to return startErr. Three GetWallet reads occur on first:
 		// verifyBirthday, initChainSync, and advanceChainSync before
@@ -3298,10 +3298,10 @@ func TestManagerStartFailureUnblocksFatalStopSignal(t *testing.T) {
 		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
 			Unset()
 		subOne.sub.On("WatchAddrs", mock.Anything, mock.Anything).
-			Return(chain.ErrEventSubscriptionBufferFull).Once()
+			Return(errTestSubLost).Once()
 		subOne.sub.On("Err").Unset()
 		subOne.sub.On("Err").
-			Return(chain.ErrEventSubscriptionBufferFull).Once()
+			Return(errTestSubLost).Once()
 		subOne.sub.On("Cancel").Unset()
 		subOne.sub.On("Cancel").Return().Once()
 		source.On("SubscribeChainEvents", mock.Anything).
@@ -3352,3 +3352,8 @@ func TestManagerStartFailureUnblocksFatalStopSignal(t *testing.T) {
 		subOne.sub.AssertExpectations(t)
 	})
 }
+
+// errTestSubLost ends a mock chain event subscription with a source failure.
+// The fatal-stop tests use it rather than a buffer overflow, which the sync
+// loop retries instead of stopping the Wallet.
+var errTestSubLost = errors.New("chain source failed")

@@ -10724,10 +10724,11 @@ func TestSyncerOpenSubscriptionSubClosedReturnsFatalError(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
-// TestSyncerOpenSubscriptionOverflowReturnsFatalError verifies that
+// TestSyncerOpenSubscriptionOverflowClosesSubscription verifies that
 // BlockEvents overflow during watch activation closes the subscription and
-// returns ErrEventSubscriptionClosed wrapping ErrEventSubscriptionBufferFull.
-func TestSyncerOpenSubscriptionOverflowReturnsFatalError(t *testing.T) {
+// returns ErrEventSubscriptionClosed wrapping ErrEventSubscriptionBufferFull,
+// which the controller answers by retrying the sync loop.
+func TestSyncerOpenSubscriptionOverflowClosesSubscription(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Set up a syncer whose enrolled subscription overflows with
@@ -10854,7 +10855,7 @@ func TestProcessBlockEventBeforeSyncSkipsAboveTipAndDetachedBranch(
 // BlockEvents overflow during short-gap catch-up discards the stale batch
 // without committing and returns ErrEventSubscriptionClosed wrapping
 // ErrEventSubscriptionBufferFull.
-func TestSyncerPreCommitOverflowReturnsFatalError(t *testing.T) {
+func TestSyncerPreCommitOverflowAbortsBatch(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Sync a store-backed syncer at height 0 with a live

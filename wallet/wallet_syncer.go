@@ -65,7 +65,9 @@ var (
 
 	// ErrEventSubscriptionClosed is returned when the active chain event
 	// subscription closes unexpectedly or overflows its block event buffer,
-	// leaving the wallet unable to process chain events.
+	// leaving the wallet unable to process chain events. The controller
+	// stops the Wallet for a source closure, but retries the sync loop when
+	// the wrapped cause is chain.ErrEventSubscriptionBufferFull.
 	ErrEventSubscriptionClosed = errors.New(
 		"chain event subscription closed",
 	)
@@ -896,7 +898,7 @@ func (s *syncer) run(ctx context.Context) error {
 	defer s.closeSubscription()
 
 	// Cancel and join any active background account rescan on exit.
-	defer s.stopAccountRescan()
+	defer s.dropAccountRescan()
 
 	// Initialize the chain sync state.
 	err := s.initChainSync(ctx)
@@ -2651,8 +2653,9 @@ func isStaleMempoolTxErr(err error) bool {
 
 // handleSubClosed closes any active subscription reference and returns
 // ErrEventSubscriptionClosed (wrapping the subscription's terminal error when
-// present) so the controller routes the affected Wallet to Manager for a fatal
-// stop rather than retrying or continuing without chain events.
+// present) so the syncer never continues without chain events. The controller
+// retries the sync loop when the cause is a block event buffer overflow and
+// otherwise routes the affected Wallet to Manager for a fatal stop.
 func (s *syncer) handleSubClosed(ctx context.Context,
 	sub chain.EventSubscription) error {
 

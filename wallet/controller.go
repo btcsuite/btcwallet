@@ -287,7 +287,16 @@ func (w *Wallet) runSyncLoop() {
 		// can join w.wg. Selecting on w.lifetimeCtx prevents deadlock
 		// if aggregate stopWallets cancels this Wallet before Manager
 		// receives the signal.
-		if errors.Is(err, ErrEventSubscriptionClosed) {
+		//
+		// An overflowed block event buffer is not fatal: the backend
+		// connected blocks faster than the syncer applied them, for
+		// example when its peer reconnects after a long partition. The
+		// syncer has already aborted without committing past the
+		// dropped events, so retrying runs the same batch catch-up as
+		// any large gap and opens a fresh subscription at the tip.
+		if errors.Is(err, ErrEventSubscriptionClosed) &&
+			!errors.Is(err, chain.ErrEventSubscriptionBufferFull) {
+
 			log.Errorf("Fatal chain event subscription error, "+
 				"stopping wallet: %v", err)
 
