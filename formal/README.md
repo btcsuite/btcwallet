@@ -6,6 +6,8 @@ that compare the Go code against them. Read this file first. It explains
 what the models are for, how they fit together, how each one maps onto the
 SQL schema and the kvdb buckets, and which theorem backs which issue. Each
 model directory has its own README with a line-by-line model-to-code map.
+[ARCHITECTURE.md](ARCHITECTURE.md) maps each model onto the Go code it
+covers, in diagrams.
 
 ```
 formal/
