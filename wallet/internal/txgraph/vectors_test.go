@@ -37,7 +37,10 @@ func replayVectors(t *testing.T, path string, traces int) {
 		rule, err := ruleByName(tr.Rule)
 		require.NoError(t, err)
 
-		got, err := runTrace(rule, tr.Events, nil)
+		got, err := runTrace(rule, tr.Events,
+			func(x *sim, _ int, obs []stepObs) error {
+				return checkStore(x, obs, false)
+			})
 		require.NoError(t, err, "%s/%s", tr.Name, tr.Rule)
 		require.NoError(t, diffSteps(got, tr.Steps), "%s/%s", tr.Name,
 			tr.Rule)
