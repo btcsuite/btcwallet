@@ -1,0 +1,1017 @@
+package wallet
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	_ "github.com/jackc/pgx/v5/stdlib" // Registers the pgx driver.
+	"github.com/stretchr/testify/require"
+)
+
+// leanWalletVectorsPath is the JSON emitted by the Lean wallet model. It is
+// produced from formal/lean on branch formal-models with
+// `lake env lean --run scripts/EmitWalletVectors.lean`, and its format is
+// documented in the module header of Formal/Wallet/Vectors.lean.
+const leanWalletVectorsPath = "testdata/lean_wallet_vectors.json"
+
+// leanStoreWatchRule names the Lean watch rule that this tree's LoadWatchSet
+// implements. Master watches only the credits of eligible rows, which is the
+// model's creditsOnly rule.
+const leanStoreWatchRule = "creditsOnly"
+
+// leanRuleSkips gives the reason a trace under a watch rule is not replayed
+// against this tree. The other rules need the foreign-input watch arm of PR
+// #1632 (branch unmined-input-watch), which master's LoadWatchSet lacks.
+var leanRuleSkips = map[string]string{
+	"allUnmined": "the allUnmined rule needs the foreign-input watch " +
+		"arm of PR #1632 (branch unmined-input-watch); master's " +
+		"LoadWatchSet watches credits only",
+	"ownedBranch": "the ownedBranch rule needs the foreign-input watch " +
+		"arm of PR #1632 (branch unmined-input-watch); master's " +
+		"LoadWatchSet watches credits only",
+}
+
+// leanWatchUnchecked gives the reason a rule's traces are replayed with the
+// watch-set comparison off. The store's writes do not depend on the rule,
+// because each step feeds the transactions the model delivered, so such a
+// replay still checks rows and coins; only LoadWatchSet computes another
+// rule.
+var leanWatchUnchecked = map[string]string{}
+
+// leanHeightBase is the real height of the model's block 0. The block below
+// it is recorded before every trace so that a disconnect of the model's first
+// block has a retained fork to rewind to.
+const leanHeightBase = 2
+
+// leanWOutPoint is a model outpoint: a model txid and an output index.
+type leanWOutPoint struct {
+	Txid uint32 `json:"txid"`
+	Idx  uint32 `json:"idx"`
+}
+
+// String renders the outpoint as txid:idx for mismatch reports.
+func (o leanWOutPoint) String() string {
+	return fmt.Sprintf("%d:%d", o.Txid, o.Idx)
+}
+
+// leanWOut is a model output: an abstract script number and a value.
+type leanWOut struct {
+	Script uint32 `json:"script"`
+	Value  int64  `json:"value"`
+}
+
+// leanWTx is a model transaction.
+type leanWTx struct {
+	ID   uint32          `json:"id"`
+	Ins  []leanWOutPoint `json:"ins"`
+	Outs []leanWOut      `json:"outs"`
+}
+
+// leanWEvent is one model event: mempool, block, disconnect, drop or
+// rebroadcast.
+type leanWEvent struct {
+	Kind string    `json:"kind"`
+	Tx   *leanWTx  `json:"tx"`
+	Txs  []leanWTx `json:"txs"`
+	ID   uint32    `json:"id"`
+}
+
+// leanWRow is one model store row.
+type leanWRow struct {
+	ID     uint32  `json:"id"`
+	Status string  `json:"status"`
+	Block  *uint32 `json:"block"`
+}
+
+// String renders the row as id/status/block for mismatch reports.
+func (r leanWRow) String() string {
+	block := "-"
+	if r.Block != nil {
+		block = strconv.FormatUint(uint64(*r.Block), 10)
+	}
+
+	return fmt.Sprintf("%d/%s/%s", r.ID, r.Status, block)
+}
+
+// leanWStep is the model's record of one event: the watch set before it, the
+// ids it delivered, and the store and spec views after it.
+type leanWStep struct {
+	Event         int             `json:"event"`
+	Watch         []leanWOutPoint `json:"watch"`
+	Delivered     []uint32        `json:"delivered"`
+	Rows          []leanWRow      `json:"rows"`
+	Utxos         []leanWOutPoint `json:"utxos"`
+	Spendable     []leanWOutPoint `json:"spendable"`
+	Balance       int64           `json:"balance"`
+	SpecUtxos     []leanWOutPoint `json:"specUtxos"`
+	SpecSpendable []leanWOutPoint `json:"specSpendable"`
+	SpecBalance   int64           `json:"specBalance"`
+}
+
+// leanWTrace is one scenario under one watch rule.
+type leanWTrace struct {
+	Name   string       `json:"name"`
+	Rule   string       `json:"rule"`
+	Owned  []uint32     `json:"owned"`
+	Events []leanWEvent `json:"events"`
+	Steps  []leanWStep  `json:"steps"`
+}
+
+// leanWLate is one late-notice trace with the SQL and kvdb views after the
+// withheld notice arrives.
+type leanWLate struct {
+	Name      string          `json:"name"`
+	Owned     []uint32        `json:"owned"`
+	Events    []leanWEvent    `json:"events"`
+	Delayed   uint32          `json:"delayed"`
+	Utxos     []leanWOutPoint `json:"utxos"`
+	UtxosKvdb []leanWOutPoint `json:"utxosKvdb"`
+	SpecUtxos []leanWOutPoint `json:"specUtxos"`
+}
+
+// leanWVectors is the whole emitted file.
+type leanWVectors struct {
+	Traces []leanWTrace `json:"traces"`
+	Late   []leanWLate  `json:"late"`
+}
+
+// loadLeanWalletVectors reads the Lean wallet vectors.
+func loadLeanWalletVectors(t *testing.T) leanWVectors {
+	t.Helper()
+
+	raw, err := os.ReadFile(leanWalletVectorsPath)
+	require.NoError(t, err)
+
+	var v leanWVectors
+	require.NoError(t, json.Unmarshal(raw, &v))
+	require.NotEmpty(t, v.Traces)
+
+	return v
+}
+
+// leanWalletBackends are the stores every vector is replayed against.
+// PostgreSQL is skipped unless LEAN_PG_DSN is set.
+var leanWalletBackends = []string{
+	string(DBBackendSQLite), string(DBBackendKVDB), string(DBBackendPostgres),
+}
+
+// leanBackendClass groups backends that share one store implementation, so a
+// known divergence is recorded once for both SQL stores.
+func leanBackendClass(backend string) string {
+	if backend == string(DBBackendKVDB) {
+		return leanKvdbClass
+	}
+
+	return "sql"
+}
+
+// leanKvdbClass is the backend class of the kvdb store.
+const leanKvdbClass = "kvdb"
+
+// leanDivergence is a known disagreement between a backend class and the
+// model, with the reason it is kept instead of fixed.
+type leanDivergence struct {
+	// Key is backend class, trace, rule, step and field, joined by "|".
+	// The step is the event index, or "late" for a late-notice trace.
+	Key string
+
+	// Reason classifies the divergence (model bug or code bug) and cites
+	// the code on both sides.
+	Reason string
+}
+
+// leanKnownDivergences lists every mismatch the replay is expected to find.
+// A listed divergence that no longer occurs fails the test, so the list
+// stays an exact account of where the stores and the model differ.
+var leanKnownDivergences = []leanDivergence{
+	{"kvdb|paymentParentDies|creditsOnly|5|rows", leanKvdbNoFailed},
+	{"kvdb|unrecordedParentDies|creditsOnly|6|rows", leanKvdbNoFailed},
+	{"kvdb|parentDropped|creditsOnly|4|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedSpend|creditsOnly|4|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|creditsOnly|5|rows", leanKvdbNoFailed},
+	{"kvdb|parentDroppedChild|creditsOnly|6|rows", leanKvdbNoFailed},
+	{"kvdb|recordedParentGuard|creditsOnly|9|rows", leanKvdbNoFailed},
+}
+
+// leanKvdbNoFailed explains the kvdb row divergences after an invalidation.
+// It is neither a model bug nor a code bug: the model's rows transcribe the
+// SQL store, and kvdb is a different, documented design. Its coins, spendable
+// coins and balance agree with the model at every one of these steps.
+const leanKvdbNoFailed = "backend design, not a bug: kvdb keeps no Failed " +
+	"history. Its InvalidateUnminedTx removes the branch " +
+	"(wallet/internal/db/kvdb/txstore.go:1402, removeUnminedTxBranch " +
+	"at :1426), while the model keeps the rows as Failed, transcribing " +
+	"the SQL store (formal/lean/Formal/Wallet/Store.lean:339, " +
+	"Store.invalidate). Coins and balance agree."
+
+// leanDivergenceIndex maps each known divergence key to its reason.
+func leanDivergenceIndex() map[string]string {
+	idx := make(map[string]string, len(leanKnownDivergences))
+	for _, d := range leanKnownDivergences {
+		idx[d.Key] = d.Reason
+	}
+
+	return idx
+}
+
+// leanWalletManager opens a fresh Manager for the named backend.
+func leanWalletManager(t *testing.T, backend string) *Manager {
+	t.Helper()
+
+	switch DBBackend(backend) {
+	case DBBackendKVDB:
+		return testKVDBManager(t)
+
+	case DBBackendSQLite:
+		return testSQLiteManager(t)
+
+	case DBBackendPostgres:
+		return leanWalletPostgresManager(t)
+	}
+
+	t.Fatalf("unknown backend %s", backend)
+
+	return nil
+}
+
+// leanWalletPGCounter makes database names unique within one test process.
+var leanWalletPGCounter atomic.Uint64
+
+// leanWalletPostgresManager opens a Manager over a fresh database on the
+// server named by LEAN_PG_DSN (a postgres:// URL to an admin database). The
+// test is skipped when the variable is unset.
+func leanWalletPostgresManager(t *testing.T) *Manager {
+	t.Helper()
+
+	dsn := os.Getenv("LEAN_PG_DSN")
+	if dsn == "" {
+		t.Skip("LEAN_PG_DSN not set")
+	}
+
+	admin, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = admin.Close() })
+
+	name := fmt.Sprintf(
+		"lean_wallet_%d_%d", os.Getpid(), leanWalletPGCounter.Add(1),
+	)
+	_, err = admin.ExecContext(t.Context(), "CREATE DATABASE "+name)
+	require.NoError(t, err)
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	u.Path = "/" + name
+
+	m, err := NewManager(t.Context(), ManagerConfig{
+		Backend:     DBBackendPostgres,
+		DataSource:  u.String(),
+		ChainParams: chainParams,
+		ChainSource: createTestChain(t),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stopManagerForTest(t, m) })
+
+	_, err = m.Start(t.Context())
+	require.NoError(t, err)
+
+	return m
+}
+
+// leanHarness drives one real store through a model trace. It maps model
+// transaction ids to real transactions, model scripts to output scripts (the
+// owned script to a wallet address), and model heights to real blocks.
+type leanHarness struct {
+	t        *testing.T
+	backend  string
+	w        *Wallet
+	store    db.Store
+	walletID uint32
+
+	// owned is the set of owned model scripts, and ownedScript the wallet
+	// address script every owned output pays.
+	owned       map[uint32]bool
+	ownedScript []byte
+	ownedAddr   address.Address
+
+	// txs maps a model id to its real transaction, and ids maps the real
+	// txid back.
+	txs map[uint32]*wire.MsgTx
+	ids map[chainhash.Hash]uint32
+
+	// fundOps are the synthetic inputs of the model's input-less funding
+	// transactions; they stand for history the model leaves out.
+	fundOps map[wire.OutPoint]bool
+
+	// base is the block below the model's block 0, and blocks the
+	// connected model blocks, indexed by model height.
+	base   db.Block
+	blocks []db.Block
+
+	// gen makes a reconnected height's block hash differ from the
+	// disconnected one.
+	gen uint32
+}
+
+// newLeanHarness creates a wallet on the backend, derives the address that
+// stands for the owned script, and records the base block.
+func newLeanHarness(t *testing.T, backend string,
+	owned []uint32) *leanHarness {
+
+	t.Helper()
+
+	m := leanWalletManager(t, backend)
+	w, err := m.Create(sqliteCreateParams(t))
+	require.NoError(t, err)
+
+	require.Len(t, owned, 1, "the harness maps one owned script")
+
+	info, err := w.NewAddress(
+		t.Context(),
+		NewAccountSelectorByNumber(waddrmgr.KeyScopeBIP0084, 0), false,
+	)
+	require.NoError(t, err)
+
+	script, err := txscript.PayToAddrScript(info.Addr)
+	require.NoError(t, err)
+
+	h := &leanHarness{
+		t:           t,
+		backend:     backend,
+		w:           w,
+		store:       w.store,
+		walletID:    w.id,
+		owned:       map[uint32]bool{owned[0]: true},
+		ownedScript: script,
+		ownedAddr:   info.Addr,
+		txs:         make(map[uint32]*wire.MsgTx),
+		ids:         make(map[chainhash.Hash]uint32),
+		fundOps:     make(map[wire.OutPoint]bool),
+	}
+
+	h.base = h.newBlock(leanHeightBase - 1)
+	require.NoError(t, h.store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+		WalletID: h.walletID,
+		SyncedTo: &h.base,
+	}))
+
+	return h
+}
+
+// leanHash derives a deterministic hash from a label.
+func leanHash(label string) chainhash.Hash {
+	return chainhash.Hash(sha256.Sum256([]byte(label)))
+}
+
+// newBlock returns a fresh block at a real height.
+func (h *leanHarness) newBlock(height uint32) db.Block {
+	h.gen++
+
+	return db.Block{
+		Hash:   leanHash(fmt.Sprintf("lean-block-%d-%d", height, h.gen)),
+		Height: height,
+		Timestamp: time.Unix(
+			1_700_000_000+int64(height)*600, 0,
+		).UTC(),
+	}
+}
+
+// script maps a model script to an output script: the wallet address for
+// the owned script, and a distinct P2WPKH script for every other one.
+func (h *leanHarness) script(n uint32) []byte {
+	if h.owned[n] {
+		return h.ownedScript
+	}
+
+	hash := leanHash(fmt.Sprintf("lean-script-%d", n))
+
+	return append([]byte{txscript.OP_0, txscript.OP_DATA_20}, hash[:20]...)
+}
+
+// msgTx maps a model transaction to a real one. Inputs refer to the real
+// txids of their model parents; a transaction without inputs gets one
+// synthetic foreign input so that it is a valid non-coinbase transaction.
+// The lock time carries the model id so equal-shaped transactions differ.
+func (h *leanHarness) msgTx(tx leanWTx) *wire.MsgTx {
+	if got, ok := h.txs[tx.ID]; ok {
+		return got
+	}
+
+	msg := wire.NewMsgTx(2)
+	msg.LockTime = tx.ID
+
+	for _, in := range tx.Ins {
+		parent, ok := h.txs[in.Txid]
+		require.True(h.t, ok, "tx %d spends unknown %d", tx.ID, in.Txid)
+
+		msg.AddTxIn(wire.NewTxIn(
+			wire.NewOutPoint(new(parent.TxHash()), in.Idx), nil, nil,
+		))
+	}
+
+	if len(tx.Ins) == 0 {
+		op := wire.OutPoint{
+			Hash: leanHash(fmt.Sprintf("lean-fund-%d", tx.ID)),
+		}
+		h.fundOps[op] = true
+		msg.AddTxIn(wire.NewTxIn(&op, nil, nil))
+	}
+
+	for _, out := range tx.Outs {
+		msg.AddTxOut(wire.NewTxOut(out.Value, h.script(out.Script)))
+	}
+
+	h.txs[tx.ID] = msg
+	h.ids[msg.TxHash()] = tx.ID
+
+	return msg
+}
+
+// registerTxs maps every transaction the events mention, parents first.
+func (h *leanHarness) registerTxs(events []leanWEvent) {
+	all := make(map[uint32]leanWTx)
+	for _, ev := range events {
+		if ev.Tx != nil {
+			all[ev.Tx.ID] = *ev.Tx
+		}
+
+		for _, tx := range ev.Txs {
+			all[tx.ID] = tx
+		}
+	}
+
+	ids := make([]uint32, 0, len(all))
+	for id := range all {
+		ids = append(ids, id)
+	}
+
+	// Model ids are topological: every input refers to a smaller id.
+	slices.Sort(ids)
+
+	for _, id := range ids {
+		h.msgTx(all[id])
+	}
+}
+
+// createParams builds the syncer's observation of one transaction: every
+// output paying the owned script is a credit candidate, as
+// applyStoreTxBatch (wallet_syncer.go) passes them.
+func (h *leanHarness) createParams(id uint32,
+	block *db.Block) db.CreateTxParams {
+
+	msg := h.txs[id]
+	require.NotNil(h.t, msg, "unknown model tx %d", id)
+
+	candidates := make(map[uint32][]address.Address)
+	for i, out := range msg.TxOut {
+		if string(out.PkScript) == string(h.ownedScript) {
+			candidates[uint32(i)] = []address.Address{h.ownedAddr}
+		}
+	}
+
+	return db.CreateTxParams{
+		WalletID:         h.walletID,
+		Tx:               msg,
+		Received:         time.Unix(1_700_000_000, 0).UTC(),
+		Block:            block,
+		Status:           db.TxStatusPublished,
+		CreditCandidates: candidates,
+	}
+}
+
+// isRefusal reports whether an unmined insert was refused for a dead or
+// conflicting input, which the model represents as an unchanged store.
+func isRefusal(err error) bool {
+	return errors.Is(err, db.ErrTxInputConflict) ||
+		errors.Is(err, db.ErrTxInputInvalidParent)
+}
+
+// applyMempool records one delivered mempool transaction, as
+// processMempoolTx does with a one-transaction batch. A refusal leaves the
+// store unchanged and is not an error.
+func (h *leanHarness) applyMempool(id uint32) error {
+	err := h.store.ApplyTxBatch(h.t.Context(), db.TxBatchParams{
+		WalletID:     h.walletID,
+		Transactions: []db.CreateTxParams{h.createParams(id, nil)},
+	})
+	if isRefusal(err) {
+		return nil
+	}
+
+	return err
+}
+
+// connectBlock records a block's delivered transactions and the new tip in
+// one batch, as the syncer commits a block. A failed batch still advances the
+// tip, so that later heights keep the model's numbering.
+func (h *leanHarness) connectBlock(delivered []uint32) error {
+	block := h.newBlock(uint32(len(h.blocks)) + leanHeightBase)
+
+	txs := make([]db.CreateTxParams, 0, len(delivered))
+	for _, id := range delivered {
+		txs = append(txs, h.createParams(id, &block))
+	}
+
+	err := h.store.ApplyTxBatch(h.t.Context(), db.TxBatchParams{
+		WalletID:     h.walletID,
+		Transactions: txs,
+		SyncedTo:     &block,
+	})
+	if err != nil {
+		require.NoError(h.t, h.store.ApplyTxBatch(
+			h.t.Context(), db.TxBatchParams{
+				WalletID: h.walletID,
+				SyncedTo: &block,
+			},
+		))
+	}
+
+	h.blocks = append(h.blocks, block)
+
+	return err
+}
+
+// disconnectTip disconnects the tip block, as the syncer's applyDisconnect
+// does when the source tip is the block below it.
+func (h *leanHarness) disconnectTip() error {
+	if len(h.blocks) == 0 {
+		return nil
+	}
+
+	tip := h.blocks[len(h.blocks)-1]
+	previous := h.base
+
+	if len(h.blocks) > 1 {
+		previous = h.blocks[len(h.blocks)-2]
+	}
+
+	h.blocks = h.blocks[:len(h.blocks)-1]
+
+	return h.store.DisconnectBlock(
+		h.t.Context(), h.walletID, tip, &previous,
+		map[uint32]*chainhash.Hash{tip.Height: nil},
+	)
+}
+
+// invalidate applies the #1631 invalidation write to one row.
+func (h *leanHarness) invalidate(id uint32) error {
+	return h.store.InvalidateUnminedTx(
+		h.t.Context(), db.InvalidateUnminedTxParams{
+			WalletID: h.walletID,
+			Txid:     h.txs[id].TxHash(),
+		},
+	)
+}
+
+// modelOutPoint maps a real outpoint back to the model. The second result is
+// false for a synthetic funding input, which the model does not have.
+func (h *leanHarness) modelOutPoint(op wire.OutPoint) (leanWOutPoint, bool) {
+	if h.fundOps[op] {
+		return leanWOutPoint{}, false
+	}
+
+	id, ok := h.ids[op.Hash]
+	if !ok {
+		// An outpoint the model cannot name is reported with an
+		// impossible txid so the comparison shows it.
+		return leanWOutPoint{Txid: ^uint32(0), Idx: op.Index}, true
+	}
+
+	return leanWOutPoint{Txid: id, Idx: op.Index}, true
+}
+
+// rows reads the store's row for every mapped model transaction.
+func (h *leanHarness) rows() []leanWRow {
+	rows := make([]leanWRow, 0, len(h.txs))
+	for id, msg := range h.txs {
+		info, err := h.store.GetTx(h.t.Context(), db.GetTxQuery{
+			WalletID: h.walletID,
+			Txid:     msg.TxHash(),
+		})
+		if errors.Is(err, db.ErrTxNotFound) {
+			continue
+		}
+
+		require.NoError(h.t, err)
+
+		row := leanWRow{ID: id, Status: info.Status.String()}
+		if info.Block != nil {
+			height := info.Block.Height - leanHeightBase
+			row.Block = &height
+		}
+
+		rows = append(rows, row)
+	}
+
+	return rows
+}
+
+// utxos reads the wallet coins, the spendable coins (those without
+// HasConflictingTx), and the balance.
+func (h *leanHarness) utxos() ([]leanWOutPoint, []leanWOutPoint, int64) {
+	infos, err := h.store.ListUTXOs(h.t.Context(), db.ListUtxosQuery{
+		WalletID: h.walletID,
+	})
+	require.NoError(h.t, err)
+
+	all := make([]leanWOutPoint, 0, len(infos))
+	spendable := make([]leanWOutPoint, 0, len(infos))
+
+	for _, info := range infos {
+		op, ok := h.modelOutPoint(info.OutPoint)
+		if !ok {
+			continue
+		}
+
+		all = append(all, op)
+		if !info.HasConflictingTx {
+			spendable = append(spendable, op)
+		}
+	}
+
+	balance, err := h.store.Balance(h.t.Context(), db.BalanceParams{
+		WalletID: h.walletID,
+	})
+	require.NoError(h.t, err)
+
+	return all, spendable, int64(balance.Total)
+}
+
+// watch reads the outpoints of LoadWatchSet and checks that the owned script
+// is watched, as the model assumes of every rule.
+func (h *leanHarness) watch() ([]leanWOutPoint, bool) {
+	set, err := h.store.LoadWatchSet(h.t.Context(), h.walletID)
+	require.NoError(h.t, err)
+
+	var ops []leanWOutPoint
+	for _, out := range set.Outputs {
+		if mop, ok := h.modelOutPoint(out.OutPoint); ok {
+			ops = append(ops, mop)
+		}
+	}
+
+	scriptWatched := slices.ContainsFunc(set.AddressScripts,
+		func(s []byte) bool { return string(s) == string(h.ownedScript) })
+
+	return ops, scriptWatched
+}
+
+// relevant reports whether a transaction pays the owned script or spends a
+// watched outpoint: the backend filter of chain/bitcoind_client.go against
+// the store's own watch set.
+func (h *leanHarness) relevant(tx leanWTx) bool {
+	for _, out := range tx.Outs {
+		if h.owned[out.Script] {
+			return true
+		}
+	}
+
+	watched, _ := h.watch()
+	for _, in := range tx.Ins {
+		if slices.Contains(watched, in) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// leanSetString renders a set of values in a stable order.
+func leanSetString[T fmt.Stringer](xs []T) string {
+	strs := make([]string, 0, len(xs))
+	for _, x := range xs {
+		strs = append(strs, x.String())
+	}
+
+	sort.Strings(strs)
+	strs = slices.Compact(strs)
+
+	return "[" + strings.Join(strs, " ") + "]"
+}
+
+// leanMismatches collects the fields of one step that differ from the model.
+type leanMismatches map[string]string
+
+// compare records a field mismatch when the rendered values differ.
+func (m leanMismatches) compare(field, want, got string) {
+	if want != got {
+		m[field] = fmt.Sprintf("model %s, store %s", want, got)
+	}
+}
+
+// liveStatus reports whether a model status is live (pending or published).
+func liveStatus(s string) bool {
+	return s == "pending" || s == "published"
+}
+
+// modelRow finds a model row by id.
+func modelRow(rows []leanWRow, id uint32) (leanWRow, bool) {
+	for _, r := range rows {
+		if r.ID == id {
+			return r, true
+		}
+	}
+
+	return leanWRow{}, false
+}
+
+// modelInvalidated reports whether the model's rebroadcast verdict turned
+// the live row id Failed, which is when it ran Store.invalidate.
+func modelInvalidated(before, after []leanWRow, id uint32) bool {
+	was, ok := modelRow(before, id)
+	now, _ := modelRow(after, id)
+
+	return ok && liveStatus(was.Status) && now.Status == "failed"
+}
+
+// runStep applies one event to the store, feeding exactly the transactions
+// the model delivered, and returns the fields that disagree with the model's
+// record of the step.
+func (h *leanHarness) runStep(ev leanWEvent, prev []leanWRow,
+	step leanWStep, checkWatch bool) leanMismatches {
+
+	mm := make(leanMismatches)
+
+	// The watch set is the model's before the event.
+	watch, scriptWatched := h.watch()
+	if checkWatch {
+		mm.compare("watch", leanSetString(step.Watch),
+			leanSetString(watch))
+	}
+
+	if !scriptWatched {
+		mm["script"] = "owned script not in LoadWatchSet"
+	}
+
+	err := h.applyEvent(ev, prev, step)
+	if err != nil {
+		mm["apply"] = err.Error()
+	}
+
+	rows := h.rows()
+	mm.compare("rows", leanSetString(step.Rows), leanSetString(rows))
+
+	utxos, spendable, balance := h.utxos()
+	mm.compare("utxos", leanSetString(step.Utxos), leanSetString(utxos))
+	mm.compare("spendable", leanSetString(step.Spendable),
+		leanSetString(spendable))
+	mm.compare("balance", strconv.FormatInt(step.Balance, 10),
+		strconv.FormatInt(balance, 10))
+
+	// A coin the store lists that the spec does not have is a phantom.
+	// This is the bug class the model is about; log it whether or not
+	// the model's store agrees.
+	for _, op := range utxos {
+		if !slices.Contains(step.SpecUtxos, op) {
+			h.t.Logf("phantom: step %d lists %v, spec %v", step.Event,
+				op, leanSetString(step.SpecUtxos))
+		}
+	}
+
+	return mm
+}
+
+// applyEvent applies one event to the store, feeding exactly the
+// transactions the model delivered. prev is the model's rows before the
+// event and step its record of the event.
+func (h *leanHarness) applyEvent(ev leanWEvent, prev []leanWRow,
+	step leanWStep) error {
+
+	switch ev.Kind {
+	case "mempool":
+		if len(step.Delivered) > 0 {
+			require.Equal(h.t, []uint32{ev.Tx.ID}, step.Delivered)
+
+			return h.applyMempool(ev.Tx.ID)
+		}
+
+	case "block":
+		return h.connectBlock(step.Delivered)
+
+	case "disconnect":
+		return h.disconnectTip()
+
+	case "drop":
+		// A drop changes only the backend's mempool.
+
+	case "rebroadcast":
+		// The #1631 verdict is the model's: the store write runs only
+		// when the model turned a live row Failed.
+		if modelInvalidated(prev, step.Rows, ev.ID) {
+			return h.invalidate(ev.ID)
+		}
+
+	default:
+		h.t.Fatalf("unknown event kind %q", ev.Kind)
+	}
+
+	return nil
+}
+
+// checkDivergences fails on every mismatch not in the known list, and on
+// every known divergence for this trace that did not occur.
+func checkDivergences(t *testing.T, prefix string, found map[string]string) {
+	t.Helper()
+
+	known := leanDivergenceIndex()
+	for key, detail := range found {
+		reason, ok := known[key]
+		if ok {
+			t.Logf("known divergence %s: %s (%s)", key, detail, reason)
+			continue
+		}
+
+		t.Errorf("divergence %s: %s", key, detail)
+	}
+
+	for key := range known {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+
+		if _, ok := found[key]; !ok {
+			t.Errorf("known divergence %s no longer occurs", key)
+		}
+	}
+}
+
+// TestLeanWalletConformance replays every trace of the Lean wallet model
+// against the real stores. For each step it feeds exactly the transactions
+// the model delivered, then compares the store's rows, coins, spendable
+// coins, balance and watch set with the model's store. The model's store is
+// a transcription of the SQL queries, so a mismatch is either a transcription
+// error in the model or a store that does not compute what its queries mean;
+// each known one is listed in leanKnownDivergences with its classification.
+func TestLeanWalletConformance(t *testing.T) {
+	t.Parallel()
+
+	vectors := loadLeanWalletVectors(t)
+
+	for _, backend := range leanWalletBackends {
+		for _, trace := range vectors.Traces {
+			name := fmt.Sprintf("%s %s %s", backend, trace.Name,
+				trace.Rule)
+
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				checkWatch := trace.Rule == leanStoreWatchRule
+				if !checkWatch {
+					if reason, ok := leanRuleSkips[trace.Rule]; ok {
+						t.Skip(reason)
+					}
+
+					reason, ok := leanWatchUnchecked[trace.Rule]
+					require.True(t, ok, "no reason for rule %s",
+						trace.Rule)
+					t.Logf("watch set not compared: %s", reason)
+				}
+
+				runLeanTrace(t, backend, trace, checkWatch)
+			})
+		}
+	}
+}
+
+// runLeanTrace replays one trace on one backend.
+func runLeanTrace(t *testing.T, backend string, trace leanWTrace,
+	checkWatch bool) {
+
+	t.Helper()
+
+	require.Len(t, trace.Steps, len(trace.Events))
+
+	h := newLeanHarness(t, backend, trace.Owned)
+	h.registerTxs(trace.Events)
+
+	prefix := strings.Join(
+		[]string{leanBackendClass(backend), trace.Name, trace.Rule}, "|",
+	) + "|"
+
+	found := make(map[string]string)
+
+	var prev []leanWRow
+	for i, ev := range trace.Events {
+		step := trace.Steps[i]
+		require.Equal(t, i, step.Event)
+
+		for field, detail := range h.runStep(ev, prev, step, checkWatch) {
+			found[fmt.Sprintf("%s%d|%s", prefix, i, field)] = detail
+		}
+
+		prev = step.Rows
+	}
+
+	checkDivergences(t, prefix, found)
+}
+
+// TestLeanWalletLateNotice replays the model's late-notice traces: the trace
+// runs with one mempool notice withheld, then the notice arrives on its own.
+// The SQL stores are compared with the model's SQL view and kvdb with its
+// kvdb view. Delivery follows each store's own LoadWatchSet; for these three
+// traces that delivers the same transactions as the model's ownedBranch
+// delivery, because every delivered transaction pays the wallet or spends a
+// wallet credit.
+func TestLeanWalletLateNotice(t *testing.T) {
+	t.Parallel()
+
+	vectors := loadLeanWalletVectors(t)
+	require.Len(t, vectors.Late, 3)
+
+	for _, backend := range leanWalletBackends {
+		for _, late := range vectors.Late {
+			t.Run(backend+" "+late.Name, func(t *testing.T) {
+				t.Parallel()
+
+				runLeanLate(t, backend, late)
+			})
+		}
+	}
+}
+
+// applyWithheld applies one event of a late-notice trace, delivering what the
+// store's own watch set makes relevant except the withheld transaction.
+func (h *leanHarness) applyWithheld(ev leanWEvent, withheld uint32) {
+	switch ev.Kind {
+	case "mempool":
+		if ev.Tx.ID == withheld || !h.relevant(*ev.Tx) {
+			return
+		}
+
+		require.NoError(h.t, h.applyMempool(ev.Tx.ID))
+
+	case "block":
+		var delivered []uint32
+		for _, tx := range ev.Txs {
+			if tx.ID != withheld && h.relevant(tx) {
+				delivered = append(delivered, tx.ID)
+			}
+		}
+
+		require.NoError(h.t, h.connectBlock(delivered))
+
+	default:
+		h.t.Fatalf("unexpected late-trace event %q", ev.Kind)
+	}
+}
+
+// runLeanLate replays one late-notice trace on one backend.
+func runLeanLate(t *testing.T, backend string, late leanWLate) {
+	t.Helper()
+
+	h := newLeanHarness(t, backend, late.Owned)
+	h.registerTxs(late.Events)
+
+	for _, ev := range late.Events {
+		h.applyWithheld(ev, late.Delayed)
+	}
+
+	// The withheld notice arrives after the block.
+	require.NoError(t, h.applyMempool(late.Delayed))
+
+	want := late.Utxos
+	if leanBackendClass(backend) == leanKvdbClass {
+		want = late.UtxosKvdb
+	}
+
+	utxos, _, _ := h.utxos()
+
+	prefix := strings.Join(
+		[]string{leanBackendClass(backend), late.Name, "late"}, "|",
+	) + "|"
+
+	found := make(map[string]string)
+	mm := make(leanMismatches)
+	mm.compare("utxos", leanSetString(want), leanSetString(utxos))
+
+	for field, detail := range mm {
+		found[prefix+field] = detail
+	}
+
+	for _, op := range utxos {
+		if !slices.Contains(late.SpecUtxos, op) {
+			t.Logf("phantom after late notice: %v, spec %v", op,
+				leanSetString(late.SpecUtxos))
+		}
+	}
+
+	checkDivergences(t, prefix, found)
+}
