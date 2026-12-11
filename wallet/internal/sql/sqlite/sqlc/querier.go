@@ -413,7 +413,7 @@ type Querier interface {
 	// Lists the outputs a recovery rescan must keep watching for one wallet.
 	// Use the funding raw_tx to recover each on-chain output script,
 	// including bare multisig credits whose owning address uses a different
-	// script. Both watch readers share the view's eligibility.
+	// script. Both watch readers apply the outputs_to_watch eligibility.
 	// Foreign inputs of the owned branch follow with the spender's raw_tx and
 	// input_index, so the caller can derive the spent output's script from the
 	// input. The branch matches LoadWatchSet: eligible unmined rows that create or
@@ -584,9 +584,9 @@ type Querier interface {
 	// One statement loads both collections from the same snapshot without a
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs
-	// occupy fields that do not apply. The outpoint arm uses the same eligibility
-	// view as the recovery query and projects raw_tx so each output keeps its
-	// on-chain script, including bare multisig credits.
+	// occupy fields that do not apply. The outpoint arm applies the same
+	// eligibility as the recovery query and projects raw_tx so each output keeps
+	// its on-chain script, including bare multisig credits.
 	// Foreign inputs of the owned branch are watched too, so a confirmed
 	// competitor that spends one is delivered and replaces the claimant. The
 	// branch holds the eligible unmined rows that create or spend a credit, plus
