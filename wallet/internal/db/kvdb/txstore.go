@@ -119,6 +119,14 @@ func (s *Store) createTxWithTx(tx walletdb.ReadWriteTx,
 		return db.ErrTxAlreadyExists
 	}
 
+	// The unmined insert above leaves the parents' spend state alone, and
+	// an error here rolls the whole update back, so the check can follow
+	// it.
+	err = s.checkConfirmedSpendConflict(txmgrNs, txRec)
+	if err != nil {
+		return err
+	}
+
 	err = putLegacyTxStatus(txmgrNs, txRec.Hash, params.Status)
 	if err != nil {
 		return fmt.Errorf("put tx status: %w", err)
@@ -770,6 +778,11 @@ func (s *Store) applyUnconfirmedLegacyTx(
 		)
 	}
 
+	err = s.checkConfirmedSpendConflict(txmgrNs, txRec)
+	if err != nil {
+		return err
+	}
+
 	credits, err := s.legacyCreditEntries(addrmgrNs, req)
 	if err != nil {
 		return err
@@ -786,6 +799,65 @@ func (s *Store) applyUnconfirmedLegacyTx(
 	}
 
 	return s.putLegacyTxLabel(txmgrNs, txRec, req.Params.Label)
+}
+
+// checkConfirmedSpendConflict returns db.ErrTxInputConflict when txRec spends
+// a wallet output that a confirmed transaction has already spent, matching the
+// SQL stores' CreateTx contract.
+//
+// Block events and mempool transactions reach the syncer on separate channels,
+// so a mempool notification for the losing side of a double spend can arrive
+// after the block that confirmed the winner. wtxmgr removes the loser as a
+// double spend when the winner confirms, and its unmined insert only rejects
+// a known hash, so without this check the late notification would record the
+// loser again and its wallet outputs would look spendable even though they can
+// never confirm.
+//
+// wtxmgr only tracks spends of wallet-owned outputs, so an input that spends
+// an external outpoint cannot be checked here. That leaves two late
+// notifications this check cannot catch: the loser of a fee-bumped incoming
+// payment, whose contested inputs belong to the sender, and a child of a
+// loser that the confirming block already removed, whose parent is no longer
+// known. Both need the notifications delivered in chain order. A confirmed
+// wallet credit that is missing from the unspent bucket has been spent by a
+// confirmed transaction; an unmined spender leaves it in place.
+func (s *Store) checkConfirmedSpendConflict(txmgrNs walletdb.ReadBucket,
+	txRec *wtxmgr.TxRecord) error {
+
+	for _, txIn := range txRec.MsgTx.TxIn {
+		prevOut := txIn.PreviousOutPoint
+
+		parent, err := s.txStore.TxDetails(txmgrNs, &prevOut.Hash)
+		if err != nil {
+			return fmt.Errorf("lookup parent tx %v: %w", prevOut.Hash,
+				err)
+		}
+
+		if parent == nil || parent.Block.Height < 0 ||
+			!hasCreditAtIndex(parent.Credits, prevOut.Index) {
+
+			continue
+		}
+
+		_, err = s.txStore.GetUtxo(txmgrNs, prevOut)
+		switch {
+		case errors.Is(err, wtxmgr.ErrUtxoNotFound):
+			return fmt.Errorf("tx %v input %v: %w", txRec.Hash,
+				prevOut, db.ErrTxInputConflict)
+
+		case err != nil:
+			return fmt.Errorf("lookup utxo %v: %w", prevOut, err)
+		}
+	}
+
+	return nil
+}
+
+// hasCreditAtIndex reports whether credits contains the output at index.
+func hasCreditAtIndex(credits []wtxmgr.CreditRecord, index uint32) bool {
+	return slices.ContainsFunc(credits, func(c wtxmgr.CreditRecord) bool {
+		return c.Index == index
+	})
 }
 
 // applyUnconfirmedDuplicate handles an unmined batch notification for a

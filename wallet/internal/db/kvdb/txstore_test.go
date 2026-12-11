@@ -4997,3 +4997,184 @@ func TestListTxDetailsAccountNames(t *testing.T) {
 		},
 	}, byHash[spendTx.TxHash()].OwnedInputs)
 }
+
+// newConflictTestStore returns a kvdb Store whose address store resolves
+// every lookup to addr, so a test can record wallet credits through the
+// batch API without a real address manager.
+func newConflictTestStore(t *testing.T) (*Store, address.Address, []byte) {
+	t.Helper()
+
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	newAddrmgrNamespace(t, dbConn)
+	txStore := newTxStore(t, dbConn)
+
+	addr, script := newTestAddressScript(t)
+	managedAddr := &bwmock.ManagedAddress{}
+	managedAddr.On("Internal").Return(true).Maybe()
+	managedAddr.On("Address").Return(addr).Maybe()
+	managedAddr.On("AddrType").Return(waddrmgr.WitnessPubKey).Maybe()
+	managedAddr.On("Imported").Return(false).Maybe()
+	managedAddr.On("InternalAccount").Return(uint32(0)).Maybe()
+	managedAddr.On("Compressed").Return(true).Maybe()
+	managedAddr.On("AddrHash").Return([]byte(nil)).Maybe()
+	managedAddr.On("Used", mock.Anything).Return(false).Maybe()
+
+	addrStore := &bwmock.AddrStore{}
+	addrStore.On("ChainParams").Return(&chaincfg.RegressionNetParams)
+	addrStore.On("Address", mock.Anything, mock.Anything).
+		Return(managedAddr, nil)
+	addrStore.On("MarkUsed", mock.Anything, mock.Anything).Return(nil)
+	addrStore.On("SetSyncedTo", mock.Anything, mock.Anything).Return(nil)
+	addrStore.On("SyncedTo").Return(waddrmgr.BlockStamp{}).Maybe()
+
+	return NewStore(dbConn, txStore, addrStore), addr, script
+}
+
+// TestApplyTxBatchRejectsUnminedCompetitorOfConfirmedSpend verifies that an
+// unmined notification for a transaction that spends a wallet output already
+// spent by a confirmed transaction is rejected with ErrTxInputConflict, the
+// same error the SQL stores return.
+//
+// The syncer reads block events and mempool transactions from two channels,
+// so a mempool notification for the losing side of a double spend can be
+// applied after the block that confirmed the winner. That block already
+// removed the loser as a double spend, so without this check the late
+// notification would record it again as unmined, and its wallet outputs would
+// show up as spendable coins that can never confirm. The syncer drops a
+// notification rejected with ErrTxInputConflict as stale.
+func TestApplyTxBatchRejectsUnminedCompetitorOfConfirmedSpend(t *testing.T) {
+	t.Parallel()
+
+	store, addr, script := newConflictTestStore(t)
+	ctx := t.Context()
+
+	// The funding transaction pays one wallet output in block 100.
+	funding := &wire.MsgTx{Version: 2}
+	funding.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
+		Hash: chainhash.Hash{0x71},
+	}})
+	funding.AddTxOut(&wire.TxOut{Value: 50_000, PkScript: script})
+	coin := wire.OutPoint{Hash: funding.TxHash(), Index: 0}
+
+	// Both competitors spend the coin. The winner pays an external script
+	// and the loser pays the wallet, so only the loser carries a credit.
+	winner := &wire.MsgTx{Version: 2}
+	winner.AddTxIn(&wire.TxIn{PreviousOutPoint: coin})
+	winner.AddTxOut(&wire.TxOut{Value: 49_000, PkScript: []byte{0x51}})
+
+	loser := &wire.MsgTx{Version: 2}
+	loser.AddTxIn(&wire.TxIn{PreviousOutPoint: coin})
+	loser.AddTxOut(&wire.TxOut{Value: 48_000, PkScript: script})
+
+	// A second wallet output that nothing has spent, used to check that
+	// the conflict check does not reject an ordinary unmined spend.
+	other := &wire.MsgTx{Version: 2}
+	other.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
+		Hash: chainhash.Hash{0x72},
+	}})
+	other.AddTxOut(&wire.TxOut{Value: 30_000, PkScript: script})
+	spendOther := &wire.MsgTx{Version: 2}
+	spendOther.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{
+		Hash: other.TxHash(), Index: 0,
+	}})
+	spendOther.AddTxOut(&wire.TxOut{Value: 29_000, PkScript: script})
+
+	block100 := &db.Block{
+		Hash: chainhash.Hash{0x80}, Height: 100,
+		Timestamp: time.Unix(1710000000, 0),
+	}
+	block101 := &db.Block{
+		Hash: chainhash.Hash{0x81}, Height: 101,
+		Timestamp: time.Unix(1710000600, 0),
+	}
+
+	credit := map[uint32]address.Address{0: addr}
+	err := store.ApplyTxBatch(ctx, db.TxBatchParams{
+		Transactions: []db.CreateTxParams{
+			{
+				Tx: funding, Received: block100.Timestamp,
+				Block: block100, Status: db.TxStatusPublished,
+				Credits: credit,
+			},
+			{
+				Tx: other, Received: block100.Timestamp,
+				Block: block100, Status: db.TxStatusPublished,
+				Credits: credit,
+			},
+		},
+		SyncedTo: block100,
+	})
+	require.NoError(t, err)
+
+	// The winner confirms in block 101 and spends the coin.
+	err = store.ApplyTxBatch(ctx, db.TxBatchParams{
+		Transactions: []db.CreateTxParams{{
+			Tx: winner, Received: block101.Timestamp,
+			Block: block101, Status: db.TxStatusPublished,
+		}},
+		SyncedTo: block101,
+	})
+	require.NoError(t, err)
+
+	// A late mempool notification for the loser must be rejected.
+	err = store.ApplyTxBatch(ctx, db.TxBatchParams{
+		Transactions: []db.CreateTxParams{{
+			Tx: loser, Received: block101.Timestamp,
+			Status: db.TxStatusPending, Credits: credit,
+		}},
+	})
+	require.ErrorIs(t, err, db.ErrTxInputConflict)
+
+	_, err = store.GetTx(ctx, db.GetTxQuery{Txid: loser.TxHash()})
+	require.ErrorIs(t, err, db.ErrTxNotFound)
+
+	_, err = store.GetUtxo(ctx, db.GetUtxoQuery{
+		OutPoint: wire.OutPoint{Hash: loser.TxHash(), Index: 0},
+	})
+	require.ErrorIs(t, err, db.ErrUtxoNotFound)
+
+	// The direct CreateTx path, which records a wallet publish, must reject
+	// the loser the same way.
+	err = store.CreateTx(ctx, db.CreateTxParams{
+		Tx: loser, Received: block101.Timestamp,
+		Status: db.TxStatusPending, Credits: credit,
+	})
+	require.ErrorIs(t, err, db.ErrTxInputConflict)
+
+	// An unmined spend of a confirmed output that is still unspent is
+	// recorded as usual.
+	err = store.ApplyTxBatch(ctx, db.TxBatchParams{
+		Transactions: []db.CreateTxParams{{
+			Tx: spendOther, Received: block101.Timestamp,
+			Status: db.TxStatusPending, Credits: credit,
+		}},
+	})
+	require.NoError(t, err)
+
+	txInfo, err := store.GetTx(ctx, db.GetTxQuery{Txid: spendOther.TxHash()})
+	require.NoError(t, err)
+	require.Nil(t, txInfo.Block)
+
+	// Once block 101 is disconnected the winner is unmined again and the
+	// coin is unspent on chain, so the loser is a valid competitor and must
+	// be accepted.
+	err = store.DisconnectBlock(
+		ctx, 0, *block101, block100,
+		map[uint32]*chainhash.Hash{101: nil},
+	)
+	require.NoError(t, err)
+
+	err = store.ApplyTxBatch(ctx, db.TxBatchParams{
+		Transactions: []db.CreateTxParams{{
+			Tx: loser, Received: block101.Timestamp,
+			Status: db.TxStatusPending, Credits: credit,
+		}},
+	})
+	require.NoError(t, err)
+
+	txInfo, err = store.GetTx(ctx, db.GetTxQuery{Txid: loser.TxHash()})
+	require.NoError(t, err)
+	require.Nil(t, txInfo.Block)
+}
