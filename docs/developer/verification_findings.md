@@ -29,18 +29,19 @@ harness artifacts are not bugs and are summarized at the end.
 
 | ID | Bug | Severity | Versions | Status | Also caught by |
 |---|---|---|---|---|---|
-| D1 | A competitor recorded only because it spends a watched foreign input goes back to unmined when a reorg or resync rewinds its block; when it confirms again no watch matches, so the wallet lists a confirmed tx as unmined forever and rebroadcasts it at every live entry (balances unaffected) | medium | unmerged #1632 | fix in progress for #1632; seeds held in `TestSyncerDSTKnownFailures` (#1647) | Lean model (model-side result below) |
+| D1 | A competitor recorded only because it spends a watched foreign input goes back to unmined when a reorg or resync rewinds its block; when it confirms again no watch matches, so the wallet lists a confirmed tx as unmined forever and rebroadcasts it at every live entry (balances unaffected) | medium | unmerged #1632 | fixed by #1655 (stacked on #1632, merges with it), with the anchor invariant proved in Lean (`runMBA_anchored`, `runMBA_watched` on #1646); seeds held in `TestSyncerDSTKnownFailures` (#1647) | Lean model (model-side result below) |
+| CF1 | Compact filter catch-up derives a foreign input's spent script from its witness, which is wrong for P2TR and uncompressed-key P2PKH spends, so the block where a competitor spends that input is never fetched and the claimant stays unmined (ADR 0022 notes the gap) | medium | unmerged #1632 | open, #1654 | |
 
 ## Lean model and its vectors
 
 | ID | Bug | Severity | Versions | Status | Also caught by |
 |---|---|---|---|---|---|
-| K1 | kvdb: after a confirmed replacement is reorged out, a child of the deleted loser is recorded again (`insertMemPoolTx` has no parent check) and its coin counts as spendable although it's contested | low | v0.19.0 (kvdb) | open, issue pending | rapid oracle |
-| K2 | kvdb: after a missed disconnect, `insertMinedTx` records a second confirmed spend of a foreign input next to the stale one; the SQL stores refuse it | low | v0.19.0 (kvdb) | open, issue pending | |
+| K1 | kvdb: after a confirmed replacement is reorged out, a child of the deleted loser is recorded again (`insertMemPoolTx` has no parent check) and its coin counts as spendable although it's contested | low | v0.19.0 (kvdb) | open, #1653 | rapid oracle |
+| K2 | kvdb: after a missed disconnect, `insertMinedTx` records a second confirmed spend of a foreign input next to the stale one; the SQL stores refuse it | low | v0.19.0 (kvdb) | open, #1653 | |
 | M1 | kvdb: children of seed-derived accounts report master fingerprint 0 while the account reports the real root | low | v0.18.1, v0.19.0 (kvdb) | fixed, #1633 by #1634 (merged) | |
 | A11 | `CalcSatPerKVByte` computes `fee*1000` unchecked before the max-rate check, so an absurd sat/vbyte input wraps to a small rate | low | v0.19.0 | not filed | code review |
 | CE1 | v0.18.1 under-estimates the fee when the change output pushes the output count across the 253-output varint boundary | low | v0.18.1 | fixed in v0.19.0 | |
-| D1 (model) | Model-side result for the DST's D1. The raw owned-branch model strands the competitor too (`d1_raw_strands_competitor`, `d1_raw_late_notice_strands_competitor` in `Scenarios.lean`). `Anchor.lean` adds the anchor invariant (a foreign row exists only while a live owned-branch row anchors it) and proves the anchored step keeps it on every trace without a missed disconnect, disconnects, verdicts, deletes and sends included (`runMBA_anchored`, `runMBA_watched`, `runDA_inv`, `runDA_safe`, `runDA_watched`, `anchored_prune`, `Inv.prune`, `XInv.prune`), and that it lists nothing stale on the D1 traces (`d1_anchored_no_stale`, `d1_anchored_keeps_live_competitor`, `d1_anchored_late_notice`) | medium | unmerged #1632 | proved on #1646; the Go fix for #1632 follows this rule | syncer DST (first finder) |
+| D1 (model) | Model-side result for the DST's D1. The raw owned-branch model strands the competitor too (`d1_raw_strands_competitor`, `d1_raw_late_notice_strands_competitor` in `Scenarios.lean`). `Anchor.lean` adds the anchor invariant (a foreign row exists only while a live owned-branch row anchors it) and proves the anchored step keeps it on every trace without a missed disconnect, disconnects, verdicts, deletes and sends included (`runMBA_anchored`, `runMBA_watched`, `runDA_inv`, `runDA_safe`, `runDA_watched`, `anchored_prune`, `Inv.prune`, `XInv.prune`), and that it lists nothing stale on the D1 traces (`d1_anchored_no_stale`, `d1_anchored_keeps_live_competitor`, `d1_anchored_late_notice`) | medium | unmerged #1632 | proved on #1646; the Go fix is #1655 | syncer DST (first finder) |
 | W1 | #1632's first watch rule (watch the inputs of every unmined tx) grows without bound under an RBF cascade, and plain depth 1 leaves a phantom coin through a recorded non-owned parent | medium | unmerged #1632 (earlier revision) | fixed in #1632 by the owned-branch rule (ADR 0022) | |
 
 ## TLA+ and P models
@@ -71,7 +72,7 @@ integration bug:
 
 | ID | Bug | Severity | Versions | Status | Also caught by |
 |---|---|---|---|---|---|
-| PF1 | The `owned_branch` CTE evaluates `eligible_transactions` a second time, so the SQL watch-set loaders get 13-108% slower | medium | unmerged #1632 | fix proposed for #1632 | |
+| PF1 | The `owned_branch` CTE evaluates `eligible_transactions` a second time, so the SQL watch-set loaders get 13-108% slower | medium | unmerged #1632 | open, #1639; fix in #1655 (stacked on #1632) | |
 | PF2 | kvdb `LeaseOutput` and `ReleaseOutput` build the whole UTXO set to check one outpoint: 31µs on v0.18.1, 67ms on v0.19 at 10k UTXOs | medium | v0.19.0 (kvdb) | open, #1639, fix #1640 (open) | |
 | PF3 | kvdb `CreateTransaction` and `FundPsbt` with an explicit coin list are 5-7x slower than v0.18.1 | medium | v0.19.0 (kvdb) | open, #1639, fix #1641 (open) | |
 | PF4 | kvdb `ListTxns` is 28-37% slower, mostly from deriving and validating private keys on ownership reads | low | v0.19.0 (kvdb) | open, #1639 | |
@@ -115,7 +116,7 @@ btcd test-environment or harness artifacts, fixed in the harness.
 | Method | Bugs found first |
 |---|---:|
 | Differential harness and fuzzer | 6 |
-| Syncer DST | 1 |
+| Syncer DST | 2 |
 | Lean model and its vectors | 6 |
 | TLA+ and P models | 3 |
 | Rapid Lean-oracle property test | 1 |
