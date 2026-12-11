@@ -1118,7 +1118,10 @@ func (r *dstRun) touchesWallet(tx *wire.MsgTx) bool {
 
 // refusedAfter reports whether the backend delivered a missing-inputs verdict
 // on tx that it computed after the block confirming spender joined the
-// canonical chain.
+// canonical chain. On kvdb, a mempool record delivered after the verdict
+// re-records a tx the cleanup removed, as invalidateDeadUnminedTx documents,
+// so only a verdict newer than the last delivery counts there; the late
+// excuse below then judges the re-recorded tx.
 func (r *dstRun) refusedAfter(tx, spender chainhash.Hash, m *dstModel) bool {
 	block, ok := m.confirmed[spender]
 	if !ok {
@@ -1127,6 +1130,12 @@ func (r *dstRun) refusedAfter(tx, spender chainhash.Hash, m *dstModel) bool {
 
 	r.chain.mu.Lock()
 	defer r.chain.mu.Unlock()
+
+	if r.seed.mode.backend == DBBackendKVDB &&
+		r.chain.deliveredAt[tx] > r.chain.refusedAt[tx] {
+
+		return false
+	}
 
 	return r.chain.refusedAfter(tx, block)
 }
