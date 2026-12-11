@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wallet/internal/db/page"
@@ -56,6 +57,58 @@ func readMasterPubKey(addrStore waddrmgr.AddrStore,
 	default:
 		return nil, fmt.Errorf("get master HD pubkey: %w", err)
 	}
+}
+
+// readWalletMasterFingerprint derives the BIP32 root fingerprint from the
+// wallet's persisted master HD public key. Wallets without a persisted master
+// public key (shell, watch-only, and legacy pre-master-key wallets) return
+// (0, false, nil).
+func readWalletMasterFingerprint(addrStore waddrmgr.AddrStore,
+	ns walletdb.ReadBucket) (uint32, bool, error) {
+
+	masterPubKey, err := readMasterPubKey(addrStore, ns)
+	if err != nil {
+		return 0, false, err
+	}
+
+	if len(masterPubKey) == 0 {
+		return 0, false, nil
+	}
+
+	rootKey, err := hdkeychain.NewKeyFromString(string(masterPubKey))
+	if err != nil {
+		return 0, false, fmt.Errorf("parse master HD pubkey: %w", err)
+	}
+
+	rootPubKey, err := rootKey.ECPubKey()
+	if err != nil {
+		return 0, false, fmt.Errorf("master pubkey: %w", err)
+	}
+
+	return db.MasterKeyFingerprint(rootPubKey), true, nil
+}
+
+// walletMasterFingerprint returns the wallet's root fingerprint derived from
+// waddrmgr's immutable master HD public key, caching the loaded result on the
+// store so repeated child-address reads do not re-decrypt the master key.
+func (s *Store) walletMasterFingerprint(
+	ns walletdb.ReadBucket) (uint32, bool, error) {
+
+	if cached := s.masterFingerprint.Load(); cached != nil {
+		return cached.fingerprint, cached.known, nil
+	}
+
+	fp, ok, err := readWalletMasterFingerprint(s.addrStore, ns)
+	if err != nil {
+		return 0, false, err
+	}
+
+	s.masterFingerprint.Store(&cachedMasterFingerprint{
+		fingerprint: fp,
+		known:       ok,
+	})
+
+	return fp, ok, nil
 }
 
 // GetWallet reads wallet runtime metadata from the legacy address manager.

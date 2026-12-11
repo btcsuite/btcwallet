@@ -81,7 +81,7 @@ func (s *Store) NewDerivedAddresses(ctx context.Context,
 			return errMissingAddrmgrNamespace
 		}
 
-		infos, err = derivedAddressInfos(
+		infos, err = s.derivedAddressInfos(
 			ns, manager, addrMgr.WatchOnly(), params, count,
 		)
 
@@ -111,7 +111,7 @@ func (s *Store) NewDerivedAddress(ctx context.Context,
 
 // derivedAddressInfos creates count derived address infos using the legacy
 // scoped manager. Only list results need synthetic IDs for pagination.
-func derivedAddressInfos(ns walletdb.ReadWriteBucket,
+func (s *Store) derivedAddressInfos(ns walletdb.ReadWriteBucket,
 	manager waddrmgr.AccountStore,
 	walletIsWatchOnly bool,
 	params db.NewDerivedAddressParams, count uint32) ([]db.AddressInfo,
@@ -155,7 +155,7 @@ func derivedAddressInfos(ns walletdb.ReadWriteBucket,
 	// inside the same write transaction before returning the batch.
 	infos := make([]db.AddressInfo, 0, len(managedAddrs))
 	for _, managedAddr := range managedAddrs {
-		info, err := managedAddressInfo(
+		info, err := s.managedAddressInfo(
 			ns, manager, walletIsWatchOnly, accountInfo.IsImported,
 			managedAddr,
 		)
@@ -254,7 +254,7 @@ func (s *Store) importAddressTx(ns walletdb.ReadWriteBucket,
 		return nil, err
 	}
 
-	info, err := managedAddressInfo(
+	info, err := s.managedAddressInfo(
 		ns, manager, addrMgr.WatchOnly(), accountImported, managedAddr,
 	)
 	if err != nil {
@@ -318,7 +318,7 @@ func (s *Store) GetAddress(ctx context.Context,
 			return errMissingAddrmgrNamespace
 		}
 
-		info, err = resolvedOwnedAddressInfo(ns, addrMgr, addr)
+		info, err = s.resolvedOwnedAddressInfo(ns, addrMgr, addr)
 		if err != nil || !query.IncludeBalance {
 			return err
 		}
@@ -374,7 +374,7 @@ func (s *Store) ResolveOwnedAddresses(ctx context.Context,
 			return errMissingAddrmgrNamespace
 		}
 
-		return resolveOwnedScripts(
+		return s.resolveOwnedScripts(
 			ns, addrMgr, query.ScriptPubKeys, owned,
 		)
 	}, func() {
@@ -392,8 +392,9 @@ func (s *Store) ResolveOwnedAddresses(ctx context.Context,
 // inside an open read transaction, recording hits in owned keyed by
 // string(script). Scripts that resolve to no standard address or to no wallet
 // row are simply skipped, since a miss means the script is not owned.
-func resolveOwnedScripts(ns walletdb.ReadBucket, addrMgr waddrmgr.AddrStore,
-	scripts [][]byte, owned map[string]*db.AddressInfo) error {
+func (s *Store) resolveOwnedScripts(ns walletdb.ReadBucket,
+	addrMgr waddrmgr.AddrStore, scripts [][]byte,
+	owned map[string]*db.AddressInfo) error {
 
 	chainParams := addrMgr.ChainParams()
 
@@ -416,7 +417,7 @@ func resolveOwnedScripts(ns walletdb.ReadBucket, addrMgr waddrmgr.AddrStore,
 			continue
 		}
 
-		info, err := resolvedOwnedAddressInfo(ns, addrMgr, addr)
+		info, err := s.resolvedOwnedAddressInfo(ns, addrMgr, addr)
 
 		// A missing address means the script is not owned by the
 		// wallet, which is the common case, so we keep resolving the
@@ -579,7 +580,7 @@ func resolveOwnedAddress(ns walletdb.ReadBucket, resolver waddrmgr.AddrStore,
 // resolvedOwnedAddressInfo resolves the exact-script owner for addr while
 // reusing the account origin and custody captured under ForEachAddressOwner's
 // read lock.
-func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
+func (s *Store) resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 	resolver waddrmgr.AddrStore,
 	addr address.Address) (*db.AddressInfo, error) {
 
@@ -588,7 +589,7 @@ func resolvedOwnedAddressInfo(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
-	return managedAddressInfoWithWatchOnly(
+	return s.managedAddressInfoWithWatchOnly(
 		ns, owner.acctStore, owner.accountImported, !owner.spendable,
 		owner.managed,
 	)
@@ -1119,7 +1120,7 @@ func (s *Store) readAddressItems(ctx context.Context,
 		return nil, db.ErrInvalidPageLimit
 	}
 
-	items, err := listAddressItems(s.db, s.addrStore, query)
+	items, err := s.listAddressItems(query)
 	if err != nil {
 		return nil, fmt.Errorf("ListAddresses: %w", err)
 	}
@@ -1128,37 +1129,36 @@ func (s *Store) readAddressItems(ctx context.Context,
 }
 
 // listAddressItems loads all matching legacy addresses in cursor order.
-func listAddressItems(dbConn walletdb.DB, addrMgr waddrmgr.AddrStore,
+func (s *Store) listAddressItems(
 	query db.ListAddressesQuery) ([]db.AddressInfo, error) {
 
 	if query.Scope == nil && query.AccountName == nil {
-		return listRawImportedAddressItems(dbConn, addrMgr)
+		return s.listRawImportedAddressItems()
 	}
 
 	if query.Scope == nil || query.AccountName == nil {
 		return nil, db.ErrInvalidListAddressesQuery
 	}
 
-	manager, err := addrMgr.FetchScopedKeyManager(
+	manager, err := s.addrStore.FetchScopedKeyManager(
 		waddrmgr.KeyScope(*query.Scope),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("fetch scoped manager: %w", err)
 	}
 
-	return listAccountAddressItems(
-		dbConn, manager, addrMgr.WatchOnly(), *query.AccountName,
+	return s.listAccountAddressItems(
+		manager, s.addrStore.WatchOnly(), *query.AccountName,
 	)
 }
 
 // listAccountAddressItems loads all addresses for one legacy account.
-func listAccountAddressItems(dbConn walletdb.DB,
-	manager waddrmgr.AccountStore, walletIsWatchOnly bool,
-	accountName string) ([]db.AddressInfo, error) {
+func (s *Store) listAccountAddressItems(manager waddrmgr.AccountStore,
+	walletIsWatchOnly bool, accountName string) ([]db.AddressInfo, error) {
 
 	var items []db.AddressInfo
 
-	err := walletdb.View(dbConn, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(s.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgr.NamespaceKey)
 		if ns == nil {
 			return errMissingAddrmgrNamespace
@@ -1173,7 +1173,7 @@ func listAccountAddressItems(dbConn walletdb.DB,
 			return fmt.Errorf("lookup account: %w", err)
 		}
 
-		items, err = accountAddressInfos(
+		items, err = s.accountAddressInfos(
 			ns, manager, account, walletIsWatchOnly,
 		)
 
@@ -1188,19 +1188,17 @@ func listAccountAddressItems(dbConn walletdb.DB,
 
 // listRawImportedAddressItems loads raw imported addresses from every active
 // legacy scoped manager's imported account in global cursor order.
-func listRawImportedAddressItems(dbConn walletdb.DB,
-	addrMgr waddrmgr.AddrStore) ([]db.AddressInfo, error) {
-
+func (s *Store) listRawImportedAddressItems() ([]db.AddressInfo, error) {
 	var items []db.AddressInfo
 
-	err := dbConn.View(func(tx walletdb.ReadTx) error {
+	err := s.db.View(func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgr.NamespaceKey)
 		if ns == nil {
 			return errMissingAddrmgrNamespace
 		}
 
 		// Each attempt sees scopes published before its scan.
-		for _, manager := range addrMgr.ActiveScopedKeyManagers() {
+		for _, manager := range s.addrStore.ActiveScopedKeyManagers() {
 			account, err := manager.LookupAccount(
 				ns, db.DefaultImportedAccountName,
 			)
@@ -1218,8 +1216,8 @@ func listRawImportedAddressItems(dbConn walletdb.DB,
 				return fmt.Errorf("lookup imported account: %w", err)
 			}
 
-			accountItems, err := accountAddressInfos(
-				ns, manager, account, addrMgr.WatchOnly(),
+			accountItems, err := s.accountAddressInfos(
+				ns, manager, account, s.addrStore.WatchOnly(),
 			)
 			if err != nil {
 				return err
@@ -1247,7 +1245,7 @@ func listRawImportedAddressItems(dbConn walletdb.DB,
 
 // accountAddressInfos loads all addresses for a legacy account and assigns
 // collision-free synthetic IDs for the current sorted account view.
-func accountAddressInfos(ns walletdb.ReadBucket,
+func (s *Store) accountAddressInfos(ns walletdb.ReadBucket,
 	manager waddrmgr.AccountStore, account uint32,
 	walletIsWatchOnly bool) ([]db.AddressInfo, error) {
 
@@ -1260,7 +1258,7 @@ func accountAddressInfos(ns walletdb.ReadBucket,
 
 	err = manager.ForEachAccountAddress(
 		ns, account, func(managedAddr waddrmgr.ManagedAddress) error {
-			info, err := managedAddressInfo(
+			info, err := s.managedAddressInfo(
 				ns, manager, walletIsWatchOnly, accountImported,
 				managedAddr,
 			)
@@ -1349,7 +1347,7 @@ func addressPage(items []db.AddressInfo,
 
 // managedAddressInfo adapts one legacy managed address into the db address view
 // used by store callers.
-func managedAddressInfo(
+func (s *Store) managedAddressInfo(
 	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
 	walletIsWatchOnly bool, accountImported bool,
 	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
@@ -1364,7 +1362,7 @@ func managedAddressInfo(
 		return nil, err
 	}
 
-	return managedAddressInfoWithWatchOnly(
+	return s.managedAddressInfoWithWatchOnly(
 		ns, manager, accountImported, !spendable, managedAddr,
 	)
 }
@@ -1372,7 +1370,7 @@ func managedAddressInfo(
 // managedAddressInfoWithWatchOnly adapts one legacy managed address using a
 // pre-captured watch-only flag so read-locked owner resolution does not
 // re-read privKeyEncrypted after releasing ForEachAddressOwner's lock.
-func managedAddressInfoWithWatchOnly(
+func (s *Store) managedAddressInfoWithWatchOnly(
 	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
 	accountImported bool, isWatchOnly bool,
 	managedAddr waddrmgr.ManagedAddress) (*db.AddressInfo, error) {
@@ -1406,7 +1404,7 @@ func managedAddressInfoWithWatchOnly(
 		}
 	}
 
-	derivation, err := managedAddressDerivation(
+	derivation, err := s.managedAddressDerivation(
 		ns, manager, managedAddr, keyScope, accountNumber,
 		accountImported,
 	)
@@ -1457,7 +1455,7 @@ type managedAddrDerivation struct {
 
 // managedAddressDerivation extracts optional HD derivation fields from a
 // managed address, using persisted root metadata when native rows lack it.
-func managedAddressDerivation(
+func (s *Store) managedAddressDerivation(
 	ns walletdb.ReadBucket, manager waddrmgr.AccountStore,
 	managedAddr waddrmgr.ManagedAddress, defaultScope db.KeyScope,
 	defaultAccount uint32, accountImported bool) (managedAddrDerivation,
@@ -1502,7 +1500,7 @@ func managedAddressDerivation(
 		result.accountNumber = number
 	}
 
-	fingerprint, known, err := resolveChildMasterFingerprint(
+	fingerprint, known, err := s.resolveChildMasterFingerprint(
 		ns, scope, defaultAccount, accountImported,
 		path.MasterKeyFingerprint,
 	)
@@ -1520,7 +1518,10 @@ func managedAddressDerivation(
 // resolveChildMasterFingerprint resolves a managed child's optional master
 // fingerprint, delegating imported accounts to the shared imported resolver so
 // account and child reads interpret omitted versus explicit zero identically.
-func resolveChildMasterFingerprint(ns walletdb.ReadBucket,
+// For derived accounts without a side-bucket entry (such as legacy or default
+// accounts), it falls back to the wallet's master HD public key fingerprint so
+// kvdb children match SQL stores and account-level metadata.
+func (s *Store) resolveChildMasterFingerprint(ns walletdb.ReadBucket,
 	scope waddrmgr.KeyScope, internalAccount uint32,
 	accountImported bool, nativeFingerprint uint32) (uint32, bool, error) {
 
@@ -1539,6 +1540,15 @@ func resolveChildMasterFingerprint(ns walletdb.ReadBucket,
 
 	if known {
 		return fingerprint, true, nil
+	}
+
+	walletFP, hasWalletFP, err := s.walletMasterFingerprint(ns)
+	if err != nil {
+		return 0, false, fmt.Errorf("read wallet fingerprint: %w", err)
+	}
+
+	if hasWalletFP {
+		return walletFP, true, nil
 	}
 
 	return nativeFingerprint, true, nil
