@@ -70,11 +70,12 @@ func perfKVDBTip(tb testing.TB, path string) (db.Block, []chainhash.Hash) {
 		stamp  waddrmgr.BlockStamp
 		recent []chainhash.Hash
 	)
+
 	err = walletdb.View(dbConn, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket([]byte("waddrmgr"))
 
 		mgr, err := waddrmgr.Open(
-			ns, []byte(wallet.InsecurePubPassphrase),
+			ns, []byte(wallet.InsecurePubPassphrase), //nolint:staticcheck
 			&chaincfg.RegressionNetParams,
 		)
 		if err != nil {
@@ -83,6 +84,7 @@ func perfKVDBTip(tb testing.TB, path string) (db.Block, []chainhash.Hash) {
 		defer mgr.Close()
 
 		stamp = mgr.SyncedTo()
+
 		start := stamp.Height - bwtest.PerfRecentWindow + 1
 		for height := start; height <= stamp.Height; height++ {
 			hash, err := mgr.BlockHash(ns, height)
@@ -123,14 +125,14 @@ func perfPrepareConfig(tb testing.TB, id string) wallet.ManagerConfig {
 		tip, recent := perfKVDBTip(tb, path)
 
 		return wallet.ManagerConfig{
-			Backend:     wallet.DBBackendKVDB,
+			Backend:     wallet.DBBackendKVDB, //nolint:staticcheck
 			DataSource:  path,
 			ChainParams: chaincfg.RegressionNetParams,
 			ChainSource: bwtest.PerfTipChain(
 				tb, tip, recent,
 			),
 			KVDBPubPassphrase: []byte(
-				wallet.InsecurePubPassphrase,
+				wallet.InsecurePubPassphrase, //nolint:staticcheck
 			),
 		}
 	}
@@ -169,6 +171,7 @@ func perfOpenWallet(tb testing.TB, id string) *wallet.Wallet {
 	// startup against the tip backend.
 	ctx, cancel := context.WithTimeout(tb.Context(), time.Minute)
 	defer cancel()
+
 	require.NoError(tb, w.WaitForSync(ctx))
 
 	return w
@@ -214,6 +217,7 @@ func perfTargets(tb testing.TB, w *wallet.Wallet) (chainhash.Hash,
 			hashes = append(hashes, tx.Hash.String())
 		}
 	}
+
 	sort.Strings(hashes)
 	require.NotEmpty(tb, hashes)
 
@@ -251,7 +255,10 @@ func perfOps() []perfOp {
 	return []perfOp{{
 		name: "ListUnspent",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
+
 			return func() error {
 				_, err := w.ListUnspent(ctx, wallet.UtxoQuery{
 					MinConfs: 0, MaxConfs: math.MaxInt32,
@@ -265,7 +272,10 @@ func perfOps() []perfOp {
 		// CreateTransaction over the eligible coins.
 		name: "CreateTxDryRun",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
+
 			return func() error {
 				eligible, err := perfEligible(ctx, w)
 				if err != nil {
@@ -296,7 +306,10 @@ func perfOps() []perfOp {
 		// lnd 0.22 FundPsbt: ListUnspent, then FundPsbt with NoLease.
 		name: "FundPsbt",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
+
 			return func() error {
 				out := send
 				packet, err := psbt.New(
@@ -334,10 +347,13 @@ func perfOps() []perfOp {
 	}, {
 		name: "NewAddress",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
 			selector := wallet.NewAccountSelectorByName(
 				waddrmgr.KeyScopeBIP0086, "default",
 			)
+
 			return func() error {
 				_, err := w.NewBulkAddresses(ctx, selector, false, 1)
 
@@ -347,8 +363,11 @@ func perfOps() []perfOp {
 	}, {
 		name: "GetTx",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
 			hash, _ := perfTargets(b, w)
+
 			return func() error {
 				_, err := w.GetTx(ctx, hash)
 
@@ -358,7 +377,10 @@ func perfOps() []perfOp {
 	}, {
 		name: "ListTxns",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
+
 			return func() error {
 				_, err := w.ListTxns(ctx, wallet.TxQuery{
 					StartHeight: 0, EndHeight: -1,
@@ -370,9 +392,12 @@ func perfOps() []perfOp {
 	}, {
 		name: "LeaseRelease",
 		prepare: func(b *testing.B, w *wallet.Wallet) func() error {
+			b.Helper()
+
 			ctx := b.Context()
 			_, op := perfTargets(b, w)
 			id := wtxmgr.LockID{1}
+
 			return func() error {
 				_, err := w.LeaseOutput(ctx, id, op, time.Hour)
 				if err != nil {
@@ -425,18 +450,19 @@ func BenchmarkPerfUnlock(b *testing.B) {
 	var config wallet.ManagerConfig
 	if perfUseKVDB() {
 		config = wallet.ManagerConfig{
-			Backend: wallet.DBBackendKVDB,
+			Backend: wallet.DBBackendKVDB, //nolint:staticcheck
 			DataSource: filepath.Join(
 				b.TempDir(), "wallet.db",
 			),
 			ChainParams: chaincfg.RegressionNetParams,
 			KVDBPubPassphrase: []byte(
-				wallet.InsecurePubPassphrase,
+				wallet.InsecurePubPassphrase, //nolint:staticcheck
 			),
 		}
 	} else {
 		config = newSQLBenchmarkFixture(b).config
 	}
+
 	config.ChainSource = bwmock.NewGenesisChain(b, false)
 
 	manager, _ := startSQLBenchmarkManager(ctx, b, config)
@@ -444,11 +470,13 @@ func BenchmarkPerfUnlock(b *testing.B) {
 	seed := make([]byte, 32)
 	seed[0] = 1
 	w, err := manager.Create(wallet.CreateWalletParams{
-		Name:              "unlock-benchmark",
-		Mode:              wallet.ModeImportSeed,
-		Seed:              seed,
-		Birthday:          time.Unix(1_700_000_000, 0),
-		PubPassphrase:     []byte(wallet.InsecurePubPassphrase),
+		Name:     "unlock-benchmark",
+		Mode:     wallet.ModeImportSeed,
+		Seed:     seed,
+		Birthday: time.Unix(1_700_000_000, 0),
+		PubPassphrase: []byte(
+			wallet.InsecurePubPassphrase, //nolint:staticcheck
+		),
 		PrivatePassphrase: []byte(perfPrivPass),
 	})
 	require.NoError(b, err)

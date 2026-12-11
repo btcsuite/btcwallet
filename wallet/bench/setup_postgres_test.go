@@ -50,6 +50,7 @@ func setupBenchmarkPostgres(tb testing.TB) (*postgres.PostgresContainer,
 	// server by container IP instead; wait for the server log rather than
 	// a SQL probe through the mapped port.
 	viaIP := os.Getenv("BTCWALLET_BENCH_PG_CONTAINER_IP") != ""
+
 	var strategy wait.Strategy = readiness
 	if viaIP {
 		strategy = wait.ForLog(
@@ -96,6 +97,7 @@ func setupBenchmarkPostgres(tb testing.TB) (*postgres.PostgresContainer,
 	}
 
 	require.NoError(tb, err)
+
 	if viaIP {
 		ip, err := container.ContainerIP(tb.Context())
 		require.NoError(tb, err)

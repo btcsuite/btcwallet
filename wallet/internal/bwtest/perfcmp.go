@@ -34,14 +34,36 @@ type PerfUnminedVariant struct {
 	Depth int
 }
 
+const (
+	// perfChainDepth is the number of unmined transactions in each chain
+	// of the unmined variants.
+	perfChainDepth = 10
+
+	// perfWalletPage is the page size used to read the fixture's wallets.
+	perfWalletPage = 10
+
+	// perfReceivedUnix is the receive time stamped on the extra unmined
+	// transactions.
+	perfReceivedUnix = 1_900_000_000
+
+	// perfTxVersion is the version of the extra unmined transactions.
+	perfTxVersion = 2
+
+	// perfHopFee is the fee each unmined hop pays.
+	perfHopFee = 2_000
+
+	// perfForeignValue is the value of each hop's foreign output.
+	perfForeignValue = 1_000
+)
+
 // PerfUnminedVariants returns the unmined-history variants measured by the
 // watch-set benchmarks: the fixture as saved, then 1,000 and 5,000 extra
 // unmined transactions arranged as chains ten deep.
 func PerfUnminedVariants() []PerfUnminedVariant {
 	return []PerfUnminedVariant{
 		{Name: "unmined-base"},
-		{Name: "unmined-1k", Chains: 100, Depth: 10},
-		{Name: "unmined-5k", Chains: 500, Depth: 10},
+		{Name: "unmined-1k", Chains: 100, Depth: perfChainDepth}, //nolint:mnd
+		{Name: "unmined-5k", Chains: 500, Depth: perfChainDepth}, //nolint:mnd
 	}
 }
 
@@ -49,7 +71,7 @@ func PerfUnminedVariants() []PerfUnminedVariant {
 func PerfWalletID(tb testing.TB, store db.Store) uint32 {
 	tb.Helper()
 
-	req, err := page.NewRequest[uint32](10)
+	req, err := page.NewRequest[uint32](perfWalletPage)
 	require.NoError(tb, err)
 
 	wallets, err := store.ListWallets(tb.Context(), db.ListWalletsQuery{
@@ -89,6 +111,7 @@ func PerfAddUnminedChains(tb testing.TB, store db.Store, walletID uint32,
 			confirmed = append(confirmed, utxo)
 		}
 	}
+
 	sort.Slice(confirmed, func(i, j int) bool {
 		a, b := confirmed[i].OutPoint, confirmed[j].OutPoint
 		if c := bytes.Compare(a.Hash[:], b.Hash[:]); c != 0 {
@@ -100,7 +123,7 @@ func PerfAddUnminedChains(tb testing.TB, store db.Store, walletID uint32,
 	require.GreaterOrEqual(tb, len(confirmed), variant.Chains,
 		"fixture has too few confirmed UTXOs")
 
-	received := time.Unix(1_900_000_000, 0).UTC()
+	received := time.Unix(perfReceivedUnix, 0).UTC()
 	txns := make([]db.CreateTxParams, 0, variant.Chains*variant.Depth)
 
 	for chain := range variant.Chains {
@@ -116,15 +139,16 @@ func PerfAddUnminedChains(tb testing.TB, store db.Store, walletID uint32,
 			foreign := chainhash.Hash(sha256.Sum256(seed[:]))
 			foreignPkh := sha256.Sum256(foreign[:])
 
-			value -= 2_000
-			tx := wire.NewMsgTx(2)
+			value -= perfHopFee
+			tx := wire.NewMsgTx(perfTxVersion)
 			tx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
 			tx.AddTxIn(wire.NewTxIn(
 				wire.NewOutPoint(&foreign, uint32(step)), nil, nil,
 			))
 			tx.AddTxOut(wire.NewTxOut(value, script))
 			tx.AddTxOut(wire.NewTxOut(
-				1_000, append([]byte{0x00, 0x14}, foreignPkh[:20]...),
+				perfForeignValue,
+				append([]byte{0x00, 0x14}, foreignPkh[:20]...),
 			))
 
 			txns = append(txns, db.CreateTxParams{
@@ -140,6 +164,7 @@ func PerfAddUnminedChains(tb testing.TB, store db.Store, walletID uint32,
 	}
 
 	started := time.Now()
+
 	require.NoError(tb, store.ApplyTxBatch(tb.Context(), db.TxBatchParams{
 		WalletID:     walletID,
 		Transactions: txns,
@@ -225,9 +250,10 @@ const PerfRecentWindow = 10
 // of the PerfRecentWindow blocks ending at it.
 func PerfWalletTip(tb testing.TB, store db.Store) (db.Block,
 	[]chainhash.Hash) {
+
 	tb.Helper()
 
-	req, err := page.NewRequest[uint32](10)
+	req, err := page.NewRequest[uint32](perfWalletPage)
 	require.NoError(tb, err)
 
 	wallets, err := store.ListWallets(tb.Context(), db.ListWalletsQuery{
