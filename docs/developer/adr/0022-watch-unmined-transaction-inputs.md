@@ -13,6 +13,12 @@
 - **Amended by:** None.
 - **Superseded by:** None.
 
+> **Addendum (2026-12-11):** Section 9 replaces the script derivation that
+> Section 3 and Section 6 describe for `ListOutputsToWatch`. A foreign input
+> now carries its spent script only when the input determines it, and a
+> compact filter catch-up reads every block while it watches a foreign input
+> without one.
+
 ## 1. Problem
 
 ADR 0018 decides what happens once a competitor confirms: direct conflicts
@@ -263,3 +269,76 @@ while the wallet is live and while it is stopped.
 - The wallet transaction-graph model in `formal/lean/Formal/Wallet` of the
   diff harness, with the `cascade_growth_20`, `u3_depth1_unsound` and
   `u2_all_unsound` theorems in `Scenarios.lean`.
+
+## 9. Addendum: Scripts of Foreign Inputs
+
+- **Date:** 2026-12-11
+- **Issue:** [Issue 1654](https://github.com/btcsuite/btcwallet/issues/1654).
+
+### Problem
+
+Section 3 derived the script of a foreign input with
+`txscript.ComputePkScript`. That function guesses: a witness that is not
+P2WPKH is read as P2WSH of its last element, and a signature script whose
+last push is not a compressed key is read as P2SH. The guess is wrong for
+P2TR key-path and script-path spends, uncompressed-key P2PKH spends and
+P2PK spends. A compact filter commits to the scripts of spent outputs, so
+with a wrong script the catch-up never fetches the block where a competitor
+spends the input, commits that block as scanned, and keeps the dead
+claimant (and, after the anchor rule, any recorded competitor) as unmined.
+The syncer DST found this with seed `5bba6224...5d` in sqlite/cfilter mode.
+
+### Decision
+
+1. `db.WatchInput` derives a script only where a valid input determines it,
+   and otherwise returns none. The derivation adds the two cases the witness
+   fixes: a P2TR script-path spend, whose leaf script and control block give
+   the output key, and an uncompressed-key P2PKH spend, which pays the hash
+   of the key as given. A P2TR key-path spend, a P2PK or bare multisig
+   spend, an input with no signature script and no witness (such as
+   pay-to-anchor), and any shape no valid spend has, such as a P2WSH witness
+   script that does not parse, get no script.
+2. A compact filter scan reads every block, one at a time, while it still
+   watches an outpoint without a script. Once a processed block spends that
+   outpoint the scan stops watching it, and the rest of the batch goes back
+   to filter matching. A full-block scan is unchanged, since it matches the
+   outpoint directly.
+
+### Rationale
+
+A wrong script fails silently, while a missing one is visible to the scan,
+which can then read the blocks itself. Reading every block until the input is spent closes
+the gap for every shape at once, and its cost is bounded by how long the
+claimant stays unmined during a catch-up, which is usually a few blocks.
+
+Storing the prevout script would avoid the extra block reads, but the
+wallet does not have it at the point it records most claimants. An incoming
+payment arrives as a bare transaction, `Broadcast` and the PSBT finalizer
+hand the store only the wire transaction, Neutrino serves no prevouts, and
+the stores have no column for them, so the change would touch the schema
+and the record path of all three stores. A recorded parent would give the
+exact script for an input inside the owned branch, but the common case, a
+payer's confirmed coin, has no recorded parent. The rebroadcast verdict of
+btcsuite/btcwallet#1631 is not a substitute: it is not available on
+Neutrino, and it removes the claimant only at the next live entry.
+
+### Consequences
+
+- A compact filter catch-up finds the competitor of every foreign input,
+  including P2TR key-path spends.
+- While an unmined owned-branch transaction with an underivable foreign
+  input exists, catch-up fetches one block at a time until that input is
+  spent. If it stays unspent to the tip, the whole catch-up reads full
+  blocks, one request per block. Account rescans load the same inputs, so a
+  rescan from the birthday reads every block while such a payment is
+  outstanding. A phantom whose foreign input is never spent, such as the
+  `u2_all_unsound` case, keeps every catch-up and rescan on full blocks
+  until the btcsuite/btcwallet#1631 cleanup or the user removes it, and on
+  Neutrino only the user can.
+- Live Neutrino watching of foreign inputs is still uncovered, as Section 6
+  records.
+- The derivation reads a public key by its length and first byte, as
+  `ComputePkScript` does, so a P2SH redeem script of two pushes or a P2WSH
+  witness script of one argument with the encoding of a compressed key is
+  read as one. A taproot spend with a leaf version other than
+  tapscript, which is non-standard, is read as P2WSH.
