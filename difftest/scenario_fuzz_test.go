@@ -578,6 +578,10 @@ func (f *fuzzer) cmp(step, op string, args any, reason string,
 
 	f.t.Helper()
 
+	if f.stopReason != "" {
+		return nil
+	}
+
 	// Judge the last pair the poll read rather than a fresh one, so a
 	// state that changes after the poll agreed is not compared alone.
 	var oldR, newR *reply
@@ -590,6 +594,15 @@ func (f *fuzzer) cmp(step, op string, args any, reason string,
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+
+	// A wallet can re-learn a dead transaction from a stale mempool
+	// notification after the check at the start of this state check
+	// passed, so look again before reporting a difference.
+	if !normEquivalent(oldR, newR, norm) {
+		if f.checkDeadUnmined(); f.stopReason != "" {
+			return nil
+		}
 	}
 
 	if norm == nil {
