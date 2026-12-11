@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -361,6 +362,19 @@ func leanWalletPostgresManager(t *testing.T) *Manager {
 	)
 	_, err = admin.ExecContext(t.Context(), "CREATE DATABASE "+name)
 	require.NoError(t, err)
+
+	// Drop the database once the manager below has stopped, since
+	// cleanups run last in, first out. The test context is canceled by
+	// then, so the drop detaches from its cancellation.
+	dropCtx := context.WithoutCancel(t.Context())
+	t.Cleanup(func() {
+		_, err := admin.ExecContext(
+			dropCtx, "DROP DATABASE "+name+" WITH (FORCE)",
+		)
+		if err != nil {
+			t.Logf("drop database %s: %v", name, err)
+		}
+	})
 
 	u, err := url.Parse(dsn)
 	require.NoError(t, err)
