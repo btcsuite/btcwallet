@@ -924,7 +924,7 @@ func (s *simSub) WatchAddrs(ctx context.Context,
 
 // WatchOutputs implements chain.EventSubscription.
 func (s *simSub) WatchOutputs(ctx context.Context,
-	points []*wire.OutPoint) error {
+	outputs []chain.WatchedOutput) error {
 
 	err := ctx.Err()
 	if err != nil {
@@ -938,8 +938,8 @@ func (s *simSub) WatchOutputs(ctx context.Context,
 		return chain.ErrEventSubscriptionBufferFull
 	}
 
-	for _, op := range points {
-		s.points[*op] = struct{}{}
+	for _, output := range outputs {
+		s.points[output.OutPoint] = struct{}{}
 	}
 
 	return nil
