@@ -269,7 +269,8 @@ Read the wallet lane first; it is the spec the rest refers to.
 9. `lean/Formal/Wallet/Rebroadcast.lean`: when the #1631 verdict is sound
    and complete.
    `lean/Formal/Wallet/Balance.lean`: each coin counted once, and the
-   balance comparison.
+   balance comparison. `lean/Formal/Wallet/Reorg.lean`: what a disconnect
+   does to Replaced rows.
 10. `tla/syncer/SyncerLifecycle.tla`: the same store steps under real
     event ordering. Then `p/neutrino-watch/README.md` for the neutrino
     variant, and `tla/README.md` for the kvdb store under restarts.
@@ -398,8 +399,12 @@ unmines the block's rows and keeps their status
 (`000006_transactions.up.sql:166-170`); nothing revives a row that the
 block's transactions had Replaced. That row stays Replaced while its
 transaction is live again, and `has_invalid_parent`
-(`queries/tx_inputs.sql:58`) then refuses its children. The invariant has to be weakened or healed across a reorg;
-neither is proved.
+(`queries/tx_inputs.sql:58`) then refuses its children
+(`disconnect_keeps_status`, `invalidParent_refuses` in `Reorg.lean`;
+`replacement_disconnected_payment_stays_replaced` and
+`replacement_disconnected_revived_spend_phantom` in `Scenarios.lean`, the
+second a phantom). The invariant has to be weakened or healed across a
+reorg; neither is proved.
 
 **Confirmed completeness without branch coverage.** `Inv0` under
 `CreditDelivery` for the block step is not separated from the `Inv` proof,
