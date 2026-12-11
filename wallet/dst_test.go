@@ -73,6 +73,23 @@ var dstCorpus = []string{
 
 	// The same late loser with a sender-owned input, excused on kvdb.
 	"b9771530881136",
+
+	// That excused loser must be failed by the rebroadcast cleanup once
+	// a restart re-enters live mode (btcwallet#1631).
+	"01f71530881136180b",
+
+	// Wallet-funded txns, some from FundPsbt, published to the mempool
+	// or a block without Broadcast, the later ones spending earlier
+	// change: kvdb must see each spend of that change (btcwallet#1638).
+	"0000400003020404040402",
+	"0100400003020404040402",
+
+	// Smoke for the newer fault classes: an incoming payment cancelled
+	// in the mempool on SQLite, one fee-bumped on kvdb, and a pruned
+	// backend whose peer fetches fail during a resync.
+	"0200200001061602",
+	"0000200001160602",
+	"00008200030202028a1e02",
 }
 
 // dstKnownFailures holds minimized seeds of open production bugs, each with
