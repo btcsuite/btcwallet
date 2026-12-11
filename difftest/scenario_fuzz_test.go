@@ -240,6 +240,10 @@ type fuzzer struct {
 	// share a state a known bug produced and every later step would only
 	// rediscover it.
 	stopReason string
+
+	// leaseEnds holds when each lease the generator took expires, so
+	// steps can stay clear of the instant old and new disagree on.
+	leaseEnds []time.Time
 }
 
 // fuzzLockIDs are the lease IDs the generator uses. A small set makes
@@ -414,6 +418,7 @@ func (f *fuzzer) runStep(i int) {
 
 	f.step = i
 	f.rng = rand.New(rand.NewPCG(f.seed, uint64(i)))
+	f.avoidLeaseBoundary()
 
 	var total int
 	for _, op := range fuzzOps {
@@ -446,6 +451,8 @@ func (f *fuzzer) name(op string, detail ...any) string {
 // several depths, history, leases and a few transactions' details.
 func (f *fuzzer) check() {
 	f.t.Helper()
+
+	f.avoidLeaseBoundary()
 
 	// Wait out notifications in flight before looking for a known dead
 	// transaction, so it is caught before the comparisons report it.
@@ -571,20 +578,25 @@ func (f *fuzzer) cmp(step, op string, args any, reason string,
 
 	f.t.Helper()
 
+	// Judge the last pair the poll read rather than a fresh one, so a
+	// state that changes after the poll agreed is not compared alone.
+	var oldR, newR *reply
 	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		oldR, newR := f.p.both(op, args)
-		if normEquivalent(oldR, newR, norm) {
+	for {
+		oldR, newR = f.p.both(op, args)
+		if normEquivalent(oldR, newR, norm) ||
+			!time.Now().Before(deadline) {
+
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 
 	if norm == nil {
-		return f.p.same(step, op, args)
+		norm = func(v any) any { return v }
 	}
 
-	return f.p.sameNorm(step, op, args, reason, norm)
+	return f.p.compareNorm(step, op, args, oldR, newR, reason, norm)
 }
 
 // normEquivalent reports whether two replies agree, or agree once norm is
@@ -1263,6 +1275,32 @@ func (f *fuzzer) actLease() {
 	}
 	f.logf("lease %s", jsonString(args))
 	f.p.same(f.name("lease"), "lease", args)
+	f.leaseEnds = append(f.leaseEnds, time.Now().Add(
+		time.Duration(args["seconds"].(int64))*time.Second,
+	))
+}
+
+// avoidLeaseBoundary waits until no lease the generator took is within a
+// second of its expiry. Old stores a lease expiry in whole seconds and so
+// releases it up to a second before new, which keeps the sub-second part
+// (wtxmgr serializeLockedOutput), and a comparison inside that window
+// would report the precision difference (fuzz F9 to F13).
+func (f *fuzzer) avoidLeaseBoundary() {
+	for {
+		now := time.Now()
+		wait := time.Duration(0)
+		for _, end := range f.leaseEnds {
+			if now.After(end.Add(-1500*time.Millisecond)) &&
+				now.Before(end.Add(time.Second)) {
+
+				wait = max(wait, end.Add(time.Second).Sub(now))
+			}
+		}
+		if wait == 0 {
+			return
+		}
+		time.Sleep(wait)
+	}
 }
 
 // actRelease releases a leased coin, sometimes with the wrong ID.
