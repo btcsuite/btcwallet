@@ -97,6 +97,25 @@ owned transaction descends from it.
 A confirmed competitor is recorded through the existing path. It has no wallet
 credits and no wallet inputs, so it appears in history with zero value.
 
+A foreign transaction, one that creates and spends no credit, stays recorded as
+unmined only while an owned-branch transaction anchors it: it is on the owned
+branch, or it shares an input with a transaction on it. Every write that
+changes the transaction graph ends by deleting the unmined foreign transactions
+without an anchor, in the same database transaction, on kvdb, SQLite and
+PostgreSQL. The writes that end an anchor are a disconnect or manual rewind
+that unmines a competitor whose claimant stays Replaced (or, on kvdb, removed),
+the rebroadcast verdict, a confirmed spend of the claimant's other input, a
+delete, and a late mempool notice that records the competitor after its
+claimant is gone. Kept as unmined, such a row would never be delivered when it
+confirms, and the wallet would list a confirmed transaction as unmined and
+rebroadcast it forever. Deleting it leaves the history a replay of the chain
+would record. The deleted row's label and its replacement edge go with it, so a
+payment it had replaced stays Replaced with no recorded replacer. The rule is
+one step that every write runs rather than a check per write, so a write added
+later cannot reintroduce the stale row; the Lean model proves that it leaves no
+coin view and no part of the watch set changed
+(`formal/lean/Formal/Wallet/Anchor.lean` on branch `formal-models`).
+
 ## 4. Rationale
 
 Watching the input is the smallest change that delivers the competitor. The
