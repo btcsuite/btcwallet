@@ -12,8 +12,15 @@
 (* is abstract: the wallet's committed block chain plus one mempool tx.    *)
 (*                                                                         *)
 (* Version = "master" is btcwallet be578bdda; "pr1629" is the sync-burst   *)
-(* fix (a block buffer overflow takes the retry path).  See README.md for  *)
-(* the code map.                                                           *)
+(* fix (a block buffer overflow takes the retry path).                     *)
+(*                                                                         *)
+(* The file reads top to bottom: constants and state, helpers, the store   *)
+(* steps (each one atomic call, the Lean tx-graph step of the same name),  *)
+(* the controller's error policy, the environment (backend and stream),    *)
+(* the syncer actions in the order a run takes them, and the properties.  *)
+(* Every action names the code it models as file:line.  Paths are         *)
+(* relative to the btcwallet root, lines are on master be578bdda unless a  *)
+(* PR branch is named.  README.md has the same map as a table.            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -81,6 +88,15 @@ wVars   == <<pState, watched, regPending, cPhase>>
 vars == <<envVars, subVars, synVars, rsVars, stoVars, hisVars, lagLeft, wVars>>
 
 -----------------------------------------------------------------------------
+\* Helpers.
+\*
+\* Blocks are numbered in mint order and keep their id across reorgs, so a
+\* chain is a sequence of ids and a block's height and parent never
+\* change.  Tip(s) is the last id (0 for genesis), OnChain(b) asks the
+\* backend, InWallet(b) asks the store.  HasC(s) holds when some block of s
+\* confirms C, the conflict of the mempool tx P.  CNextVia tracks whether
+\* the store first learned of a C block from a live event or from a scan,
+\* which separates the T1 shape (live) from the catch-up shape.
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
 MaxOf(S) == CHOOSE x \in S : \A y \in S : x >= y
@@ -94,18 +110,33 @@ HasC(s) == \E i \in 1..Len(s) : minted[s[i]].c
 CNextVia(nw, via) ==
     IF ~HasC(nw) THEN "none" ELSE IF HasC(wchain) THEN cVia ELSE via
 
-\* GetBestBlock: the tip, or (while the lag budget lasts) one block behind.
+\* GetBestBlock (chain.Interface; bitcoind_client.go:188 and the btcd
+\* client read the node's tip over RPC, neutrino.go:245 reads
+\* CS.BestBlock).  The answer is the tip, or, while the lag budget MaxLag
+\* lasts, one block behind it.  The honest configs set MaxLag = 0, which
+\* is what btcd and bitcoind do; the lag is the DST's hypothetical bestLag.
+\* Every action that calls GetBestBlock picks k from LagRange and spends
+\* budget through UseLag(k).
 LagRange == IF lagLeft > 0 /\ Len(chain) > 0 THEN 0..Min(1, MaxLag) ELSE {0}
 GBB(k) == [h |-> Len(chain) - k,
            b |-> IF Len(chain) - k = 0 THEN 0 ELSE chain[Len(chain) - k]]
 UseLag(k) == lagLeft' = lagLeft - (IF k > 0 THEN 1 ELSE 0)
 
-\* Highest height <= lim where the stored block is the backend's block.
+\* ForkH(lim) is the highest height at or below lim where the stored block
+\* is the backend's block (the fork point findDisconnectFork and
+\* checkRollbackBatch search for).  RemovesOnChain(nw) holds when rewinding
+\* the store to nw would delete a block that is on the backend's chain,
+\* which is what NoSpuriousRewind forbids.
 ForkH(lim) == MaxOf({h \in 0..lim : h = 0 \/ chain[h] = wchain[h]})
 RemovesOnChain(nw) == \E i \in (Len(nw) + 1)..Len(wchain) : OnChain(wchain[i])
 
-\* checkRollback (wallet_syncer.go:617-729): rewind to the highest matching
-\* height at or below min(syncedTo, GetBestBlock height).
+\* RollbackTo(k) is the store chain after checkRollback
+\* (wallet_syncer.go:617-729), which runs on every run start (initChainSync)
+\* and when a scanned batch does not link to the stored tip.  If the stored
+\* tip is still the backend's block at that height, nothing changes.
+\* Otherwise it rewinds to the highest matching height at or below
+\* min(syncedTo, GetBestBlock height).  With a lagging answer the second
+\* bound is below the true tip, so canonical blocks can go (finding L3).
 RollbackTo(k) ==
     LET best == GBB(k)
         sh == Len(wchain)
@@ -113,16 +144,28 @@ RollbackTo(k) ==
        THEN wchain
        ELSE SubSeq(wchain, 1, ForkH(Min(sh, best.h)))
 
+\* The two states in which the syncer may sit in live mode at the tip.
 LiveReady(s) == s \in {"Synced", "Rescanning"}
 
 -----------------------------------------------------------------------------
-\* Store steps.  Each is one atomic store call; its effect on the tx graph
-\* is the Lean tx-graph step function of the same name.
+\* Store steps.
+\*
+\* The store is abstract: wchain is the committed chain of synced blocks
+\* (the synced-to tip is its last element), hasM records P as unmined, and
+\* pState is the store's view of P.  Each store step below is one atomic
+\* store call; its effect on the tx graph is the Lean tx-graph step
+\* function of the same name.  This model fixes when and in what order
+\* the calls happen; the Lean model fixes what each call does.
 
-\* StoreApplyMempoolTx: processMempoolTx -> putTxNotifications.
-\* With PR 1632, applyStoreTxBatch then registers P's inputs
-\* (watchTxInputs), which lands in a later step (Register).  A P that
-\* arrives after the store recorded C is rejected as a conflict.
+\* StoreApplyMempoolTx: an unconfirmed insert.  processMempoolTx
+\* (wallet_syncer.go:2616-2639) calls putTxNotifications, which records P
+\* unmined.  The history flags t1 and t1live note that the store already
+\* held a C block when P arrived, which is the T1 ordering shape.  With
+\* PR 1632 (branch unmined-input-watch), applyStoreTxBatch then calls
+\* watchTxInputs (wallet_syncer.go:516, called at :1499) to register P's
+\* foreign input F; the registration lands in a later step, Register, so
+\* the step sets regPending.  A P that arrives after the store learned C
+\* is rejected as a conflict (ADR 0018), so pState stays as it was.
 StoreApplyMempoolTx ==
     /\ hasM' = TRUE
     /\ t1' = (t1 \/ HasC(wchain))
@@ -133,8 +176,11 @@ StoreApplyMempoolTx ==
        ELSE UNCHANGED <<pState, regPending>>
     /\ UNCHANGED <<watched, cPhase>>
 
-\* StoreLearnConflict: a delivered C confirms against P (ADR 0018: P is
-\* Replaced).  r is whether the filter selected C for this delivery.
+\* StoreLearnConflict: a delivered block that holds C confirms against P
+\* (ADR 0018: P becomes Replaced, here "dead").  If P was never recorded,
+\* the store remembers C first ("cfirst") and rejects P later.  r is
+\* whether the chain client's filter selected C for this delivery; a block
+\* delivered with r = FALSE carries no C, and the store learns nothing.
 LearnC(b, r) ==
     /\ pState' = IF minted[b].c /\ r
                  THEN CASE pState = "live" -> "dead"
@@ -143,18 +189,27 @@ LearnC(b, r) ==
                  ELSE pState
     /\ UNCHANGED <<watched, regPending, cPhase>>
 
-\* The store's own watch set (ListOutputsToWatch / LoadWatchSet) holds F
-\* exactly while P is a live unmined claim, with PR 1632.
+\* StoreWatchesF: the store's own watch set (ListOutputsToWatch,
+\* LoadWatchSet) holds F exactly while P is a live unmined claim, and only
+\* with PR 1632.  Catch-up scans and new subscriptions read this set.
 StoreWatchesF == WatchInputs /\ pState = "live"
 
-\* StoreRewind: DisconnectBlock to a proven fork (wallet_syncer.go:3767).
+\* StoreRewind: DisconnectBlock (wallet_syncer.go:3781) rewinds the store
+\* to a proven fork, through store DisconnectBlockWithOps
+\* (db/txstore_common.go:1990-2134).  spurious records a rewind that
+\* deleted a block still on the backend's chain.
 StoreRewind(nw) ==
     /\ wchain' = nw
     /\ cVia' = CNextVia(nw, "none")
     /\ spurious' = (spurious \/ RemovesOnChain(nw))
 
-\* Disconnect event: disconnectBlock / reconcileDisconnect / applyDisconnect
-\* (wallet_syncer.go:3695-3795) with GetBestBlock answer k.
+\* A disconnect event for block b, with GetBestBlock answer k.
+\* disconnectBlock (wallet_syncer.go:3695-3721) reads the source tip and
+\* moves to Syncing if the stored tip differs from it; reconcileDisconnect
+\* (:3724-3764) and findDisconnectFork (:3454-3519) find the fork below b;
+\* applyDisconnect (:3767-3795) rewinds.  DLet computes the pieces once:
+\* src is the source tip, st1 the state after the first check, canon
+\* whether b is back on the chain, fork the rewind height, nw the result.
 DLet(b, k) ==
     LET src == GBB(k)
         sh == Len(wchain)
@@ -167,7 +222,12 @@ DLet(b, k) ==
         nw == IF canon \/ ~stored THEN wchain ELSE SubSeq(wchain, 1, fork)
     IN [src |-> src, st1 |-> st1, canon |-> canon, fork |-> fork, nw |-> nw]
 
-\* Everything but the sync state, which a caller may override.
+\* ProcDCore is the disconnect's effect on everything but the sync state,
+\* since the pre-commit path forces Syncing instead.  Any disconnect exits
+\* live mode.  An account rescan in flight lowers its safe height to the
+\* fork (recordAccountRescanReorg, account_rescan.go:403-418).  DSt is the
+\* state the ordinary path leaves: Syncing whenever the store tip is not
+\* the source tip afterwards (reconcileDisconnect, wallet_syncer.go:3749).
 ProcDCore(b, k) ==
     LET d == DLet(b, k) IN
     /\ UseLag(k)
@@ -182,7 +242,13 @@ DSt(b, k) ==
 
 ProcD(b, k) == ProcDCore(b, k) /\ st' = DSt(b, k) /\ UNCHANGED <<rsDropped, wVars>>
 
-\* Connect event: putBlockNotifications (wallet_syncer.go:1125-1176).
+\* A connect event in live mode: putBlockNotifications
+\* (wallet_syncer.go:1125-1176).  A block at the next height whose parent
+\* is the stored tip is applied (StoreApplyBlock, :1158-1165) and keeps
+\* live mode.  A block further ahead is dropped and exits live mode
+\* (:1142-1146), as does a sibling of the tip (:1158-1162); the next
+\* advanceChainSync catches up.  A block the store already holds gets its
+\* supplemental matches (putSupplementalBlockMatches), which may carry C.
 ProcC(ev) ==
     LET b == ev.b
         sh == Len(wchain)
@@ -201,9 +267,13 @@ ProcC(ev) ==
        /\ UNCHANGED <<st, rsSafe, spurious, hasM, t1, t1live, lagLeft,
                       rsDropped>>
 
-\* processBlockEvent, or processBlockEventBeforeSync when bs: a connect
-\* then only supplements heights at or below the tip, which the abstract
-\* store does not track.
+\* ProcEvent dispatches one event: processBlockEvent
+\* (wallet_syncer.go:2588-2611) in live mode, or, when bs holds,
+\* processBlockEventBeforeSync (:2553-2586), used while Syncing.  Before
+\* sync a connect only supplements heights at or below the tip and drops
+\* anything above it (:2575-2577), so it never advances the store tip.  A
+\* mempool event (only in the single-queue ablation does it share the
+\* block queue) is the StoreApplyMempoolTx step.
 ProcEvent(ev, bs) ==
     CASE ev.t = "D" -> \E k \in LagRange : ProcD(ev.b, k)
       [] ev.t = "C" /\ bs ->
@@ -218,10 +288,21 @@ ProcEvent(ev, bs) ==
                            lagLeft, rsDropped>>
 
 -----------------------------------------------------------------------------
-\* run exits with an error (wallet_syncer.go:908-926): a retired
-\* subscription becomes ErrEventSubscriptionClosed (handleSubClosed,
-\* :2653), anything else is returned as is.  Deferred closeSubscription and
-\* stopAccountRescan run, then runSyncLoop (controller.go:261-309) decides.
+\* The controller's error policy.
+\*
+\* Fail is the run exiting with an error (wallet_syncer.go:908-926).  A
+\* retired subscription becomes ErrEventSubscriptionClosed
+\* (handleSubClosed, :2653-2671); anything else (ErrStateChanged, RPC
+\* errors) is returned as is.  The deferred closeSubscription (:893) and
+\* stopAccountRescan (:896) run, which clears the subscription, the
+\* chain client's watches and any accepted rescan.  Then runSyncLoop
+\* (controller.go:261-309) decides: ErrEventSubscriptionClosed sends the
+\* wallet to fatalStopChan (:290-302), anything else to waitForBackoff
+\* (:307-312) and a fresh run.  FatalOnClose is the one place the two
+\* versions differ: master stops on every closed subscription, PR 1629
+\* excludes chain.ErrEventSubscriptionBufferFull, so an overflow retries.
+\* rsDropped records that a run exit cancelled an accepted rescan, and
+\* whether the exit was an overflow or an ordinary retry.
 FatalOnClose == IF Version = "master" THEN TRUE ELSE subErr # "full"
 Fail ==
     /\ pc' = IF sub = "closed" /\ FatalOnClose THEN "Stopped" ELSE "Backoff"
@@ -238,15 +319,32 @@ Fail ==
     /\ UNCHANGED <<pState, regPending, cPhase>>
 
 -----------------------------------------------------------------------------
-\* Environment.
+\* Environment: the backend and the chain event stream.
+\*
+\* These actions have no fairness and are bounded (MaxBlocks, MaxHeight,
+\* MaxReorgs, MaxRestarts, MaxRescans), so every behavior ends with a
+\* quiet backend.  The backend appends a native notification to ntfnQ
+\* whenever its chain changes; Publish later hands the head to the
+\* current subscription, which is where order and loss are decided
+\* (chain/chain_events.go:784-823 keeps per-subscriber order).
 
-\* Where a C block lands relative to P's life in the wallet.
+\* MissPhase classifies a newly mined C block by where P is in its life in
+\* the wallet: not yet recorded ("unseen"), recorded with the registration
+\* of F still pending ("unregistered"), recorded with no subscription to
+\* watch it ("unsubscribed"), or watched.  NoPhantomUnseen and
+\* NoPhantomUnregistered use it to say which window a phantom came from.
 MissPhase ==
     CASE watched -> "watched"
       [] pState = "none" -> "unseen"
       [] regPending -> "unregistered"
       [] OTHER -> "unsubscribed"
 
+\* Mine: the backend extends its tip with a fresh block.  While no block
+\* on the chain confirms C, the new block may be the one that does.  The
+\* chain client filters the block when it is connected, reading the watch
+\* set as of now: r = c /\ watched (filterBlock,
+\* chain/bitcoind_client.go:1282).  A C block mined while F is not watched
+\* is delivered without C, and no later step redelivers it.
 Mine ==
     /\ Len(minted) < MaxBlocks /\ Len(chain) < MaxHeight
     /\ \E c \in IF MempoolTx /\ ~HasC(chain) THEN {FALSE, TRUE} ELSE {FALSE} :
@@ -259,6 +357,8 @@ Mine ==
     /\ UNCHANGED <<reorgs, restarts, rescans, mState, subVars, synVars, rsVars,
                    stoVars, hisVars, lagLeft, pState, watched, regPending>>
 
+\* DisconnectTip: the backend disconnects its tip (the first half of a
+\* reorg) and emits a disconnect notification.
 DisconnectTip ==
     /\ reorgs < MaxReorgs /\ Len(chain) > 0
     /\ chain' = SubSeq(chain, 1, Len(chain) - 1)
@@ -268,7 +368,9 @@ DisconnectTip ==
                    stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* A reorg back onto a block the backend disconnected earlier.
+\* Reconnect: a reorg back onto a block the backend disconnected earlier,
+\* so the same block id reaches the wallet twice.  The filter is applied
+\* again at reconnect time.
 Reconnect ==
     /\ Len(chain) < MaxHeight
     /\ \E b \in 1..Len(minted) :
@@ -282,7 +384,9 @@ Reconnect ==
                    rsVars, stoVars, hisVars, lagLeft, pState, watched,
                    regPending>>
 
-\* P enters the backend mempool while its conflict is unconfirmed.
+\* MempoolArrive: P enters the backend mempool while its conflict is
+\* unconfirmed, and the client emits its notification once
+\* (publishMempoolTx, chain/chain_events.go:826-842).
 MempoolArrive ==
     /\ MempoolTx /\ mState = "none" /\ ~HasC(chain)
     /\ mState' = "sent"
@@ -291,7 +395,15 @@ MempoolArrive ==
                    rsVars, stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* chainEventStream.publish (chain/chain_events.go:845-859).
+\* Publish: chainEventStream.publish (chain/chain_events.go:845-859)
+\* delivers the head notification to the current subscription.  With no
+\* open subscription it is lost.  A block event that finds the block
+\* buffer full retires the subscriber with ErrEventSubscriptionBufferFull
+\* (sendBlockEvent, :755-768); l.close (:327-335) keeps the buffered items
+\* readable.  A mempool event that finds its buffer full is dropped
+\* (sendMempoolTx, :770-782).  SplitChannels selects separate BlockEvents
+\* and MempoolTxns buffers (the code) or one ordered queue (the ablation).
+\* Publish is weakly fair.
 Publish ==
     /\ ntfnQ # <<>>
     /\ ntfnQ' = Tail(ntfnQ)
@@ -313,7 +425,10 @@ Publish ==
                    rsVars, stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* Process restart (lnd restart).  Store and backend persist.
+\* Restart: the wallet process restarts (an lnd restart).  The store and
+\* the backend persist; the subscription, the chain client's watches, the
+\* syncer's memory and any rescan are gone, and the run starts over at
+\* initChainSync.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
@@ -324,8 +439,10 @@ Restart ==
                    rsRes, stoVars, t1, t1live, spurious, lagLeft, rsDropped>>
     /\ watched' = FALSE /\ UNCHANGED <<pState, regPending, cPhase>>
 
-\* Wallet.Rescan admitted by submitRescanRequest only when Synced
-\* (controller.go:808-813); scanReqChan holds one request.
+\* RescanRequest: a caller's Wallet.Rescan, admitted by
+\* submitRescanRequest only when validateSynced passes, i.e. exactly
+\* Synced (controller.go:808-813, state.go:280-297).  scanReqChan holds
+\* one request, rsReq.
 RescanRequest ==
     /\ rescans < MaxRescans /\ ~rsReq /\ st = "Synced"
     /\ pc \notin {"Stopped", "Backoff"}
@@ -338,9 +455,22 @@ RescanRequest ==
 Env == Mine \/ Reconnect \/ DisconnectTip \/ MempoolArrive \/ Restart \/ RescanRequest
 
 -----------------------------------------------------------------------------
-\* Syncer.
+\* The syncer.
+\*
+\* One goroutine runs run (wallet_syncer.go:890-926), whose loop calls
+\* runSyncStep (:947-980).  pc says where it is: Init (run start), Step
+\* (the top of the loop), PreCommit and Commit (a catch-up batch), DrainR
+\* and DrainC (draining block events for the rescan worker), Backoff, and
+\* Stopped.  Each action below is the code between two blocking points,
+\* taken as one atomic step.  All syncer actions together are weakly fair.
+\*
+\* Every action but Register requires ~regPending: while the PR 1632
+\* registration is in flight the goroutine is still inside
+\* applyStoreTxBatch and takes no other step, though the backend runs on.
 
-\* initChainSync (wallet_syncer.go:562-582): checkRollback.
+\* InitSync: run start.  initChainSync (wallet_syncer.go:562-582) sets
+\* BackendSyncing and calls checkRollback, which rewinds the store if its
+\* tip is no longer on the backend's chain.
 InitSync ==
     /\ ~regPending
     /\ pc = "Init"
@@ -352,11 +482,18 @@ InitSync ==
                    rcvd, rsDropped>>
     /\ UNCHANGED wVars
 
-\* advanceChainSync (wallet_syncer.go:2189-2241) entered from runSyncStep
-\* (:947-980) whenever not in live mode.  Each disjunct is one outcome.
+\* Outside live mode, runSyncStep (wallet_syncer.go:947-980) calls
+\* advanceChainSync (:2189-2241), which reads GetBestBlock once and either
+\* catches up (AdvScan) or, when the store is at the answer, runs
+\* ensureSyncedAtTip (:2244-2290).  The next four actions are its
+\* outcomes; AdvBase is their shared guard.
 AdvBase(k) == /\ pc = "Step" /\ ~live /\ ~regPending /\ UseLag(k)
 
-\* ensureSyncedAtTip (:2244-2290): tip mismatch is ErrStateChanged.
+\* AdvTipMismatch: ensureSyncedAtTip's final tip check fails, or the
+\* subscription it holds has been retired.  A tip that moved is
+\* ErrStateChanged (:2248-2253); a retired subscription is
+\* ErrEventSubscriptionClosed (:2264-2270).  Either way the run fails,
+\* and on master the second one stops the wallet (finding A1).
 AdvTipMismatch ==
     \E k \in LagRange :
         LET best == GBB(k) IN
@@ -366,7 +503,12 @@ AdvTipMismatch ==
         /\ Fail
         /\ UNCHANGED <<envVars, stoVars, t1, t1live, spurious, rcvd>>
 
-\* ensureSyncedAtTip with no subscription: openSubscription (:377-416).
+\* AdvOpenSub: at the tip with no subscription, ensureSyncedAtTip
+\* (:2253-2263) calls openSubscription (:377-416) and returns false, so
+\* the next step re-checks the tip.  The new subscription loads the
+\* store's watch set (refreshLiveWatches), so watched becomes
+\* StoreWatchesF.  Notifications the client queued before this point
+\* reach the new subscription, which is how A1's overflow happens here.
 AdvOpenSub ==
     \E k \in LagRange :
         LET best == GBB(k) IN
@@ -377,8 +519,14 @@ AdvOpenSub ==
         /\ UNCHANGED <<envVars, synVars, rsVars, stoVars, hisVars, pState,
                        regPending, cPhase>>
 
-\* ensureSyncedAtTip success, then broadcastUnminedTxns (:1002) and
-\* inLiveMode = true.
+\* AdvSynced: ensureSyncedAtTip succeeds (:2272-2287): the store is at
+\* the tip and the subscription is open, so the state becomes Synced (or
+\* Rescanning with a rescan in flight).  runSyncStep then calls
+\* broadcastUnminedTxns (:969) and sets inLiveMode (:974).  With PR 1631
+\* (branch unmined-missing-inputs) that rebroadcast is the heal pass:
+\* handleRebroadcast (tx_publisher.go:120-175) sees checkMempool report F
+\* spent (isMissingInputsErr, :162) and invalidates P
+\* (invalidateDeadUnminedTx, :524).  It runs only here, at live-mode entry.
 AdvSynced ==
     \E k \in LagRange :
         LET best == GBB(k) IN
@@ -393,8 +541,14 @@ AdvSynced ==
         /\ UNCHANGED <<envVars, subVars, pc, batch, rsVars, stoVars, hisVars,
                        watched, regPending, cPhase>>
 
-\* Behind: retire the subscription past the threshold (:2216-2222), fetch
-\* the batch (scanBatch :2313) and check continuity against the tip.
+\* AdvScan: the store is behind the GetBestBlock answer.  A gap above
+\* syncStateSwitchThreshold retires the subscription and sets Syncing
+\* (:2219-2222); a smaller gap keeps both, so a Synced wallet stays
+\* Synced while it catches up (finding SyncedNotCatchingUp).  scanBatch
+\* (:2313-2381) fetches the missing blocks and verifyScanBatchContinuity
+\* (:2355) checks the first one links to the stored tip; if it does not,
+\* checkRollback rewinds instead.  The batch matches against the store's
+\* own watch set at scan time.
 AdvScan ==
     \E k \in LagRange :
         LET best == GBB(k)
@@ -416,13 +570,18 @@ AdvScan ==
                 /\ StoreRewind(RollbackTo(k)) /\ UNCHANGED <<pc, batch, hasM>>
         /\ UNCHANGED <<envVars, live, rsVars, t1, t1live, rcvd, rsDropped>>
 
-\* checkForRollbackBeforeCommit (:2701-2745).
+\* putSyncBatch (:1355) calls checkForRollbackBeforeCommit (:2701-2745)
+\* before the commit: one non-blocking read of the block channel.  The
+\* next three actions are its outcomes.  PreCommitClosed: the subscription
+\* was retired, so the run fails.
 PreCommitClosed ==
     /\ ~regPending
     /\ pc = "PreCommit" /\ sub = "closed"
     /\ Fail
     /\ UNCHANGED <<envVars, stoVars, t1, t1live, spurious, rcvd, lagLeft>>
 
+\* PreCommitClear: nothing is waiting (or there is no subscription), so
+\* the commit goes ahead.
 PreCommitClear ==
     /\ ~regPending
     /\ pc = "PreCommit" /\ (sub = "none" \/ (sub = "open" /\ blkQ = <<>>))
@@ -431,10 +590,12 @@ PreCommitClear ==
                    lagLeft>>
     /\ UNCHANGED wVars
 
-\* A queued connect is held and applied before-sync after the commit, which
-\* never advances the tip; a queued disconnect is applied and aborts the
-\* batch with ErrStateChanged; in the single-queue ablation a mempool tx at
-\* the head is applied in order.
+\* PreCommitEvent: one event was waiting.  A connect is held and applied
+\* after the commit by processBlockEventBeforeSync, which never advances
+\* the tip and drops anything above it (finding L2 needs this).  A
+\* disconnect is applied and aborts the batch with ErrStateChanged, which
+\* is a plain retry.  In the single-queue ablation a mempool tx at the
+\* head is applied in order.
 PreCommitEvent ==
     /\ ~regPending
     /\ pc = "PreCommit" /\ sub = "open" /\ blkQ # <<>>
@@ -465,8 +626,11 @@ PreCommitEvent ==
                 /\ UNCHANGED <<pState, regPending, cPhase>>
     /\ UNCHANGED envVars
 
-\* putSyncBatch -> StoreApplyBatch (ApplyScanBatch, :1350-1410).  A
-\* committed relevant tx with a live subscription clears readiness.
+\* CommitBatch: putSyncBatch (:1378-1406) commits the batch through
+\* ApplyScanBatch (:1391), the StoreApplyBatch step.  A batch with relevant
+\* transactions while subscribed sets Syncing until the watches are
+\* refreshed (:1383).  The batch learns C whenever the store's watch set
+\* holds F, since the scan matched against it.
 CommitBatch ==
     /\ ~regPending
     /\ pc = "Commit"
@@ -478,14 +642,17 @@ CommitBatch ==
     /\ pc' = "Step" /\ batch' = <<>>
     /\ UNCHANGED <<envVars, subVars, live, rsVars, hasM, hisVars, lagLeft>>
 
-\* waitForEvent (:2747-2764): a retired subscription fails closed first.
+\* In live mode runSyncStep blocks in waitForNextEvent (:2766-2817).  The
+\* next five actions are its select cases.  WaitClosed: waitForEvent
+\* (:2747-2764) checks for a retired subscription first and fails closed
+\* (handleSubClosed, :2653-2671) even if block events are still buffered.
 WaitClosed ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "closed"
     /\ Fail
     /\ UNCHANGED <<envVars, stoVars, t1, t1live, spurious, rcvd, lagLeft>>
 
-\* waitForNextEvent's select (:2766-2817), block event case.
+\* WaitBlock: the block event case (:2784-2789), processBlockEvent.
 WaitBlock ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "open" /\ blkQ # <<>>
@@ -494,7 +661,10 @@ WaitBlock ==
     /\ UNCHANGED <<envVars, sub, subErr, memQ, pc, batch, rs, rsEndH, rsRes,
                    rsStop, rsReq>>
 
-\* Mempool case (processMempoolTx :2616-2639).
+\* WaitMem: the mempool case (:2791-2796), processMempoolTx
+\* (:2616-2639).  With split channels this case and WaitBlock race, and
+\* Go's select picks either, so a block published after P's notification
+\* can be applied first (finding T1).
 WaitMem ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "open" /\ memQ # <<>>
@@ -503,8 +673,12 @@ WaitMem ==
     /\ UNCHANGED <<envVars, sub, subErr, blkQ, synVars, rsVars, wchain, cVia,
                    spurious, rcvd, lagLeft, rsDropped>>
 
-\* Scan request case: handleScanReq (:2674) -> handleAccountRescan
-\* (account_rescan.go:279-305).  The request starts at height 1.
+\* WaitScanReq: the scan request case (:2808-2809).  handleScanReq
+\* (:2674-2696) starts no rescan while Syncing or Rescanning, exits live
+\* mode and sets Syncing when the store is empty, and otherwise
+\* handleAccountRescan (account_rescan.go:279-305) sets Rescanning and
+\* starts the worker up to the current tip.  The model's request starts
+\* at height 1.
 WaitScanReq ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "open" /\ rs = "none" /\ rsReq
@@ -519,7 +693,10 @@ WaitScanReq ==
     /\ UNCHANGED <<envVars, subVars, pc, batch, rsRes, stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* Rescan result case: handleAccountRescanResult (account_rescan.go:311-347).
+\* WaitRsRes: a rescan result arrives, handleAccountRescanResult
+\* (account_rescan.go:311-347).  A stopped rescan just finishes; a worker
+\* error (rsRes = 0) ends it through finishAccountRescanErr (:559); a
+\* batch first drains pending block events (DrainR).
 WaitRsRes ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "open" /\ rs = "res"
@@ -534,7 +711,9 @@ WaitRsRes ==
                    rsReq, stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* Rescan worker closed its results: completeAccountRescan (:443-509).
+\* WaitRsFin: the worker closed its results, completeAccountRescan
+\* (account_rescan.go:443-509).  A stopped rescan returns to Synced; a
+\* completed one drains block events (DrainC) before deciding on a tail.
 WaitRsFin ==
     /\ ~regPending
     /\ pc = "Step" /\ live /\ sub = "open" /\ rs = "fin"
@@ -546,7 +725,10 @@ WaitRsFin ==
                    stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* drainBlockEvents (account_rescan.go:601-636).
+\* drainBlockEvents (account_rescan.go:601-636) applies every buffered
+\* block event before a rescan batch commits, so the batch is checked
+\* against an up-to-date store.  DrainClosed fails on a retired
+\* subscription; DrainOne applies one event, before-sync when Syncing.
 DrainClosed ==
     /\ ~regPending
     /\ pc \in {"DrainR", "DrainC"} /\ sub = "closed"
@@ -561,8 +743,10 @@ DrainOne ==
     /\ UNCHANGED <<envVars, sub, subErr, memQ, pc, batch, rs, rsEndH, rsRes,
                    rsStop, rsReq>>
 
-\* verifyAccountRescanBlockCanonical (:353-400), then
-\* commitAccountRescanBatch (:513-555) or cancelAccountRescan (:136).
+\* DrainDoneR: the drain is done; verifyAccountRescanBlockCanonical
+\* (account_rescan.go:353-400) checks the batch's end block against the
+\* store, then commitAccountRescanBatch (:513-555) or, if a reorg made it
+\* stale, cancelAccountRescan (:136-150).
 DrainDoneR ==
     /\ ~regPending
     /\ pc = "DrainR" /\ sub = "open" /\ blkQ = <<>>
@@ -573,7 +757,10 @@ DrainDoneR ==
                    rsReq, stoVars, hisVars, lagLeft>>
     /\ UNCHANGED wVars
 
-\* nextTailStart (:423-441): tail pass or Rescanning -> Synced.
+\* DrainDoneC: after the final drain, nextTailStart
+\* (account_rescan.go:423-441) starts a tail pass over blocks a reorg
+\* touched since the safe height, or the rescan ends and Rescanning
+\* becomes Synced.
 DrainDoneC ==
     /\ ~regPending
     /\ pc = "DrainC" /\ sub = "open" /\ blkQ = <<>>
@@ -587,7 +774,8 @@ DrainDoneC ==
                    lagLeft>>
     /\ UNCHANGED wVars
 
-\* runSyncLoop backoff, then a fresh run (controller.go:296-308).
+\* Backoff: runSyncLoop waits (waitForBackoff, controller.go:330-354) and
+\* starts a fresh run.
 Backoff ==
     /\ ~regPending
     /\ pc = "Backoff"
@@ -596,10 +784,14 @@ Backoff ==
                    lagLeft>>
     /\ UNCHANGED wVars
 
-\* watchTxInputs -> WatchOutputs -> NotifySpent: the chain client's filter
-\* holds F from here on.  The syncer goroutine is inside applyStoreTxBatch
-\* until this returns, so no other syncer step runs in between.  A retired
-\* subscription fails the registration; the next sync step then exits.
+\* Register (PR 1632): watchTxInputs (wallet_syncer.go:516 on
+\* unmined-input-watch) calls WatchOutputs, which reaches NotifySpent
+\* (chain/bitcoind_client.go:403); the client's filter holds F once
+\* updateWatchedFilters (:1516) returns.  This is the separate step whose
+\* gap from the commit is the "unregistered" window.  The syncer
+\* goroutine is inside applyStoreTxBatch until it returns, so no other
+\* syncer step runs in between.  A retired subscription fails the
+\* registration; the next sync step then exits.
 Register ==
     /\ regPending
     /\ regPending' = FALSE
@@ -614,8 +806,11 @@ SyncerNext ==
     \/ WaitRsFin \/ DrainClosed \/ DrainOne \/ DrainDoneR \/ DrainDoneC
     \/ Backoff \/ Register
 
-\* The account rescan worker (runAccountRescanLoop, account_rescan.go:154):
-\* one batch, ending at the block the backend has at rsEndH (0: fetch error).
+\* RsWorker: the account rescan worker, a separate goroutine
+\* (startAccountRescan, account_rescan.go:87-116; runAccountRescanLoop,
+\* :154-190).  It scans one batch ending at the block the backend has at
+\* rsEndH, or reports a fetch error (0) if the backend is now shorter.  It
+\* is weakly fair.
 RsWorker ==
     /\ rs = "run"
     /\ rs' = "res"
@@ -625,6 +820,8 @@ RsWorker ==
     /\ UNCHANGED wVars
 
 -----------------------------------------------------------------------------
+\* The initial state is an empty backend and an empty wallet at genesis,
+\* about to start its first run.
 Init ==
     /\ chain = <<>> /\ minted = <<>> /\ ntfnQ = <<>>
     /\ reorgs = 0 /\ restarts = 0 /\ rescans = 0 /\ lagLeft = MaxLag
@@ -639,6 +836,10 @@ Init ==
     /\ pState = "none" /\ watched = FALSE /\ regPending = FALSE
     /\ cPhase = "none"
 
+\* Fairness: the syncer (as one process), Publish and the rescan worker
+\* are weakly fair; the environment is not.  With the environment bounded
+\* and the lag budget finite, every fair behavior ends with a quiet,
+\* honest backend, which is the assumption the liveness properties use.
 Next == Env \/ Publish \/ SyncerNext \/ RsWorker
 
 Spec == Init /\ [][Next]_vars
@@ -646,7 +847,13 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 \* Properties.
+\*
+\* All are stated generically: none names the overflow, the lag, or a
+\* trace.  run.sh checks each in its own TLC run, so each violation comes
+\* with its own shortest trace.
 
+\* TypeOK: the shape of the state, plus one real invariant: live mode
+\* implies a subscription exists (open or retired).
 Event == [t : {"C", "D", "M"}, b : 0..MaxBlocks, r : BOOLEAN]
 TypeOK ==
     /\ chain \in Seq(1..MaxBlocks) /\ Len(chain) <= MaxHeight
@@ -699,14 +906,20 @@ NoRescanDroppedOnRetry == rsDropped # "retry"
 NoStaleMempoolApply == ~t1
 NoStaleMempoolApplyLive == ~t1live
 
-\* A2. Synced is never reported while a catch-up batch is being committed.
+\* A2.  CreateTransaction (tx_creator.go:731) and FundPsbt
+\* (psbt_manager.go:1013) call validateSynced (state.go:280-297), which
+\* admits exactly Synced.  SyncedNotCatchingUp: Synced is never reported
+\* while a catch-up batch is being committed.  AtTipAvailable: live at the
+\* backend tip implies Synced, so transactions can be created.
 SyncedNotCatchingUp == st = "Synced" => pc \notin {"PreCommit", "Commit"}
-\* A2. At the tip in live mode, transactions can be created.
 AtTipAvailable ==
     (pc = "Step" /\ live /\ Tip(wchain) = Tip(chain)) => st = "Synced"
 
-\* W1. Delivery covers the watch set: the store never commits a block that
-\* confirms C while it still holds P as a live claim (C filtered out).
+\* Watch set.  The Lean model takes delivery as a parameter
+\* D \supseteq relevant(watchSet).  W1 checks it: a phantom is the store
+\* holding a block that confirms C while P is still a live claim, which
+\* can only happen if C was filtered out of a delivery that should have
+\* carried it.
 Phantom == pState = "live" /\ HasC(wchain)
 NoPhantom == ~Phantom
 \* W2/W3. The same, restricted to C blocks mined after P was recorded but
@@ -718,7 +931,9 @@ HealOnLiveEntry == [][(~live /\ live') => ~Phantom']_vars
 \* W5. Eventually healed.
 EventuallyHealed == []<>(~Phantom)
 
-\* L1. The wallet is never stopped for good (stated generically).
+\* Liveness, under the fairness above.  L1: the wallet is never stopped
+\* for good.  On master the fatal stop on a closed subscription violates
+\* it (finding A1); PR 1629 retries an overflow instead.
 NotPermanentlyStopped == []<>(pc # "Stopped")
 \* L2. With the backend eventually quiet, the wallet ends Synced at the tip
 \* (covers convergence after every reorg).
