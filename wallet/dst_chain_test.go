@@ -118,6 +118,60 @@ type simChain struct {
 
 	// sends records every SendRawTransaction outcome for the trace.
 	sends []string
+
+	// pendingRaw holds block txns whose rawtx copies await publication.
+	pendingRaw []*wire.MsgTx
+
+	// stall, when set, blocks the first matching read RPC until the
+	// harness releases it, modeling a slow backend reply during which
+	// other events happen.
+	stall *simStall
+}
+
+// simStall is a one-shot gate on a chain RPC.
+type simStall struct {
+	// method is the RPC name to stall, or "*" for any read RPC.
+	method string
+
+	// hit is set once a caller is blocked on the gate.
+	hit bool
+
+	// release unblocks the stalled caller when closed.
+	release chan struct{}
+}
+
+// stallPoint blocks the caller if the armed gate matches method. It must be
+// called without c.mu held.
+func (c *simChain) stallPoint(method string) {
+	c.mu.Lock()
+	g := c.stall
+	if g == nil || g.hit || (g.method != "*" && g.method != method) {
+		c.mu.Unlock()
+
+		return
+	}
+
+	g.hit = true
+	c.mu.Unlock()
+
+	<-g.release
+}
+
+// releaseStall opens and clears any armed gate. It reports whether a caller
+// was blocked on it.
+func (c *simChain) releaseStall() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	g := c.stall
+	if g == nil {
+		return false
+	}
+
+	c.stall = nil
+	close(g.release)
+
+	return g.hit
 }
 
 // A compile-time assertion that simChain implements chain.Interface.
@@ -167,6 +221,8 @@ func (c *simChain) WaitForShutdown() {}
 // GetBestBlock implements chain.Interface. A lagging backend reports an
 // ancestor of the canonical tip.
 func (c *simChain) GetBestBlock() (*chainhash.Hash, int32, error) {
+	c.stallPoint("GetBestBlock")
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -210,6 +266,8 @@ func (c *simChain) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
 
 // GetBlockHash implements chain.Interface.
 func (c *simChain) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	c.stallPoint("GetBlockHash")
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -229,6 +287,8 @@ func (c *simChain) GetBlockHash(height int64) (*chainhash.Hash, error) {
 // GetBlockHeader implements chain.Interface.
 func (c *simChain) GetBlockHeader(
 	hash *chainhash.Hash) (*wire.BlockHeader, error) {
+
+	c.stallPoint("GetBlockHeader")
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -491,7 +551,12 @@ func (c *simChain) WatchAddrsFromTip(context.Context,
 }
 
 // NotifyBlocks implements chain.Interface.
-func (c *simChain) NotifyBlocks() error { return nil }
+func (c *simChain) NotifyBlocks() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.failRPC()
+}
 
 // Notifications implements chain.Interface. Managed wallets never read it.
 func (c *simChain) Notifications() <-chan interface{} { return nil }
@@ -546,6 +611,8 @@ func (c *simChain) MapRPCErr(rpcErr error) error {
 func (c *simChain) GetBlockHashes(startHeight,
 	endHeight int64) ([]chainhash.Hash, error) {
 
+	c.stallPoint("GetBlockHashes")
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -571,6 +638,8 @@ func (c *simChain) GetBlockHashes(startHeight,
 // GetCFilters implements chain.Interface.
 func (c *simChain) GetCFilters(hashes []chainhash.Hash,
 	_ wire.FilterType) ([]*gcs.Filter, error) {
+
+	c.stallPoint("GetCFilters")
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -599,6 +668,8 @@ func (c *simChain) GetCFilters(hashes []chainhash.Hash,
 func (c *simChain) GetBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock,
 	error) {
 
+	c.stallPoint("GetBlocks")
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -622,6 +693,8 @@ func (c *simChain) GetBlocks(hashes []chainhash.Hash) ([]*wire.MsgBlock,
 // GetBlockHeaders implements chain.Interface.
 func (c *simChain) GetBlockHeaders(
 	hashes []chainhash.Hash) ([]*wire.BlockHeader, error) {
+
+	c.stallPoint("GetBlockHeaders")
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -790,6 +863,11 @@ func (s *simSub) WatchAddrs(ctx context.Context,
 
 	if s.closed {
 		return chain.ErrEventSubscriptionBufferFull
+	}
+
+	// Registration delegates to the backend's WatchAddrsFromTip RPC.
+	if err := s.chain.failRPC(); err != nil {
+		return fmt.Errorf("register address watches: %w", err)
 	}
 
 	for _, addr := range addrs {

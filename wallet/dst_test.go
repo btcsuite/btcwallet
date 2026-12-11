@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -15,6 +16,8 @@ var (
 	dstReplay = flag.String("dst.replay", "", "hex seed to replay")
 	dstLog    = flag.Bool("dst.log", false, "log the trace of each run")
 	dstDouble = flag.Bool("dst.double", false, "double-run swarm seeds")
+	dstKeep   = flag.Bool("dst.keepgoing", false,
+		"log every failing seed instead of stopping at the first")
 )
 
 // TestSyncerDSTSmoke runs a fixed handful of seeds twice each.
@@ -67,6 +70,9 @@ func TestSyncerDSTSwarm(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 
 	rng := rand.New(rand.NewPCG(*dstGen, 0x5eed))
+
+	failures := 0
+	excuses := make(map[string]int)
 	for i := range *dstSwarm {
 		raw := genDSTSeed(rng)
 
@@ -76,6 +82,19 @@ func TestSyncerDSTSwarm(t *testing.T) {
 		}
 
 		first, err := runDSTSeed(t, raw, logf)
+		for _, line := range first {
+			if _, kind, ok := strings.Cut(line, " excuse "); ok {
+				excuses[kind]++
+			}
+		}
+
+		if err != nil && *dstKeep {
+			failures++
+			t.Logf("FAILSEED run=%d seed=%x err=%v", i+1, raw, err)
+
+			continue
+		}
+
 		if err != nil {
 			t.Fatalf("failed after %d runs: seed %x: %v", i+1, raw,
 				err)
@@ -88,6 +107,14 @@ func TestSyncerDSTSwarm(t *testing.T) {
 					i+1, raw)
 			}
 		}
+	}
+
+	for kind, n := range excuses {
+		t.Logf("EXCUSE %s runs=%d", kind, n)
+	}
+
+	if failures > 0 {
+		t.Fatalf("%d of %d runs failed", failures, *dstSwarm)
 	}
 
 	t.Logf("passed %d runs", *dstSwarm)

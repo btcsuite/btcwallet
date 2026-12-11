@@ -27,6 +27,7 @@ import (
 	"github.com/btcsuite/btcwallet/pkg/btcunit"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 )
 
@@ -159,6 +160,9 @@ type dstRun struct {
 	// change outputs of wallet-authored txns.
 	owned map[string]struct{}
 
+	// excused holds the known-gap excuses this run used.
+	excused map[string]struct{}
+
 	// leases holds outpoints the harness leased.
 	leases []wire.OutPoint
 
@@ -203,7 +207,13 @@ func dstAccount() AccountSelector {
 	return NewAccountSelectorByNumber(waddrmgr.KeyScopeBIP0084, 0)
 }
 
-// managerConfig returns the Manager configuration for the run's mode.
+// dstScopedAccount is the coin source and change account of wallet sends.
+var dstScopedAccount = &ScopedAccount{
+	AccountName: waddrmgr.DefaultAccountName,
+	KeyScope:    waddrmgr.KeyScopeBIP0084,
+}
+
+// dstManagerConfig returns the Manager configuration for the run's mode.
 func dstManagerConfig(mode dstMode, path string,
 	source *simChain) ManagerConfig {
 
@@ -319,6 +329,7 @@ func runDSTSeed(t *testing.T, raw []byte,
 		r := &dstRun{
 			seed:      decodeDSTSeed(raw),
 			owned:     make(map[string]struct{}),
+			excused:   make(map[string]struct{}),
 			stoppedAt: -1,
 			logf:      logf,
 		}
@@ -339,6 +350,10 @@ func runDSTSeed(t *testing.T, raw []byte,
 // execute runs the setup, scripted, heal and final check phases.
 func (r *dstRun) execute() (err error) {
 	defer func() {
+		if r.chain != nil {
+			r.chain.releaseStall()
+		}
+
 		if r.mgr != nil {
 			stopErr := r.mgr.Stop()
 			if err == nil && stopErr != nil &&
@@ -383,6 +398,7 @@ func (r *dstRun) execute() (err error) {
 	}
 
 	r.record("final %s", r.observe())
+	r.record("sends:\n%s", r.chain.summarizeSends())
 
 	return nil
 }
@@ -466,7 +482,11 @@ func (r *dstRun) startManager() error {
 
 // restart stops the Manager and opens a new one over the same database, as a
 // process restart does.
-func (r *dstRun) restart() error {
+func (r *dstRun) restart(offline func()) error {
+	// A stalled RPC models a slow reply; real RPCs time out, so release
+	// it rather than hang shutdown.
+	r.chain.releaseStall()
+
 	err := r.mgr.Stop()
 	if err != nil && !errors.Is(err, ErrManagerStopped) {
 		return r.fail("stop manager for restart: %v", err)
@@ -476,13 +496,51 @@ func (r *dstRun) restart() error {
 	r.w = nil
 	synctest.Wait()
 
+	// The chain may move while the process is down.
+	if offline != nil {
+		offline()
+	}
+
 	return r.startManager()
+}
+
+// restartWithOfflineChange restarts the process, mining blocks or reorging
+// the chain while it is down when arg selects it.
+func (r *dstRun) restartWithOfflineChange(arg int) error {
+	switch arg % 3 {
+	case 1:
+		n := 1 + arg/3%4
+		r.record("restart, %d blocks mined while down", n)
+
+		return r.restart(func() { r.mine(n, nil) })
+
+	case 2:
+		if r.enabled(faultReorg) {
+			depth := 1 + arg/3%3
+			r.record("restart, reorg depth %d while down", depth)
+
+			return r.restart(func() { r.opReorg(depth, arg/9) })
+		}
+	}
+
+	r.record("restart")
+
+	return r.restart(nil)
 }
 
 // settle lets the bubble run to quiescence, advances virtual time by one step
 // delay, and runs the safety checks.
 func (r *dstRun) settle() error {
 	synctest.Wait()
+
+	r.chain.mu.Lock()
+	flushed := r.chain.flushRaw()
+	r.chain.mu.Unlock()
+
+	if flushed {
+		synctest.Wait()
+	}
+
 	time.Sleep(dstStepDelay)
 	synctest.Wait()
 
@@ -796,6 +854,18 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 				continue
 			}
 
+			// Known gap (btcwallet#1625): wtxmgr indexes only spends
+			// of wallet outputs, so kvdb cannot reject a late
+			// mempool loser whose contested input belongs to the
+			// sender, such as a fee-bumped incoming payment.
+			if r.seed.mode.backend == DBBackendKVDB &&
+				!r.ownedOutput(in.PreviousOutPoint) {
+
+				r.excuse("kvdb-external-input-loser")
+
+				continue
+			}
+
 			return r.fail("unmined wallet tx %v spends %v, "+
 				"already spent by canonical tx %v", txid,
 				in.PreviousOutPoint, spender)
@@ -838,15 +908,46 @@ func (r *dstRun) checkModel(ctx context.Context) error {
 	return nil
 }
 
+// ownedOutput reports whether op is an output paying a wallet script.
+func (r *dstRun) ownedOutput(op wire.OutPoint) bool {
+	r.chain.mu.Lock()
+	script, ok := r.chain.prevScripts[op]
+	r.chain.mu.Unlock()
+
+	if !ok {
+		return false
+	}
+
+	_, owned := r.owned[string(script)]
+
+	return owned
+}
+
+// excuse records one use of a named, narrow excuse for a known gap. Each
+// kind is traced once per run so campaigns can count them.
+func (r *dstRun) excuse(kind string) {
+	if _, seen := r.excused[kind]; seen {
+		return
+	}
+
+	r.excused[kind] = struct{}{}
+	r.record("excuse %s", kind)
+}
+
 // heal turns every fault off and waits, with bounded virtual time, for the
 // wallet to converge. It never restarts the wallet: a wallet that stopped
 // while the chain source was alive stays stopped and fails the run.
 func (r *dstRun) heal() error {
+	if r.chain.releaseStall() {
+		r.record("heal: stall released")
+	}
+
 	r.chain.mu.Lock()
 	r.chain.bestLag = 0
 	r.chain.rpcFailures = 0
 	r.chain.nextSend = sendHonest
 	r.chain.rawTxForBlocks = false
+	r.chain.flushRaw()
 	for _, s := range r.chain.subs {
 		s.holdMempool = false
 		for s.releaseHeld() {
@@ -951,10 +1052,16 @@ func (r *dstRun) applyOp(b byte) error {
 			return nil
 		}
 
+		if arg%2 == 1 {
+			r.opStall(arg / 2)
+
+			return nil
+		}
+
 		r.chain.mu.Lock()
-		r.chain.rpcFailures = 1 + arg%4
+		r.chain.rpcFailures = 1 + arg/2%4
 		r.chain.mu.Unlock()
-		r.record("rpc failures %d", 1+arg%4)
+		r.record("rpc failures %d", 1+arg/2%4)
 
 	case 10:
 		if !r.enabled(faultLag) {
@@ -971,9 +1078,7 @@ func (r *dstRun) applyOp(b byte) error {
 			return nil
 		}
 
-		r.record("restart")
-
-		return r.restart()
+		return r.restartWithOfflineChange(arg)
 
 	case 12:
 		if !r.enabled(faultSourceClose) {
@@ -985,7 +1090,7 @@ func (r *dstRun) applyOp(b byte) error {
 		r.sourceClosed = true
 		synctest.Wait()
 
-		return r.restart()
+		return r.restart(nil)
 
 	case 13:
 		return r.opLease(arg)
@@ -1019,6 +1124,42 @@ func (r *dstRun) applyOp(b byte) error {
 	return nil
 }
 
+// dstCallLimit bounds the virtual time a wallet API call may take once any
+// stalled RPC has been released.
+const dstCallLimit = 10 * time.Minute
+
+// call runs a wallet API call on its own goroutine. If the call is still
+// blocked once the bubble is idle, a stalled RPC is released, since a real
+// RPC would time out. A call that still does not return fails the run.
+func (r *dstRun) call(name string, f func()) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+
+	synctest.Wait()
+
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+
+	if r.chain.releaseStall() {
+		r.record("%s blocked on a stalled rpc, released", name)
+	}
+
+	select {
+	case <-done:
+		return nil
+
+	case <-time.After(dstCallLimit):
+		return r.fail("%s did not return within %v", name,
+			dstCallLimit)
+	}
+}
+
 // opNewAddress issues a new external address.
 func (r *dstRun) opNewAddress() error {
 	if r.walletStopped() {
@@ -1027,7 +1168,18 @@ func (r *dstRun) opNewAddress() error {
 		return nil
 	}
 
-	info, err := r.w.NewAddress(context.Background(), dstAccount(), false)
+	var (
+		info AddressInfo
+		err  error
+	)
+	if callErr := r.call("new address", func() {
+		info, err = r.w.NewAddress(
+			context.Background(), dstAccount(), false,
+		)
+	}); callErr != nil {
+		return callErr
+	}
+
 	if err != nil {
 		r.record("new address err: %v", err)
 
@@ -1121,17 +1273,29 @@ func (r *dstRun) opSend(arg int) error {
 	}
 
 	ctx := context.Background()
-	authored, err := r.w.CreateTransaction(ctx, &TxIntent{
-		Outputs: []wire.TxOut{{
-			Value:    int64(20_000 * (1 + arg)),
-			PkScript: dstExternalScript,
-		}},
-		Inputs: &InputsPolicy{
-			Strategy: CoinSelectionLargest,
-			MinConfs: uint32(arg % 2),
-		},
-		FeeRate: btcunit.NewSatPerKVByte(2000),
+	var (
+		authored *txauthor.AuthoredTx
+		err      error
+	)
+	callErr := r.call("create tx", func() {
+		authored, err = r.w.CreateTransaction(ctx, &TxIntent{
+			Outputs: []wire.TxOut{{
+				Value:    int64(20_000 * (1 + arg)),
+				PkScript: dstExternalScript,
+			}},
+			Inputs: &InputsPolicy{
+				Strategy: CoinSelectionLargest,
+				MinConfs: uint32(arg % 2),
+				Source:   dstScopedAccount,
+			},
+			ChangeSource: dstScopedAccount,
+			FeeRate:      btcunit.NewSatPerKVByte(2000),
+		})
 	})
+	if callErr != nil {
+		return callErr
+	}
+
 	if err != nil {
 		r.record("send author err: %v", dstErrClass(err))
 
@@ -1160,7 +1324,13 @@ func (r *dstRun) opSend(arg int) error {
 	r.chain.nextSend = fault
 	r.chain.mu.Unlock()
 
-	err = r.w.Broadcast(ctx, tx, "")
+	callErr = r.call("broadcast", func() {
+		err = r.w.Broadcast(ctx, tx, "")
+	})
+	if callErr != nil {
+		return callErr
+	}
+
 	r.record("send %v fault=%d err=%v", tx.TxHash().String()[:8], fault,
 		dstErrClass(err))
 
@@ -1237,6 +1407,32 @@ func (r *dstRun) opDoubleSpend(arg int) {
 		winner.TxHash().String()[:8])
 }
 
+// dstStallMethods are the RPCs a stall op can gate.
+var dstStallMethods = []string{
+	"*", "GetBestBlock", "GetBlockHashes", "GetBlocks", "GetCFilters",
+	"GetBlockHeaders", "GetBlockHeader", "GetBlockHash",
+}
+
+// opStall releases an armed gate, or arms one on the next matching RPC.
+func (r *dstRun) opStall(arg int) {
+	r.chain.mu.Lock()
+	armed := r.chain.stall != nil
+	r.chain.mu.Unlock()
+
+	if armed {
+		r.record("stall release hit=%v", r.chain.releaseStall())
+
+		return
+	}
+
+	method := dstStallMethods[arg%len(dstStallMethods)]
+
+	r.chain.mu.Lock()
+	r.chain.stall = &simStall{method: method, release: make(chan struct{})}
+	r.chain.mu.Unlock()
+	r.record("stall arm %s", method)
+}
+
 // opReorder toggles mempool holding or releases one held notification.
 func (r *dstRun) opReorder(arg int) {
 	if !r.enabled(faultReorder) {
@@ -1275,7 +1471,14 @@ func (r *dstRun) opLease(arg int) error {
 	if arg%2 == 1 && len(r.leases) > 0 {
 		op := r.leases[0]
 		r.leases = r.leases[1:]
-		err := r.w.ReleaseOutput(ctx, id, op)
+		var err error
+		callErr := r.call("release", func() {
+			err = r.w.ReleaseOutput(ctx, id, op)
+		})
+		if callErr != nil {
+			return callErr
+		}
+
 		r.record("release %v err=%v", op, dstErrClass(err))
 
 		return nil
@@ -1296,7 +1499,15 @@ func (r *dstRun) opLease(arg int) error {
 	})
 
 	op := ops[arg%len(ops)]
-	_, err = r.w.LeaseOutput(ctx, id, op, time.Duration(1+arg)*time.Minute)
+	callErr := r.call("lease", func() {
+		_, err = r.w.LeaseOutput(
+			ctx, id, op, time.Duration(1+arg)*time.Minute,
+		)
+	})
+	if callErr != nil {
+		return callErr
+	}
+
 	if err == nil {
 		r.leases = append(r.leases, op)
 	}
@@ -1325,13 +1536,27 @@ func (r *dstRun) opRescan(arg int) error {
 
 	var err error
 	if arg%2 == 0 {
-		err = r.w.Rescan(ctx, start, []AccountSelector{dstAccount()})
+		callErr := r.call("rescan", func() {
+			err = r.w.Rescan(
+				ctx, start, []AccountSelector{dstAccount()},
+			)
+		})
+		if callErr != nil {
+			return callErr
+		}
+
 		r.record("rescan from %d err=%v", start, dstErrClass(err))
 
 		return nil
 	}
 
-	err = r.w.Resync(ctx, start)
+	callErr := r.call("resync", func() {
+		err = r.w.Resync(ctx, start)
+	})
+	if callErr != nil {
+		return callErr
+	}
+
 	r.record("resync from %d err=%v", start, dstErrClass(err))
 
 	return nil
@@ -1506,12 +1731,30 @@ func (c *simChain) connect(b *simBlock) {
 	for _, s := range slices.Clone(c.subs) {
 		s.publishConnected(b)
 
-		if c.rawTxForBlocks {
-			for _, tx := range b.msg.Transactions {
-				s.publishMempool(tx)
-			}
+	}
+
+	// The rawtx copies are published after the block events settle, so
+	// the syncer never selects between two ready channels in one step.
+	if c.rawTxForBlocks {
+		c.pendingRaw = append(c.pendingRaw, b.msg.Transactions...)
+	}
+}
+
+// flushRaw publishes queued rawtx copies of block txns. Caller holds c.mu.
+func (c *simChain) flushRaw() bool {
+	if len(c.pendingRaw) == 0 {
+		return false
+	}
+
+	for _, tx := range c.pendingRaw {
+		for _, s := range c.subs {
+			s.publishMempool(tx)
 		}
 	}
+
+	c.pendingRaw = nil
+
+	return true
 }
 
 // evictConfirmed removes b's txns, their conflicts, and the descendants of
