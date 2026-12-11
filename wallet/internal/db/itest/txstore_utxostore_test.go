@@ -4580,6 +4580,21 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 		{OutPoint: funding[0], PkScript: credit.PkScript},
 		{OutPoint: fundingTx.TxIn[0].PreviousOutPoint},
 	}, watches.Outputs)
+
+	// Assert: The recovery read applies the same credit eligibility. Its
+	// credit arm filters unmined creators separately from LoadWatchSet, so
+	// check it directly for the ineligible child and the eligible sibling.
+	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
+	require.NoError(t, err)
+
+	recoveryPoints := make([]wire.OutPoint, 0, len(utxos))
+	for _, utxo := range utxos {
+		recoveryPoints = append(recoveryPoints, utxo.OutPoint)
+	}
+
+	childPoint := wire.OutPoint{Hash: child.TxHash(), Index: 0}
+	require.NotContains(t, recoveryPoints, childPoint)
+	require.Contains(t, recoveryPoints, funding[0])
 }
 
 // TestApplyTxBatchChildBeforeParent checks that caller order does not change
