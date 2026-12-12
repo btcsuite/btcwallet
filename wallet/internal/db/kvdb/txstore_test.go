@@ -5138,6 +5138,91 @@ func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
 	require.Equal(t, want, withoutParent)
 }
 
+// countingBucket is a fake read bucket that counts how often each nested
+// bucket is opened.
+type countingBucket struct {
+	walletdb.ReadBucket
+
+	children map[string]*countingBucket
+	values   map[string][]byte
+	opens    map[string]int
+}
+
+// newCountingBucket returns an empty countingBucket.
+func newCountingBucket() *countingBucket {
+	return &countingBucket{
+		children: make(map[string]*countingBucket),
+		values:   make(map[string][]byte),
+		opens:    make(map[string]int),
+	}
+}
+
+// NestedReadBucket counts the open and returns the child for key, or a nil
+// interface when there is none.
+func (c *countingBucket) NestedReadBucket(key []byte) walletdb.ReadBucket {
+	c.opens[string(key)]++
+
+	child, ok := c.children[string(key)]
+	if !ok {
+		return nil
+	}
+
+	return child
+}
+
+// Get returns the value stored under key.
+func (c *countingBucket) Get(key []byte) []byte {
+	return c.values[string(key)]
+}
+
+// TestMemoReadBucketOpensNestedOnce verifies that memoReadBucket opens each
+// nested bucket of the wrapped bucket at most once, at every depth, while
+// reads still reach the wrapped buckets. ListTxDetails relies on it to stop
+// owner resolution from reopening the address manager's scope and index
+// buckets for every address, and waddrmgr checks a missing bucket with == nil,
+// so a missing bucket must still come back as a nil interface.
+func TestMemoReadBucketOpensNestedOnce(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a root with a scope bucket that holds an index bucket
+	// with one value.
+	root := newCountingBucket()
+	scope := newCountingBucket()
+	index := newCountingBucket()
+	root.children["scope"] = scope
+	scope.children["index"] = index
+	index.values["addr"] = []byte{1}
+
+	memo := newMemoReadBucket(root)
+
+	// Act: Resolve the index and a missing bucket three times, as three
+	// owner lookups would.
+	for range 3 {
+		scopeBucket := memo.NestedReadBucket([]byte("scope"))
+		require.NotNil(t, scopeBucket)
+
+		indexBucket := scopeBucket.NestedReadBucket([]byte("index"))
+		require.NotNil(t, indexBucket)
+		require.Equal(t, []byte{1}, indexBucket.Get([]byte("addr")))
+
+		// require.Nil also accepts a typed nil, so check that the
+		// missing bucket is not a nil *memoReadBucket.
+		for _, missing := range []walletdb.ReadBucket{
+			memo.NestedReadBucket([]byte("missing")),
+			scopeBucket.NestedReadBucket([]byte("missing")),
+		} {
+			require.Nil(t, missing)
+
+			_, typed := missing.(*memoReadBucket)
+			require.False(t, typed)
+		}
+	}
+
+	// Assert: Each nested bucket, found or missing, was opened once.
+	require.Equal(t, map[string]int{"scope": 1, "missing": 1}, root.opens)
+	require.Equal(t, map[string]int{"index": 1, "missing": 1}, scope.opens)
+}
+
 // newConflictTestStore returns a kvdb Store whose address store resolves
 // every lookup to addr, so a test can record wallet credits through the
 // batch API without a real address manager.
