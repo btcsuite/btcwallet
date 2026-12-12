@@ -869,6 +869,9 @@ func (w *Wallet) UnspentOutputs(policy OutputSelectionPolicy) ([]*TransactionOut
 // confirmations are returned. Otherwise, a non-nil error value of ErrNotMine
 // is returned instead.
 //
+// The derivation fingerprint uses the PSBT representation documented by
+// [Wallet.FetchDerivationInfo].
+//
 // NOTE: This method is kept for compatibility.
 func (w *Wallet) FetchInputInfo(prevOut *wire.OutPoint) (*wire.MsgTx,
 	*wire.TxOut, *psbt.Bip32Derivation, int64, error) {
@@ -961,8 +964,9 @@ func (w *Wallet) FetchOutpointInfo(prevOut *wire.OutPoint) (*wire.MsgTx,
 	}, confs, nil
 }
 
-// FetchDerivationInfo queries for the wallet's knowledge of the passed
-// pkScript and constructs the derivation info and returns it.
+// FetchDerivationInfo returns the wallet's PSBT derivation record for pkScript.
+// MasterKeyFingerprint is encoded for the PSBT codec: write it as little
+// endian to recover the four fingerprint bytes.
 func (w *Wallet) FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation,
 	error) {
 
@@ -978,8 +982,10 @@ func (w *Wallet) FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation,
 	keyScope, derivationPath, _ := pubKeyAddr.DerivationInfo()
 
 	derivation := &psbt.Bip32Derivation{
-		PubKey:               pubKeyAddr.PubKey().SerializeCompressed(),
-		MasterKeyFingerprint: derivationPath.MasterKeyFingerprint,
+		PubKey: pubKeyAddr.PubKey().SerializeCompressed(),
+		MasterKeyFingerprint: psbtMasterFingerprint(
+			derivationPath.MasterKeyFingerprint,
+		),
 		Bip32Path: []uint32{
 			keyScope.Purpose + hdkeychain.HardenedKeyStart,
 			keyScope.Coin + hdkeychain.HardenedKeyStart,

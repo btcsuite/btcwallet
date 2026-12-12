@@ -1,6 +1,8 @@
 package wallet
 
 import (
+	"bytes"
+	"encoding/binary"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -18,9 +20,248 @@ import (
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/btcsuite/btcwallet/wtxmgr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
+
+// newFingerprintFundingIntent creates a SQLite wallet from a fixed seed whose
+// BIP 32 master fingerprint is 2de67592 and credits one coin to a fresh
+// default-account address of scope. It returns the wallet, that address, and
+// an intent that spends the coin and keeps change in the same scope.
+func newFingerprintFundingIntent(t *testing.T, scope waddrmgr.KeyScope) (
+	*Wallet, AddressInfo, *FundIntent) {
+
+	t.Helper()
+
+	params := sqliteCreateParams(t)
+	params.Seed = bytes.Repeat([]byte{0x42}, 32)
+
+	chain := bwmock.NewGenesisChain(t, true)
+	m := testSQLiteManagerWithChain(t, chain)
+	w, err := m.Create(params)
+	require.NoError(t, err)
+	require.Eventually(
+		t, func() bool {
+			info, err := w.SyncInfo(t.Context())
+			return err == nil && info.Synced
+		}, 5*time.Second, time.Millisecond,
+	)
+
+	// The wallet's own metadata keeps the big-endian integer.
+	ctx := t.Context()
+	info, err := w.NewAddress(
+		ctx, NewAccountSelectorByNumber(scope, 0), false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, info.Derivation)
+	require.NotNil(t, info.Derivation.MasterKeyFingerprint)
+	require.Equal(
+		t, MasterFingerprint(0x2de67592),
+		*info.Derivation.MasterKeyFingerprint,
+	)
+
+	script, err := txscript.PayToAddrScript(info.Addr)
+	require.NoError(t, err)
+
+	parent := wire.NewMsgTx(wire.TxVersion)
+	parent.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Index: 1},
+	})
+	parent.AddTxOut(wire.NewTxOut(100_000, script))
+	err = w.store.CreateTx(ctx, db.CreateTxParams{
+		WalletID: w.id,
+		Tx:       parent,
+		Received: time.Now(),
+		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: info.Addr},
+	})
+	require.NoError(t, err)
+
+	outpoint := wire.OutPoint{Hash: parent.TxHash()}
+
+	return w, info, &FundIntent{
+		Packet:  newFundingPacket(t, script, 50_000, outpoint),
+		FeeRate: defaultFeeRate,
+		NoLease: true,
+		ChangeSource: &ScopedAccount{
+			KeyScope:    scope,
+			AccountName: waddrmgr.DefaultAccountName,
+		},
+	}
+}
+
+// callerOriginFromWire builds the BIP 174 record a caller holds for info
+// after parsing a PSBT whose record starts with the given fingerprint bytes.
+// The codec reads those bytes as a little-endian integer.
+func callerOriginFromWire(info AddressInfo,
+	fingerprint []byte) *psbt.Bip32Derivation {
+
+	derivation := info.Derivation
+
+	return &psbt.Bip32Derivation{
+		PubKey:               info.PubKey.SerializeCompressed(),
+		MasterKeyFingerprint: binary.LittleEndian.Uint32(fingerprint),
+		Bip32Path: []uint32{
+			derivation.KeyScope.Purpose + hdkeychain.HardenedKeyStart,
+			derivation.KeyScope.Coin + hdkeychain.HardenedKeyStart,
+			derivation.Account + hdkeychain.HardenedKeyStart,
+			derivation.Branch,
+			derivation.Index,
+		},
+	}
+}
+
+// TestFundPsbtFingerprintWireOrder checks the raw BIP 174 and BIP 371
+// fingerprints on funded inputs and change from a deterministic SQLite wallet.
+func TestFundPsbtFingerprintWireOrder(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		scope             waddrmgr.KeyScope
+		inputType         byte
+		outputType        byte
+		fingerprintOffset int
+	}{
+		{
+			name:       "segwit v0",
+			scope:      waddrmgr.KeyScopeBIP0084,
+			inputType:  byte(psbt.Bip32DerivationInputType),
+			outputType: byte(psbt.Bip32DerivationOutputType),
+		},
+		{
+			name:              "taproot",
+			scope:             waddrmgr.KeyScopeBIP0086,
+			inputType:         byte(psbt.TaprootBip32DerivationInputType),
+			outputType:        byte(psbt.TaprootBip32DerivationOutputType),
+			fingerprintOffset: 1, // CompactSize for zero leaf hashes.
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: The BIP 32 master HASH160 for the fixture seed
+			// starts with 2de67592, independent of the PSBT codec.
+			w, _, intent := newFingerprintFundingIntent(t, test.scope)
+			wantFingerprint := []byte{0x2d, 0xe6, 0x75, 0x92}
+
+			// Act: Fund the packet through the public API and serialize
+			// the actual input and change-output maps with btcd.
+			result, err := w.FundPsbt(t.Context(), intent)
+			require.NoError(t, err)
+			require.Len(t, result.Packet.Inputs, 1)
+			require.Len(t, result.Packet.Outputs, 2)
+			require.Contains(t, []int32{0, 1}, result.ChangeIndex)
+
+			var buf bytes.Buffer
+			require.NoError(t, result.Packet.Serialize(&buf))
+			maps, ok := bytes.CutPrefix(buf.Bytes(), []byte("psbt\xff"))
+			require.True(t, ok)
+
+			reader := bytes.NewReader(maps)
+
+			// Assert: Read only PSBT map framing, leaving each value
+			// undecoded so the serializer's byte order is observable.
+			readPsbtTestMap(t, reader) // Global map.
+			input := readPsbtTestMap(t, reader)
+			outputs := []map[byte][]byte{
+				readPsbtTestMap(t, reader),
+				readPsbtTestMap(t, reader),
+			}
+			offset := test.fingerprintOffset
+			inputOrigin := input[test.inputType]
+			changeOrigin := outputs[result.ChangeIndex][test.outputType]
+
+			require.GreaterOrEqual(t, len(inputOrigin), offset+4)
+			require.GreaterOrEqual(t, len(changeOrigin), offset+4)
+			assert.Equal(
+				t, wantFingerprint, inputOrigin[offset:offset+4],
+				"input fingerprint",
+			)
+			assert.Equal(
+				t, wantFingerprint, changeOrigin[offset:offset+4],
+				"change-output fingerprint",
+			)
+		})
+	}
+}
+
+// TestFundPsbtAcceptsWireOrderOrigin verifies that funding accepts a caller
+// origin for a wallet coin whose fingerprint was parsed from wire bytes in
+// BIP 32 order, as another PSBT tool writes them.
+func TestFundPsbtAcceptsWireOrderOrigin(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The caller names the wallet's own key and path, with the
+	// fingerprint bytes of the fixture seed in BIP 32 order.
+	w, info, intent := newFingerprintFundingIntent(
+		t, waddrmgr.KeyScopeBIP0084,
+	)
+	origin := callerOriginFromWire(info, []byte{0x2d, 0xe6, 0x75, 0x92})
+	intent.Packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{
+		origin,
+	}
+
+	// Act: Fund the packet that carries the caller's origin.
+	result, err := w.FundPsbt(t.Context(), intent)
+
+	// Assert: The origin agrees with the wallet's and is kept.
+	require.NoError(t, err)
+	require.Equal(
+		t, []*psbt.Bip32Derivation{origin},
+		result.Packet.Inputs[0].Bip32Derivation,
+	)
+}
+
+// TestFundPsbtRejectsReversedOrigin verifies that funding refuses a caller
+// origin whose fingerprint bytes are reversed, which is what the wallet
+// itself wrote before it converted the fingerprint for the PSBT codec.
+func TestFundPsbtRejectsReversedOrigin(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The caller names the wallet's own key and path, but with
+	// the fixture seed's fingerprint bytes in reverse order.
+	w, info, intent := newFingerprintFundingIntent(
+		t, waddrmgr.KeyScopeBIP0084,
+	)
+	intent.Packet.Inputs[0].Bip32Derivation = []*psbt.Bip32Derivation{
+		callerOriginFromWire(info, []byte{0x92, 0x75, 0xe6, 0x2d}),
+	}
+
+	// Act: Fund the packet that carries the reversed origin.
+	result, err := w.FundPsbt(t.Context(), intent)
+
+	// Assert: The origin contradicts the wallet's and nothing is funded.
+	require.ErrorIs(t, err, ErrConflictingInputMetadata)
+	require.Nil(t, result)
+}
+
+// readPsbtTestMap reads one serialized PSBT map, keyed by the first key byte.
+// The test packet has at most one entry of each type per map.
+func readPsbtTestMap(t *testing.T, reader *bytes.Reader) map[byte][]byte {
+	t.Helper()
+
+	fields := make(map[byte][]byte)
+	for {
+		key, err := wire.ReadVarBytes(
+			reader, 0, wire.MaxMessagePayload, "PSBT key",
+		)
+		require.NoError(t, err)
+
+		if len(key) == 0 {
+			return fields
+		}
+
+		value, err := wire.ReadVarBytes(
+			reader, 0, wire.MaxMessagePayload, "PSBT value",
+		)
+		require.NoError(t, err)
+		require.NotContains(t, fields, key[0])
+		fields[key[0]] = value
+	}
+}
 
 // TestChangeAllocationSQLiteNoChainSync verifies fresh change remains available
 // on excluded accounts without registering their scripts for live tracking.
