@@ -145,3 +145,56 @@ func TestConfirmationWriteQueryPlansSeekBlockOrder(t *testing.T) {
 		})
 	}
 }
+
+// TestWatchQueryPlansProbeBranchInputs guards against watch reads that drive
+// the owned branch walk from a wallet-wide tx_inputs range. Without planner
+// statistics, SQLite would otherwise read every input of the wallet once per
+// branch row, so the watch reads would grow with wallet history instead of
+// with the unmined branch.
+func TestWatchQueryPlansProbeBranchInputs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		query string
+	}{
+		{name: "load watch set", query: sqlc.LoadWatchSet},
+		{name: "outputs to watch", query: sqlc.ListOutputsToWatch},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: Explain the read on an unanalyzed schema.
+			details := queryPlanDetails(t, test.query, 1)
+
+			// Assert: Every input lookup binds more than the wallet,
+			// so a branch row probes its own inputs by key.
+			var branchWalks, ancestorWalks int
+			for _, detail := range details {
+				walletRange := strings.HasPrefix(
+					detail, "SEARCH claim ",
+				) && strings.HasSuffix(detail, "(wallet_id=?)")
+				require.False(t, walletRange,
+					"wallet-wide input range: %s", detail)
+
+				switch detail {
+				case "MATERIALIZE owned_branch":
+					branchWalks++
+
+				case "MATERIALIZE ancestors",
+					"CO-ROUTINE ancestors":
+
+					ancestorWalks++
+				}
+			}
+
+			// Assert: Both arms read one materialized owned_branch,
+			// so the eligibility ancestor walk appears once. A
+			// second walk would double the cost of every refresh.
+			require.Equal(t, 1, branchWalks)
+			require.Equal(t, 1, ancestorWalks)
+		})
+	}
+}

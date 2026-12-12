@@ -110,12 +110,14 @@ func TestListAddressBalancesMatchesListedCredits(t *testing.T) {
 	record(branchB, db.TxStatusPublished, nil, firstCredit)
 
 	// A published child keeps its status after its ancestor fails, but the
-	// failed ancestry makes its credit ineligible.
+	// failed ancestry makes its credit ineligible. The ancestor pays an
+	// output of a separate owned account, because the store deletes
+	// unanchored foreign unmined rows.
 	ancestor := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 1500, PkScript: RandomBytes(22)}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 1500)},
 	)
-	record(ancestor, db.TxStatusPublished, nil, nil)
+	record(ancestor, db.TxStatusPublished, nil, firstCredit)
 
 	orphanedChild := newRegularTx(
 		[]wire.OutPoint{{Hash: ancestor.TxHash(), Index: 0}},

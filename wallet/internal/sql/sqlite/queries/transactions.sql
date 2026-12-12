@@ -478,6 +478,131 @@ WHERE
     AND tx_hash = ?
     AND block_height IS NULL;
 
+-- name: ListUnanchoredForeignTransactions :many
+-- Lists the wallet's unmined foreign rows whose anchor has ended.
+--
+-- How:
+-- - A foreign row creates no credit and spends none. One is recorded only
+--   because it spends a watched foreign input of the owned branch, so it is
+--   anchored: it is on owned_branch, or it shares an input with a row there.
+-- - A write that ends the anchor (a confirmed competitor of the branch row, a
+--   disconnect or rewind that unmines the foreign row, an invalidation, a
+--   delete) would leave it eligible and unmined while no watch covers its
+--   inputs, so its confirmation would never be delivered.
+-- - Lists every eligible unmined foreign row without an anchor. Every
+--   transaction-graph write deletes the rows it lists in its own transaction,
+--   so no unanchored foreign row survives a commit. Such a row has no utxos
+--   rows, and its tx_inputs and tx_replacements rows cascade.
+-- - The owned_branch walk matches LoadWatchSet and ListOutputsToWatch; keep
+--   the three in step.
+-- Performance:
+-- - The candidate filters read the unmined rows through
+--   idx_transactions_unconfirmed and stop at a row's first credit. The branch
+--   walk runs only if a candidate survives them.
+WITH RECURSIVE owned_branch (id) AS (
+    -- Seed with the eligible unmined rows the wallet owns: they create a
+    -- chain-synced credit or spend one.
+    SELECT t.id
+    FROM transactions AS t
+    INNER JOIN eligible_transactions AS eligible
+        ON t.wallet_id = eligible.wallet_id AND t.id = eligible.id
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        AND t.block_height IS NULL
+        AND (
+            EXISTS (
+                SELECT 1
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    u.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM tx_inputs AS claim
+                INNER JOIN transactions AS parent
+                    ON
+                        claim.wallet_id = parent.wallet_id
+                        AND claim.prev_tx_hash = parent.tx_hash
+                INNER JOIN utxos AS u
+                    ON
+                        parent.id = u.tx_id
+                        AND claim.prev_output_index = u.output_index
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    claim.wallet_id = t.wallet_id
+                    AND claim.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+        )
+    UNION
+    -- Add the recorded unmined ancestors whose outputs an owned row spends.
+    SELECT parent.id
+    -- CROSS JOIN fixes SQLite's join order so each branch row drives its
+    -- tx_inputs lookup by primary key, as in ListOutputsToWatch.
+    FROM owned_branch AS child
+    CROSS JOIN tx_inputs AS claim
+        ON claim.wallet_id = sqlc.arg('wallet_id') AND child.id = claim.tx_id
+    INNER JOIN transactions AS parent
+        ON
+            claim.wallet_id = parent.wallet_id
+            AND claim.prev_tx_hash = parent.tx_hash
+    WHERE parent.block_height IS NULL AND parent.tx_status IN (0, 1)
+)
+
+SELECT candidate.tx_hash
+FROM transactions AS candidate
+WHERE
+    candidate.wallet_id = sqlc.arg('wallet_id')
+    AND candidate.block_height IS NULL
+    AND candidate.tx_status IN (0, 1)
+    -- Foreign: it creates no credit.
+    AND NOT EXISTS (
+        SELECT 1 FROM utxos AS u
+        WHERE u.tx_id = candidate.id
+    )
+    -- Foreign: it spends no credit.
+    AND NOT EXISTS (
+        SELECT 1
+        FROM tx_inputs AS claim
+        INNER JOIN transactions AS parent
+            ON
+                claim.wallet_id = parent.wallet_id
+                AND claim.prev_tx_hash = parent.tx_hash
+        INNER JOIN utxos AS u
+            ON
+                parent.id = u.tx_id
+                AND claim.prev_output_index = u.output_index
+        WHERE
+            claim.wallet_id = candidate.wallet_id
+            AND claim.tx_id = candidate.id
+    )
+    AND EXISTS (
+        SELECT 1 FROM eligible_transactions AS eligible
+        WHERE
+            eligible.wallet_id = candidate.wallet_id
+            AND eligible.id = candidate.id
+    )
+    -- Unanchored: it is not on the owned branch.
+    AND candidate.id NOT IN (SELECT branch.id FROM owned_branch AS branch)
+    -- Unanchored: it shares no input with a row on the owned branch.
+    AND NOT EXISTS (
+        SELECT 1
+        FROM tx_inputs AS mine
+        INNER JOIN tx_inputs AS theirs
+            ON
+                mine.wallet_id = theirs.wallet_id
+                AND mine.prev_tx_hash = theirs.prev_tx_hash
+                AND mine.prev_output_index = theirs.prev_output_index
+        WHERE
+            mine.wallet_id = candidate.wallet_id
+            AND mine.tx_id = candidate.id
+            AND theirs.tx_id IN (SELECT branch.id FROM owned_branch AS branch)
+    );
+
 -- name: GetWalletTxGraphPresence :one
 -- Reports which parts of the wallet's transaction graph hold any rows, so a
 -- scan batch can skip lookups that cannot match. Each check stops at the

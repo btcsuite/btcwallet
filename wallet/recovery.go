@@ -168,6 +168,12 @@ type RecoveryState struct {
 	// at the end to manage memory.
 	outpoints map[wire.OutPoint][]byte
 
+	// unscripted lists the outpoints Initialize added to outpoints without
+	// a script: foreign inputs whose spent script the store could not
+	// derive. No compact filter can select the block that spends one, so
+	// a filter scan reads every block while one of them is watched.
+	unscripted []wire.OutPoint
+
 	// outpointUndo logs the changes filterTx makes to outpoints while one
 	// block is filtered, so ProcessBlock can restore the pre-block set
 	// before a same-block rerun.
@@ -413,6 +419,7 @@ func (rs *RecoveryState) Initialize(accounts []*waddrmgr.AccountProperties,
 	initialAddrs []address.Address, initialUnspent []wtxmgr.Credit) error {
 
 	rs.outpoints = make(map[wire.OutPoint][]byte)
+	rs.unscripted = nil
 	rs.addrFilters = make(map[string]AddrEntry)
 
 	// 1. Sync Horizons & Derive Lookahead.
@@ -445,9 +452,24 @@ func (rs *RecoveryState) Initialize(accounts []*waddrmgr.AccountProperties,
 	// block.
 	for _, u := range initialUnspent {
 		rs.outpoints[u.OutPoint] = u.PkScript
+		if len(u.PkScript) == 0 {
+			rs.unscripted = append(rs.unscripted, u.OutPoint)
+		}
 	}
 
 	return nil
+}
+
+// watchesUnscripted reports whether an outpoint without a script is still
+// watched. Once a processed block spends it, filterTx stops watching it.
+func (rs *RecoveryState) watchesUnscripted() bool {
+	for _, op := range rs.unscripted {
+		if _, ok := rs.outpoints[op]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // BuildCFilterData constructs the list of scripts (addresses + outpoints) used
@@ -468,7 +490,13 @@ func (rs *RecoveryState) BuildCFilterData() ([][]byte, error) {
 		watchList = append(watchList, script)
 	}
 
+	// An outpoint without a script has nothing to match. The filter scan
+	// reads every block while one is watched instead.
 	for _, script := range rs.outpoints {
+		if len(script) == 0 {
+			continue
+		}
+
 		watchList = append(watchList, script)
 	}
 

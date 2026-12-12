@@ -345,6 +345,12 @@ type syncer struct {
 	// syncer.run.
 	inLiveMode bool
 
+	// liveOutPoints holds the outpoints already registered on the active
+	// subscription by refreshLiveWatches or watchTxInputs, so a redelivered
+	// unconfirmed transaction does not register its inputs again. Cleared
+	// when the subscription is retired. Owned exclusively by syncer.run.
+	liveOutPoints map[wire.OutPoint]struct{}
+
 	// watchGen counts non-empty watchAddrs calls so an in-flight scanBatch
 	// reconciles newly persisted addresses before advancing SyncedTo.
 	watchGen atomic.Uint64
@@ -364,6 +370,7 @@ func (s *syncer) closeSubscription() {
 	// step runs advanceChainSync before reading live events, even when sub
 	// was already nil on worker exit.
 	s.inLiveMode = false
+	s.liveOutPoints = nil
 
 	sub := s.sub.Swap(nil)
 	if sub == nil {
@@ -488,7 +495,279 @@ func (s *syncer) refreshLiveWatches(ctx context.Context,
 		})
 	}
 
-	return sub.WatchOutputs(ctx, outputs)
+	err = sub.WatchOutputs(ctx, outputs)
+	if err != nil {
+		return err
+	}
+
+	s.markLiveOutPoints(outputs)
+
+	return nil
+}
+
+// watchTxInputs registers the foreign inputs of newly recorded unconfirmed
+// transactions that the wallet owns, meaning they create or spend a credit,
+// and of the recorded unmined transactions they descend from. A confirmed
+// competitor that spends one of them is then delivered, and the store replaces
+// the unconfirmed claimant without waiting for the next watch set load. This
+// mirrors the owned branch rule of LoadWatchSet.
+//
+// A transaction recorded only because it spends a watched foreign input is not
+// owned, so its inputs are not watched unless one of its outputs is already
+// watched by an owned descendant that arrived earlier out of order. Outpoints
+// already registered on the subscription are skipped. Bitcoin Core answers
+// each new outpoint watch by redelivering its mempool spender, which is the
+// transaction just recorded, so registering its inputs again on every delivery
+// would never settle.
+func (s *syncer) watchTxInputs(ctx context.Context,
+	txns []db.CreateTxParams) error {
+
+	sub := s.sub.Load()
+	if sub == nil {
+		return nil
+	}
+
+	var (
+		outputs []chain.WatchedOutput
+		visited = make(map[chainhash.Hash]struct{})
+		queued  = make(map[wire.OutPoint]struct{})
+	)
+	for _, tx := range txns {
+		txHash := tx.Tx.TxHash()
+
+		detail, ok, err := s.unminedTxDetail(ctx, txHash)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			continue
+		}
+
+		start, err := s.startsOwnedBranch(
+			ctx, tx.Tx, txHash, detail, queued,
+		)
+		if err != nil {
+			return err
+		}
+
+		if !start {
+			continue
+		}
+
+		inputs, err := s.branchInputs(
+			ctx, tx.Tx, detail, visited, queued,
+		)
+		if err != nil {
+			return err
+		}
+
+		outputs = append(outputs, inputs...)
+	}
+
+	if len(outputs) == 0 {
+		return nil
+	}
+
+	err := (*sub).WatchOutputs(ctx, outputs)
+	if err != nil {
+		return fmt.Errorf("watch unconfirmed tx inputs: %w", err)
+	}
+
+	s.markLiveOutPoints(outputs)
+
+	return nil
+}
+
+// startsOwnedBranch reports whether tx should start a foreign-input watch
+// walk: either the wallet owns an input or output of tx, or one of tx's
+// outputs is still watched in the store's current watch set by a live owned
+// descendant that arrived earlier out of order.
+func (s *syncer) startsOwnedBranch(ctx context.Context, tx *wire.MsgTx,
+	txHash chainhash.Hash, detail *db.TxDetailInfo,
+	queued map[wire.OutPoint]struct{}) (bool, error) {
+
+	if len(detail.OwnedInputs) > 0 || len(detail.OwnedOutputs) > 0 {
+		return true, nil
+	}
+
+	var matched bool
+	for i := range tx.TxOut {
+		op := wire.OutPoint{Hash: txHash, Index: uint32(i)}
+		if s.isWatchedOutPoint(op, queued) {
+			matched = true
+
+			break
+		}
+	}
+
+	if !matched {
+		return false, nil
+	}
+
+	// Confirm against the persisted watch set so an already-invalidated
+	// child's stale liveOutPoints entry does not pull a non-owned parent's
+	// inputs into live watches.
+	watches, err := s.store.LoadWatchSet(ctx, s.walletID)
+	if err != nil {
+		return false, fmt.Errorf("verify watched parent %v: %w",
+			txHash, err)
+	}
+
+	for i := range tx.TxOut {
+		op := wire.OutPoint{Hash: txHash, Index: uint32(i)}
+		if slices.ContainsFunc(watches.Outputs,
+			func(o db.WatchedOutput) bool {
+				return o.OutPoint == op
+			}) {
+
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// isWatchedOutPoint reports whether op is already registered on the active
+// subscription or queued in the current batch.
+func (s *syncer) isWatchedOutPoint(op wire.OutPoint,
+	queued map[wire.OutPoint]struct{}) bool {
+
+	if _, ok := s.liveOutPoints[op]; ok {
+		return true
+	}
+
+	_, ok := queued[op]
+
+	return ok
+}
+
+// branchInputs returns the foreign inputs of tx and of its recorded unmined
+// ancestors that are not yet registered on the subscription or queued in the
+// current batch. Visited transactions are skipped, so a shared ancestor is
+// walked once per call.
+func (s *syncer) branchInputs(ctx context.Context, tx *wire.MsgTx,
+	detail *db.TxDetailInfo, visited map[chainhash.Hash]struct{},
+	queued map[wire.OutPoint]struct{}) ([]chain.WatchedOutput, error) {
+
+	var outputs []chain.WatchedOutput
+
+	type branchTx struct {
+		tx     *wire.MsgTx
+		detail *db.TxDetailInfo
+	}
+
+	stack := []branchTx{{tx: tx, detail: detail}}
+	for len(stack) > 0 {
+		next := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		if _, ok := visited[next.detail.Hash]; ok {
+			continue
+		}
+
+		visited[next.detail.Hash] = struct{}{}
+
+		credits := make(map[uint32]struct{}, len(next.detail.OwnedInputs))
+		for _, in := range next.detail.OwnedInputs {
+			credits[in.Index] = struct{}{}
+		}
+
+		for i, txIn := range next.tx.TxIn {
+			prevOut := txIn.PreviousOutPoint
+
+			// Inputs that spend a credit are watched as credits,
+			// but their unmined parent is still walked so any
+			// foreign inputs on an ancestor stay covered.
+			_, isCredit := credits[uint32(i)]
+			if !isCredit && !s.isWatchedOutPoint(prevOut, queued) {
+				queued[prevOut] = struct{}{}
+				outputs = append(
+					outputs, chain.WatchedOutput{
+						OutPoint: prevOut,
+					},
+				)
+			}
+
+			parent, ok, err := s.unminedTxDetail(ctx, prevOut.Hash)
+			if err != nil {
+				return nil, err
+			}
+
+			if !ok {
+				continue
+			}
+
+			parentTx, err := detailMsgTx(parent)
+			if err != nil {
+				return nil, err
+			}
+
+			stack = append(
+				stack, branchTx{tx: parentTx, detail: parent},
+			)
+		}
+	}
+
+	return outputs, nil
+}
+
+// detailMsgTx returns the wire transaction of a recorded transaction detail,
+// decoding it when the backend did not.
+func detailMsgTx(detail *db.TxDetailInfo) (*wire.MsgTx, error) {
+	if detail.MsgTx != nil {
+		return detail.MsgTx, nil
+	}
+
+	tx := &wire.MsgTx{}
+
+	err := tx.Deserialize(bytes.NewReader(detail.SerializedTx))
+	if err != nil {
+		return nil, fmt.Errorf("decode recorded tx %v: %w", detail.Hash,
+			err)
+	}
+
+	return tx, nil
+}
+
+// unminedTxDetail reads a recorded transaction that is still unmined and live.
+// It reports false when the store does not hold the transaction or it is
+// mined, replaced or failed.
+func (s *syncer) unminedTxDetail(ctx context.Context,
+	hash chainhash.Hash) (*db.TxDetailInfo, bool, error) {
+
+	detail, err := s.store.GetTxDetail(ctx, db.GetTxDetailQuery{
+		WalletID: s.walletID,
+		Txid:     hash,
+	})
+	if errors.Is(err, db.ErrTxNotFound) {
+		return nil, false, nil
+	}
+
+	if err != nil {
+		return nil, false, fmt.Errorf("read recorded tx %v: %w", hash,
+			err)
+	}
+
+	if detail.Block != nil || !db.IsUnminedStatus(detail.Status) {
+		return nil, false, nil
+	}
+
+	return detail, true, nil
+}
+
+// markLiveOutPoints records outpoints as registered on the active
+// subscription.
+func (s *syncer) markLiveOutPoints(outputs []chain.WatchedOutput) {
+	if s.liveOutPoints == nil {
+		s.liveOutPoints = make(
+			map[wire.OutPoint]struct{}, len(outputs),
+		)
+	}
+
+	for _, output := range outputs {
+		s.liveOutPoints[output.OutPoint] = struct{}{}
+	}
 }
 
 // watchAddress selects the first address in a stored watch script using the
@@ -1305,7 +1584,9 @@ func (s *syncer) applyStoreTxBatch(ctx context.Context,
 		s.txManager.notifyTx(ctx, tx.Tx.TxHash())
 	}
 
-	return nil
+	// The store now holds these unconfirmed claims, so watch their inputs
+	// for a confirmed competitor. A later watch set load covers them too.
+	return s.watchTxInputs(ctx, transactions)
 }
 
 // queueTxNotifications retains committed block tx hashes in drop-oldest FIFO
@@ -2020,7 +2301,13 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	// that were matched and fetched.
 	for i := range results {
 		res := &results[i]
-		block := blockMap[res.meta.Hash]
+
+		block, err := s.cfilterScanBlock(
+			scanState, blockMap, res.meta.Hash,
+		)
+		if err != nil {
+			return nil, err
+		}
 
 		// If block was not matched/fetched, skip processing.
 		if block == nil {
@@ -2059,6 +2346,36 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	}
 
 	return results, nil
+}
+
+// cfilterScanBlock returns the block a compact filter scan processes at hash:
+// the block its filter matched, or nil to skip it. No filter can select the
+// block that spends a watched outpoint without a script, so while one is
+// watched the block is fetched even when its filter did not match. Once a
+// processed block spends the outpoint, the scan stops watching it and goes
+// back to skipping unmatched blocks.
+func (s *syncer) cfilterScanBlock(scanState *RecoveryState,
+	blockMap map[chainhash.Hash]*wire.MsgBlock,
+	hash chainhash.Hash) (*wire.MsgBlock, error) {
+
+	block := blockMap[hash]
+	if block != nil || !scanState.watchesUnscripted() {
+		return block, nil
+	}
+
+	blocks, err := s.cfg.Chain.GetBlocks([]chainhash.Hash{hash})
+	if err != nil {
+		return nil, fmt.Errorf("get block: %w", err)
+	}
+
+	if len(blocks) != 1 {
+		return nil, fmt.Errorf("get block %v: got %d blocks", hash,
+			len(blocks))
+	}
+
+	blockMap[hash] = blocks[0]
+
+	return blocks[0], nil
 }
 
 // fetchAndFilterBlocks retrieves and processes a batch of blocks from the

@@ -358,9 +358,61 @@ ORDER BY a.id;
 -- One statement loads both collections from the same snapshot without a
 -- separate read transaction or second database round trip.
 -- The row kind separates the two collections without multiplying them; NULLs
--- occupy fields that do not apply. The outpoint arm uses the same eligibility
--- view as the recovery query and projects raw_tx so each output keeps its
--- on-chain script, including bare multisig credits.
+-- occupy fields that do not apply. The outpoint arm applies the same
+-- eligibility as the recovery query and projects raw_tx so each output keeps
+-- its on-chain script, including bare multisig credits.
+WITH RECURSIVE owned_branch (id) AS (
+    -- Seed with the eligible unmined rows the wallet owns: they create a
+    -- chain-synced credit or spend one.
+    SELECT t.id
+    FROM transactions AS t
+    INNER JOIN eligible_transactions AS eligible
+        ON t.wallet_id = eligible.wallet_id AND t.id = eligible.id
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        AND t.block_height IS NULL
+        AND (
+            EXISTS (
+                SELECT 1
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    u.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM tx_inputs AS claim
+                INNER JOIN transactions AS parent
+                    ON
+                        claim.wallet_id = parent.wallet_id
+                        AND claim.prev_tx_hash = parent.tx_hash
+                INNER JOIN utxos AS u
+                    ON
+                        parent.id = u.tx_id
+                        AND claim.prev_output_index = u.output_index
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    claim.wallet_id = t.wallet_id
+                    AND claim.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+        )
+    UNION
+    -- Add the recorded unmined ancestors whose outputs an owned row spends.
+    SELECT parent.id
+    FROM owned_branch AS child
+    INNER JOIN tx_inputs AS claim
+        ON claim.wallet_id = sqlc.arg('wallet_id') AND child.id = claim.tx_id
+    INNER JOIN transactions AS parent
+        ON
+            claim.wallet_id = parent.wallet_id
+            AND claim.prev_tx_hash = parent.tx_hash
+    WHERE parent.block_height IS NULL AND parent.tx_status IN (0, 1)
+)
+
 SELECT
     FALSE AS is_outpoint,
     a.script_pub_key,
@@ -377,8 +429,62 @@ UNION ALL
 SELECT
     TRUE AS is_outpoint,
     NULL::BYTEA AS script_pub_key,
-    tx_hash,
-    output_index,
-    raw_tx
-FROM outputs_to_watch
-WHERE wallet_id = sqlc.arg('wallet_id');
+    t.tx_hash,
+    u.output_index,
+    t.raw_tx
+FROM utxos AS u
+INNER JOIN transactions AS t ON u.tx_id = t.id
+LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+LEFT JOIN accounts AS acc ON da.account_id = acc.id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+    -- This is the outputs_to_watch eligibility without a second ancestry walk
+    -- per credit. An unmined tx that creates a credit is eligible exactly when
+    -- it is on owned_branch: the seed takes every such eligible row, and an
+    -- ancestor the recursive step adds is eligible because its ancestry is
+    -- part of an eligible descendant's. owned_branch is read twice, so it is
+    -- evaluated once and eligible_transactions is walked once per unmined row.
+    AND t.tx_status IN (0, 1)
+    AND (
+        t.block_height IS NOT NULL
+        OR t.id IN (SELECT branch.id FROM owned_branch AS branch)
+    )
+    -- Recovery still watches unconfirmed-spent credits; a current block ends it.
+    AND NOT EXISTS (
+        SELECT 1 FROM tx_inputs AS claim
+        INNER JOIN transactions AS spender
+            ON claim.wallet_id = spender.wallet_id AND claim.tx_id = spender.id
+        WHERE
+            claim.wallet_id = t.wallet_id
+            AND claim.prev_tx_hash = t.tx_hash
+            AND claim.prev_output_index = u.output_index
+            AND spender.block_height IS NOT NULL
+    )
+UNION ALL
+-- Foreign inputs of the owned branch are watched too, so a confirmed
+-- competitor that spends one is delivered and replaces the claimant. The
+-- branch holds the eligible unmined rows that create or spend a credit, plus
+-- their recorded unmined ancestors, all eligible by construction. A recorded
+-- competitor is not on it, so its own inputs are not watched and replacement
+-- hops with no wallet-adjacent input are not recorded in turn. Inputs that
+-- spend a wallet credit are left to the credit arm above.
+SELECT DISTINCT
+    TRUE AS is_outpoint,
+    NULL::BYTEA AS script_pub_key,
+    claim.prev_tx_hash AS tx_hash,
+    claim.prev_output_index AS output_index,
+    NULL::BYTEA AS raw_tx
+FROM owned_branch AS branch
+INNER JOIN tx_inputs AS claim
+    ON claim.wallet_id = sqlc.arg('wallet_id') AND branch.id = claim.tx_id
+WHERE
+    NOT EXISTS (
+        SELECT 1
+        FROM utxos AS u
+        INNER JOIN transactions AS parent ON u.tx_id = parent.id
+        WHERE
+            parent.wallet_id = claim.wallet_id
+            AND parent.tx_hash = claim.prev_tx_hash
+            AND u.output_index = claim.prev_output_index
+    );

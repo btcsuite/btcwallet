@@ -78,7 +78,15 @@ func (s *Store) CreateTx(ctx context.Context,
 	}
 
 	err = walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
-		return s.createTxWithTx(tx, txRec, req.Params)
+		err := s.createTxWithTx(tx, txRec, req.Params)
+		if err != nil {
+			return err
+		}
+
+		// createTxWithTx checked that the namespace exists.
+		return s.removeUnanchoredForeignTxns(
+			tx.ReadWriteBucket(wtxmgrNamespaceKey),
+		)
 	})
 	if err != nil {
 		return fmt.Errorf("kvdb.Store.CreateTx: %w", err)
@@ -517,7 +525,11 @@ func (s *Store) applyLegacyTxBatch(addrmgrNs walletdb.ReadWriteBucket,
 		}
 	}
 
-	return nil
+	if len(transactions) == 0 {
+		return nil
+	}
+
+	return s.removeUnanchoredForeignTxns(txmgrNs)
 }
 
 // resolveLegacyCreditCandidates promotes wallet-owned notification credit
@@ -1524,7 +1536,12 @@ func (s *Store) removeUnminedTxBranch(txid chainhash.Hash,
 			return err
 		}
 
-		return deleteLegacyTxStatus(ns, txid)
+		err = deleteLegacyTxStatus(ns, txid)
+		if err != nil {
+			return err
+		}
+
+		return s.removeUnanchoredForeignTxns(ns)
 	})
 }
 
@@ -1675,7 +1692,7 @@ func (s *Store) detachRewoundTxns(ns walletdb.ReadWriteBucket,
 		return fmt.Errorf("detach rewound txns: %w", err)
 	}
 
-	return nil
+	return s.removeUnanchoredForeignTxns(ns)
 }
 
 // rollbackTarget is the effective tx and sync-state target for one rollback
@@ -2690,8 +2707,11 @@ func (s *Store) disconnectBlockHistory(ns walletdb.ReadWriteBucket,
 	// Modern notifications come from committed batches, so only legacy
 	// callers need the returned spentness snapshots.
 	_, err = s.txStore.RollbackBlockHistory(ns, kept, removed)
+	if err != nil {
+		return err
+	}
 
-	return err
+	return s.removeUnanchoredForeignTxns(ns)
 }
 
 // disconnectedBlockMatches separates history applicability from manager-only

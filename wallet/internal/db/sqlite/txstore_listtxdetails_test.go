@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -22,13 +23,10 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 	// Arrange: Create one confirmed transaction plus two rows
 	// without confirming blocks, one still pending and one
 	// retained as failed history.
-	store, cleanup := newTestStore(t)
-	t.Cleanup(cleanup)
-
-	wallet, err := store.CreateWallet(
-		t.Context(), testWalletParams("wallet-list-tx-details-without-block"),
-	)
-	require.NoError(t, err)
+	//
+	// The store deletes unanchored foreign unmined rows, so both rows
+	// without blocks pay a wallet-owned script and record a credit.
+	store, walletID, pkScript := newOwnedOutputTestStore(t)
 
 	confirmedBlock := &db.Block{
 		Hash:      chainhash.Hash{90},
@@ -36,17 +34,19 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 		Timestamp: time.Unix(1710000790, 0),
 	}
 
-	err = store.execWrite(t.Context(), func(qtx *sqlc.Queries) error {
-		return ensureBlockExists(t.Context(), qtx, wallet.ID, confirmedBlock)
+	err := store.execWrite(t.Context(), func(qtx *sqlc.Queries) error {
+		return ensureBlockExists(
+			t.Context(), qtx, walletID, confirmedBlock,
+		)
 	})
 	require.NoError(t, err)
 
 	confirmedTx := newListTxDetailsTestTx(1, 7_000, 0x51)
-	unminedTx := newListTxDetailsTestTx(2, 8_000, 0x52)
-	failedTx := newListTxDetailsTestTx(3, 8_100, 0x53)
+	unminedTx := newOwnedOutputTestTx(2, 8_000, pkScript)
+	failedTx := newOwnedOutputTestTx(3, 8_100, pkScript)
 
 	err = store.CreateTx(t.Context(), db.CreateTxParams{
-		WalletID: wallet.ID,
+		WalletID: walletID,
 		Tx:       confirmedTx,
 		Received: time.Unix(1710000800, 0),
 		Block:    confirmedBlock,
@@ -55,18 +55,20 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 	require.NoError(t, err)
 
 	err = store.CreateTx(t.Context(), db.CreateTxParams{
-		WalletID: wallet.ID,
+		WalletID: walletID,
 		Tx:       unminedTx,
 		Received: time.Unix(1710000810, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
 	err = store.CreateTx(t.Context(), db.CreateTxParams{
-		WalletID: wallet.ID,
+		WalletID: walletID,
 		Tx:       failedTx,
 		Received: time.Unix(1710000815, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -75,7 +77,7 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 
 		meta, err := qtx.GetTransactionMetaByHash(
 			t.Context(), sqlc.GetTransactionMetaByHashParams{
-				WalletID: int64(wallet.ID),
+				WalletID: int64(walletID),
 				TxHash:   failedHash[:],
 			},
 		)
@@ -86,7 +88,7 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 		_, err = qtx.UpdateTransactionStatusByIDs(
 			t.Context(), sqlc.UpdateTransactionStatusByIDsParams{
 				Status:   int64(db.TxStatusFailed),
-				WalletID: int64(wallet.ID),
+				WalletID: int64(walletID),
 				TxIds:    []int64{meta.ID},
 			},
 		)
@@ -97,7 +99,7 @@ func TestListTxDetailsReturnsRowsWithoutBlock(t *testing.T) {
 
 	// Act: Query the wallet tx-reader unmined range through the detail path.
 	details, err := store.ListTxDetails(t.Context(), db.ListTxDetailsQuery{
-		WalletID:    wallet.ID,
+		WalletID:    walletID,
 		StartHeight: -1,
 		EndHeight:   -1,
 	})

@@ -3,6 +3,7 @@
 package itest
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -470,8 +471,25 @@ func TestCreateTxValidatesParentWithoutCredit(t *testing.T) {
 	)
 	parent := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{
+			{Value: 5000, PkScript: []byte{0x51}},
+			{Value: 5000, PkScript: []byte{0x51}},
+		},
 	)
+
+	// Arrange: The store deletes unanchored foreign unmined rows, so an
+	// owned sibling, recorded first, spends the parent's second output.
+	// That keeps the credit-less parent on the owned branch until it is
+	// marked Failed.
+	anchor := newRegularTx(
+		[]wire.OutPoint{{Hash: parent.TxHash(), Index: 1}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 4000)},
+	)
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID, Tx: anchor, Status: db.TxStatusPending,
+		Received: time.Unix(1, 0),
+		Credits:  map[uint32]address.Address{0: nil},
+	}))
 	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
 		WalletID: walletID, Tx: parent, Status: db.TxStatusPending,
 		Received: time.Unix(1, 0),
@@ -618,9 +636,11 @@ func TestCreateTxSkipsDuplicateTx(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-create-tx-duplicate")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 5000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -628,6 +648,7 @@ func TestCreateTxSkipsDuplicateTx(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000580, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -636,6 +657,7 @@ func TestCreateTxSkipsDuplicateTx(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000590, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -984,15 +1006,18 @@ func TestCreateTxConfirmedWinnerInvalidatesConflictBranch(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// The store deletes unanchored foreign unmined rows, so the grandchild
+	// of the foreign child pays an owned output.
 	grandchild := newRegularTx(
 		[]wire.OutPoint{{Hash: firstChild.TxHash(), Index: 0}},
-		[]*wire.TxOut{{Value: 3000, PkScript: []byte{0x52}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 3000)},
 	)
 	err = store.CreateTx(t.Context(), db.CreateTxParams{
 		WalletID: walletID,
 		Tx:       grandchild,
 		Received: time.Unix(1710001520, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1061,9 +1086,11 @@ func TestGetTxReturnsStoredPendingTx(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-get-tx")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 5000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1071,6 +1098,7 @@ func TestGetTxReturnsStoredPendingTx(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000600, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 		Label:    "pending-note",
 	})
 	require.NoError(t, err)
@@ -1136,9 +1164,11 @@ func TestUpdateTxRequiresExistingConfirmedBlock(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-confirmed-tx-missing-block")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 5000)},
 	)
 	block := db.Block{
 		Hash:      RandomHash(),
@@ -1151,6 +1181,7 @@ func TestUpdateTxRequiresExistingConfirmedBlock(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000570, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1198,9 +1229,11 @@ func TestUpdateTxRejectsMismatchedConfirmedBlock(t *testing.T) {
 	walletID := newWallet(t, store, "wallet-update-tx-block-mismatch")
 	queries := store.Queries()
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 5000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1208,6 +1241,7 @@ func TestUpdateTxRejectsMismatchedConfirmedBlock(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000550, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1255,9 +1289,11 @@ func TestUpdateTxUpdatesStoredLabel(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-update-tx-label")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 5000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 5000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1265,6 +1301,7 @@ func TestUpdateTxUpdatesStoredLabel(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000700, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 		Label:    "old-label",
 	})
 	require.NoError(t, err)
@@ -1309,9 +1346,11 @@ func TestUpdateTxConfirmsStoredPendingTx(t *testing.T) {
 	walletID := newWallet(t, store, "wallet-update-tx-confirm")
 	queries := store.Queries()
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 6000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 6000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1319,6 +1358,7 @@ func TestUpdateTxConfirmsStoredPendingTx(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000710, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1394,9 +1434,11 @@ func TestUpdateTxRejectsEmptyPatch(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-update-empty-patch")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 6000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 6000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1404,6 +1446,7 @@ func TestUpdateTxRejectsEmptyPatch(t *testing.T) {
 		Tx:       tx,
 		Received: time.Unix(1710000720, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1440,17 +1483,19 @@ func TestListTxnsReturnsRowsWithoutBlock(t *testing.T) {
 	queries := store.Queries()
 
 	confirmedBlock := CreateBlockFixture(t, queries, walletID, 200)
+	// The store deletes unanchored foreign unmined rows, so every
+	// transaction, each unmined when first recorded, pays an owned output.
 	confirmedTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 7000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 7000)},
 	)
 	unminedTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 8000, PkScript: []byte{0x52}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 8000)},
 	)
 	failedTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 8100, PkScript: []byte{0x53}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 8100)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1458,6 +1503,7 @@ func TestListTxnsReturnsRowsWithoutBlock(t *testing.T) {
 		Tx:       confirmedTx,
 		Received: time.Unix(1710000800, 0),
 		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 	err = store.UpdateTx(t.Context(), db.UpdateTxParams{
@@ -1475,6 +1521,7 @@ func TestListTxnsReturnsRowsWithoutBlock(t *testing.T) {
 		Tx:       unminedTx,
 		Received: time.Unix(1710000810, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -1483,6 +1530,7 @@ func TestListTxnsReturnsRowsWithoutBlock(t *testing.T) {
 		Tx:       failedTx,
 		Received: time.Unix(1710000815, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 	setTxStatus(t, store, walletID, failedTx.TxHash(), db.TxStatusFailed)
@@ -1532,17 +1580,19 @@ func TestListTxnsReturnsConfirmedTxsByHeightRange(t *testing.T) {
 	blockOne := CreateBlockFixture(t, queries, walletID, 210)
 	blockTwo := CreateBlockFixture(t, queries, walletID, 211)
 
+	// The store deletes unanchored foreign unmined rows, so every
+	// transaction, each unmined when first recorded, pays an owned output.
 	txOne := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 9000, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 9000)},
 	)
 	txTwo := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 10000, PkScript: []byte{0x52}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 10000)},
 	)
 	unminedTx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 11000, PkScript: []byte{0x53}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 11000)},
 	)
 
 	err := store.CreateTx(t.Context(), db.CreateTxParams{
@@ -1550,6 +1600,7 @@ func TestListTxnsReturnsConfirmedTxsByHeightRange(t *testing.T) {
 		Tx:       txOne,
 		Received: time.Unix(1710000900, 0),
 		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 	err = store.UpdateTx(t.Context(), db.UpdateTxParams{
@@ -1567,6 +1618,7 @@ func TestListTxnsReturnsConfirmedTxsByHeightRange(t *testing.T) {
 		Tx:       txTwo,
 		Received: time.Unix(1710000910, 0),
 		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 	err = store.UpdateTx(t.Context(), db.UpdateTxParams{
@@ -1584,6 +1636,7 @@ func TestListTxnsReturnsConfirmedTxsByHeightRange(t *testing.T) {
 		Tx:       unminedTx,
 		Received: time.Unix(1710000920, 0),
 		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
 
@@ -2278,9 +2331,17 @@ func TestRewindWalletLeavesOtherWalletState(t *testing.T) {
 		Timestamp: time.Unix(1710006110, 0),
 	}
 
+	// Pay wallet A's own address, so the rewind keeps txA as unmined
+	// history. A rewound tx that neither creates nor spends a credit is
+	// deleted instead, since the watch set cannot see it confirm again.
+	createDerivedAccount(t, store, walletA, db.KeyScopeBIP0084, "default")
+	addrA := newDerivedAddress(
+		t, store, walletA, db.KeyScopeBIP0084, "default", false,
+	)
+
 	txA := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 1000}},
+		[]*wire.TxOut{{Value: 1000, PkScript: addrA.ScriptPubKey}},
 	)
 	txB := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
@@ -2295,6 +2356,7 @@ func TestRewindWalletLeavesOtherWalletState(t *testing.T) {
 			Received: time.Unix(1710006120, 0),
 			Block:    &tipBlock,
 			Status:   db.TxStatusPublished,
+			Credits:  map[uint32]address.Address{0: nil},
 		}},
 		SyncedTo: &tipBlock,
 	})
@@ -4248,24 +4310,34 @@ func TestListOutputsToWatchBareMultisigUsesOutputScript(t *testing.T) {
 
 	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 	require.NoError(t, err)
-	require.Len(t, utxos, 1)
+
+	// The unmined funding transaction's foreign input is watched beside
+	// the credit, so index the result by outpoint.
+	scripts := make(map[wire.OutPoint][]byte, len(utxos))
+	for _, utxo := range utxos {
+		scripts[utxo.OutPoint] = utxo.PkScript
+	}
+
+	require.Len(t, scripts, 2)
 
 	outPoint := wire.OutPoint{Hash: tx.TxHash(), Index: 0}
-	require.Equal(t, outPoint, utxos[0].OutPoint)
+	require.Contains(t, scripts, tx.TxIn[0].PreviousOutPoint)
+	require.Contains(t, scripts, outPoint)
 
 	// The watch script must be the on-chain multisig output script, not the
 	// member address's own script that the UTXO row resolves to.
-	require.Equal(t, multiSigScript, utxos[0].PkScript)
-	require.NotEqual(t, memberScript, utxos[0].PkScript)
+	require.Equal(t, multiSigScript, scripts[outPoint])
+	require.NotEqual(t, memberScript, scripts[outPoint])
 
 	// LoadWatchSet must return the same on-chain multisig output script so
-	// live Neutrino spend watches match compact block filters.
+	// live Neutrino spend watches match compact block filters, beside the
+	// unmined transaction's scriptless foreign input.
 	watches, err := store.LoadWatchSet(t.Context(), walletID)
 	require.NoError(t, err)
-	require.Equal(t, []db.WatchedOutput{{
-		OutPoint: outPoint,
-		PkScript: multiSigScript,
-	}}, watches.Outputs)
+	require.ElementsMatch(t, []db.WatchedOutput{
+		{OutPoint: outPoint, PkScript: multiSigScript},
+		{OutPoint: tx.TxIn[0].PreviousOutPoint},
+	}, watches.Outputs)
 }
 
 // TestListOutputsToWatchExcludesNoChainSync verifies recovery keeps eligible
@@ -4324,11 +4396,15 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		Hash: tx.TxHash(), Index: 1,
 	}))
 
-	// Both reads should retain only the first credit. The combined read
-	// also returns that credit's address script.
+	// Both reads should retain only the first credit, beside the unmined
+	// transaction's foreign input. The combined read also returns that
+	// credit's address script.
 	expectedPoint := wire.OutPoint{
 		Hash:  tx.TxHash(),
 		Index: 0,
+	}
+	expectedPoints := []wire.OutPoint{
+		expectedPoint, tx.TxIn[0].PreviousOutPoint,
 	}
 
 	t.Run("ListOutputsToWatch", func(t *testing.T) {
@@ -4336,9 +4412,14 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
 		require.NoError(t, err)
 
-		// Assert: The recovery list retains only the eligible credit.
-		require.Len(t, utxos, 1)
-		require.Equal(t, expectedPoint, utxos[0].OutPoint)
+		// Assert: The recovery list retains only the eligible credit
+		// and the foreign input.
+		points := make([]wire.OutPoint, 0, len(utxos))
+		for _, utxo := range utxos {
+			points = append(points, utxo.OutPoint)
+		}
+
+		require.ElementsMatch(t, expectedPoints, points)
 	})
 
 	t.Run("LoadWatchSet", func(t *testing.T) {
@@ -4351,11 +4432,63 @@ func TestListOutputsToWatchExcludesNoChainSync(t *testing.T) {
 		// survive the combined read, and the outpoint carries the
 		// script it pays so Neutrino can watch its spend.
 		require.Equal(t, [][]byte{outputs[0].PkScript}, watches.AddressScripts)
-		require.Equal(t, []db.WatchedOutput{{
-			OutPoint: expectedPoint,
-			PkScript: outputs[0].PkScript,
-		}}, watches.Outputs)
+		require.ElementsMatch(t, []db.WatchedOutput{
+			{OutPoint: expectedPoint, PkScript: outputs[0].PkScript},
+			{OutPoint: tx.TxIn[0].PreviousOutPoint},
+		}, watches.Outputs)
 	})
+}
+
+// TestWatchReadsExcludeNoChainSyncOnlyForeignInput verifies that an unmined tx
+// credited exclusively to a NoChainSync account does not seed the owned branch
+// or leak its foreign inputs into LoadWatchSet or ListOutputsToWatch.
+func TestWatchReadsExcludeNoChainSyncOnlyForeignInput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create only a NoChainSync account and record an unmined tx
+	// spending a foreign outpoint and crediting that excluded account.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-watch-no-chain-sync-only")
+
+	_, err := store.CreateDerivedAccount(
+		t.Context(), db.CreateDerivedAccountParams{
+			WalletID:    walletID,
+			Scope:       db.KeyScopeBIP0084,
+			Name:        "excluded",
+			NoChainSync: true,
+		}, SpendableDeriveFn(),
+	)
+	require.NoError(t, err)
+
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "excluded", false,
+	)
+
+	tx := newRegularTx(
+		[]wire.OutPoint{randomOutPoint()},
+		[]*wire.TxOut{wire.NewTxOut(5000, addr.ScriptPubKey)},
+	)
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       tx,
+		Received: time.Unix(1710004500, 0),
+		Status:   db.TxStatusPublished,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	// Act: Read both the live watch set and the recovery outputs list.
+	watches, err := store.LoadWatchSet(t.Context(), walletID)
+	require.NoError(t, err)
+
+	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
+	require.NoError(t, err)
+
+	// Assert: Neither watch read includes the opted-out credit or its
+	// foreign input.
+	require.Empty(t, watches.AddressScripts)
+	require.Empty(t, watches.Outputs)
+	require.Empty(t, utxos)
 }
 
 // TestLoadWatchSetExcludesIneligibleOutputs verifies that a confirmed
@@ -4395,18 +4528,12 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 	// Give the descendant a wallet credit before marking its ancestor
 	// failed. Changing only the ancestor isolates persisted eligibility
 	// from the cascading invalidation performed by transaction writes.
+	// The store deletes unanchored foreign unmined rows, so the owned
+	// child is recorded first to keep the credit-less ancestor anchored.
 	ancestor := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
 		[]*wire.TxOut{wire.NewTxOut(7_000, []byte{txscript.OP_TRUE})},
 	)
-	err = store.CreateTx(t.Context(), db.CreateTxParams{
-		WalletID: walletID,
-		Tx:       ancestor,
-		Received: received,
-		Status:   db.TxStatusPublished,
-	})
-	require.NoError(t, err)
-
 	child := newRegularTx(
 		[]wire.OutPoint{{Hash: ancestor.TxHash(), Index: 0}},
 		[]*wire.TxOut{wire.NewTxOut(6_000, credit.PkScript)},
@@ -4419,7 +4546,29 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 		Credits:  map[uint32]address.Address{0: nil},
 	})
 	require.NoError(t, err)
+
+	err = store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       ancestor,
+		Received: received,
+		Status:   db.TxStatusPublished,
+	})
+	require.NoError(t, err)
 	setTxStatus(t, store, walletID, ancestor.TxHash(), db.TxStatusFailed)
+
+	// The fixture's funding transaction is still unmined, so its foreign
+	// input stays watched. The failed ancestor and its ineligible child are
+	// not live claimants, so neither of their inputs is watched.
+	fundingInfo, err := store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: walletID,
+		Txid:     funding[0].Hash,
+	})
+	require.NoError(t, err)
+
+	var fundingTx wire.MsgTx
+
+	err = fundingTx.Deserialize(bytes.NewReader(fundingInfo.SerializedTx))
+	require.NoError(t, err)
 
 	// Act: Read the combined watch set after both exclusions are persisted.
 	watches, err := store.LoadWatchSet(t.Context(), walletID)
@@ -4427,9 +4576,25 @@ func TestLoadWatchSetExcludesIneligibleOutputs(t *testing.T) {
 
 	// Assert: The exact result detects either unexpected outpoint and also
 	// ensures that the eligible sibling credit stays watched.
-	require.Len(t, watches.Outputs, 1)
-	require.Equal(t, funding[0], watches.Outputs[0].OutPoint)
-	require.NotEmpty(t, watches.Outputs[0].PkScript)
+	require.ElementsMatch(t, []db.WatchedOutput{
+		{OutPoint: funding[0], PkScript: credit.PkScript},
+		{OutPoint: fundingTx.TxIn[0].PreviousOutPoint},
+	}, watches.Outputs)
+
+	// Assert: The recovery read applies the same credit eligibility. Its
+	// credit arm filters unmined creators separately from LoadWatchSet, so
+	// check it directly for the ineligible child and the eligible sibling.
+	utxos, err := store.ListOutputsToWatch(t.Context(), walletID)
+	require.NoError(t, err)
+
+	recoveryPoints := make([]wire.OutPoint, 0, len(utxos))
+	for _, utxo := range utxos {
+		recoveryPoints = append(recoveryPoints, utxo.OutPoint)
+	}
+
+	childPoint := wire.OutPoint{Hash: child.TxHash(), Index: 0}
+	require.NotContains(t, recoveryPoints, childPoint)
+	require.Contains(t, recoveryPoints, funding[0])
 }
 
 // TestApplyTxBatchChildBeforeParent checks that caller order does not change
@@ -4706,7 +4871,23 @@ func TestApplyTxBatchIgnoresTerminalEcho(t *testing.T) {
 		Status:   db.TxStatusPending,
 	}
 
-	err := store.CreateTx(t.Context(), params)
+	// The store deletes unanchored foreign unmined rows, so an owned
+	// child, recorded first, spends the credit-less row to keep it on the
+	// owned branch until it is marked Failed.
+	anchor := newRegularTx(
+		[]wire.OutPoint{{Hash: tx.TxHash(), Index: 0}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 6000)},
+	)
+	err := store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: walletID,
+		Tx:       anchor,
+		Received: time.Unix(1710000155, 0),
+		Status:   db.TxStatusPending,
+		Credits:  map[uint32]address.Address{0: nil},
+	})
+	require.NoError(t, err)
+
+	err = store.CreateTx(t.Context(), params)
 	require.NoError(t, err)
 	setTxStatus(t, store, walletID, tx.TxHash(), db.TxStatusFailed)
 
@@ -4974,9 +5155,11 @@ func TestApplyTxBatchPromotesPendingDuplicate(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "wallet-apply-tx-batch-publish-dupe")
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 7000, PkScript: RandomBytes(22)}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 7000)},
 	)
 
 	const originalLabel = "original"
@@ -4989,6 +5172,7 @@ func TestApplyTxBatchPromotesPendingDuplicate(t *testing.T) {
 			Received: time.Unix(1710000165, 0),
 			Status:   db.TxStatusPending,
 			Label:    originalLabel,
+			Credits:  map[uint32]address.Address{0: nil},
 		}},
 	})
 	require.NoError(t, err)
@@ -5001,6 +5185,7 @@ func TestApplyTxBatchPromotesPendingDuplicate(t *testing.T) {
 			Received: time.Unix(1710000166, 0),
 			Status:   db.TxStatusPublished,
 			Label:    "ignored",
+			Credits:  map[uint32]address.Address{0: nil},
 		}},
 	})
 	require.NoError(t, err)
@@ -5133,9 +5318,11 @@ func TestApplyTxBatchRejectsDuplicateLabelMismatch(t *testing.T) {
 	walletName := "wallet-apply-tx-batch-duplicate-label"
 	walletID := newWallet(t, store, walletName)
 
+	// The store deletes unanchored foreign unmined rows, so the
+	// transaction pays an owned output.
 	tx := newRegularTx(
 		[]wire.OutPoint{randomOutPoint()},
-		[]*wire.TxOut{{Value: 7000, PkScript: RandomBytes(22)}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 7000)},
 	)
 
 	err := store.ApplyTxBatch(t.Context(), db.TxBatchParams{
@@ -5146,6 +5333,7 @@ func TestApplyTxBatchRejectsDuplicateLabelMismatch(t *testing.T) {
 			Received: time.Unix(1710000165, 0),
 			Status:   db.TxStatusPending,
 			Label:    "original",
+			Credits:  map[uint32]address.Address{0: nil},
 		}},
 	})
 	require.NoError(t, err)
@@ -5159,6 +5347,7 @@ func TestApplyTxBatchRejectsDuplicateLabelMismatch(t *testing.T) {
 			Received: time.Unix(1710000166, 0),
 			Status:   db.TxStatusPending,
 			Label:    "mutated",
+			Credits:  map[uint32]address.Address{0: nil},
 		}},
 		SyncedTo: &block,
 	})
@@ -6260,20 +6449,28 @@ func TestUpdateTxRejectsCompetingConfirmation(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "state-claim-guard")
 	input := randomOutPoint()
+
+	// The store deletes unanchored foreign unmined rows, so A pays an
+	// owned output. B stays credit-less and is anchored as A's competitor.
 	a := newRegularTx(
 		[]wire.OutPoint{input}, []*wire.TxOut{
-			{Value: 6000, PkScript: []byte{0x51}},
+			ownedOutput(t, store, walletID, 6000),
 		},
 	)
 	b := a.Copy()
 	b.TxOut[0].Value = 5000
+	b.TxOut[0].PkScript = []byte{0x51}
 
+	credits := map[chainhash.Hash]map[uint32]address.Address{
+		a.TxHash(): {0: nil},
+	}
 	for _, tx := range []*wire.MsgTx{a, b} {
 		require.NoError(
 			t, store.CreateTx(
 				t.Context(), db.CreateTxParams{
 					WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
 					Status: db.TxStatusPending, Label: "original",
+					Credits: credits[tx.TxHash()],
 				},
 			),
 		)
@@ -6318,23 +6515,27 @@ func TestUpdateTxConfirmsSiblingOutputSpend(t *testing.T) {
 	store := NewTestStore(t)
 	walletID := newWallet(t, store, "state-sibling-output")
 	parent := RandomHash()
+
+	// The store deletes unanchored foreign unmined rows, so both spends
+	// pay owned outputs.
 	a := newRegularTx(
 		[]wire.OutPoint{{Hash: parent, Index: 0}}, []*wire.TxOut{
-			{Value: 6000, PkScript: []byte{0x51}},
+			ownedOutput(t, store, walletID, 6000),
 		},
 	)
 	b := newRegularTx(
 		[]wire.OutPoint{{Hash: parent, Index: 1}}, []*wire.TxOut{
-			{Value: 5000, PkScript: []byte{0x52}},
+			ownedOutput(t, store, walletID, 5000),
 		},
 	)
 
+	credit := map[uint32]address.Address{0: nil}
 	for _, tx := range []*wire.MsgTx{a, b} {
 		require.NoError(
 			t, store.CreateTx(
 				t.Context(), db.CreateTxParams{
 					WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
-					Status: db.TxStatusPending,
+					Status: db.TxStatusPending, Credits: credit,
 				},
 			),
 		)
@@ -6577,17 +6778,24 @@ func TestCreateTxConfirmsRetainedFailed(t *testing.T) {
 	)
 	childInput := wire.OutPoint{Hash: a.TxHash(), Index: 0}
 
+	// The store deletes unanchored foreign unmined rows, so the child of
+	// the foreign output pays an owned output.
 	child := newRegularTx(
 		[]wire.OutPoint{childInput}, []*wire.TxOut{
-			{Value: 4000, PkScript: []byte{0x51}},
+			ownedOutput(t, store, walletID, 4000),
 		},
 	)
+	credits := map[chainhash.Hash]map[uint32]address.Address{
+		child.TxHash(): {0: nil},
+	}
+
 	for _, tx := range []*wire.MsgTx{a, child} {
 		require.NoError(
 			t, store.CreateTx(
 				t.Context(), db.CreateTxParams{
 					WalletID: walletID, Tx: tx, Received: time.Unix(1, 0),
-					Status: db.TxStatusPending,
+					Status:  db.TxStatusPending,
+					Credits: credits[tx.TxHash()],
 				},
 			),
 		)
