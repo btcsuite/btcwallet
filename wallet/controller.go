@@ -38,8 +38,10 @@ var (
 	// errWalletAlreadyStarted reports a repeated private start attempt.
 	errWalletAlreadyStarted = errors.New("wallet already started")
 
-	// ErrStateChanged is returned when the wallet state changes
-	// unexpectedly during an operation, such as a rescan setup.
+	// ErrStateChanged is returned when the wallet or chain state changes
+	// unexpectedly during an operation, such as a rescan setup or a block
+	// disconnect that invalidates an in-flight sync batch. The sync loop
+	// restarts on it without growing its retry backoff.
 	ErrStateChanged = errors.New("wallet state changed unexpectedly")
 )
 
@@ -309,17 +311,42 @@ func (w *Wallet) runSyncLoop() {
 			return
 		}
 
-		log.Errorf("Chain sync loop exited with error: %v", err)
-
 		var shouldContinue bool
 
-		backoff, shouldContinue = w.waitForBackoff(
-			startTime, backoff, time.After,
-		)
+		backoff, shouldContinue = w.waitToRestart(err, startTime, backoff)
 		if !shouldContinue {
 			return
 		}
 	}
+}
+
+// waitToRestart waits before the sync loop restarts the syncer after it exited
+// with err, and returns the backoff for the next failure. A chain state
+// change, such as a reorg seen mid-batch, is an expected restart rather than a
+// backend failure, so it leaves the backoff unchanged and routine reorgs
+// cannot push the next catch-up out by minutes. The backend answered every
+// read that proved the change, so a real outage still takes the exponential
+// backoff. It returns false if the wallet is shutting down.
+func (w *Wallet) waitToRestart(err error, startTime time.Time,
+	backoff time.Duration) (time.Duration, bool) {
+
+	if errors.Is(err, ErrStateChanged) {
+		log.Infof("Chain changed during sync, restarting: %v", err)
+
+		// A stable run still clears backoff left by older failures,
+		// as it would for a run that ended in a backend error.
+		if time.Since(startTime) > stableRunTime {
+			backoff = w.initialSyncBackoff()
+		}
+
+		return backoff, w.waitForStateChangeRestart(
+			startTime, time.After,
+		)
+	}
+
+	log.Errorf("Chain sync loop exited with error: %v", err)
+
+	return w.waitForBackoff(startTime, backoff, time.After)
 }
 
 // initialSyncBackoff returns the Wallet-local retry policy, preserving the
@@ -356,6 +383,30 @@ func (w *Wallet) waitForBackoff(startTime time.Time, backoff time.Duration,
 
 	case <-timerFn(backoff):
 		return min(backoff*backoffMultiplier, maxBackoff), true
+	}
+}
+
+// waitForStateChangeRestart delays a restart after a chain state change only
+// as long as needed to start at most one syncer run per initial retry
+// interval. A run that already lasted that long restarts at once, which is the
+// common case of a reorg arriving while the wallet is synced. The delay never
+// grows, but it bounds the restart rate even if a backend kept reporting
+// inconsistent tips. It returns false if the wallet is shutting down.
+func (w *Wallet) waitForStateChangeRestart(startTime time.Time,
+	timerFn func(time.Duration) <-chan time.Time) bool {
+
+	wait := w.initialSyncBackoff() - time.Since(startTime)
+	if wait <= 0 {
+		return true
+	}
+
+	select {
+	case <-w.lifetimeCtx.Done():
+		log.Debug("Restart delay interrupted by wallet shutdown")
+		return false
+
+	case <-timerFn(wait):
+		return true
 	}
 }
 

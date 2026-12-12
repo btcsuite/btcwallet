@@ -3019,8 +3019,8 @@ func (s *syncer) checkForRollbackBeforeCommit(ctx context.Context) (
 
 		// Rollback has completed, invalidating this batch's fetched
 		// history. ErrStateChanged makes targeted scans reload and
-		// refetch their range; normal catch-up restarts through its
-		// existing retry/backoff loop.
+		// refetch their range; normal catch-up exits the syncer, and
+		// the sync loop restarts it without growing its backoff.
 		return chain.Event{}, ErrStateChanged
 
 	default:
@@ -3788,8 +3788,8 @@ func (s *syncer) findDisconnectFork(ctx context.Context,
 			// already have discarded headers from the abandoned branch.
 			hash, err := s.cfg.Chain.GetBlockHash(int64(h))
 			if err != nil {
-				return waddrmgr.BlockStamp{}, fmt.Errorf(
-					"disconnect fork hash: %w", err,
+				return waddrmgr.BlockStamp{}, s.classifyForkHashErr(
+					h, err,
 				)
 			}
 
@@ -3802,6 +3802,23 @@ func (s *syncer) findDisconnectFork(ctx context.Context,
 	}
 
 	return waddrmgr.BlockStamp{Height: -1}, nil
+}
+
+// classifyForkHashErr wraps a failed fork hash lookup at height. A backend
+// mid-reorg can briefly serve a tip below a height it reported moments ago,
+// so the lookup fails as out of range. The error is marked as ErrStateChanged
+// only when a fresh tip read succeeds and proves the chain is now shorter than
+// height. Any other failure, including a backend that is down, stays a plain
+// error so the sync loop keeps its backoff.
+func (s *syncer) classifyForkHashErr(height uint32, lookupErr error) error {
+	_, tipHeight, err := s.cfg.Chain.GetBestBlock()
+	if err == nil && int64(tipHeight) < int64(height) {
+		return fmt.Errorf("disconnect fork hash at %d above chain tip "+
+			"%d: %w: %w", height, tipHeight, lookupErr,
+			ErrStateChanged)
+	}
+
+	return fmt.Errorf("disconnect fork hash: %w", lookupErr)
 }
 
 // resolveDisconnectFork restores the already-proven matching block's stamp.
@@ -3902,7 +3919,8 @@ func (s *syncer) verifyDisconnectAncestry(ctx context.Context,
 	// The last parent identifies the lowest block without fetching a
 	// redundant header. A different destination invalidates the whole proof.
 	if fork.Height >= 0 && parent != fork.Hash {
-		return fmt.Errorf("disconnect fork %d changed", fork.Height)
+		return fmt.Errorf("disconnect fork %d changed: %w", fork.Height,
+			ErrStateChanged)
 	}
 
 	if _, needed := canonical[lowest]; needed {
@@ -3918,7 +3936,8 @@ func (s *syncer) verifyDisconnectAncestry(ctx context.Context,
 
 	if tipHeight != source.Height || *tipHash != source.Hash {
 		return fmt.Errorf("disconnect source tip changed from %s at %d "+
-			"to %s at %d", source.Hash, source.Height, tipHash, tipHeight)
+			"to %s at %d: %w", source.Hash, source.Height, tipHash,
+			tipHeight, ErrStateChanged)
 	}
 
 	return nil
@@ -3961,7 +3980,8 @@ func (s *syncer) readDisconnectWindow(ctx context.Context, low, high uint32,
 	for i := len(hashes) - 1; i >= 0; i-- {
 		if hashes[i] != parent {
 			return parent, fmt.Errorf(
-				"disconnect ancestry changed at %d", high,
+				"disconnect ancestry changed at %d: %w", high,
+				ErrStateChanged,
 			)
 		}
 
