@@ -9611,6 +9611,93 @@ func TestFindDisconnectForkDenseRanges(t *testing.T) {
 	require.Equal(t, fork, found)
 }
 
+// TestFindDisconnectForkHashLookupFailure checks how a failed fork hash
+// lookup is classified. A btcd reorg can briefly shorten the chain below a
+// height read moments earlier, which is a chain state change the sync loop
+// restarts on at once. A failure the fresh tip cannot explain, or a backend
+// that cannot answer at all, must stay a plain error that keeps the backoff.
+func TestFindDisconnectForkHashLookupFailure(t *testing.T) {
+	t.Parallel()
+
+	lookupErr := errors.New("block number out of range")
+	tipErr := errors.New("connection refused")
+
+	tests := []struct {
+		name      string
+		tipHeight int32
+		tipErr    error
+		changed   bool
+	}{
+		{
+			name:      "chain shortened below lookup",
+			tipHeight: 4,
+			changed:   true,
+		},
+		{
+			name:      "chain still covers lookup",
+			tipHeight: 5,
+		},
+		{
+			name:   "tip read fails",
+			tipErr: tipErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: The wallet retains height five, whose hash
+			// lookup fails, followed by one fresh tip read.
+			store := &walletmock.Store{}
+			client := &bwmock.Chain{}
+			t.Cleanup(func() {
+				store.AssertExpectations(t)
+				client.AssertExpectations(t)
+			})
+
+			s := newTestSyncer(
+				Config{Chain: client}, nil, nil, nil, store, 7,
+			)
+
+			blocks := make([]db.Block, 0, 6)
+			for height := range uint32(6) {
+				blocks = append(blocks, db.Block{
+					Height: height,
+					Hash:   chainhash.Hash{byte(height)},
+				})
+			}
+
+			store.On("ListSyncedBlocks", mock.Anything,
+				db.ListSyncedBlocksQuery{
+					WalletID:    7,
+					StartHeight: 0,
+					EndHeight:   5,
+				}).Return(blocks, nil).Once()
+			client.On("GetBlockHash", int64(5)).
+				Return((*chainhash.Hash)(nil), lookupErr).Once()
+			client.On("GetBestBlock").Return(
+				&chainhash.Hash{9}, tc.tipHeight, tc.tipErr,
+			).Once()
+
+			// Act: Search for the fork from height five.
+			_, err := s.findDisconnectFork(
+				t.Context(), 5, 6, waddrmgr.BlockStamp{Height: 6},
+			)
+
+			// Assert: The lookup error is always kept, and only a
+			// proven shorter chain marks a state change.
+			require.ErrorIs(t, err, lookupErr)
+
+			if tc.changed {
+				require.ErrorIs(t, err, ErrStateChanged)
+			} else {
+				require.NotErrorIs(t, err, ErrStateChanged)
+			}
+		})
+	}
+}
+
 // TestFindDisconnectForkGappedRanges bounds singleton fallback to each failed
 // window while retaining the ancestor immediately below the first window.
 func TestFindDisconnectForkGappedRanges(t *testing.T) {
@@ -9932,6 +10019,7 @@ func TestSyncerRejectsMismatchedDisconnectFork(t *testing.T) {
 	// Assert that the fork mismatch stops evidence collection before the
 	// final tip recheck. The chain mock expects only the header window.
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrStateChanged)
 }
 
 // TestSyncerReadsOwnedSyncedBlocks verifies that syncedBlockHashes reads
@@ -10303,6 +10391,7 @@ func TestSyncerRejectsChangedDisconnectProof(t *testing.T) {
 
 	// Assert: The tip change rejects the proof and leaves history intact.
 	require.ErrorContains(t, err, "disconnect source tip changed")
+	require.ErrorIs(t, err, ErrStateChanged)
 	checkRetainedProofHistory(t, s, event.Hash, reward, spend)
 }
 
@@ -10329,6 +10418,7 @@ func TestSyncerRejectsBrokenDisconnectAncestry(t *testing.T) {
 
 	// Assert: The broken link rejects the proof before any write.
 	require.ErrorContains(t, err, "disconnect ancestry changed")
+	require.ErrorIs(t, err, ErrStateChanged)
 	checkRetainedProofHistory(t, s, event.Hash, reward, spend)
 }
 
