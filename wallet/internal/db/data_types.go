@@ -1641,6 +1641,20 @@ type GetUtxoQuery struct {
 	OutPoint wire.OutPoint
 }
 
+// GetUtxosQuery contains the parameters for querying several UTXOs from one
+// view of the UTXO set.
+type GetUtxosQuery struct {
+	// WalletID is the ID of the wallet to query.
+	//
+	// NOTE: uint32 is used to ensure compatibility with standard SQL
+	// databases (signed 64-bit integers).
+	WalletID uint32
+
+	// OutPoints lists the outpoints to query. The result holds one entry
+	// per outpoint, in the same order.
+	OutPoints []wire.OutPoint
+}
+
 // ListUtxosQuery holds the set of options for a ListUTXOs query.
 type ListUtxosQuery struct {
 	// WalletID is the ID of the wallet to query.

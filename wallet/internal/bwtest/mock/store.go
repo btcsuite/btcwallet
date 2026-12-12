@@ -7,6 +7,7 @@ package mock
 
 import (
 	"context"
+	"errors"
 	"iter"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -414,6 +415,33 @@ func (m *Store) GetUtxo(ctx context.Context,
 	}
 
 	return args.Get(0).(*db.UtxoInfo), args.Error(1)
+}
+
+// GetUtxos implements the db.UTXOStore interface by delegating each outpoint
+// to GetUtxo, so tests keep one expectation per outpoint. A GetUtxo error
+// wrapping db.ErrUtxoNotFound becomes a nil entry, as the contract requires;
+// any other error fails the call.
+func (m *Store) GetUtxos(ctx context.Context,
+	query db.GetUtxosQuery) ([]*db.UtxoInfo, error) {
+
+	utxos := make([]*db.UtxoInfo, len(query.OutPoints))
+	for i, outPoint := range query.OutPoints {
+		info, err := m.GetUtxo(ctx, db.GetUtxoQuery{
+			WalletID: query.WalletID,
+			OutPoint: outPoint,
+		})
+		if errors.Is(err, db.ErrUtxoNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		utxos[i] = info
+	}
+
+	return utxos, nil
 }
 
 // ListUTXOs implements the db.UTXOStore interface.

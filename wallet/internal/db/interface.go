@@ -675,6 +675,12 @@ type UTXOStore interface {
 	// transactions as present in the wallet's UTXO set.
 	GetUtxo(ctx context.Context, query GetUtxoQuery) (*UtxoInfo, error)
 
+	// GetUtxos looks up each query outpoint as GetUtxo would, but from one
+	// consistent view of the UTXO set. The result holds one entry per
+	// query outpoint, in query order. An entry is nil where GetUtxo would
+	// return ErrUtxoNotFound; any other failure fails the whole call.
+	GetUtxos(ctx context.Context, query GetUtxosQuery) ([]*UtxoInfo, error)
+
 	// ListUTXOs lists matching unspent outputs visible for discovery.
 	// Local Pending outputs may be omitted; GetUtxo supports explicit
 	// chaining before publication. Listed outputs can carry HasConflictingTx

@@ -286,9 +286,11 @@ func expectDefaultAuthoringSources(t *testing.T, w *Wallet,
 	}
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Once()
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, AccountNumber: &defaultAccountNum,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Once()
 	mocks.syncer.On("syncedTo", mock.Anything).Return(
 		waddrmgr.BlockStamp{Height: 100}, nil,
@@ -1791,9 +1793,10 @@ func TestResolveChangeAccountRedirectsDefaultImported(t *testing.T) {
 			if !isImportedAlias {
 				mocks.store.On("GetAccount", mock.Anything,
 					db.GetAccountQuery{
-						WalletID: w.id,
-						Scope:    db.KeyScope(scope),
-						Name:     &tc.accountName,
+						WalletID:    w.id,
+						Scope:       db.KeyScope(scope),
+						Name:        &tc.accountName,
+						SkipBalance: true,
 					},
 				).Return(&db.AccountInfo{
 					AccountName: tc.accountName,
@@ -1813,6 +1816,7 @@ func TestResolveChangeAccountRedirectsDefaultImported(t *testing.T) {
 						WalletID:      w.id,
 						Scope:         db.KeyScope(scope),
 						AccountNumber: &defaultAccountNum,
+						SkipBalance:   true,
 					},
 				).Return(&db.AccountInfo{
 					AccountNumber: &defaultAccountNum,
@@ -1908,9 +1912,10 @@ func TestResolveChangeAccountImportedAliasBypassesGetAccount(t *testing.T) {
 	// than depending on the mock's unexpected-call panic.
 	mocks.store.On("GetAccount", mock.Anything,
 		db.GetAccountQuery{
-			WalletID: w.id,
-			Scope:    db.KeyScope(scope),
-			Name:     &accountName,
+			WalletID:    w.id,
+			Scope:       db.KeyScope(scope),
+			Name:        &accountName,
+			SkipBalance: true,
 		},
 	).Return(nil, db.ErrAccountNotFound).Maybe()
 
@@ -1921,6 +1926,7 @@ func TestResolveChangeAccountImportedAliasBypassesGetAccount(t *testing.T) {
 			WalletID:      w.id,
 			Scope:         db.KeyScope(scope),
 			AccountNumber: &derivedAccount,
+			SkipBalance:   true,
 		},
 	).Return(&db.AccountInfo{
 		AccountNumber: &derivedAccount,
@@ -2301,9 +2307,10 @@ func TestGetEligibleUTXOsScopedAccountValue(t *testing.T) {
 		waddrmgr.BlockStamp{Height: 100}, nil,
 	).Once()
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
-		WalletID: w.id,
-		Scope:    scope,
-		Name:     &accountName,
+		WalletID:    w.id,
+		Scope:       scope,
+		Name:        &accountName,
+		SkipBalance: true,
 	}).Return(&db.AccountInfo{AccountName: accountName}, nil).Once()
 	mocks.store.On("ListUTXOs", mock.Anything, db.ListUtxosQuery{
 		WalletID:    w.id,
@@ -2377,9 +2384,10 @@ func TestGetEligibleUTXOsImportedAccountBypassesGetAccount(t *testing.T) {
 	// depending on the mock's unexpected-call panic.
 	mocks.store.On("GetAccount", mock.Anything,
 		db.GetAccountQuery{
-			WalletID: w.id,
-			Scope:    scope,
-			Name:     &accountName,
+			WalletID:    w.id,
+			Scope:       scope,
+			Name:        &accountName,
+			SkipBalance: true,
 		},
 	).Return(nil, db.ErrAccountNotFound).Maybe()
 
@@ -2492,6 +2500,7 @@ func expectManualCoinbaseSources(t *testing.T, w *Wallet,
 	scope := db.KeyScope(waddrmgr.KeyScopeBIP0086)
 	mocks.store.On("GetAccount", ctx, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+		SkipBalance: true,
 	}).Return(&db.AccountInfo{
 		AccountName: defaultAccountName,
 		AddrSchema:  db.ScopeAddrMap[scope],
@@ -2795,9 +2804,11 @@ func expectCorruptAmountSources(t *testing.T, w *Wallet,
 	// the processed tip once before examining the amounts under test.
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Maybe()
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, AccountNumber: &defaultAccountNum,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Maybe()
 	mocks.syncer.On("syncedTo", mock.Anything).Return(
 		waddrmgr.BlockStamp{Height: 100}, nil,
@@ -3062,11 +3073,13 @@ func TestCreateTransactionExcludesConflictingChange(t *testing.T) {
 	mocks.store.On(
 		"GetAccount", mock.Anything, db.GetAccountQuery{
 			WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+			SkipBalance: true,
 		},
 	).Return(account, nil).Once()
 	mocks.store.On(
 		"GetAccount", mock.Anything, db.GetAccountQuery{
 			WalletID: w.id, Scope: scope, AccountNumber: &number,
+			SkipBalance: true,
 		},
 	).Return(account, nil).Once()
 	mocks.syncer.On("syncedTo", mock.Anything).Return(
@@ -3182,6 +3195,7 @@ func TestCreateTransactionManualInputCompatibility(t *testing.T) {
 			mocks.store.On(
 				"GetAccount", mock.Anything, db.GetAccountQuery{
 					WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+					SkipBalance: true,
 				},
 			).Return(&db.AccountInfo{
 				AccountNumber: &number,
@@ -3486,4 +3500,65 @@ func TestAuthoredChangeWatchedOnEveryBackend(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestCreateManualInputSourceKeepsStoreCause verifies that a manual input
+// rejected because the store read failed still exposes the store's cause.
+// Authoring no longer reads an account balance first, so an unavailable UTXO
+// cache now surfaces at this read, and callers must still be able to match
+// db.ErrUtxoCacheUnavailable alongside ErrUtxoNotEligible.
+func TestCreateManualInputSourceKeepsStoreCause(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: the processed tip is available, but the UTXO read fails
+	// with the cache sentinel a lost UTXO commit leaves behind.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	ctx := t.Context()
+	mocks.syncer.On("syncedTo", ctx).Return(
+		waddrmgr.BlockStamp{Height: 100}, nil,
+	).Once()
+	mocks.store.On("GetUtxo", ctx, db.GetUtxoQuery{
+		WalletID: w.id, OutPoint: validUTXO,
+	}).Return(nil, db.ErrUtxoCacheUnavailable).Once()
+
+	// Act: build the input source for the one listed outpoint.
+	source, err := w.createManualInputSource(ctx, &InputsManual{
+		UTXOs: []wire.OutPoint{validUTXO},
+	})
+
+	// Assert: both the eligibility sentinel and the store cause match.
+	require.Nil(t, source)
+	require.ErrorIs(t, err, ErrUtxoNotEligible)
+	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
+}
+
+// TestGetEligibleUTXOsFromListKeepsStoreCause verifies that a CoinSourceUTXOs
+// pool whose batched store read fails still exposes the store's cause. The
+// list path resolves every outpoint in one GetUtxos read, so an unavailable
+// UTXO cache surfaces there, and callers must still be able to match
+// db.ErrUtxoCacheUnavailable alongside ErrUtxoNotEligible.
+func TestGetEligibleUTXOsFromListKeepsStoreCause(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: the processed tip is available, but the UTXO read fails
+	// with the cache sentinel a lost UTXO commit leaves behind. The mock's
+	// GetUtxos delegates to GetUtxo, so this fails the batched read.
+	w, mocks := createTestWalletWithMocks(t)
+	ctx := t.Context()
+	mocks.syncer.On("syncedTo", ctx).Return(
+		waddrmgr.BlockStamp{Height: 100}, nil,
+	).Once()
+	mocks.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
+		WalletID: w.id, OutPoint: validUTXO,
+	}).Return(nil, db.ErrUtxoCacheUnavailable).Once()
+
+	// Act: select from a supplied pool holding the one outpoint.
+	eligible, err := w.getEligibleUTXOs(ctx, &CoinSourceUTXOs{
+		UTXOs: []wire.OutPoint{validUTXO},
+	}, 1)
+
+	// Assert: both the eligibility sentinel and the store cause match.
+	require.Nil(t, eligible)
+	require.ErrorIs(t, err, ErrUtxoNotEligible)
+	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
 }

@@ -1390,6 +1390,7 @@ func TestFundPsbtRejectsTaprootWitnessSize(t *testing.T) {
 			scope := db.KeyScope(waddrmgr.KeyScopeBIP0086)
 			deps.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 				WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+				SkipBalance: true,
 			}).Return(&db.AccountInfo{
 				AccountNumber: &accountNumber,
 				AccountName:   defaultAccountName,
@@ -1758,7 +1759,7 @@ func TestFundPsbtImportedAccountSchema(t *testing.T) {
 					Scope:         db.KeyScope(scope),
 					Name:          &accountName,
 					AccountNumber: nil,
-					SkipBalance:   false,
+					SkipBalance:   true,
 				},
 			).Return(account, nil).Once()
 			changeScript := expectFreshChangeAddress(
@@ -1994,9 +1995,11 @@ func TestFundPsbtTranslatesAmountError(t *testing.T) {
 	}
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Once()
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, AccountNumber: &defaultAccountNum,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Once()
 	mocks.syncer.On("syncedTo", t.Context()).Return(
 		waddrmgr.BlockStamp{Height: 100}, nil,
@@ -6600,6 +6603,7 @@ func expectFundingSourcesForAddress(t *testing.T, w *Wallet,
 	}
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope, Name: &defaultAccountName,
+		SkipBalance: true,
 	}).Return(accountInfo, nil).Once()
 
 	// Change derivation resolves the account by name, and only falls back
@@ -6608,6 +6612,7 @@ func expectFundingSourcesForAddress(t *testing.T, w *Wallet,
 	mocks.store.On("GetAccount", mock.Anything, db.GetAccountQuery{
 		WalletID: w.id, Scope: scope,
 		AccountNumber: &defaultAccountNum,
+		SkipBalance:   true,
 	}).Return(accountInfo, nil).Maybe()
 
 	changeKey, err := btcec.NewPrivateKey()
