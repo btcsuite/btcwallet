@@ -1352,10 +1352,14 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 		// tx-store-only unit fixtures stay usable without waddrmgr.
 		var addrmgrNs walletdb.ReadBucket
 		if s.addrStore != nil {
-			addrmgrNs = tx.ReadBucket(waddrmgr.NamespaceKey)
-			if addrmgrNs == nil {
+			ns := tx.ReadBucket(waddrmgr.NamespaceKey)
+			if ns == nil {
 				return errMissingAddrmgrNamespace
 			}
+
+			// Every edge's owner lookup reopens the same scope and
+			// index buckets, so open each of them once per view.
+			addrmgrNs = newMemoReadBucket(ns)
 		}
 
 		return s.txStore.RangeTransactions(
@@ -1403,6 +1407,47 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 	}
 
 	return details, nil
+}
+
+// memoReadBucket wraps a read-only walletdb bucket and opens each nested
+// bucket at most once. Owner resolution through the address manager opens the
+// scope root, the scope bucket and its address index again for every address
+// and every scope, and each open is a B+tree seek. Within one read transaction
+// those buckets do not change, so a listing that resolves many addresses wraps
+// the address manager namespace in this type for the length of its view. It
+// must not outlive that view, and it is not safe for concurrent use.
+type memoReadBucket struct {
+	walletdb.ReadBucket
+
+	// nested maps a nested bucket key to its memoized bucket, or to nil
+	// when the bucket does not exist.
+	nested map[string]walletdb.ReadBucket
+}
+
+// newMemoReadBucket wraps bucket so its nested buckets are opened once.
+func newMemoReadBucket(bucket walletdb.ReadBucket) *memoReadBucket {
+	return &memoReadBucket{
+		ReadBucket: bucket,
+		nested:     make(map[string]walletdb.ReadBucket),
+	}
+}
+
+// NestedReadBucket returns the nested bucket for key, opening and wrapping it
+// on first use. A missing bucket is remembered and returned as a nil
+// interface, as the wrapped bucket would return it.
+func (b *memoReadBucket) NestedReadBucket(key []byte) walletdb.ReadBucket {
+	nested, ok := b.nested[string(key)]
+	if ok {
+		return nested
+	}
+
+	if inner := b.ReadBucket.NestedReadBucket(key); inner != nil {
+		nested = newMemoReadBucket(inner)
+	}
+
+	b.nested[string(key)] = nested
+
+	return nested
 }
 
 // populateEdgeAccounts populates AccountName on owned outputs and spent inputs
