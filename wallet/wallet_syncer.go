@@ -1675,11 +1675,23 @@ func (s *syncer) newStoreScanState(accounts []storeScanAccount,
 	return scanState, nil
 }
 
-// fullBlockChunkSize is the number of blocks scanBatchWithFullBlocks requests
-// from the chain backend at a time. Small chunks bound the deserialized blocks
-// held in memory, while one prefetched chunk keeps the backend busy as the
-// previous chunk is scanned.
-const fullBlockChunkSize = 50
+// blockChunkBytes bounds the serialized size of the blocks the syncer asks the
+// chain backend for in one GetBlocks call. A scan holds at most two chunks at
+// once, so this sets the block memory of a catch-up independent of the
+// 2000-block batch size and of how many blocks a compact filter scan matches.
+//
+// A chunk costs several times its serialized size while it's in flight: the
+// bitcoind backend reads each reply whole as hex-encoded JSON before decoding
+// it, and the decoded blocks come on top. At 16 MB, a catch-up over typical
+// mainnet blocks keeps its block memory under 100 MiB, while each request
+// still carries a few megabytes to amortize its round trip.
+const blockChunkBytes = 16_000_000
+
+// blockChunkLen is the number of blocks requested per GetBlocks call: as many
+// maximum-size blocks as fit in blockChunkBytes. Block sizes aren't known
+// before the fetch, so sizing the chunk for the largest block a chain can carry
+// keeps every chunk within the budget whatever the blocks' actual sizes.
+const blockChunkLen = blockChunkBytes / wire.MaxBlockPayload
 
 // blockChunk is one fetched run of consecutive batch blocks.
 type blockChunk struct {
@@ -1694,7 +1706,7 @@ type blockChunk struct {
 	err error
 }
 
-// fetchBlockChunks fetches hashes in fullBlockChunkSize runs on a separate
+// fetchBlockChunks fetches hashes in blockChunkLen runs on a separate
 // goroutine, delivering them in order on the returned channel. The goroutine
 // fetches at most one chunk ahead of the consumer and requests no chunk once
 // ctx is done. The stop function ends the fetch early and waits for the
@@ -1710,7 +1722,7 @@ func (s *syncer) fetchBlockChunks(ctx context.Context,
 		defer close(done)
 		defer close(chunks)
 
-		for chunk := range slices.Chunk(hashes, fullBlockChunkSize) {
+		for chunk := range slices.Chunk(hashes, blockChunkLen) {
 			// GetBlocks takes no context, so check before each
 			// request rather than fetch blocks nobody will scan.
 			if ctx.Err() != nil {
@@ -1747,7 +1759,7 @@ func (s *syncer) fetchBlockChunks(ctx context.Context,
 // scanBatchWithFullBlocks implements the fallback scanning by downloading and
 // checking every block in the batch.
 //
-// Blocks arrive in fullBlockChunkSize chunks with one chunk prefetched, so the
+// Blocks arrive in blockChunkLen chunks with one chunk prefetched, so the
 // backend serializes and transfers the next chunk while this one is scanned,
 // and each block is released once scanned. Blocks are still processed one at
 // a time in height order, so a horizon expansion in one block applies to every
