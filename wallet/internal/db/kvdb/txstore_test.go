@@ -4998,6 +4998,231 @@ func TestListTxDetailsAccountNames(t *testing.T) {
 	}, byHash[spendTx.TxHash()].OwnedInputs)
 }
 
+// TestListTxDetailsInputAccountsReuseListedParents verifies that an owned
+// input gets the same account name whether ListTxDetails listed its parent
+// earlier in the call or has to read the parent itself. The listing remembers
+// the account of each owned output it lists so that a later input spending it
+// skips the parent read and the owner lookup, and this checks that the
+// remembered names match the per-input lookup for each output index.
+func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Fund a derived savings address and an imported key in a
+	// mined tx, then spend both outputs in an unmined tx.
+	acctStore, mgr, cleanup := newAccountStoreFixture(t)
+	t.Cleanup(cleanup)
+
+	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	acctNum := createDerivedAccount(
+		t, acctStore.db, mgr, waddrmgr.KeyScopeBIP0084,
+		savingsAccountName,
+	)
+	bip84Mgr, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	impKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	var (
+		derivedAddr, importedAddr     address.Address
+		derivedScript, importedScript []byte
+	)
+
+	require.NoError(t, walletdb.Update(acctStore.db,
+		func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgr.NamespaceKey)
+
+			addrs, err := bip84Mgr.NextExternalAddresses(ns, acctNum, 1)
+			require.NoError(t, err)
+
+			derivedAddr = addrs[0].Address()
+			derivedScript, err = txscript.PayToAddrScript(derivedAddr)
+			require.NoError(t, err)
+
+			imp, err := bip84Mgr.ImportPublicKey(
+				ns, impKey.PubKey(), nil,
+			)
+			require.NoError(t, err)
+
+			importedAddr = imp.Address()
+			importedScript, err = txscript.PayToAddrScript(importedAddr)
+
+			return err
+		},
+	))
+
+	fundingTx := wire.NewMsgTx(wire.TxVersion)
+	fundingTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&chainhash.Hash{92}, 0), nil, nil,
+	))
+	fundingTx.AddTxOut(wire.NewTxOut(10_000, derivedScript))
+	fundingTx.AddTxOut(wire.NewTxOut(20_000, importedScript))
+	require.NoError(t, store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+		Transactions: []db.CreateTxParams{{
+			Tx:       fundingTx,
+			Received: time.Unix(1710005000, 0),
+			Block: &db.Block{
+				Hash:      chainhash.Hash{93},
+				Height:    1,
+				Timestamp: time.Unix(1710005000, 0),
+			},
+			Status: db.TxStatusPublished,
+			Credits: map[uint32]address.Address{
+				0: derivedAddr,
+				1: importedAddr,
+			},
+		}},
+	}))
+
+	fundingHash := fundingTx.TxHash()
+	spendTx := wire.NewMsgTx(wire.TxVersion)
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 1), nil, nil,
+	))
+	spendTx.AddTxIn(wire.NewTxIn(
+		wire.NewOutPoint(&fundingHash, 0), nil, nil,
+	))
+	spendTx.AddTxOut(wire.NewTxOut(29_000, []byte{0x51}))
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		Tx:       spendTx,
+		Received: time.Unix(1710005010, 0),
+		Status:   db.TxStatusPending,
+	}))
+
+	// spendInputs lists the given range and returns the spend's owned
+	// inputs.
+	spendInputs := func(start, end int32, wantLen int) []db.TxOwnedInput {
+		t.Helper()
+
+		details, err := store.ListTxDetails(
+			t.Context(), db.ListTxDetailsQuery{
+				StartHeight: start,
+				EndHeight:   end,
+			},
+		)
+		require.NoError(t, err)
+		require.Len(t, details, wantLen)
+
+		for _, detail := range details {
+			if detail.Hash == spendTx.TxHash() {
+				return detail.OwnedInputs
+			}
+		}
+
+		require.Fail(t, "spend tx not listed")
+
+		return nil
+	}
+
+	// Act: List the whole history, which lists the mined parent before
+	// the spend, and then only the unmined spend, whose parent is not
+	// listed.
+	withParent := spendInputs(0, -1, 2)
+	withoutParent := spendInputs(-1, -1, 1)
+
+	// Assert: Each input carries its own output's account, and both
+	// listings agree.
+	want := []db.TxOwnedInput{
+		{
+			Index:       0,
+			Amount:      20_000,
+			AccountName: db.DefaultImportedAccountName,
+		},
+		{
+			Index:       1,
+			Amount:      10_000,
+			AccountName: savingsAccountName,
+		},
+	}
+	require.Equal(t, want, withParent)
+	require.Equal(t, want, withoutParent)
+}
+
+// countingBucket is a fake read bucket that counts how often each nested
+// bucket is opened.
+type countingBucket struct {
+	walletdb.ReadBucket
+
+	children map[string]*countingBucket
+	values   map[string][]byte
+	opens    map[string]int
+}
+
+// newCountingBucket returns an empty countingBucket.
+func newCountingBucket() *countingBucket {
+	return &countingBucket{
+		children: make(map[string]*countingBucket),
+		values:   make(map[string][]byte),
+		opens:    make(map[string]int),
+	}
+}
+
+// NestedReadBucket counts the open and returns the child for key, or a nil
+// interface when there is none.
+func (c *countingBucket) NestedReadBucket(key []byte) walletdb.ReadBucket {
+	c.opens[string(key)]++
+
+	child, ok := c.children[string(key)]
+	if !ok {
+		return nil
+	}
+
+	return child
+}
+
+// Get returns the value stored under key.
+func (c *countingBucket) Get(key []byte) []byte {
+	return c.values[string(key)]
+}
+
+// TestMemoReadBucketOpensNestedOnce verifies that memoReadBucket opens each
+// nested bucket of the wrapped bucket at most once, at every depth, while
+// reads still reach the wrapped buckets. ListTxDetails relies on it to stop
+// owner resolution from reopening the address manager's scope and index
+// buckets for every address, and waddrmgr checks a missing bucket with == nil,
+// so a missing bucket must still come back as a nil interface.
+func TestMemoReadBucketOpensNestedOnce(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a root with a scope bucket that holds an index bucket
+	// with one value.
+	root := newCountingBucket()
+	scope := newCountingBucket()
+	index := newCountingBucket()
+	root.children["scope"] = scope
+	scope.children["index"] = index
+	index.values["addr"] = []byte{1}
+
+	memo := newMemoReadBucket(root)
+
+	// Act: Resolve the index and a missing bucket three times, as three
+	// owner lookups would.
+	for range 3 {
+		scopeBucket := memo.NestedReadBucket([]byte("scope"))
+		require.NotNil(t, scopeBucket)
+
+		indexBucket := scopeBucket.NestedReadBucket([]byte("index"))
+		require.NotNil(t, indexBucket)
+		require.Equal(t, []byte{1}, indexBucket.Get([]byte("addr")))
+
+		// require.Nil also accepts a typed nil, so check that the
+		// missing bucket is not a nil *memoReadBucket.
+		for _, missing := range []walletdb.ReadBucket{
+			memo.NestedReadBucket([]byte("missing")),
+			scopeBucket.NestedReadBucket([]byte("missing")),
+		} {
+			require.Nil(t, missing)
+
+			_, typed := missing.(*memoReadBucket)
+			require.False(t, typed)
+		}
+	}
+
+	// Assert: Each nested bucket, found or missing, was opened once.
+	require.Equal(t, map[string]int{"scope": 1, "missing": 1}, root.opens)
+	require.Equal(t, map[string]int{"index": 1, "missing": 1}, scope.opens)
+}
+
 // newConflictTestStore returns a kvdb Store whose address store resolves
 // every lookup to addr, so a test can record wallet credits through the
 // batch API without a real address manager.
