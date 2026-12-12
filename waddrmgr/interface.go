@@ -137,6 +137,8 @@ type AddrStore interface {
 	// including legacy hash-only aliases. The root read lock protects scoped
 	// loading and callback metadata reads from Unlock. The callback may use
 	// its AccountStore, but must not re-enter root manager locking methods.
+	// A derived address may come without its private key even while the
+	// manager is unlocked, so the callback must not sign with it.
 	ForEachAddressOwner(ns walletdb.ReadBucket, addr address.Address,
 		fn func(AccountStore, uint32, ManagedAddress) error) error
 
