@@ -121,8 +121,10 @@ func (s *Store) execCounterWrite(ctx context.Context, walletID uint32,
 	return s.execCacheWrite(ctx, &walletID, db.CounterWrite, prepare)
 }
 
-// execUtxoRefresh reloads the wallet's view with the same transaction that
-// changed it. A failed mutation or projection leaves the previous view intact.
+// execUtxoRefresh runs a transaction-graph write, then deletes the foreign rows
+// whose anchor it ended and reloads the wallet's view (settleTxGraph), all in
+// the same transaction. A failed mutation or projection leaves the previous
+// view intact.
 func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
 	write func(*sqlc.Queries) error) error {
 
@@ -132,7 +134,7 @@ func (s *Store) execUtxoRefresh(ctx context.Context, walletID uint32,
 			return db.CacheUpdate{}, err
 		}
 
-		return s.loadUtxoView(ctx, qtx, walletID)
+		return s.settleTxGraph(ctx, qtx, walletID)
 	}
 
 	return s.execUtxoWrite(ctx, &walletID, prepare)

@@ -42,9 +42,11 @@ func TestInvalidateUnminedTxFailsBranch(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// The child pays an owned output so the grandchild spends a wallet
+	// credit, because the store deletes unanchored foreign unmined rows.
 	childTx := newRegularTx(
 		[]wire.OutPoint{{Hash: rootTx.TxHash(), Index: 0}},
-		[]*wire.TxOut{{Value: 4900, PkScript: []byte{0x51}}},
+		[]*wire.TxOut{ownedOutput(t, store, walletID, 4900)},
 	)
 	err = store.CreateTx(
 		t.Context(),
@@ -53,6 +55,7 @@ func TestInvalidateUnminedTxFailsBranch(t *testing.T) {
 			Tx:       childTx,
 			Received: time.Unix(1710003110, 0),
 			Status:   db.TxStatusPending,
+			Credits:  map[uint32]address.Address{0: nil},
 		},
 	)
 	require.NoError(t, err)

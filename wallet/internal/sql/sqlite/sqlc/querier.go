@@ -413,7 +413,9 @@ type Querier interface {
 	// Lists the outputs a recovery rescan must keep watching for one wallet.
 	// Use the funding raw_tx to recover each on-chain output script,
 	// including bare multisig credits whose owning address uses a different
-	// script. Both watch readers share the view's eligibility.
+	// script. Both watch readers inline the outputs_to_watch eligibility, so the
+	// view itself no longer has a reader. It stays only because dropping it needs
+	// a migration, and its definition must be kept in step with these filters.
 	// Foreign inputs of the owned branch follow with the spender's raw_tx and
 	// input_index, so the caller can derive the spent output's script from the
 	// input. The branch matches LoadWatchSet: eligible unmined rows that create or
@@ -533,6 +535,27 @@ type Querier interface {
 	// - The block-key join is one index probe per row; a constant-false join
 	//   condition makes SQLite scan every wallet block per row.
 	ListTransactionsWithoutBlock(ctx context.Context, walletID int64) ([]ListTransactionsWithoutBlockRow, error)
+	// Lists the wallet's unmined foreign rows whose anchor has ended.
+	//
+	// How:
+	// - A foreign row creates no credit and spends none. One is recorded only
+	//   because it spends a watched foreign input of the owned branch, so it is
+	//   anchored: it is on owned_branch, or it shares an input with a row there.
+	// - A write that ends the anchor (a confirmed competitor of the branch row, a
+	//   disconnect or rewind that unmines the foreign row, an invalidation, a
+	//   delete) would leave it eligible and unmined while no watch covers its
+	//   inputs, so its confirmation would never be delivered.
+	// - Lists every eligible unmined foreign row without an anchor. Every
+	//   transaction-graph write deletes the rows it lists in its own transaction,
+	//   so no unanchored foreign row survives a commit. Such a row has no utxos
+	//   rows, and its tx_inputs and tx_replacements rows cascade.
+	// - The owned_branch walk matches LoadWatchSet and ListOutputsToWatch; keep
+	//   the three in step.
+	// Performance:
+	// - The candidate filters read the unmined rows through
+	//   idx_transactions_unconfirmed and stop at a row's first credit. The branch
+	//   walk runs only if a candidate survives them.
+	ListUnanchoredForeignTransactions(ctx context.Context, walletID int64) ([][]byte, error)
 	// Lists the wallet transactions that still belong to the active unmined set.
 	//
 	// How:
@@ -563,9 +586,9 @@ type Querier interface {
 	// One statement loads both collections from the same snapshot without a
 	// separate read transaction or second database round trip.
 	// The row kind separates the two collections without multiplying them; NULLs
-	// occupy fields that do not apply. The outpoint arm uses the same eligibility
-	// view as the recovery query and projects raw_tx so each output keeps its
-	// on-chain script, including bare multisig credits.
+	// occupy fields that do not apply. The outpoint arm applies the same
+	// eligibility as the recovery query and projects raw_tx so each output keeps
+	// its on-chain script, including bare multisig credits.
 	// Foreign inputs of the owned branch are watched too, so a confirmed
 	// competitor that spends one is delivered and replaces the claimant. The
 	// branch holds the eligible unmined rows that create or spend a credit, plus

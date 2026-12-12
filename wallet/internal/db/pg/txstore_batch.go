@@ -66,7 +66,7 @@ func (s *Store) ApplyTxBatch(ctx context.Context,
 		// The existing tip write supplies all cache changes for a
 		// batch without transactions.
 		if len(txs) != 0 {
-			return s.loadUtxoView(ctx, qtx, params.WalletID)
+			return s.settleTxGraph(ctx, qtx, params.WalletID)
 		}
 
 		if params.SyncedTo != nil {
