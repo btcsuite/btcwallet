@@ -335,10 +335,93 @@ WHERE
 -- Use the funding raw_tx to recover each on-chain output script,
 -- including bare multisig credits whose owning address uses a different
 -- script. Both watch readers share the view's eligibility.
+-- Foreign inputs of the owned branch follow with the spender's raw_tx and
+-- input_index, so the caller can derive the spent output's script from the
+-- input. The branch matches LoadWatchSet: eligible unmined rows that create or
+-- spend a credit, plus their recorded unmined ancestors, all eligible by
+-- construction. Inputs that spend a wallet credit are left to the credit arm.
+WITH RECURSIVE owned_branch (id) AS (
+    -- Seed with the eligible unmined rows the wallet owns: they create a
+    -- credit or spend one.
+    SELECT t.id
+    FROM transactions AS t
+    INNER JOIN eligible_transactions AS eligible
+        ON t.wallet_id = eligible.wallet_id AND t.id = eligible.id
+    WHERE
+        t.wallet_id = sqlc.arg('wallet_id')
+        AND t.block_height IS NULL
+        AND (
+            EXISTS (
+                SELECT 1
+                FROM utxos AS u
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    u.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM tx_inputs AS claim
+                INNER JOIN transactions AS parent
+                    ON
+                        claim.wallet_id = parent.wallet_id
+                        AND claim.prev_tx_hash = parent.tx_hash
+                INNER JOIN utxos AS u
+                    ON
+                        parent.id = u.tx_id
+                        AND claim.prev_output_index = u.output_index
+                LEFT JOIN derived_addresses AS da ON u.address_id = da.address_id
+                LEFT JOIN accounts AS acc ON da.account_id = acc.id
+                WHERE
+                    claim.wallet_id = t.wallet_id
+                    AND claim.tx_id = t.id
+                    AND (acc.id IS NULL OR NOT acc.no_chain_sync)
+            )
+        )
+    UNION
+    -- Add the recorded unmined ancestors whose outputs an owned row spends.
+    SELECT parent.id
+    FROM owned_branch AS child
+    INNER JOIN tx_inputs AS claim
+        ON claim.wallet_id = sqlc.arg('wallet_id') AND child.id = claim.tx_id
+    INNER JOIN transactions AS parent
+        ON
+            claim.wallet_id = parent.wallet_id
+            AND claim.prev_tx_hash = parent.tx_hash
+    WHERE parent.block_height IS NULL AND parent.tx_status IN (0, 1)
+)
+
 SELECT
-    tx_hash,
-    output_index,
-    raw_tx
-FROM outputs_to_watch
-WHERE wallet_id = sqlc.arg('wallet_id')
+    w.tx_hash,
+    -- Widen to the input arm's prev_output_index type.
+    w.output_index::BIGINT AS output_index,
+    w.raw_tx,
+    -- Keep the column non-null like SQLite, so -1 marks a credit row.
+    (-1)::BIGINT AS input_index,
+    0::BIGINT AS spender_id
+FROM outputs_to_watch AS w
+WHERE w.wallet_id = sqlc.arg('wallet_id')
+UNION ALL
+SELECT
+    claim.prev_tx_hash AS tx_hash,
+    claim.prev_output_index AS output_index,
+    spender.raw_tx,
+    claim.input_index,
+    spender.id AS spender_id
+FROM owned_branch AS branch
+INNER JOIN transactions AS spender
+    ON spender.wallet_id = sqlc.arg('wallet_id') AND branch.id = spender.id
+INNER JOIN tx_inputs AS claim
+    ON spender.wallet_id = claim.wallet_id AND spender.id = claim.tx_id
+WHERE
+    NOT EXISTS (
+        SELECT 1
+        FROM utxos AS u
+        INNER JOIN transactions AS parent ON u.tx_id = parent.id
+        WHERE
+            parent.wallet_id = claim.wallet_id
+            AND parent.tx_hash = claim.prev_tx_hash
+            AND u.output_index = claim.prev_output_index
+    )
 ORDER BY tx_hash, output_index;
