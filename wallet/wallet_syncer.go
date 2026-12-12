@@ -1883,11 +1883,10 @@ func (s *syncer) initResultsForCFilterScan(_ context.Context,
 }
 
 // filterBatch iterates over the scan results and matches them against the
-// provided filters using the watchlist. It returns a list of block hashes that
-// matched the filter.
+// provided filters using the watchlist. It returns the hashes of the blocks
+// that matched, skipping those already in matched.
 func (s *syncer) filterBatch(ctx context.Context, results []scanResult,
-	filters []*gcs.Filter,
-	blockMap map[chainhash.Hash]*wire.MsgBlock,
+	filters []*gcs.Filter, matched map[chainhash.Hash]struct{},
 	watchList [][]byte) ([]chainhash.Hash, error) {
 
 	var matchedHashes []chainhash.Hash
@@ -1899,8 +1898,8 @@ func (s *syncer) filterBatch(ctx context.Context, results []scanResult,
 		default:
 		}
 
-		// Skip if we already fetched this block.
-		if _, ok := blockMap[results[i].meta.Hash]; ok {
+		// Skip if this block already matched.
+		if _, ok := matched[results[i].meta.Hash]; ok {
 			continue
 		}
 
@@ -1949,17 +1948,13 @@ func (s *syncer) filterBatch(ctx context.Context, results []scanResult,
 	return matchedHashes, nil
 }
 
-// matchAndFetchBatch performs the core logic of matching CFilters against the
-// wallet's watchlist and fetching the corresponding blocks. It iterates over
-// the provided `results`, checking filters for each. Blocks that match (and
-// haven't been fetched yet) are downloaded and added to the `blockMap`.
-//
-// NOTE: This method mutates the provided `blockMap` parameter by adding new
-// blocks to it.
-func (s *syncer) matchAndFetchBatch(ctx context.Context, state *RecoveryState,
-	results []scanResult,
-	filters []*gcs.Filter,
-	blockMap map[chainhash.Hash]*wire.MsgBlock) error {
+// matchBatch matches the CFilters of results against the wallet's current
+// watchlist and adds the hash of every block that matches to matched. It
+// fetches no blocks, so a whole batch can be matched up front while its blocks
+// are fetched in bounded chunks as the scan reaches them.
+func (s *syncer) matchBatch(ctx context.Context, state *RecoveryState,
+	results []scanResult, filters []*gcs.Filter,
+	matched map[chainhash.Hash]struct{}) error {
 
 	// Generate the watchlist for CFilter matching.
 	watchList, err := state.BuildCFilterData()
@@ -1967,31 +1962,96 @@ func (s *syncer) matchAndFetchBatch(ctx context.Context, state *RecoveryState,
 		return fmt.Errorf("build cfilter data: %w", err)
 	}
 
-	matchedHashes, err := s.filterBatch(
-		ctx, results, filters, blockMap, watchList,
-	)
+	hashes, err := s.filterBatch(ctx, results, filters, matched, watchList)
 	if err != nil {
 		return err
 	}
 
-	// Fetch Matched Blocks.
-	if len(matchedHashes) > 0 {
-		blocks, err := s.cfg.Chain.GetBlocks(matchedHashes)
-		if err != nil {
-			return fmt.Errorf("batch get blocks: %w", err)
-		}
-
-		for i, block := range blocks {
-			blockMap[matchedHashes[i]] = block
-		}
+	for _, hash := range hashes {
+		matched[hash] = struct{}{}
 	}
 
 	return nil
 }
 
+// fetchMatchedBlocks fetches the next chunk of matched blocks, in height
+// order, starting with the first result. Blocks already in blocks are skipped,
+// and the chunk is sized so that blocks holds at most blockChunkLen blocks,
+// which bounds what a compact filter scan keeps in memory however many blocks
+// of the batch match. The first result is always fetched, and the caller
+// takes it right away, so blocks holds fewer than blockChunkLen blocks
+// whenever a fetch starts.
+func (s *syncer) fetchMatchedBlocks(results []scanResult,
+	matched map[chainhash.Hash]struct{},
+	blocks map[chainhash.Hash]*wire.MsgBlock) error {
+
+	limit := blockChunkLen - len(blocks)
+
+	hashes := make([]chainhash.Hash, 0, limit)
+	for i := range results {
+		if len(hashes) == limit {
+			break
+		}
+
+		hash := results[i].meta.Hash
+		if _, ok := matched[hash]; !ok {
+			continue
+		}
+
+		if _, ok := blocks[hash]; ok {
+			continue
+		}
+
+		hashes = append(hashes, hash)
+	}
+
+	fetched, err := s.cfg.Chain.GetBlocks(hashes)
+	if err != nil {
+		return fmt.Errorf("batch get blocks: %w", err)
+	}
+
+	if len(fetched) != len(hashes) {
+		return fmt.Errorf("batch get blocks: got %d blocks for %d "+
+			"hashes", len(fetched), len(hashes))
+	}
+
+	for i, block := range fetched {
+		blocks[hashes[i]] = block
+	}
+
+	return nil
+}
+
+// takeMatchedBlock returns the block of the first result, whose filter must
+// have matched. It fetches the next chunk of matched blocks once the scan
+// reaches one that isn't held yet, and removes the returned block from blocks,
+// since the scan result keeps only its relevant transactions.
+func (s *syncer) takeMatchedBlock(results []scanResult,
+	matched map[chainhash.Hash]struct{},
+	blocks map[chainhash.Hash]*wire.MsgBlock) (*wire.MsgBlock, error) {
+
+	hash := results[0].meta.Hash
+	if _, ok := blocks[hash]; !ok {
+		err := s.fetchMatchedBlocks(results, matched, blocks)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	block := blocks[hash]
+	delete(blocks, hash)
+
+	return block, nil
+}
+
 // scanBatchWithCFilters implements the fast-path scanning using Compact
 // Filters. It fetches filters, matches them locally, fetches only matched
 // blocks, and handles horizon expansion with an in-place resume logic.
+//
+// The whole batch is matched up front, but the matched blocks are fetched in
+// chunks of at most blockChunkLen as the scan reaches them, and each block is
+// released once processed. Blocks are processed one at a time in height
+// order, so a horizon expansion in one block applies to every later block.
 func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	scanState *RecoveryState, startHeight int32,
 	hashes []chainhash.Hash) ([]scanResult, error) {
@@ -2010,33 +2070,34 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 		return nil, err
 	}
 
-	// blockMap serves as a cache for full block data that has been
-	// fetched. It is populated by `matchAndFetchBatch` during both the
-	// initial matching phase and any subsequent re-matching due to horizon
-	// expansion. This map ensures that once a block is identified as
-	// relevant and downloaded, it's available for processing without
-	// redundant network requests, maintaining I/O efficiency across the
-	// processing loops.
-	blockMap := make(map[chainhash.Hash]*wire.MsgBlock, len(hashes))
+	// matched holds the hashes of the batch blocks whose filter matched
+	// the watchlist, and blocks holds the matched blocks fetched but not
+	// yet processed.
+	var (
+		matched = make(map[chainhash.Hash]struct{})
+		blocks  = make(map[chainhash.Hash]*wire.MsgBlock, blockChunkLen)
+	)
 
 	// Initial Match: Optimistically match the entire batch of filters
-	// against the current watchlist. This allows us to fetch all likely
-	// relevant blocks in a single batch operation, maximizing I/O
-	// parallelism.
-	err = s.matchAndFetchBatch(ctx, scanState, results, filters, blockMap)
+	// against the current watchlist.
+	err = s.matchBatch(ctx, scanState, results, filters, matched)
 	if err != nil {
 		return nil, err
 	}
 
 	// Process Blocks: Iterate through the results and process any blocks
-	// that were matched and fetched.
+	// that were matched.
 	for i := range results {
 		res := &results[i]
-		block := blockMap[res.meta.Hash]
 
-		// If block was not matched/fetched, skip processing.
-		if block == nil {
+		// If block was not matched, skip processing.
+		if _, ok := matched[res.meta.Hash]; !ok {
 			continue
+		}
+
+		block, err := s.takeMatchedBlock(results[i:], matched, blocks)
+		if err != nil {
+			return nil, err
 		}
 
 		processRes, err := scanState.ProcessBlock(block)
@@ -2060,10 +2121,9 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 		// re-evaluate the remaining filters in the batch (i+1 onwards)
 		// against the new addresses or outpoints to ensure we don't
 		// miss any relevant transactions that were previously skipped.
-		// This "in-place resume" logic ensures correctness despite the
-		// batch pre-fetching optimization.
-		err = s.matchAndFetchBatch(
-			ctx, scanState, results[i+1:], filters[i+1:], blockMap,
+		// Newly matched blocks are fetched as the scan reaches them.
+		err = s.matchBatch(
+			ctx, scanState, results[i+1:], filters[i+1:], matched,
 		)
 		if err != nil {
 			return nil, err
