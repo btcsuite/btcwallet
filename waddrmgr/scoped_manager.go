@@ -970,6 +970,11 @@ type cachedKey struct {
 // cachedAddr is an address-cache entry in the scoped manager LRU.
 type cachedAddr struct {
 	addr ManagedAddress
+
+	// publicOnly is true when a public-only lookup derived addr while the
+	// manager could have derived its private key, so addr lacks that key.
+	// A full lookup reloads such an entry once the manager can sign.
+	publicOnly bool
 }
 
 // secretWiper is implemented by cached address types that can eagerly zero
@@ -1139,13 +1144,17 @@ func (s *ScopedKeyManager) deriveKeyFromPath(ns walletdb.ReadBucket,
 }
 
 // chainAddressRowToManaged returns a new managed address based on chained
-// address data loaded from the database.
+// address data loaded from the database. When publicOnly is true, the address
+// is derived from the account's public key even if the manager is unlocked, so
+// it skips the private derivation and its Validate checks, and it is not
+// queued for private derivation on the next unlock.
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
-	row *dbChainAddressRow) (ManagedAddress, error) {
+	row *dbChainAddressRow, publicOnly bool) (ManagedAddress, error) {
 
-	private := !s.rootManager.IsLocked() && !s.rootManager.WatchOnly()
+	private := !publicOnly && !s.rootManager.IsLocked() &&
+		!s.rootManager.WatchOnly()
 
 	addressKey, acctKey, masterKeyFingerprint, err := s.deriveKeyFromPath(
 		ns, row.account, row.branch, row.index, private,
@@ -1158,15 +1167,21 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	if err != nil {
 		return nil, err
 	}
-	return s.keyToManaged(
+
+	ma, err := s.keyToManagedMode(
 		addressKey, DerivationPath{
 			InternalAccount:      row.account,
 			Account:              acctKey.ChildIndex(),
 			Branch:               row.branch,
 			Index:                row.index,
 			MasterKeyFingerprint: masterKeyFingerprint,
-		}, acctInfo,
+		}, acctInfo, !publicOnly,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return ma, nil
 }
 
 // importedAddressRowToManaged returns a new managed address based on imported
@@ -1244,7 +1259,7 @@ func (s *ScopedKeyManager) rowInterfaceToManaged(ns walletdb.ReadBucket,
 
 	switch row := rowInterface.(type) {
 	case *dbChainAddressRow:
-		return s.chainAddressRowToManaged(ns, row)
+		return s.chainAddressRowToManaged(ns, row, false)
 
 	case *dbImportedAddressRow:
 		return s.importedAddressRowToManaged(row)
@@ -1270,14 +1285,18 @@ func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 	scriptAddr := address.ScriptAddress()
 	rowInterface, err := fetchAddress(ns, &s.scope, scriptAddr)
 
-	return s.loadAndCacheAddressRow(ns, scriptAddr, rowInterface, err)
+	return s.loadAndCacheAddressRow(
+		ns, scriptAddr, rowInterface, err, false,
+	)
 }
 
 // loadAndCacheAddressRow wraps any DB fetch error, converts rowInterface into
 // a ManagedAddress, and inserts it into the LRU cache under the write lock.
+// When publicOnly is true, a chained row is derived without its private key
+// and the cache entry is marked so that a later full lookup reloads it.
 func (s *ScopedKeyManager) loadAndCacheAddressRow(ns walletdb.ReadBucket,
-	scriptAddr []byte, rowInterface any,
-	fetchErr error) (ManagedAddress, error) {
+	scriptAddr []byte, rowInterface any, fetchErr error,
+	publicOnly bool) (ManagedAddress, error) {
 
 	if fetchErr != nil {
 		var merr *ManagerError
@@ -1292,9 +1311,24 @@ func (s *ScopedKeyManager) loadAndCacheAddressRow(ns walletdb.ReadBucket,
 		return nil, maybeConvertDbError(fetchErr)
 	}
 
+	// Only chained rows derive a private key on load. Imported and script
+	// rows load the same way in both modes, so they are never marked.
+	chainRow, isChain := rowInterface.(*dbChainAddressRow)
+	publicOnly = publicOnly && isChain
+
 	// Create a new managed address for the specific type of address based
 	// on type.
-	managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+	var (
+		managedAddr ManagedAddress
+		err         error
+	)
+	if publicOnly {
+		managedAddr, err = s.chainAddressRowToManaged(
+			ns, chainRow, true,
+		)
+	} else {
+		managedAddr, err = s.rowInterfaceToManaged(ns, rowInterface)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1302,7 +1336,7 @@ func (s *ScopedKeyManager) loadAndCacheAddressRow(ns walletdb.ReadBucket,
 	// Cache and return the new managed address.
 	_, _ = s.addrs.Put(
 		addrKey(managedAddr.Address().ScriptAddress()),
-		&cachedAddr{addr: managedAddr},
+		&cachedAddr{addr: managedAddr, publicOnly: publicOnly},
 	)
 
 	return managedAddr, nil
@@ -1340,7 +1374,7 @@ func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 		addr = pka.AddressPubKeyHash()
 	}
 
-	return s.getOrLoadAddress(ns, nil, addr.ScriptAddress(), nil)
+	return s.getOrLoadAddress(ns, nil, addr.ScriptAddress(), nil, false)
 }
 
 // AddrAccount returns the account to which the given address belongs.
@@ -1357,9 +1391,33 @@ func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 
 // getOrLoadAddress resolves a managed address from the LRU cache or loads
 // and caches it from scopedBucket when non-nil or via fetchAddress on miss.
+//
+// When publicOnly is true, the caller only reads public data such as the
+// address, its type and its derivation path. On a miss while the manager could
+// derive private keys, the address is then derived from the account's public
+// key, which skips the private derivation and its Validate checks. The cache
+// entry is marked so that a later lookup with publicOnly false, such as
+// Address, reloads it with its private key. A cached entry that already holds
+// its private key serves both kinds of lookup. While the manager is locked, a
+// full lookup may return a marked entry, which the next Unlock does not
+// hydrate, so a caller that resolved such an address while locked must look it
+// up again after unlocking before it signs.
 func (s *ScopedKeyManager) getOrLoadAddress(ns walletdb.ReadBucket,
-	scopedBucket walletdb.ReadBucket, scriptAddr,
-	addrHash []byte) (ManagedAddress, error) {
+	scopedBucket walletdb.ReadBucket, scriptAddr, addrHash []byte,
+	publicOnly bool) (ManagedAddress, error) {
+
+	// A locked or watch-only manager derives public keys only, so both
+	// kinds of load give the same address there and nothing is marked.
+	canDerivePriv := !s.rootManager.IsLocked() &&
+		!s.rootManager.WatchOnly()
+	publicOnly = publicOnly && canDerivePriv
+
+	// usable reports whether a cached entry serves this lookup: a full
+	// lookup must not take an entry cached without its private key while
+	// the manager could derive that key.
+	usable := func(entry *cachedAddr) bool {
+		return publicOnly || !canDerivePriv || !entry.publicOnly
+	}
 
 	// Return cached addresses under the shared read lock when present.
 	s.mtx.RLock()
@@ -1368,7 +1426,7 @@ func (s *ScopedKeyManager) getOrLoadAddress(ns walletdb.ReadBucket,
 
 	s.mtx.RUnlock()
 
-	if err == nil {
+	if err == nil && usable(entry) {
 		return entry.addr, nil
 	}
 
@@ -1377,7 +1435,7 @@ func (s *ScopedKeyManager) getOrLoadAddress(ns walletdb.ReadBucket,
 
 	// Re-check under the write lock in case another reader cached it first.
 	entry, err = s.addrs.Get(addrKey(scriptAddr))
-	if err == nil {
+	if err == nil && usable(entry) {
 		return entry.addr, nil
 	}
 
@@ -1390,7 +1448,9 @@ func (s *ScopedKeyManager) getOrLoadAddress(ns walletdb.ReadBucket,
 		rowInterface, err = fetchAddress(ns, &s.scope, scriptAddr)
 	}
 
-	return s.loadAndCacheAddressRow(ns, scriptAddr, rowInterface, err)
+	return s.loadAndCacheAddressRow(
+		ns, scriptAddr, rowInterface, err, publicOnly,
+	)
 }
 
 // accountAddrType determines the type of address that should be generated for
