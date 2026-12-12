@@ -810,6 +810,11 @@ func (m *Manager) Address(ns walletdb.ReadBucket,
 // legacy hash-only aliases. The root read lock protects scoped loading and
 // callback metadata reads from Unlock. The callback may use its AccountStore,
 // but must not call root methods that acquire the manager lock again.
+//
+// Owners are resolved for ownership and attribution reads, so a derived
+// address may be loaded without its private key even while the manager is
+// unlocked. The callback must not sign with it; signing callers look the
+// address up through Address, which loads the private key.
 func (m *Manager) ForEachAddressOwner(ns walletdb.ReadBucket,
 	addr address.Address,
 	fn func(AccountStore, uint32, ManagedAddress) error) error {
@@ -845,7 +850,7 @@ func (m *Manager) ForEachAddressOwner(ns walletdb.ReadBucket,
 		}
 
 		managed, err := scoped.getOrLoadAddress(
-			ns, scopedBucket, scriptAddr, addrHash[:],
+			ns, scopedBucket, scriptAddr, addrHash[:], true,
 		)
 		if IsError(err, ErrAddressNotFound) ||
 			IsError(err, ErrScopeNotFound) {
