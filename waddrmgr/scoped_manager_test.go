@@ -1264,3 +1264,261 @@ func TestPutDerivedAccountWithKeysUncached(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// TestForEachAddressOwnerPublicOnlyLoad verifies that ownership reads load
+// derived addresses without their private keys, and that this never hides a
+// private key from a later Address lookup. ForEachAddressOwner skips the
+// private derivation and its Validate checks, which dominated kvdb listing
+// cost on an unlocked wallet, so the test checks that the owner is still
+// right, that the shared cache entry it leaves is reloaded by a full lookup,
+// and that signing keys stay available whether the manager is locked or
+// unlocked at each step.
+func TestForEachAddressOwnerPublicOnlyLoad(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Unlock a manager and derive one BIP84 and one BIP86
+	// address, so both the ECDSA and the Schnorr Validate paths are
+	// covered, and record each address's private key.
+	teardown, db, mgr := setupManager(t)
+	t.Cleanup(teardown)
+
+	view := func(fn func(ns walletdb.ReadBucket) error) {
+		t.Helper()
+
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			return fn(tx.ReadBucket(waddrmgrNamespaceKey))
+		})
+		require.NoError(t, err)
+	}
+
+	unlock := func() {
+		t.Helper()
+
+		view(func(ns walletdb.ReadBucket) error {
+			return mgr.Unlock(ns, privPassphrase)
+		})
+	}
+
+	unlock()
+
+	type testAddr struct {
+		scoped *ScopedKeyManager
+		addr   address.Address
+		priv   []byte
+	}
+
+	var addrs []testAddr
+	for _, scope := range []KeyScope{KeyScopeBIP0084, KeyScopeBIP0086} {
+		acctStore, err := mgr.FetchScopedKeyManager(scope)
+		require.NoError(t, err)
+
+		scoped, ok := acctStore.(*ScopedKeyManager)
+		require.True(t, ok)
+
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			next, err := scoped.NextExternalAddresses(
+				ns, DefaultAccountNum, 1,
+			)
+			if err != nil {
+				return err
+			}
+
+			pubKeyAddr, ok := next[0].(ManagedPubKeyAddress)
+			require.True(t, ok)
+
+			priv, err := pubKeyAddr.PrivKey()
+			require.NoError(t, err)
+
+			addrs = append(addrs, testAddr{
+				scoped: scoped,
+				addr:   next[0].Address(),
+				priv:   priv.Serialize(),
+			})
+
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
+	// evict drops a cached address so the next lookup loads it from disk.
+	evict := func(a testAddr) {
+		a.scoped.mtx.Lock()
+		a.scoped.addrs.Delete(addrKey(a.addr.ScriptAddress()))
+		a.scoped.mtx.Unlock()
+	}
+
+	// cached returns the shared cache entry for an address.
+	cached := func(a testAddr) *cachedAddr {
+		t.Helper()
+
+		a.scoped.mtx.RLock()
+		defer a.scoped.mtx.RUnlock()
+
+		entry, err := a.scoped.addrs.Get(addrKey(a.addr.ScriptAddress()))
+		require.NoError(t, err)
+
+		return entry
+	}
+
+	// owner resolves the address through ForEachAddressOwner, checks that
+	// exactly the right scope and account own it, and returns the managed
+	// address it was given.
+	owner := func(a testAddr) ManagedPubKeyAddress {
+		t.Helper()
+
+		var owners []ManagedAddress
+		view(func(ns walletdb.ReadBucket) error {
+			return mgr.ForEachAddressOwner(ns, a.addr, func(
+				store AccountStore, acct uint32,
+				managed ManagedAddress) error {
+
+				require.Equal(t, a.scoped.Scope(), store.Scope())
+				require.Equal(t, uint32(DefaultAccountNum), acct)
+
+				owners = append(owners, managed)
+
+				return nil
+			})
+		})
+		require.Len(t, owners, 1)
+		require.Equal(
+			t, a.addr.EncodeAddress(),
+			owners[0].Address().EncodeAddress(),
+		)
+
+		pubKeyAddr, ok := owners[0].(ManagedPubKeyAddress)
+		require.True(t, ok)
+
+		return pubKeyAddr
+	}
+
+	// lookup resolves the address through Address, as signing does.
+	lookup := func(a testAddr) ManagedPubKeyAddress {
+		t.Helper()
+
+		var managed ManagedAddress
+		view(func(ns walletdb.ReadBucket) error {
+			var err error
+
+			managed, err = a.scoped.Address(ns, a.addr)
+
+			return err
+		})
+
+		pubKeyAddr, ok := managed.(ManagedPubKeyAddress)
+		require.True(t, ok)
+
+		return pubKeyAddr
+	}
+
+	// requirePriv checks that a looked-up address signs with the key that
+	// was derived when the address was created, and that the encrypted
+	// key the vault reads is present.
+	requirePriv := func(a testAddr, managed ManagedPubKeyAddress) {
+		t.Helper()
+
+		priv, err := managed.PrivKey()
+		require.NoError(t, err)
+		require.Equal(t, a.priv, priv.Serialize())
+
+		view(func(ns walletdb.ReadBucket) error {
+			secret, _, _, err := a.scoped.ManagedAddressSecret(
+				ns, a.addr,
+			)
+			require.NotEmpty(t, secret)
+
+			return err
+		})
+	}
+
+	// queued returns how many addresses wait for derivation on unlock.
+	queued := func(a testAddr) int {
+		a.scoped.mtx.RLock()
+		defer a.scoped.mtx.RUnlock()
+
+		return len(a.scoped.deriveOnUnlock)
+	}
+
+	hasPriv := func(managed ManagedPubKeyAddress) bool {
+		t.Helper()
+
+		has, err := ManagedPubKeyAddressHasPrivateKey(managed)
+		require.NoError(t, err)
+
+		return has
+	}
+
+	for _, a := range addrs {
+		// Act: Resolve the owner of a cold address while unlocked.
+		evict(a)
+
+		pending := queued(a)
+		public := owner(a)
+
+		// Assert: The owner was loaded without a private key and was
+		// not queued for derivation on unlock, and its cache entry is
+		// marked so it cannot serve a full lookup.
+		require.False(t, hasPriv(public))
+		require.Equal(t, pending, queued(a))
+		require.True(t, cached(a).publicOnly)
+
+		// Act: Look the address up as signing does.
+		full := lookup(a)
+
+		// Assert: The full lookup reloaded the private key and
+		// replaced the marked entry, and later ownership reads reuse
+		// that full entry.
+		require.True(t, hasPriv(full))
+		requirePriv(a, full)
+
+		// Assert: Apart from the private key, the public-only owner
+		// carries the same metadata as the full address.
+		require.Equal(t, full.AddrType(), public.AddrType())
+		require.Equal(t, full.Internal(), public.Internal())
+		require.Equal(
+			t, full.PubKey().SerializeCompressed(),
+			public.PubKey().SerializeCompressed(),
+		)
+
+		fullScope, fullPath, fullOK := full.DerivationInfo()
+		publicScope, publicPath, publicOK := public.DerivationInfo()
+		require.Equal(t, fullOK, publicOK)
+		require.Equal(t, fullScope, publicScope)
+		require.Equal(t, fullPath, publicPath)
+		require.False(t, cached(a).publicOnly)
+		require.Same(t, full, owner(a))
+
+		// Act: Resolve the owner of a cold address while locked, then
+		// unlock.
+		evict(a)
+		require.NoError(t, mgr.Lock())
+		require.False(t, hasPriv(owner(a)))
+		unlock()
+
+		// Assert: A locked load is the same as before this change: it
+		// is not marked, and unlocking derives its private key in
+		// place.
+		require.False(t, cached(a).publicOnly)
+		requirePriv(a, lookup(a))
+
+		// Act: Resolve the owner while unlocked, then lock and look
+		// the address up.
+		evict(a)
+		require.False(t, hasPriv(owner(a)))
+		require.NoError(t, mgr.Lock())
+
+		locked := lookup(a)
+
+		// Assert: While locked, the lookup reports a locked manager as
+		// it would for any address, and once unlocked, the lookup
+		// reloads the private key.
+		_, err := locked.PrivKey()
+		require.True(t, IsError(err, ErrLocked))
+
+		unlock()
+		requirePriv(a, lookup(a))
+		require.False(t, cached(a).publicOnly)
+	}
+}
