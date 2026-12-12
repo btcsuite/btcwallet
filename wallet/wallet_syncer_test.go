@@ -6819,7 +6819,7 @@ func TestScanBatchWithFullBlocksChunkedExpansion(t *testing.T) {
 		[]*waddrmgr.AccountProperties{props}, nil, nil,
 	))
 
-	count := 2*fullBlockChunkSize + 1
+	count := 2*blockChunkLen + 1
 	hashes, headers := linkedDisconnectHeaders(
 		*chainParams.GenesisHash, count, 1,
 	)
@@ -6836,8 +6836,8 @@ func TestScanBatchWithFullBlocksChunkedExpansion(t *testing.T) {
 	}
 
 	// Each chunk is fetched exactly once, in height order.
-	first := fullBlockChunkSize
-	second := 2 * fullBlockChunkSize
+	first := blockChunkLen
+	second := 2 * blockChunkLen
 	mock.InOrder(
 		mockChain.On("GetBlocks", hashes[:first]).
 			Return(slices.Clone(blocks[:first]), nil).Once(),
@@ -6874,7 +6874,7 @@ func TestScanBatchWithFullBlocksChunkError(t *testing.T) {
 
 	// Arrange: The second of three chunks fails. The mock has no
 	// expectation for the third, so fetching it would fail the test.
-	count := 3 * fullBlockChunkSize
+	count := 3 * blockChunkLen
 	hashes, headers := linkedDisconnectHeaders(
 		*chainParams.GenesisHash, count, 1,
 	)
@@ -6884,8 +6884,8 @@ func TestScanBatchWithFullBlocksChunkError(t *testing.T) {
 		blocks[i] = wire.NewMsgBlock(headers[i])
 	}
 
-	first := fullBlockChunkSize
-	second := 2 * fullBlockChunkSize
+	first := blockChunkLen
+	second := 2 * blockChunkLen
 
 	mockChain := &bwmock.Chain{}
 	t.Cleanup(func() { mockChain.AssertExpectations(t) })
@@ -6928,7 +6928,7 @@ func TestScanBatchWithFullBlocksContextCancelled(t *testing.T) {
 	scanState := NewRecoveryState(1, &chainParams, nil)
 
 	hashes, _ := linkedDisconnectHeaders(
-		*chainParams.GenesisHash, fullBlockChunkSize, 1,
+		*chainParams.GenesisHash, blockChunkLen, 1,
 	)
 
 	ctx, cancel := context.WithCancel(t.Context())
