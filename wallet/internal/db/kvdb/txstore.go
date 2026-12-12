@@ -1331,7 +1331,14 @@ func (s *Store) GetTxDetail(_ context.Context, query db.GetTxDetailQuery) (
 func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 	[]db.TxDetailInfo, error) {
 
-	var details []db.TxDetailInfo
+	var (
+		details []db.TxDetailInfo
+
+		// outputAccounts maps each owned output listed so far to its
+		// account name, so a later input spending it skips the parent
+		// read and the owner lookup.
+		outputAccounts = make(map[wire.OutPoint]string)
+	)
 
 	err := s.db.View(func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -1368,6 +1375,7 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 
 					err = s.populateEdgeAccounts(
 						ns, addrmgrNs, &txDetails[i], detail,
+						outputAccounts,
 					)
 					if err != nil {
 						return false, err
@@ -1380,8 +1388,11 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 			},
 		)
 	}, func() {
-		// A retried range starts again at its first transaction.
+		// A retried range starts again at its first transaction, with
+		// no remembered output accounts.
 		details = details[:0]
+
+		clear(outputAccounts)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kvdb.Store.ListTxDetails: %w", err)
@@ -1395,9 +1406,13 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 }
 
 // populateEdgeAccounts populates AccountName on owned outputs and spent inputs
-// of a listed KVDB tx detail when addrmgrNs is present.
+// of a listed KVDB tx detail when addrmgrNs is present. outputAccounts holds
+// the account names of the owned outputs listed earlier in the same read view:
+// this call adds its own outputs, and an input that spends one of them reuses
+// its name instead of reading the parent tx and resolving its script again.
 func (s *Store) populateEdgeAccounts(txmgrNs, addrmgrNs walletdb.ReadBucket,
-	raw *wtxmgr.TxDetails, detail *db.TxDetailInfo) error {
+	raw *wtxmgr.TxDetails, detail *db.TxDetailInfo,
+	outputAccounts map[wire.OutPoint]string) error {
 
 	if addrmgrNs == nil {
 		return nil
@@ -1414,12 +1429,24 @@ func (s *Store) populateEdgeAccounts(txmgrNs, addrmgrNs walletdb.ReadBucket,
 		}
 
 		detail.OwnedOutputs[i].AccountName = name
+
+		op := wire.OutPoint{Hash: raw.Hash, Index: out.Index}
+		outputAccounts[op] = name
 	}
 
 	// Debits carry only outpoints, so read each parent tx inside this same
 	// read view to inherit the owning account from the spent output script.
 	for i, in := range detail.OwnedInputs {
 		prevOut := raw.MsgTx.TxIn[in.Index].PreviousOutPoint
+
+		// The parent output's script resolves to the same account in
+		// this view, so a parent listed earlier needs no second lookup.
+		name, ok := outputAccounts[prevOut]
+		if ok {
+			detail.OwnedInputs[i].AccountName = name
+
+			continue
+		}
 
 		prev, err := s.txStore.TxDetails(txmgrNs, &prevOut.Hash)
 		if err != nil {
@@ -1432,7 +1459,7 @@ func (s *Store) populateEdgeAccounts(txmgrNs, addrmgrNs walletdb.ReadBucket,
 			continue
 		}
 
-		name, err := s.resolveScriptAccount(
+		name, err = s.resolveScriptAccount(
 			addrmgrNs, prev.MsgTx.TxOut[prevOut.Index].PkScript,
 		)
 		if err != nil {
