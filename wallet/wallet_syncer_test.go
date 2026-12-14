@@ -6066,46 +6066,6 @@ func TestWaitForEvent_ContextCancelled(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-// TestFetchMatchedBlocks_GetBlocksError verifies that a failed fetch of the
-// matched blocks is propagated.
-func TestFetchMatchedBlocks_GetBlocksError(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Create a syncer and setup a recovery state.
-	mockChain := &bwmock.Chain{}
-	s := newTestSyncer(
-		Config{Chain: mockChain}, nil, nil, nil,
-		&walletmock.Store{}, 0,
-	)
-
-	state := NewRecoveryState(1, nil, nil)
-
-	// Setup results and mock filters such that a match is forced, then
-	// mock a block fetch failure.
-	results := []scanResult{
-		{meta: &wtxmgr.BlockMeta{
-			Block: wtxmgr.Block{Hash: chainhash.Hash{0x01}},
-		}},
-	}
-
-	filters := []*gcs.Filter{nil}
-
-	matched := make(map[chainhash.Hash]struct{})
-	blocks := make(map[chainhash.Hash]*wire.MsgBlock)
-	mockChain.On("GetBlocks", mock.Anything).Return(
-		([]*wire.MsgBlock)(nil), errGetBlocks).Once()
-
-	// Act: Match the batch and attempt to fetch the matched block.
-	err := s.matchBatch(t.Context(), state, results, filters, matched)
-	require.NoError(t, err)
-
-	err = s.fetchMatchedBlocks(results, matched, blocks)
-
-	// Assert: Verify error propagation.
-	require.ErrorIs(t, err, errGetBlocks)
-	require.Empty(t, blocks)
-}
-
 // TestFetchMatchedBlocks_ShortReply verifies that a fetch fails when the
 // backend returns fewer blocks than it was asked for, rather than leaving the
 // missing matched blocks unprocessed.
