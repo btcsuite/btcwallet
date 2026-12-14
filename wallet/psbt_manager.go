@@ -212,10 +212,11 @@ type FundIntent struct {
 	// Policy specifies the coin selection policy to use when funding the
 	// PSBT. This field is only used when the `Packet` has no inputs,
 	// indicating that automatic coin selection should be performed. If this
-	// policy is used, the `Source` (`*ScopedAccount`) must be fully
-	// specified with both `AccountName` and `KeyScope`, as the wallet will
-	// not perform any searches or guesses. If the `Packet` already
-	// contains inputs, this field is ignored.
+	// field or its `Source` is nil, coins are selected from the default
+	// account. A `*ScopedAccount` source must be fully specified with both
+	// `AccountName` and `KeyScope`, as the wallet will not perform any
+	// searches or guesses. If the `Packet` already contains inputs, this
+	// field must be nil.
 	Policy *InputsPolicy
 
 	// FeeRate specifies the desired fee rate for the transaction, expressed
@@ -1421,11 +1422,9 @@ func (w *Wallet) validateFundIntent(intent *FundIntent) error {
 // acts as a pure adapter, translating the high-level funding request into a
 // concrete transaction creation plan for the wallet's underlying `TxCreator`.
 //
-// It does not perform any database lookups or validation. Instead, it relies
-// on the API contract that the caller must provide a fully specified
-// `InputsPolicy` (with both `AccountName` and `KeyScope`) if automatic coin
-// selection is desired. The underlying `TxCreator` is responsible for
-// validating the existence of the specified account.
+// It does not perform any database lookups or validation. The underlying
+// `TxCreator` applies the default input policy when none is given and is
+// responsible for validating the existence of a specified account.
 //
 // The function is responsible for two main pieces of logic:
 //  1. Input Source Determination: It inspects the incoming PSBT. If it has no
@@ -1459,10 +1458,13 @@ func (w *Wallet) createTxIntent(packet *psbt.Packet,
 	if len(packet.UnsignedTx.TxIn) == 0 {
 		// If the packet has no inputs, we'll use the policy-based input
 		// source from the intent. This will trigger automatic coin
-		// selection by the wallet. The caller is responsible for
-		// providing a complete `ScopedAccount` with both `AccountName`
-		// and `KeyScope`.
-		txIntent.Inputs = intent.Policy
+		// selection by the wallet.
+		//
+		// Leave Inputs unset for a nil policy. Assigning the nil pointer
+		// would make the interface non-nil and skip the default policy.
+		if intent.Policy != nil {
+			txIntent.Inputs = intent.Policy
+		}
 	} else {
 		// If the packet already has inputs, we'll use a manual input
 		// source. This bypasses coin selection and tells the wallet to

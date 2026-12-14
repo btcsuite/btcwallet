@@ -425,6 +425,42 @@ var txIntentTestCases = []struct {
 		expectedErr: ErrMissingInputs,
 	},
 	{
+		name: "invalid intent - nil manual inputs",
+		intent: &TxIntent{
+			Outputs: []wire.TxOut{validOutput},
+			Inputs:  (*InputsManual)(nil),
+			FeeRate: defaultFeeRate,
+		},
+		expectedErr: ErrMissingInputs,
+	},
+	{
+		name: "invalid intent - nil inputs policy",
+		intent: &TxIntent{
+			Outputs: []wire.TxOut{validOutput},
+			Inputs:  (*InputsPolicy)(nil),
+			FeeRate: defaultFeeRate,
+		},
+		expectedErr: ErrMissingInputs,
+	},
+	{
+		name: "invalid intent - nil account in source",
+		intent: &TxIntent{
+			Outputs: []wire.TxOut{validOutput},
+			Inputs:  &InputsPolicy{Source: (*ScopedAccount)(nil)},
+			FeeRate: defaultFeeRate,
+		},
+		expectedErr: ErrNilArguments,
+	},
+	{
+		name: "invalid intent - nil utxo list in source",
+		intent: &TxIntent{
+			Outputs: []wire.TxOut{validOutput},
+			Inputs:  &InputsPolicy{Source: (*CoinSourceUTXOs)(nil)},
+			FeeRate: defaultFeeRate,
+		},
+		expectedErr: ErrNilArguments,
+	},
+	{
 		name: "invalid intent - no outputs",
 		intent: &TxIntent{
 			Outputs: []wire.TxOut{},
@@ -583,6 +619,16 @@ var txIntentTestCases = []struct {
 				KeyScope:    waddrmgr.KeyScopeBIP0086,
 			},
 			FeeRate: btcunit.ZeroSatPerKVByte,
+		},
+		expectedErr: ErrMissingFeeRate,
+	},
+	{
+		name: "invalid intent - unset fee rate",
+		intent: &TxIntent{
+			Outputs: []wire.TxOut{validOutput},
+			Inputs: &InputsManual{
+				UTXOs: []wire.OutPoint{validUTXO},
+			},
 		},
 		expectedErr: ErrMissingFeeRate,
 	},
