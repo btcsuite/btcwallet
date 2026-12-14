@@ -79,9 +79,10 @@ func (s *Store) foreignUnminedTxns(ns walletdb.ReadWriteBucket,
 			return nil, fmt.Errorf("lookup tx %v: %w", hash, err)
 		}
 
-		if details == nil || len(details.Credits) != 0 ||
-			len(details.Debits) != 0 {
-
+		// UnminedTxs and TxDetails run inside the same write transaction
+		// before any deletion, so details is guaranteed non-nil when
+		// err == nil.
+		if len(details.Credits) != 0 || len(details.Debits) != 0 {
 			continue
 		}
 
