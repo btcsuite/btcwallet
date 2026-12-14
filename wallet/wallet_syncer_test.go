@@ -6139,8 +6139,9 @@ func TestFetchMatchedBlocks_ShortReply(t *testing.T) {
 	// Act: Fetch the matched blocks.
 	err := s.fetchMatchedBlocks(results, matched, blocks)
 
-	// Assert: The fetch fails and holds no block.
-	require.ErrorContains(t, err, "got 1 blocks for 2 hashes")
+	// Assert: The fetch fails with errShortBlocksReply and leaves blocks
+	// empty so no partial chunk is cached.
+	require.ErrorIs(t, err, errShortBlocksReply)
 	require.Empty(t, blocks)
 }
 

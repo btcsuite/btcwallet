@@ -71,6 +71,10 @@ var (
 	ErrEventSubscriptionClosed = errors.New(
 		"chain event subscription closed",
 	)
+
+	// errShortBlocksReply is returned when a chain backend returns a
+	// different number of blocks than requested by GetBlocks.
+	errShortBlocksReply = errors.New("short blocks reply")
 )
 
 const (
@@ -2291,9 +2295,12 @@ func (s *syncer) fetchMatchedBlocks(results []scanResult,
 		return fmt.Errorf("batch get blocks: %w", err)
 	}
 
+	// Reject mismatched block counts with a typed sentinel so callers and
+	// tests do not rely on error message text.
 	if len(fetched) != len(hashes) {
-		return fmt.Errorf("batch get blocks: got %d blocks for %d "+
-			"hashes", len(fetched), len(hashes))
+		return fmt.Errorf("batch get blocks: %w: got %d blocks for "+
+			"%d hashes", errShortBlocksReply, len(fetched),
+			len(hashes))
 	}
 
 	for i, block := range fetched {
