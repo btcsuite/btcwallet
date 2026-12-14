@@ -3,6 +3,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/btcsuite/btcwallet/wallet/internal/sql/sqlite"
@@ -22,6 +23,11 @@ func (s *Store) Queries() *sqlc.Queries {
 // RollbackAllMigrations rolls back all SQLite migrations.
 func (s *Store) RollbackAllMigrations() error {
 	return sqlite.RollbackMigrations(s.db)
+}
+
+// RollbackOneMigration rolls back the latest applied SQLite migration.
+func (s *Store) RollbackOneMigration(_ context.Context) error {
+	return sqlite.RollbackOneMigration(s.db)
 }
 
 // ApplyAllMigrations reapplies all SQLite migrations.

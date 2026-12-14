@@ -58,6 +58,11 @@ func (s *pgTestStore) RollbackAllMigrations() error {
 	return pgschema.RollbackMigrations(context.Background(), s.sqlDB)
 }
 
+// RollbackOneMigration rolls back the latest applied PostgreSQL migration.
+func (s *pgTestStore) RollbackOneMigration(ctx context.Context) error {
+	return pgschema.RollbackOneMigration(ctx, s.sqlDB)
+}
+
 // ApplyAllMigrations reapplies all PostgreSQL migrations.
 func (s *pgTestStore) ApplyAllMigrations() error {
 	return pgschema.ApplyMigrations(context.Background(), s.sqlDB)
@@ -1057,4 +1062,22 @@ func TestPostgresCreateDerivedAccountsSingleCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 8, rowCount)
 	require.Equal(t, 1, xminCount)
+}
+
+// outputsToWatchViewExists checks PostgreSQL information_schema for the
+// outputs_to_watch view inside the wallet schema.
+func outputsToWatchViewExists(t *testing.T, dbConn *sql.DB) bool {
+	t.Helper()
+
+	var count int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		"SELECT COUNT(*) FROM information_schema.views "+
+			"WHERE table_schema = $1 AND table_name = $2",
+		pgschema.WalletSchemaName, "outputs_to_watch",
+	).Scan(&count)
+	require.NoError(t, err)
+
+	return count > 0
 }

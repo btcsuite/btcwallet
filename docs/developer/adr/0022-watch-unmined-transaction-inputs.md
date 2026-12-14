@@ -110,9 +110,13 @@ claimant is gone. Kept as unmined, such a row would never be delivered when it
 confirms, and the wallet would list a confirmed transaction as unmined and
 rebroadcast it forever. Deleting it leaves the history a replay of the chain
 would record. The deleted row's label and its replacement edge go with it, so a
-payment it had replaced stays Replaced with no recorded replacer. The rule is
-one step that every write runs rather than a check per write, so a write added
-later cannot reintroduce the stale row; the Lean model proves that it leaves no
+payment it had replaced stays Replaced with no recorded replacer. Single-write
+SQL paths share `execUtxoRefresh` (`settleTxGraph`), while SQL batch writes
+(`ApplyTxBatch`, `ApplyScanBatch`) and each `kvdb` transaction-graph write
+path (`CreateTx`, `applyLegacyTxBatch`, `removeUnminedTxBranch`,
+`detachRewoundTxns`, `disconnectBlockHistory`) must invoke `settleTxGraph` or
+`removeUnanchoredForeignTxns` before committing, so any new graph-write path
+must include that settle step. The Lean model proves that the rule leaves no
 coin view and no part of the watch set changed
 (`formal/lean/Formal/Wallet/Anchor.lean` on branch `formal-models`).
 

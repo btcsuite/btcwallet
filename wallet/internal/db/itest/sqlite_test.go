@@ -486,3 +486,20 @@ func txInputOutPoints(t *testing.T, store *sqlite.Store, walletID uint32,
 
 	return inputs
 }
+
+// outputsToWatchViewExists checks SQLite's catalog for the outputs_to_watch
+// view.
+func outputsToWatchViewExists(t *testing.T, dbConn *sql.DB) bool {
+	t.Helper()
+
+	var count int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		"SELECT COUNT(*) FROM sqlite_master "+
+			"WHERE type = 'view' AND name = 'outputs_to_watch'",
+	).Scan(&count)
+	require.NoError(t, err)
+
+	return count > 0
+}
