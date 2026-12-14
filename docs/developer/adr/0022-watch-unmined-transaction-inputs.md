@@ -13,6 +13,11 @@
 - **Amended by:** None.
 - **Superseded by:** None.
 
+> **Addendum ([Section 9](#9-addendum-scripts-of-foreign-inputs)):** Refines
+> how `db.WatchInput` derives output scripts for compact-filter catch-up, adds
+> sequential per-block fallback for scriptless outpoints, and records accepted
+> two-element spend collisions.
+
 ## 1. Problem
 
 ADR 0018 decides what happens once a competitor confirms: direct conflicts
@@ -267,3 +272,81 @@ while the wallet is live and while it is stopped.
 - The wallet transaction-graph model in `formal/lean/Formal/Wallet` of the
   diff harness, with the `cascade_growth_20`, `u3_depth1_unsound` and
   `u2_all_unsound` theorems in `Scenarios.lean`.
+
+## 9. Addendum: Scripts of Foreign Inputs
+
+- **Date:** 2026-12-14
+- **Issue:** [Issue 1654](https://github.com/btcsuite/btcwallet/issues/1654).
+
+### Problem
+
+Section 3 derived foreign input scripts using `txscript.ComputePkScript`,
+which assumes non-P2WPKH witnesses are P2WSH over their last element and
+signature scripts not ending in a compressed key are P2SH. That emits wrong
+output scripts for P2TR key-path and script-path spends, uncompressed-key
+P2PKH spends, and P2PK spends. Because BIP158 compact filters commit to the
+scripts of spent outputs, a wrong script prevents catch-up from fetching the
+competitor's block, commits the block as scanned, and leaves the dead claimant
+unmined.
+
+### Decision
+
+1. `db.WatchInput` derives a script only for determined standard spend
+   shapes via `spentOutputScript` and otherwise returns `nil`:
+   - Signature scripts are tokenized once for push-only opcodes. A two-push
+     input with a valid DER signature and a valid 33-byte compressed or
+     65-byte uncompressed secp256k1 key (`btcec.ParsePubKey`) yields P2PKH;
+     remaining valid v0 scripts yield P2SH, allowing 65-byte non-curve
+     scripts to fall through to P2SH while bare signatures, buried keys,
+     and unparsable scripts return `nil`.
+   - Witnesses strip any optional BIP341 annex, derive P2TR script-path
+     outputs after verifying control-block Y parity against the derived
+     output key, require both a DER signature and a compressed secp256k1 key
+     for P2WPKH, return `nil` for Taproot key paths, remaining annexed spends,
+     leaf versions `>= 0xc2`, non-DER or uncompressed two-element key
+     witnesses, and unparsable scripts, and emit P2WSH otherwise.
+2. Compact-filter catch-up omits empty scripts from BIP158 watchlists and
+   reads unmatched blocks one at a time while any scriptless outpoint stays
+   watched, returning to filter matching once a processed block spends all of
+   them. Each fallback fetch honors context cancellation and returns the
+   block directly without storing it in the chunk cache, preserving
+   PR #1660's `blockChunkLen` memory bound (`len(blocks) <= blockChunkLen - 1`
+   cached matched blocks plus one fallback block).
+
+### Rationale
+
+A wrong script misses blocks silently, whereas a `nil` script triggers
+bounded per-block fallback. Classifying valid two-element DER-plus-point
+spends as P2PKH or P2WPKH without falling back when the key bytes also
+tokenize as v0 opcodes avoids a ~5.5% random-key fallback penalty on ordinary
+inputs and keeps `TestListOutputsToWatchConformance` filter-matched. Storing
+prevout scripts across kvdb, SQLite, and PostgreSQL remains deferred because
+bare incoming txns, `Broadcast`, PSBT finalization, and Neutrino do not supply
+parent outputs.
+
+### Consequences
+
+- Compact-filter catch-up detects competitors spending standard foreign
+  inputs and scriptless foreign inputs that fall back to per-block reads,
+  subject to the accepted residual collisions below.
+- While an owned-branch tx watches a scriptless foreign input, catch-up
+  fetches one unmatched block per request until all scriptless outpoints
+  spend, within PR #1660's `blockChunkLen` held-block bound:
+  - If a scriptless input remains unspent to the tip, catch-up reads full
+    blocks one request at a time through the tip.
+  - Account rescans load the same watched inputs, so a rescan from the
+    wallet birthday reads every block while such a payment is outstanding.
+  - A phantom tx whose foreign input is never spent (the `u2_all_unsound`
+    case) keeps every catch-up and rescan on full blocks until the PR #1631
+    rebroadcast cleanup or the user removes it; on Neutrino, where PR #1631's
+    rebroadcast verdict is unavailable, only the user can remove it.
+- Accepted residual edge cases:
+  - A contrived two-element P2SH or P2WSH spend with a DER-encoded stack
+    argument and a redeem or witness script that parses as a valid
+    secp256k1 key (compressed for P2WSH; compressed or uncompressed for
+    P2SH) emits P2PKH/P2WPKH instead of P2SH/P2WSH.
+  - A non-standard Taproot spend with leaf version `< 0xc0` whose control
+    block starts with a valid v0 opcode sequence is classified as P2WSH;
+    non-tapscript leaf versions `>= 0xc2` fall back via `nil`.
+- Live Neutrino subscriptions continue to skip scriptless foreign inputs as
+  recorded in Section 6.
