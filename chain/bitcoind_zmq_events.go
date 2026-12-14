@@ -16,6 +16,19 @@ import (
 	"github.com/lightninglabs/gozmq"
 )
 
+const (
+	// zmqTipRetryInterval is how long the tip check that follows a ZMQ
+	// block socket reconnect waits before asking bitcoind again, after an
+	// RPC that failed because the node is still down or warming up.
+	zmqTipRetryInterval = time.Second
+
+	// zmqTipConfirmDelay is how long after that tip check a second one
+	// runs. A ZMQ subscription is not acknowledged: the publisher applies
+	// it some time after the subscriber sent it, so a block connected
+	// right after the first check can still go unannounced.
+	zmqTipConfirmDelay = time.Second
+)
+
 // ZMQConfig holds all the config values needed to set up a ZMQ connection to
 // bitcoind.
 type ZMQConfig struct {
@@ -96,6 +109,23 @@ type bitcoindZMQEvents struct {
 	// doesn't need to maintain its own mempool.
 	hasPrevoutRPC bool
 
+	// blockReconnect is signalled each time the block socket finished an
+	// attempt to reconnect to bitcoind. It holds one pending signal.
+	blockReconnect chan struct{}
+
+	// lastBlockMtx guards lastBlock, which the block reader and the tip
+	// checker both update.
+	lastBlockMtx sync.Mutex
+
+	// lastBlock is the hash of the last block sent to blockNtfns, or the
+	// zero hash before the first one.
+	lastBlock chainhash.Hash
+
+	// tipRetryInterval and tipConfirmDelay time the tip checks that
+	// follow a block socket reconnect.
+	tipRetryInterval time.Duration
+	tipConfirmDelay  time.Duration
+
 	wg   sync.WaitGroup
 	quit chan struct{}
 }
@@ -166,15 +196,18 @@ func newBitcoindZMQEvents(cfg *ZMQConfig, client *rpcclient.Client,
 	}
 
 	zmqEvents := &bitcoindZMQEvents{
-		cfg:           cfg,
-		client:        client,
-		blockConn:     zmqBlockConn,
-		txConn:        zmqTxConn,
-		hasPrevoutRPC: hasRPC,
-		blockNtfns:    make(chan *wire.MsgBlock),
-		txNtfns:       make(chan *wire.MsgTx),
-		mempool:       newMempool(mCfg),
-		quit:          make(chan struct{}),
+		cfg:              cfg,
+		client:           client,
+		blockConn:        zmqBlockConn,
+		txConn:           zmqTxConn,
+		hasPrevoutRPC:    hasRPC,
+		blockNtfns:       make(chan *wire.MsgBlock),
+		txNtfns:          make(chan *wire.MsgTx),
+		mempool:          newMempool(mCfg),
+		blockReconnect:   make(chan struct{}, 1),
+		tipRetryInterval: zmqTipRetryInterval,
+		tipConfirmDelay:  zmqTipConfirmDelay,
+		quit:             make(chan struct{}),
 	}
 
 	return zmqEvents, nil
@@ -195,6 +228,8 @@ func (b *bitcoindZMQEvents) Start() error {
 	go b.blockEventHandler()
 	go b.txEventHandler()
 	go b.mempoolPoller()
+
+	b.wg.Go(b.blockTipChecker)
 
 	return nil
 }
@@ -330,6 +365,18 @@ func (b *bitcoindZMQEvents) blockEventHandler() {
 				return
 			}
 
+			// The socket reports a timeout once it has tried to
+			// reconnect, whether or not that worked. Blocks
+			// bitcoind connected while we were not subscribed were
+			// published to nobody, so have its tip checked.
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				select {
+				case b.blockReconnect <- struct{}{}:
+				default:
+				}
+			}
+
 			continue
 		}
 
@@ -347,9 +394,7 @@ func (b *bitcoindZMQEvents) blockEventHandler() {
 				continue
 			}
 
-			select {
-			case b.blockNtfns <- block:
-			case <-b.quit:
+			if !b.sendBlock(block) {
 				return
 			}
 
@@ -367,6 +412,114 @@ func (b *bitcoindZMQEvents) blockEventHandler() {
 				eventType)
 		}
 	}
+}
+
+// sendBlock hands block to the reader of blockNtfns and records it as the
+// last block sent. It returns false if the client is shutting down.
+func (b *bitcoindZMQEvents) sendBlock(block *wire.MsgBlock) bool {
+	select {
+	case b.blockNtfns <- block:
+	case <-b.quit:
+		return false
+	}
+
+	b.lastBlockMtx.Lock()
+	b.lastBlock = block.BlockHash()
+	b.lastBlockMtx.Unlock()
+
+	return true
+}
+
+// blockTipChecker delivers bitcoind's tip after the block socket reconnected,
+// if ZMQ did not announce it. ZMQ drops what it publishes while nobody is
+// subscribed, and a restarted node fetches the blocks it missed from its peers
+// within moments, usually before the socket is back. Without this check, the
+// readers of blockNtfns would stay at their old tip until the next block. They
+// treat the delivered tip like any block that does not extend their own and
+// fetch the ones in between.
+//
+// The socket signals every attempt to reconnect, and the last signal follows
+// the attempt that worked. Each signal starts two checks: one at once, which
+// waits until bitcoind answers RPC, and a second after tipConfirmDelay, since
+// the publisher applies a subscription some time after we sent it.
+//
+// A delivered tip can be stale by the time it is sent: if ZMQ announces a
+// competing block of the same height in between, the readers switch back to
+// the branch bitcoind just left, until the second check or the next block
+// corrects them. An older tip is dropped by the readers.
+//
+// NOTE: This must be run as a goroutine.
+func (b *bitcoindZMQEvents) blockTipChecker() {
+	for {
+		select {
+		case <-b.blockReconnect:
+		case <-b.quit:
+			return
+		}
+
+		if !b.deliverTip() {
+			return
+		}
+
+		select {
+		case <-time.After(b.tipConfirmDelay):
+		case <-b.quit:
+			return
+		}
+
+		if !b.deliverTip() {
+			return
+		}
+	}
+}
+
+// deliverTip sends bitcoind's best block to blockNtfns unless it was the last
+// block sent, asking again every tipRetryInterval until the node answers. It
+// returns false if the client is shutting down.
+func (b *bitcoindZMQEvents) deliverTip() bool {
+	for {
+		running, err := b.sendUnannouncedTip()
+		if err == nil {
+			return running
+		}
+
+		log.Debugf("Unable to check bitcoind tip after ZMQ "+
+			"reconnect: %v", err)
+
+		select {
+		case <-time.After(b.tipRetryInterval):
+		case <-b.quit:
+			return false
+		}
+	}
+}
+
+// sendUnannouncedTip reads bitcoind's best block hash and, unless that block
+// was the last one sent, fetches the block and sends it to blockNtfns. The
+// block is only downloaded when it is needed, as the check runs on every
+// attempt to reconnect. It returns false if the client is shutting down.
+func (b *bitcoindZMQEvents) sendUnannouncedTip() (bool, error) {
+	hash, err := b.client.GetBestBlockHash()
+	if err != nil {
+		return true, fmt.Errorf("get best block hash: %w", err)
+	}
+
+	b.lastBlockMtx.Lock()
+	announced := *hash == b.lastBlock
+	b.lastBlockMtx.Unlock()
+
+	if announced {
+		return true, nil
+	}
+
+	block, err := b.client.GetBlock(hash)
+	if err != nil {
+		return true, fmt.Errorf("get block %v: %w", hash, err)
+	}
+
+	log.Infof("Delivering bitcoind tip %v after ZMQ reconnect", hash)
+
+	return b.sendBlock(block), nil
 }
 
 // txEventHandler reads raw blocks events from the ZMQ block socket and forwards
