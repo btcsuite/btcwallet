@@ -47,6 +47,9 @@ type baseFeeRate struct {
 	// the canonical representation for all fee rates within this package,
 	// chosen for its direct alignment with Bitcoin's weight unit for fee
 	// calculations and to minimize rounding errors.
+	//
+	// It is nil in a zero-value fee rate, so methods must read it through
+	// ratePerKWU.
 	satsPerKWU *big.Rat
 }
 
@@ -61,6 +64,16 @@ func newBaseFeeRate(numerator btcutil.Amount, denominator uint64) baseFeeRate {
 		int64(numerator),
 		safeUint64ToInt64(denominator),
 	)}
+}
+
+// ratePerKWU returns the fee rate in satoshis per kilo-weight-unit. A
+// zero-value fee rate is 0 sat/kwu. The result must not be modified.
+func (f baseFeeRate) ratePerKWU() *big.Rat {
+	if f.satsPerKWU == nil {
+		return new(big.Rat)
+	}
+
+	return f.satsPerKWU
 }
 
 // ToSatPerVByte converts the fee rate to sat/vb.
@@ -94,7 +107,7 @@ func (f baseFeeRate) FeeForWeight(weightUnit WeightUnit) btcutil.Amount {
 	// The resulting fee is rounded down (truncated).
 	feeRateRational := big.NewRat(0, 1)
 	feeRateRational.Mul(
-		f.satsPerKWU,
+		f.ratePerKWU(),
 		big.NewRat(safeUint64ToInt64(weightUnit.wu), kilo),
 	)
 
@@ -120,7 +133,7 @@ func (f baseFeeRate) FeeForWeightRoundUp(weightUnit WeightUnit) btcutil.Amount {
 	// Calculate the fee rate as a rational number.
 	feeRateRational := big.NewRat(0, 1)
 	feeRateRational.Mul(
-		f.satsPerKWU, big.NewRat(
+		f.ratePerKWU(), big.NewRat(
 			safeUint64ToInt64(weightUnit.wu), kilo,
 		),
 	)
@@ -164,29 +177,29 @@ func (f baseFeeRate) FeeForKWeight(kwu KWeightUnit) btcutil.Amount {
 
 // equal returns true if the fee rate is equal to the other fee rate.
 func (f baseFeeRate) equal(other baseFeeRate) bool {
-	return f.satsPerKWU.Cmp(other.satsPerKWU) == 0
+	return f.ratePerKWU().Cmp(other.ratePerKWU()) == 0
 }
 
 // greaterThan returns true if the fee rate is greater than the other fee rate.
 func (f baseFeeRate) greaterThan(other baseFeeRate) bool {
-	return f.satsPerKWU.Cmp(other.satsPerKWU) > 0
+	return f.ratePerKWU().Cmp(other.ratePerKWU()) > 0
 }
 
 // lessThan returns true if the fee rate is less than the other fee rate.
 func (f baseFeeRate) lessThan(other baseFeeRate) bool {
-	return f.satsPerKWU.Cmp(other.satsPerKWU) < 0
+	return f.ratePerKWU().Cmp(other.ratePerKWU()) < 0
 }
 
 // greaterThanOrEqual returns true if the fee rate is greater than or equal to
 // the other fee rate.
 func (f baseFeeRate) greaterThanOrEqual(other baseFeeRate) bool {
-	return f.satsPerKWU.Cmp(other.satsPerKWU) >= 0
+	return f.ratePerKWU().Cmp(other.ratePerKWU()) >= 0
 }
 
 // lessThanOrEqual returns true if the fee rate is less than or equal to the
 // other fee rate.
 func (f baseFeeRate) lessThanOrEqual(other baseFeeRate) bool {
-	return f.satsPerKWU.Cmp(other.satsPerKWU) <= 0
+	return f.ratePerKWU().Cmp(other.ratePerKWU()) <= 0
 }
 
 // SatPerVByte represents a fee rate in sat/vbyte. Internally, all fee rates
@@ -222,7 +235,7 @@ func (s SatPerVByte) String() string {
 	// The WitnessScaleFactor (4) is used to convert weight units to vbytes.
 	// The `kilo` constant is used to scale kilo-weight-units.
 	kwToVbRate := big.NewRat(0, 1)
-	kwToVbRate.Mul(s.satsPerKWU,
+	kwToVbRate.Mul(s.ratePerKWU(),
 		big.NewRat(blockchain.WitnessScaleFactor, kilo),
 	)
 
@@ -299,7 +312,7 @@ func (s SatPerKVByte) String() string {
 	// The WitnessScaleFactor (4) is used to convert weight units to vbytes.
 	// No `kilo` division here as we are converting to *kilo*-vbytes.
 	kwToKvbRate := big.NewRat(0, 1)
-	kwToKvbRate.Mul(s.satsPerKWU,
+	kwToKvbRate.Mul(s.ratePerKWU(),
 		big.NewRat(blockchain.WitnessScaleFactor, 1),
 	)
 
@@ -373,7 +386,7 @@ func (s SatPerKWeight) Val() btcutil.Amount {
 
 // String returns a human-readable string of the fee rate.
 func (s SatPerKWeight) String() string {
-	return s.satsPerKWU.FloatString(floatStringPrecision) + " sat/kw"
+	return s.ratePerKWU().FloatString(floatStringPrecision) + " sat/kw"
 }
 
 // Equal returns true if the fee rate is equal to the other fee rate.
@@ -434,7 +447,7 @@ func (s SatPerWeight) String() string {
 	// Calculate the fee rate in sat/wu from the canonical sat/kwu.
 	// 1 sat/wu = 1000 sat/kwu. So we need to divide by kilo.
 	wuRate := big.NewRat(0, 1)
-	wuRate.Mul(s.satsPerKWU, big.NewRat(1, kilo))
+	wuRate.Mul(s.ratePerKWU(), big.NewRat(1, kilo))
 
 	return wuRate.FloatString(floatStringPrecision) + " sat/wu"
 }
