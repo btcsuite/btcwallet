@@ -13256,3 +13256,175 @@ func TestSyncerReadyNotify(t *testing.T) {
 		t, readyCh, false, "expected empty channel after draining",
 	)
 }
+
+// newUnscriptedScanBatch builds synthetic blocks whose filters commit only to
+// an unrelated output script while their inputs spend prevOuts.
+func newUnscriptedScanBatch(t *testing.T, prevOuts []wire.OutPoint) (
+	[]*wire.MsgBlock, []chainhash.Hash, []*gcs.Filter,
+	[]*wire.BlockHeader) {
+
+	t.Helper()
+
+	other := []byte{txscript.OP_TRUE}
+	blocks := make([]*wire.MsgBlock, len(prevOuts))
+	hashes := make([]chainhash.Hash, len(prevOuts))
+	filters := make([]*gcs.Filter, len(prevOuts))
+	headers := make([]*wire.BlockHeader, len(prevOuts))
+
+	for i, prevOut := range prevOuts {
+		tx := wire.NewMsgTx(wire.TxVersion)
+		tx.AddTxIn(wire.NewTxIn(&prevOut, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(1_000, other))
+
+		blocks[i] = wire.NewMsgBlock(&wire.BlockHeader{
+			Timestamp: time.Unix(int64(i+1), 0),
+		})
+		require.NoError(t, blocks[i].AddTransaction(tx))
+
+		hashes[i] = blocks[i].BlockHash()
+		headers[i] = &blocks[i].Header
+
+		filter, err := builder.BuildBasicFilter(
+			blocks[i], [][]byte{other},
+		)
+		require.NoError(t, err)
+
+		filters[i] = filter
+	}
+
+	return blocks, hashes, filters, headers
+}
+
+// TestCFilterScanReadsBlocksUntilAllUnscriptedSpent checks that compact-filter
+// scanning falls back to per-block reads while any watched outpoint lacks a
+// script, stays in fallback after only the first of two scriptless outpoints
+// is spent, and returns to filter skipping once the final scriptless outpoint
+// is spent.
+func TestCFilterScanReadsBlocksUntilAllUnscriptedSpent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Initialize a scan state watching two scriptless outpoints
+	// and construct four unmatched blocks where block 0 spends the first
+	// outpoint, block 1 is unrelated, block 2 spends the second outpoint,
+	// and block 3 is unrelated.
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() {
+		backend.AssertExpectations(t)
+	})
+
+	s := newTestSyncer(
+		Config{Chain: backend}, nil, nil, &mockTxPublisher{}, nil, 0,
+	)
+
+	unscriptedA := wire.OutPoint{Hash: chainhash.Hash{0xf1}}
+	unscriptedB := wire.OutPoint{Hash: chainhash.Hash{0xf2}}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(
+		nil, nil, []wtxmgr.Credit{
+			{
+				OutPoint: unscriptedA,
+			},
+			{
+				OutPoint: unscriptedB,
+			},
+		},
+	))
+
+	prevOuts := []wire.OutPoint{
+		unscriptedA,
+		{
+			Hash: chainhash.Hash{0x02},
+		},
+		unscriptedB,
+		{
+			Hash: chainhash.Hash{0x04},
+		},
+	}
+	blocks, hashes, filters, headers := newUnscriptedScanBatch(t, prevOuts)
+
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+
+	// Expect per-block fallback reads only for blocks 0, 1, and 2; block 3
+	// must be skipped once unscriptedB is spent in block 2.
+	for i := range 3 {
+		backend.On("GetBlocks", []chainhash.Hash{hashes[i]}).
+			Return([]*wire.MsgBlock{blocks[i]}, nil).Once()
+	}
+
+	// Act: Run the compact-filter scan over the four-block batch.
+	results, err := s.scanBatchWithCFilters(
+		t.Context(), scanState, 1, hashes,
+	)
+
+	// Assert: Blocks 0 and 2 recorded the respective spends, block 1 was
+	// still scanned while unscriptedB remained watched, block 3 was
+	// skipped, and watchesUnscripted is cleared.
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	require.Len(t, results[0].RelevantTxs, 1)
+	require.Empty(t, results[1].RelevantTxs)
+	require.Len(t, results[2].RelevantTxs, 1)
+	require.Empty(t, results[3].RelevantTxs)
+	require.False(t, scanState.watchesUnscripted())
+}
+
+// TestCFilterScanUnscriptedContextCancelled checks that compact-filter fallback
+// stops before fetching the next unmatched block when the caller cancels the
+// context during a per-block read.
+func TestCFilterScanUnscriptedContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build two unmatched blocks while watching one scriptless
+	// outpoint, and cancel the scan context during the first fallback
+	// GetBlocks call so the second block is never requested.
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() {
+		backend.AssertExpectations(t)
+	})
+
+	s := newTestSyncer(
+		Config{Chain: backend}, nil, nil, &mockTxPublisher{}, nil, 0,
+	)
+
+	unscripted := wire.OutPoint{Hash: chainhash.Hash{0xf3}}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(
+		nil, nil, []wtxmgr.Credit{
+			{
+				OutPoint: unscripted,
+			},
+		},
+	))
+
+	prevOuts := []wire.OutPoint{
+		{
+			Hash: chainhash.Hash{0x01},
+		},
+		{
+			Hash: chainhash.Hash{0x02},
+		},
+	}
+	blocks, hashes, filters, headers := newUnscriptedScanBatch(t, prevOuts)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{hashes[0]}).
+		Run(func(mock.Arguments) {
+			cancel()
+		}).
+		Return([]*wire.MsgBlock{blocks[0]}, nil).Once()
+
+	// Act: Run the compact-filter scan with the cancellable context.
+	results, err := s.scanBatchWithCFilters(ctx, scanState, 1, hashes)
+
+	// Assert: The scan exits with context.Canceled without requesting the
+	// second block.
+	require.Nil(t, results)
+	require.ErrorIs(t, err, context.Canceled)
+}
