@@ -96,6 +96,10 @@ type BitcoindBackend struct {
 	// noBlockFilterIndex disables the compact filter index, so wallets must
 	// fall back to full block scans.
 	noBlockFilterIndex bool
+
+	// noZMQ starts the daemon without its ZMQ publishers, so nothing it
+	// connects is announced to chain clients.
+	noZMQ bool
 }
 
 // NewBitcoindBackend creates a new BitcoindBackend.
@@ -168,6 +172,20 @@ func (b *BitcoindBackend) indexArgs() []string {
 	return args
 }
 
+// zmqArgs returns the flags for the daemon's ZMQ publishers (blocks + txs),
+// which give chain clients low-latency chain updates, or none when the daemon
+// is to run without them.
+func (b *BitcoindBackend) zmqArgs() []string {
+	if b.noZMQ {
+		return nil
+	}
+
+	return []string{
+		"-zmqpubrawblock=" + b.zmqBlockHost,
+		"-zmqpubrawtx=" + b.zmqTxHost,
+	}
+}
+
 // Start launches the backend daemon without Core wallet resources.
 func (b *BitcoindBackend) Start() error {
 	return b.start(true)
@@ -218,10 +236,6 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		fmt.Sprintf("-rpcport=%d", b.rpcPort),
 		fmt.Sprintf("-port=%d", b.p2pPort),
 
-		// Use ZMQ notifications (blocks + txs) for low-latency chain updates.
-		"-zmqpubrawblock=" + b.zmqBlockHost,
-		"-zmqpubrawtx=" + b.zmqTxHost,
-
 		// Reduce resource usage for test environments.
 		//
 		// NOTE: bitcoind performs a file descriptor sanity check on startup.
@@ -231,6 +245,7 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		fmt.Sprintf("-maxmempool=%d", bitcoindMaxMempoolMB),
 	}
 
+	args = append(args, b.zmqArgs()...)
 	args = append(args, b.indexArgs()...)
 
 	cmdCtx, cmdCancel := context.WithCancel(context.Background())
