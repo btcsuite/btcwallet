@@ -3,14 +3,18 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -1469,6 +1473,315 @@ func TestUtxoOutputAddress(t *testing.T) {
 			// Assert the full concrete value, including key format,
 			// network and first destination, matches direct extraction.
 			require.Equal(t, want[0], got)
+		})
+	}
+}
+
+// watchScriptFixtures holds deterministic keys, signatures, and taproot
+// scripts shared across WatchInput unit tests.
+type watchScriptFixtures struct {
+	pubA             []byte
+	pubAFull         []byte
+	sig              []byte
+	keySig           []byte
+	multisig         []byte
+	leafA            []byte
+	controlBlock     []byte
+	scriptPathScript []byte
+	annex            []byte
+}
+
+// pushDataScript builds a push-only script from items.
+func pushDataScript(t *testing.T, items ...[]byte) []byte {
+	t.Helper()
+
+	b := txscript.NewScriptBuilder()
+	for _, item := range items {
+		b.AddData(item)
+	}
+
+	script, err := b.Script()
+	require.NoError(t, err)
+
+	return script
+}
+
+// newWatchScriptFixtures constructs shared key, signature, and script fixtures
+// for WatchInput spend-shape tests.
+func newWatchScriptFixtures(t *testing.T) watchScriptFixtures {
+	t.Helper()
+
+	keyA, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x11}, 32))
+	keyB, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x22}, 32))
+	pubA := keyA.PubKey().SerializeCompressed()
+
+	rawSig := ecdsa.Sign(keyA, make([]byte, 32)).Serialize()
+	sig := slices.Concat(rawSig, []byte{byte(txscript.SigHashAll)})
+	// Deterministic msg whose sig starts < 0xc0 and parses as v0 script.
+	schnorrMsg := [32]byte{3: 30}
+	schnorrSig, err := schnorr.Sign(keyA, schnorrMsg[:])
+	require.NoError(t, err)
+
+	multisig, err := txscript.NewScriptBuilder().
+		AddOp(txscript.OP_2).AddData(pubA).
+		AddData(keyB.PubKey().SerializeCompressed()).
+		AddOp(txscript.OP_2).AddOp(txscript.OP_CHECKMULTISIG).Script()
+	require.NoError(t, err)
+
+	leafPush := pushDataScript(t, schnorr.SerializePubKey(keyA.PubKey()))
+	leafA := slices.Concat(leafPush, []byte{txscript.OP_CHECKSIG})
+	tree := txscript.AssembleTaprootScriptTree(txscript.NewBaseTapLeaf(leafA))
+	rootHash := tree.RootNode.TapHash()
+	scriptPathScript, err := txscript.PayToTaprootScript(
+		txscript.ComputeTaprootOutputKey(keyB.PubKey(), rootHash[:]),
+	)
+	require.NoError(t, err)
+
+	block := tree.LeafMerkleProofs[0].ToControlBlock(keyB.PubKey())
+	controlBlock, err := block.ToBytes()
+	require.NoError(t, err)
+
+	return watchScriptFixtures{
+		pubA: pubA, pubAFull: keyA.PubKey().SerializeUncompressed(),
+		sig: sig, keySig: schnorrSig.Serialize(), multisig: multisig,
+		leafA: leafA, controlBlock: controlBlock,
+		scriptPathScript: scriptPathScript,
+		annex:            []byte{txscript.TaprootAnnexTag, 0x01},
+	}
+}
+
+// TestWatchInputDerivesDeterminedScripts verifies that WatchInput derives the
+// exact spent output script for every determined standard spend shape.
+func TestWatchInputDerivesDeterminedScripts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build one spend of each determined output shape and its
+	// expected locking script.
+	fx := newWatchScriptFixtures(t)
+	multisigHash := sha256.Sum256(fx.multisig)
+	p2wshPrefix := []byte{txscript.OP_0, txscript.OP_DATA_32}
+	p2wpkhPrefix := []byte{txscript.OP_0, txscript.OP_DATA_20}
+	nestedRedeem := slices.Concat(p2wpkhPrefix, address.Hash160(fx.pubA))
+
+	nonCurve65 := bytes.Repeat([]byte{txscript.OP_NOP}, 65)
+	nonCurve65[0] = txscript.OP_DATA_4
+	_, err := btcec.ParsePubKey(nonCurve65)
+	require.Error(t, err)
+	require.True(t, scriptParses(nonCurve65))
+
+	p2shPrefix := []byte{txscript.OP_HASH160, txscript.OP_DATA_20}
+	pkhPre := []byte{txscript.OP_DUP, txscript.OP_HASH160, txscript.OP_DATA_20}
+	p2pkhSuffix := []byte{txscript.OP_EQUALVERIFY, txscript.OP_CHECKSIG}
+	p2shSuffix := []byte{txscript.OP_EQUAL}
+	p2pkh := func(pub []byte) []byte {
+		return slices.Concat(pkhPre, address.Hash160(pub), p2pkhSuffix)
+	}
+	p2sh := func(redeem []byte) []byte {
+		return slices.Concat(p2shPrefix, address.Hash160(redeem), p2shSuffix)
+	}
+
+	tests := []struct {
+		name      string
+		sigScript []byte
+		witness   wire.TxWitness
+		want      []byte
+	}{
+		{
+			name:      "p2pkh compressed",
+			sigScript: pushDataScript(t, fx.sig, fx.pubA),
+			want:      p2pkh(fx.pubA),
+		},
+		{
+			name:      "p2pkh uncompressed",
+			sigScript: pushDataScript(t, fx.sig, fx.pubAFull),
+			want:      p2pkh(fx.pubAFull),
+		},
+		{
+			name:      "p2sh multisig",
+			sigScript: pushDataScript(t, nil, fx.sig, fx.sig, fx.multisig),
+			want:      p2sh(fx.multisig),
+		},
+		{
+			name:      "p2sh two push 65 byte non curve script",
+			sigScript: pushDataScript(t, fx.sig, nonCurve65),
+			want:      p2sh(nonCurve65),
+		},
+		{
+			name:      "p2sh p2wpkh",
+			sigScript: pushDataScript(t, nestedRedeem),
+			witness:   wire.TxWitness{fx.sig, fx.pubA},
+			want:      p2sh(nestedRedeem),
+		},
+		{
+			name:    "p2wpkh",
+			witness: wire.TxWitness{fx.sig, fx.pubA},
+			want:    nestedRedeem,
+		},
+		{
+			name:    "p2wsh multisig",
+			witness: wire.TxWitness{nil, fx.sig, fx.sig, fx.multisig},
+			want:    slices.Concat(p2wshPrefix, multisigHash[:]),
+		},
+		{
+			name:    "p2tr script path",
+			witness: wire.TxWitness{fx.keySig, fx.leafA, fx.controlBlock},
+			want:    fx.scriptPathScript,
+		},
+		{
+			name: "p2tr script path with annex",
+			witness: wire.TxWitness{
+				fx.keySig, fx.leafA, fx.controlBlock, fx.annex,
+			},
+			want: fx.scriptPathScript,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build an input carrying the shape's data.
+			outPoint := wire.OutPoint{Index: 3}
+			in := &wire.TxIn{
+				PreviousOutPoint: outPoint, SignatureScript: tc.sigScript,
+				Witness: tc.witness,
+			}
+
+			// Act: Derive the watch entry for the foreign input.
+			info := WatchInput(in)
+
+			// Assert: Verify outpoint and derived output script.
+			require.Equal(t, outPoint, info.OutPoint)
+			require.Equal(t, tc.want, info.PkScript)
+		})
+	}
+}
+
+// TestWatchInputLeavesUndeterminedScriptsNil verifies that WatchInput returns
+// nil PkScript for undetermined, non-standard, and invalid spend shapes so
+// compact-filter scans fall back to full block reads.
+func TestWatchInputLeavesUndeterminedScriptsNil(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build undetermined, invalid, and fallback spend inputs.
+	fx := newWatchScriptFixtures(t)
+	sighash := byte(txscript.SigHashAll | txscript.SigHashAnyOneCanPay)
+	keySig65 := slices.Concat(fx.keySig, []byte{sighash})
+
+	// Ensure both key-path sigs reach v0WitnessOutput's 64/65-byte guard.
+	require.Less(t, fx.keySig[0], byte(txscript.BaseLeafVersion))
+	require.True(t, scriptParses(fx.keySig))
+	require.True(t, scriptParses(keySig65))
+
+	buriedPrefix := []byte{txscript.OP_0, txscript.OP_1, 33}
+	nop28 := bytes.Repeat([]byte{txscript.OP_NOP}, 28)
+	curveHead := []byte{
+		txscript.OP_DATA_2, 1, 0, txscript.OP_2DROP, txscript.OP_TRUE,
+	}
+	curvePoint33 := slices.Concat(curveHead, nop28)
+	_, err := btcec.ParsePubKey(curvePoint33)
+	require.NoError(t, err)
+	require.True(t, scriptParses(curvePoint33))
+
+	badControlBlock := append([]byte{0xc0}, make([]byte, 40)...)
+	nonTapscriptControl := bytes.Clone(fx.controlBlock)
+	nonTapscriptControl[0] = (nonTapscriptControl[0] & 1) | 0xc2
+	badParityControl := bytes.Clone(fx.controlBlock)
+	badParityControl[0] ^= 1
+
+	tests := []struct {
+		name      string
+		sigScript []byte
+		witness   wire.TxWitness
+	}{
+		{
+			name:    "p2tr key path",
+			witness: wire.TxWitness{fx.keySig},
+		},
+		{
+			name:    "p2tr key path with sighash",
+			witness: wire.TxWitness{keySig65},
+		},
+		{
+			name:    "p2tr key path with annex",
+			witness: wire.TxWitness{fx.keySig, fx.annex},
+		},
+		{
+			name:    "taproot non tapscript leaf version",
+			witness: wire.TxWitness{fx.keySig, fx.leafA, nonTapscriptControl},
+		},
+		{
+			name:      "p2pk",
+			sigScript: pushDataScript(t, fx.sig),
+		},
+		{
+			name: "pay to anchor",
+		},
+		{
+			name:    "dst placeholder witness",
+			witness: wire.TxWitness{{0x01}},
+		},
+		{
+			name:    "empty witness script",
+			witness: wire.TxWitness{{0x01}, {}},
+		},
+		{
+			name:      "unparsable redeem script",
+			sigScript: pushDataScript(t, []byte{txscript.OP_PUSHDATA1}),
+		},
+		{
+			name:    "malformed control block",
+			witness: wire.TxWitness{fx.leafA, badControlBlock},
+		},
+		{
+			name:    "mismatched control block y parity",
+			witness: wire.TxWitness{fx.keySig, fx.leafA, badParityControl},
+		},
+		{
+			name:      "non push sig script",
+			sigScript: []byte{txscript.OP_DUP},
+		},
+		{
+			name:      "pubkey behind extra pushes",
+			sigScript: slices.Concat(buriedPrefix, fx.pubA),
+		},
+		{
+			name:    "two element p2wsh non der and curve point",
+			witness: wire.TxWitness{{0x01}, curvePoint33},
+		},
+		{
+			name: "two element p2wsh trailing bytes after der sig",
+			witness: wire.TxWitness{
+				{0x30, 6, 2, 1, 1, 2, 1, 1, 0, 1}, curvePoint33,
+			},
+		},
+		{
+			name:    "uncompressed key witness",
+			witness: wire.TxWitness{fx.sig, fx.pubAFull},
+		},
+		{
+			name:      "empty redeem script",
+			sigScript: []byte{txscript.OP_0},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Build an input of this undetermined shape.
+			outPoint := wire.OutPoint{Index: 5}
+			in := &wire.TxIn{
+				PreviousOutPoint: outPoint, SignatureScript: tc.sigScript,
+				Witness: tc.witness,
+			}
+
+			// Act: Derive the watch entry for the input.
+			info := WatchInput(in)
+
+			// Assert: Verify outpoint and nil fallback script.
+			require.Equal(t, outPoint, info.OutPoint)
+			require.Nil(t, info.PkScript)
 		})
 	}
 }

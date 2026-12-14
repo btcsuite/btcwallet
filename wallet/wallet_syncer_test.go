@@ -13428,3 +13428,206 @@ func TestCFilterScanUnscriptedContextCancelled(t *testing.T) {
 	require.Nil(t, results)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+// foreignTaprootCatchUpFixture holds a real SQLite wallet synced to height 1,
+// an unmined payment spending a foreign P2TR coin, and three catch-up blocks.
+type foreignTaprootCatchUpFixture struct {
+	w           *Wallet
+	syncer      *syncer
+	backend     *bwmock.Chain
+	hash1       chainhash.Hash
+	hashes      []chainhash.Hash
+	blocks      []*wire.MsgBlock
+	payment     *wire.MsgTx
+	replacement *wire.MsgTx
+}
+
+// newForeignTaprootCatchUpFixture creates a SQLite wallet synced to height 1
+// with an unmined payment spending a foreign P2TR coin and three blocks (2-4,
+// competitor in block 3). If key is non-nil it signs; else it uses witness.
+func newForeignTaprootCatchUpFixture(t *testing.T, pkScript []byte,
+	key *btcec.PrivateKey,
+	witness wire.TxWitness) *foreignTaprootCatchUpFixture {
+
+	t.Helper()
+
+	w := createSQLiteWallet(t, createTestChain(t))
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() { backend.AssertExpectations(t) })
+
+	cfg := w.cfg
+	cfg.Chain, cfg.RecoveryWindow = backend, 1
+	cfg.SyncMethod = SyncMethodCFilters
+	s := newTestSyncer(cfg, nil, nil, w, w.store, w.id)
+
+	sel := NewAccountSelectorByName(
+		waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
+	)
+	walletAddr, err := w.NewAddress(t.Context(), sel, false)
+	require.NoError(t, err)
+
+	walletScript, err := txscript.PayToAddrScript(walletAddr.Addr)
+	require.NoError(t, err)
+
+	h1Time := time.Unix(1, 0)
+	hash1 := chainhash.Hash{0x01}
+	batch := db.ScanBatchParams{
+		WalletID:     w.id,
+		SyncedBlocks: []db.Block{{Height: 1, Hash: hash1, Timestamp: h1Time}},
+	}
+	require.NoError(t, s.store.ApplyScanBatch(t.Context(), batch))
+
+	coin := wire.OutPoint{Hash: chainhash.Hash{0xf0}}
+	other := []byte{txscript.OP_TRUE}
+	payment := wire.NewMsgTx(wire.TxVersion)
+	payment.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	payment.AddTxOut(wire.NewTxOut(50_000, walletScript))
+
+	replacement := wire.NewMsgTx(wire.TxVersion)
+	replacement.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	replacement.AddTxOut(wire.NewTxOut(49_000, other))
+
+	// Sign/attach witnesses and validate both spends against the P2TR prevout.
+	prevOut := txscript.NewCannedPrevOutputFetcher(pkScript, 51_000)
+	for _, tx := range []*wire.MsgTx{payment, replacement} {
+		sigHashes := txscript.NewTxSigHashes(tx, prevOut)
+		tx.TxIn[0].Witness = witness
+
+		if key != nil {
+			tx.TxIn[0].Witness, err = txscript.TaprootWitnessSignature(
+				tx, sigHashes, 0, 51_000, pkScript,
+				txscript.SigHashDefault, key,
+			)
+			require.NoError(t, err)
+		}
+
+		vm, err := txscript.NewEngine(
+			pkScript, tx, 0, txscript.StandardVerifyFlags, nil,
+			sigHashes, 51_000, prevOut,
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute())
+	}
+
+	createParams := db.CreateTxParams{
+		WalletID: w.id, Tx: payment, Received: h1Time,
+		Status:  db.TxStatusPublished,
+		Credits: map[uint32]address.Address{0: nil},
+	}
+	require.NoError(t, w.store.CreateTx(t.Context(), createParams))
+
+	txs := []*wire.MsgTx{
+		subscriptionTx(other, 0xa2), replacement, subscriptionTx(other, 0xa4),
+	}
+	// Replacement pays other so block 3's filter matches only on pkScript.
+	filterScripts := [][][]byte{{other}, {pkScript}, {other}}
+	blocks, hashes := make([]*wire.MsgBlock, 3), make([]chainhash.Hash, 3)
+	filters, headers := make([]*gcs.Filter, 3), make([]*wire.BlockHeader, 3)
+
+	prev := hash1
+	for i, tx := range txs {
+		ts := time.Unix(int64(i+2), 0)
+		blocks[i], hashes[i] = newOwnedBlock(t, prev, ts, tx)
+		headers[i] = &blocks[i].Header
+		filters[i], err = builder.BuildBasicFilter(blocks[i], filterScripts[i])
+		require.NoError(t, err)
+
+		prev = hashes[i]
+	}
+
+	backend.On("GetBlockHashes", int64(2), int64(4)).Return(hashes, nil).Once()
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+
+	return &foreignTaprootCatchUpFixture{
+		w: w, syncer: s, backend: backend, hash1: hash1, hashes: hashes,
+		blocks: blocks, payment: payment, replacement: replacement,
+	}
+}
+
+// TestCFilterCatchUpForeignTaprootKeyPath verifies that compact-filter catch-up
+// falls back to per-block reads for a scriptless foreign taproot key-path
+// input, replaces the payment at block 3, and skips block 4 once spent.
+func TestCFilterCatchUpForeignTaprootKeyPath(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a key-path P2TR coin and expect sequential GetBlocks
+	// calls only for blocks 2 and 3 (block 4 is skipped after the spend).
+	payerKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x31}, 32))
+	keyNoScript := txscript.ComputeTaprootKeyNoScript(payerKey.PubKey())
+	keyPathScript, err := txscript.PayToTaprootScript(keyNoScript)
+	require.NoError(t, err)
+
+	fx := newForeignTaprootCatchUpFixture(t, keyPathScript, payerKey, nil)
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[0]}).
+		Return([]*wire.MsgBlock{fx.blocks[0]}, nil).Once()
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[1]}).
+		Return([]*wire.MsgBlock{fx.blocks[1]}, nil).Once()
+
+	// Act: Catch up across blocks 2, 3, and 4 using compact filters.
+	stamp := waddrmgr.BlockStamp{Height: 1, Hash: fx.hash1}
+	err = fx.syncer.scanBatch(t.Context(), stamp, 4)
+
+	// Assert: Block 3 confirms replacement, payment is Replaced, and block 4
+	// was never fetched.
+	require.NoError(t, err)
+
+	query := db.GetTxDetailQuery{WalletID: fx.w.id}
+	query.Txid = fx.replacement.TxHash()
+	gotReplace, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.NotNil(t, gotReplace.Block)
+	require.Equal(t, uint32(3), gotReplace.Block.Height)
+
+	query.Txid = fx.payment.TxHash()
+	gotPayment, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusReplaced, gotPayment.Status)
+}
+
+// TestCFilterCatchUpForeignTaprootScriptPath verifies that compact-filter
+// catch-up derives the P2TR script for a foreign script-path spend, fetches
+// only block 3 via filter matching, and marks the unmined payment replaced.
+func TestCFilterCatchUpForeignTaprootScriptPath(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a script-path P2TR coin and expect GetBlocks ONLY for
+	// block 3 via BIP 158 filter matching.
+	payerKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x31}, 32))
+	leaf := []byte{txscript.OP_TRUE}
+	tree := txscript.AssembleTaprootScriptTree(txscript.NewBaseTapLeaf(leaf))
+	rootHash := tree.RootNode.TapHash()
+	outKey := txscript.ComputeTaprootOutputKey(payerKey.PubKey(), rootHash[:])
+	scriptPathScript, err := txscript.PayToTaprootScript(outKey)
+	require.NoError(t, err)
+
+	block := tree.LeafMerkleProofs[0].ToControlBlock(payerKey.PubKey())
+	controlBlock, err := block.ToBytes()
+	require.NoError(t, err)
+
+	witness := wire.TxWitness{leaf, controlBlock}
+	fx := newForeignTaprootCatchUpFixture(t, scriptPathScript, nil, witness)
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[1]}).
+		Return([]*wire.MsgBlock{fx.blocks[1]}, nil).Once()
+
+	// Act: Catch up across blocks 2, 3, and 4 using compact filters.
+	stamp := waddrmgr.BlockStamp{Height: 1, Hash: fx.hash1}
+	err = fx.syncer.scanBatch(t.Context(), stamp, 4)
+
+	// Assert: Block 3 confirms replacement, payment is Replaced, and blocks
+	// 2 and 4 were skipped.
+	require.NoError(t, err)
+
+	query := db.GetTxDetailQuery{WalletID: fx.w.id}
+	query.Txid = fx.replacement.TxHash()
+	gotReplace, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.NotNil(t, gotReplace.Block)
+	require.Equal(t, uint32(3), gotReplace.Block.Height)
+
+	query.Txid = fx.payment.TxHash()
+	gotPayment, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusReplaced, gotPayment.Status)
+}
