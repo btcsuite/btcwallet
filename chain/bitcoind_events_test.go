@@ -3201,3 +3201,46 @@ func TestChainEventStreamWatchSnapshot(t *testing.T) {
 	require.Empty(t, closedAddrs)
 	require.Empty(t, closedOps)
 }
+
+// TestBitcoindClientIgnoresDuplicateTipBlock verifies that a block equal to
+// the client's best block is dropped instead of being handled as a reorg.
+//
+// After a ZMQ reconnect the connection delivers bitcoind's tip itself, and ZMQ
+// may deliver the same block as well. A reorg to the block the client is
+// already at would disconnect and connect its tip again for every reader.
+func TestBitcoindClientIgnoresDuplicateTipBlock(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: a client following a real bitcoind, with a reader enrolled
+	// at the tip.
+	miner := setupMiner(t)
+	client := setupBitcoind(t, miner, false)
+	require.NoError(t, client.NotifyBlocks())
+
+	sub := client.SubscribeChainEvents(t.Context())
+
+	tipHash, _, err := client.GetBestBlock()
+	require.NoError(t, err)
+	tip, err := client.GetBlock(tipHash)
+	require.NoError(t, err)
+
+	// Act: deliver the tip a second time, then extend it. The events are
+	// ordered, so anything the duplicate caused precedes the new block.
+	select {
+	case client.blockNtfns <- tip:
+	case <-time.After(defaultTestTimeout):
+		require.FailNow(t, "client did not take the duplicate block")
+	}
+
+	hashes, err := miner.Client.Generate(1)
+	require.NoError(t, err)
+
+	// Assert: the first event is the new block connecting.
+	select {
+	case ev := <-sub.BlockEvents():
+		require.Equal(t, EventBlockConnected, ev.Type)
+		require.Equal(t, *hashes[0], ev.Block.Hash)
+	case <-time.After(defaultTestTimeout):
+		require.FailNow(t, "missed EventBlockConnected")
+	}
+}
