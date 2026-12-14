@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -911,10 +913,13 @@ func TestWatchOutputFromRowIndexAboveMaxInt32(t *testing.T) {
 func TestDecodeWatchRowReusesSpender(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Build a spender with two P2WPKH inputs and serialize it
-	// twice so the rows hold distinct byte slices as SQL rows do.
-	pubKey := make([]byte, 33)
-	pubKey[0] = 0x02
+	// Arrange: Build a spender with two P2WPKH inputs carrying a valid DER
+	// signature and compressed secp256k1 key, and serialize it twice so the
+	// rows hold distinct byte slices as SQL rows do.
+	privKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x11}, 32))
+	pubKey := privKey.PubKey().SerializeCompressed()
+	sig := ecdsa.Sign(privKey, make([]byte, 32)).Serialize()
+	sig = append(sig, byte(txscript.SigHashAll))
 
 	spender := wire.NewMsgTx(2)
 	for i := range uint32(2) {
@@ -923,7 +928,7 @@ func TestDecodeWatchRowReusesSpender(t *testing.T) {
 				Hash:  chainhash.Hash{1},
 				Index: i,
 			},
-			Witness: wire.TxWitness{{0x30}, pubKey},
+			Witness: wire.TxWitness{sig, pubKey},
 		})
 	}
 

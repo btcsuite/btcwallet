@@ -12,7 +12,6 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
-	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
 
@@ -337,26 +336,16 @@ func DecodeWatchRow(spenders map[int64]*wire.MsgTx, hash []byte,
 	return &info, nil
 }
 
-// WatchInput returns the recovery watch entry for the output that txIn spends.
-// The parent of a foreign input is not stored, so the output script is derived
-// from the input's signature script or witness. The derivation covers
-// compressed-key P2PKH, P2SH, P2WPKH and P2WSH spends. A spend that
-// txscript.ComputePkScript rejects leaves PkScript nil, while an
-// uncompressed-key P2PKH spend and a P2TR spend yield a script that does not
-// match their output. A recovery scan still matches the outpoint in every
-// block it reads, but compact filter matching needs the correct script to
-// fetch the block.
+// WatchInput returns the watch entry for txIn's spent prevout, deriving
+// PkScript for determined standard spends and leaving it nil otherwise so
+// compact-filter scans read blocks until the outpoint is spent.
 func WatchInput(txIn *wire.TxIn) UtxoInfo {
-	info := UtxoInfo{OutPoint: txIn.PreviousOutPoint}
-
-	pkScript, err := txscript.ComputePkScript(
-		txIn.SignatureScript, txIn.Witness,
-	)
-	if err == nil {
-		info.PkScript = pkScript.Script()
+	return UtxoInfo{
+		OutPoint: txIn.PreviousOutPoint,
+		PkScript: spentOutputScript(
+			txIn.SignatureScript, txIn.Witness,
+		),
 	}
-
-	return info
 }
 
 // BuildLeasedOutput converts SQL lease-row fields into the public LeasedOutput
