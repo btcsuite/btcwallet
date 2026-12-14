@@ -308,8 +308,9 @@ type AddressManager interface {
 	ScriptForOutput(ctx context.Context, output wire.TxOut) (
 		OutputScriptInfo, error)
 
-	// GetDerivationInfo returns the BIP-32 derivation path for a given
-	// address.
+	// GetDerivationInfo returns the BIP-32 derivation record for a given
+	// address in PSBT representation. Its fingerprint is the little-endian
+	// interpretation of the four BIP-32 fingerprint bytes.
 	GetDerivationInfo(ctx context.Context,
 		addr address.Address) (*psbt.Bip32Derivation, error)
 }
@@ -1938,7 +1939,10 @@ func buildScriptsForAddressInfo(addressInfo AddressInfo, pkScript []byte,
 	return witnessProgram, redeemScript, sigScript, nil
 }
 
-// GetDerivationInfo returns the BIP-32 derivation path for a given address.
+// GetDerivationInfo returns the BIP-32 derivation record for a given address.
+// MasterKeyFingerprint is encoded for the PSBT codec: write it as little
+// endian to recover the four fingerprint bytes. AddressDerivation instead
+// exposes the wallet's big-endian fingerprint integer.
 func (w *Wallet) GetDerivationInfo(ctx context.Context,
 	addr address.Address) (*psbt.Bip32Derivation, error) {
 
@@ -2023,8 +2027,8 @@ func bip32DerivationFromAddressInfo(
 
 	return &psbt.Bip32Derivation{
 		PubKey: addressInfo.PubKey.SerializeCompressed(),
-		MasterKeyFingerprint: uint32(
-			*addressInfo.Derivation.MasterKeyFingerprint,
+		MasterKeyFingerprint: psbtMasterFingerprint(
+			uint32(*addressInfo.Derivation.MasterKeyFingerprint),
 		),
 		Bip32Path: []uint32{
 			keyScope.Purpose + hdkeychain.HardenedKeyStart,

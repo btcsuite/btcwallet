@@ -201,8 +201,9 @@ type Interface interface {
 		witnessVersion byte, isSecretScript bool) (
 		waddrmgr.ManagedAddress, error)
 
-	// FetchDerivationInfo returns the derivation information for a given
-	// set of addresses.
+	// FetchDerivationInfo returns the PSBT derivation record for pkScript.
+	// Its fingerprint is the little-endian interpretation of the four
+	// BIP-32 fingerprint bytes.
 	FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation, error)
 
 	// CalculateBalance returns the wallet's total balance for a given
