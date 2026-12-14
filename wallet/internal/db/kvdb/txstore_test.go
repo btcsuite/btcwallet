@@ -5042,21 +5042,46 @@ func TestListTxDetailsAccountNames(t *testing.T) {
 	}, byHash[spendTx.TxHash()].OwnedInputs)
 }
 
+// txDetailsMockStore delegates wtxmgr.TxStore operations to a real store while
+// routing TxDetails calls through an embedded mock.Mock so tests can assert
+// exact parent-lookup call expectations.
+type txDetailsMockStore struct {
+	wtxmgr.TxStore
+	mock.Mock
+}
+
+// Compile-time assertion ensuring txDetailsMockStore implements
+// wtxmgr.TxStore.
+var _ wtxmgr.TxStore = (*txDetailsMockStore)(nil)
+
+// TxDetails records the parent lookup on the embedded mock and delegates to the
+// wrapped real store.
+func (m *txDetailsMockStore) TxDetails(ns walletdb.ReadBucket,
+	txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
+
+	m.Called(ns, txHash)
+
+	return m.TxStore.TxDetails(ns, txHash)
+}
+
 // TestListTxDetailsInputAccountsReuseListedParents verifies that an owned
 // input gets the same account name whether ListTxDetails listed its parent
-// earlier in the call or has to read the parent itself. The listing remembers
-// the account of each owned output it lists so that a later input spending it
-// skips the parent read and the owner lookup, and this checks that the
-// remembered names match the per-input lookup for each output index.
+// earlier in the call or has to read the parent itself, and guards that parent
+// TxDetails reads are skipped when the parent was already listed (0 lookups vs
+// 2 lookups when excluded).
 func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Fund a derived savings address and an imported key in a
-	// mined tx, then spend both outputs in an unmined tx.
+	// mined tx, then spend both outputs in an unmined tx through the real
+	// baseTxStore. Wrap baseTxStore in separate mock spies so the
+	// full-history listing forbids any TxDetails parent lookup while the
+	// unmined-only listing expects exactly two lookups for fundingHash.
 	acctStore, mgr, cleanup := newAccountStoreFixture(t)
 	t.Cleanup(cleanup)
 
-	store := NewStore(acctStore.db, newTxStore(t, acctStore.db), mgr)
+	baseTxStore := newTxStore(t, acctStore.db)
+	setupStore := NewStore(acctStore.db, baseTxStore, mgr)
 	acctNum := createDerivedAccount(
 		t, acctStore.db, mgr, waddrmgr.KeyScopeBIP0084,
 		savingsAccountName,
@@ -5101,7 +5126,7 @@ func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
 	))
 	fundingTx.AddTxOut(wire.NewTxOut(10_000, derivedScript))
 	fundingTx.AddTxOut(wire.NewTxOut(20_000, importedScript))
-	require.NoError(t, store.ApplyTxBatch(t.Context(), db.TxBatchParams{
+	require.NoError(t, setupStore.ApplyTxBatch(t.Context(), db.TxBatchParams{
 		Transactions: []db.CreateTxParams{{
 			Tx:       fundingTx,
 			Received: time.Unix(1710005000, 0),
@@ -5127,18 +5152,36 @@ func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
 		wire.NewOutPoint(&fundingHash, 0), nil, nil,
 	))
 	spendTx.AddTxOut(wire.NewTxOut(29_000, []byte{0x51}))
-	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+	require.NoError(t, setupStore.CreateTx(t.Context(), db.CreateTxParams{
 		Tx:       spendTx,
 		Received: time.Unix(1710005010, 0),
 		Status:   db.TxStatusPending,
 	}))
 
-	// spendInputs lists the given range and returns the spend's owned
-	// inputs.
-	spendInputs := func(start, end int32, wantLen int) []db.TxOwnedInput {
+	withParentTxStore := &txDetailsMockStore{
+		TxStore: baseTxStore,
+	}
+	withParentStore := NewStore(acctStore.db, withParentTxStore, mgr)
+
+	withoutParentTxStore := &txDetailsMockStore{
+		TxStore: baseTxStore,
+	}
+	t.Cleanup(func() {
+		withoutParentTxStore.AssertExpectations(t)
+	})
+	withoutParentTxStore.On("TxDetails", mock.Anything, &fundingHash).
+		Return().Times(2)
+
+	withoutParentStore := NewStore(acctStore.db, withoutParentTxStore, mgr)
+
+	// spendInputs lists the given range on targetStore and returns the
+	// spend's owned inputs.
+	spendInputs := func(targetStore *Store, start, end int32,
+		wantLen int) []db.TxOwnedInput {
+
 		t.Helper()
 
-		details, err := store.ListTxDetails(
+		details, err := targetStore.ListTxDetails(
 			t.Context(), db.ListTxDetailsQuery{
 				StartHeight: start,
 				EndHeight:   end,
@@ -5158,14 +5201,16 @@ func TestListTxDetailsInputAccountsReuseListedParents(t *testing.T) {
 		return nil
 	}
 
-	// Act: List the whole history, which lists the mined parent before
-	// the spend, and then only the unmined spend, whose parent is not
-	// listed.
-	withParent := spendInputs(0, -1, 2)
-	withoutParent := spendInputs(-1, -1, 1)
+	// Act: List the whole history through withParentStore (parent listed
+	// before the spend) and then only the unmined spend through
+	// withoutParentStore (parent excluded from range).
+	withParent := spendInputs(withParentStore, 0, -1, 2)
+	withoutParent := spendInputs(withoutParentStore, -1, -1, 1)
 
-	// Assert: Each input carries its own output's account, and both
-	// listings agree.
+	// Assert: Both listings return matching per-output account names. Any
+	// unexpected TxDetails lookup on withParentStore already fails in
+	// m.Called during Act, while cleanup verifies exactly 2 lookups on
+	// withoutParentStore.
 	want := []db.TxOwnedInput{
 		{
 			Index:       0,

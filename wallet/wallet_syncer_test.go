@@ -6066,46 +6066,6 @@ func TestWaitForEvent_ContextCancelled(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-// TestFetchMatchedBlocks_GetBlocksError verifies that a failed fetch of the
-// matched blocks is propagated.
-func TestFetchMatchedBlocks_GetBlocksError(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Create a syncer and setup a recovery state.
-	mockChain := &bwmock.Chain{}
-	s := newTestSyncer(
-		Config{Chain: mockChain}, nil, nil, nil,
-		&walletmock.Store{}, 0,
-	)
-
-	state := NewRecoveryState(1, nil, nil)
-
-	// Setup results and mock filters such that a match is forced, then
-	// mock a block fetch failure.
-	results := []scanResult{
-		{meta: &wtxmgr.BlockMeta{
-			Block: wtxmgr.Block{Hash: chainhash.Hash{0x01}},
-		}},
-	}
-
-	filters := []*gcs.Filter{nil}
-
-	matched := make(map[chainhash.Hash]struct{})
-	blocks := make(map[chainhash.Hash]*wire.MsgBlock)
-	mockChain.On("GetBlocks", mock.Anything).Return(
-		([]*wire.MsgBlock)(nil), errGetBlocks).Once()
-
-	// Act: Match the batch and attempt to fetch the matched block.
-	err := s.matchBatch(t.Context(), state, results, filters, matched)
-	require.NoError(t, err)
-
-	err = s.fetchMatchedBlocks(results, matched, blocks)
-
-	// Assert: Verify error propagation.
-	require.ErrorIs(t, err, errGetBlocks)
-	require.Empty(t, blocks)
-}
-
 // TestFetchMatchedBlocks_ShortReply verifies that a fetch fails when the
 // backend returns fewer blocks than it was asked for, rather than leaving the
 // missing matched blocks unprocessed.
@@ -6139,8 +6099,9 @@ func TestFetchMatchedBlocks_ShortReply(t *testing.T) {
 	// Act: Fetch the matched blocks.
 	err := s.fetchMatchedBlocks(results, matched, blocks)
 
-	// Assert: The fetch fails and holds no block.
-	require.ErrorContains(t, err, "got 1 blocks for 2 hashes")
+	// Assert: The fetch fails with errShortBlocksReply and leaves blocks
+	// empty so no partial chunk is cached.
+	require.ErrorIs(t, err, errShortBlocksReply)
 	require.Empty(t, blocks)
 }
 
@@ -7824,6 +7785,58 @@ func TestScanBatchWithCFilters_GetBlocksError(t *testing.T) {
 	// Assert: Verify failure.
 	require.Nil(t, results)
 	require.ErrorIs(t, err, errGetBlocks)
+}
+
+// TestScanBatchWithCFiltersContextCancelled verifies that a compact filter
+// scan stops before fetching a second chunk when the context is cancelled
+// during the first GetBlocks call.
+func TestScanBatchWithCFiltersContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build one more block than a single chunk so scanning all
+	// matches requires two GetBlocks calls. Return nil filters to force
+	// every block to match, cancel the context during the first chunk
+	// fetch, and expect GetBlocks to be called only once for that chunk.
+	count := blockChunkLen + 1
+	hashes, headers := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, count, 1,
+	)
+
+	chunkBlocks := make([]*wire.MsgBlock, blockChunkLen)
+	for i := range blockChunkLen {
+		chunkBlocks[i] = wire.NewMsgBlock(headers[i])
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mockChain := &bwmock.Chain{}
+	t.Cleanup(func() {
+		mockChain.AssertExpectations(t)
+	})
+
+	mockChain.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(make([]*gcs.Filter, count), nil).Once()
+	mockChain.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+	mockChain.On("GetBlocks", hashes[:blockChunkLen]).
+		Run(func(mock.Arguments) {
+			cancel()
+		}).
+		Return(chunkBlocks, nil).Once()
+
+	s := newTestSyncer(
+		Config{Chain: mockChain}, nil, nil, nil,
+		&walletmock.Store{}, 0,
+	)
+	scanState := NewRecoveryState(1, &chainParams, nil)
+
+	// Act: Run the compact-filter batch scan across the multi-chunk batch.
+	results, err := s.scanBatchWithCFilters(ctx, scanState, 1, hashes)
+
+	// Assert: The scan exits with context.Canceled without requesting the
+	// second chunk; mock cleanup verifies GetBlocks ran exactly once.
+	require.Nil(t, results)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // TestScanBatchWithCFilters_FilterBatchError verifies error propagation.

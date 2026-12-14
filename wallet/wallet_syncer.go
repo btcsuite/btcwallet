@@ -71,6 +71,10 @@ var (
 	ErrEventSubscriptionClosed = errors.New(
 		"chain event subscription closed",
 	)
+
+	// errShortBlocksReply is returned when a chain backend returns a
+	// different number of blocks than requested by GetBlocks.
+	errShortBlocksReply = errors.New("short blocks reply")
 )
 
 const (
@@ -2291,9 +2295,12 @@ func (s *syncer) fetchMatchedBlocks(results []scanResult,
 		return fmt.Errorf("batch get blocks: %w", err)
 	}
 
+	// Reject mismatched block counts with a typed sentinel so callers and
+	// tests do not rely on error message text.
 	if len(fetched) != len(hashes) {
-		return fmt.Errorf("batch get blocks: got %d blocks for %d "+
-			"hashes", len(fetched), len(hashes))
+		return fmt.Errorf("batch get blocks: %w: got %d blocks for "+
+			"%d hashes", errShortBlocksReply, len(fetched),
+			len(hashes))
 	}
 
 	for i, block := range fetched {
@@ -2307,9 +2314,16 @@ func (s *syncer) fetchMatchedBlocks(results []scanResult,
 // have matched. It fetches the next chunk of matched blocks once the scan
 // reaches one that isn't held yet, and removes the returned block from blocks,
 // since the scan result keeps only its relevant transactions.
-func (s *syncer) takeMatchedBlock(results []scanResult,
-	matched map[chainhash.Hash]struct{},
+func (s *syncer) takeMatchedBlock(ctx context.Context,
+	results []scanResult, matched map[chainhash.Hash]struct{},
 	blocks map[chainhash.Hash]*wire.MsgBlock) (*wire.MsgBlock, error) {
+
+	// GetBlocks takes no context, so check cancellation before taking or
+	// fetching the next matched block rather than continuing to download
+	// chunks after the caller cancels.
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("context done: %w", ctx.Err())
+	}
 
 	hash := results[0].meta.Hash
 	if _, ok := blocks[hash]; !ok {
@@ -2376,7 +2390,9 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 			continue
 		}
 
-		block, err := s.takeMatchedBlock(results[i:], matched, blocks)
+		block, err := s.takeMatchedBlock(
+			ctx, results[i:], matched, blocks,
+		)
 		if err != nil {
 			return nil, err
 		}

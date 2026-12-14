@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"runtime"
-	"sync"
 	"testing"
 	"weak"
 
@@ -17,17 +16,15 @@ import (
 // heldBlockChain is a chain source that builds each block afresh on every
 // GetBlocks call and tracks it through a weak pointer, so it can tell how many
 // of the blocks it handed out the scan still references. Every other method
-// goes to the embedded mock.
+// goes to the embedded mock. GetBlocks is called sequentially by at most one
+// producer goroutine that is joined via stop() before post-scan assertions
+// inspect maxHeld, requested, or stillHeld().
 type heldBlockChain struct {
 	*bwmock.Chain
 
 	// headers maps each block hash to the header of the block built for
 	// it.
 	headers map[chainhash.Hash]*wire.BlockHeader
-
-	// mu guards the fields below, since a full-block scan fetches on its
-	// own goroutine.
-	mu sync.Mutex
 
 	// handedOut holds a weak pointer to every block returned so far.
 	handedOut []weak.Pointer[wire.MsgBlock]
@@ -59,9 +56,6 @@ func newHeldBlockChain(hashes []chainhash.Hash,
 // so released blocks are gone, then builds and returns the requested blocks.
 func (c *heldBlockChain) GetBlocks(
 	hashes []chainhash.Hash) ([]*wire.MsgBlock, error) {
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	runtime.GC()
 
@@ -99,9 +93,6 @@ func (c *heldBlockChain) GetBlocks(
 // stillHeld reports how many handed-out blocks are still referenced after a
 // collection.
 func (c *heldBlockChain) stillHeld() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	runtime.GC()
 
 	var held int
@@ -114,91 +105,92 @@ func (c *heldBlockChain) stillHeld() int {
 	return held
 }
 
-// TestScanBatchBoundsHeldBlocks verifies that a batch scan holds a bounded
-// number of blocks however many of the batch it fetches. A compact filter scan
-// used to fetch every matched block of a batch in one call and keep them all
-// until the batch ended, which made catch-up memory grow with the batch.
-func TestScanBatchBoundsHeldBlocks(t *testing.T) {
+// TestScanBatchWithFullBlocksBoundsHeldBlocks verifies that full-block
+// catch-up scanning fetches blocks in chunks and holds at most two chunks in
+// memory at once (the chunk being scanned plus the one being prefetched).
+func TestScanBatchWithFullBlocksBoundsHeldBlocks(t *testing.T) {
 	t.Parallel()
 
-	// count spans several chunks plus a partial one.
+	// Arrange: Serve several chunks plus a partial chunk so the full-block
+	// scan must download and release multiple chunks sequentially.
 	count := 4*blockChunkLen + 3
+	hashes, headers := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, count, 1,
+	)
+	source := newHeldBlockChain(hashes, headers)
+	t.Cleanup(func() {
+		source.AssertExpectations(t)
+	})
 
-	testCases := []struct {
-		name string
+	s := newTestSyncer(
+		Config{Chain: source}, nil, nil, nil, &walletmock.Store{}, 0,
+	)
+	scanState := NewRecoveryState(1, &chainParams, nil)
 
-		// cfilters selects the compact filter scan; otherwise every
-		// block is fetched.
-		cfilters bool
+	// Act: Scan the full batch through the chunked full-block path.
+	results, err := s.scanBatchWithFullBlocks(
+		t.Context(), scanState, 1, hashes,
+	)
 
-		// bound is the most blocks the scan may hold at once. A
-		// full-block scan holds the chunk it's scanning plus the one
-		// being prefetched. A compact filter scan has no prefetch.
-		bound int
-	}{
-		{name: "full blocks", bound: 2 * blockChunkLen},
-		{name: "compact filters", cfilters: true, bound: blockChunkLen},
+	// Assert: Every block was fetched once in height order, peak live
+	// blocks never exceeded 2*blockChunkLen, and no block remains held
+	// after the scan returns.
+	require.NoError(t, err)
+	require.Len(t, results, count)
+	require.Equal(t, hashes, source.requested)
+
+	for i, result := range results {
+		require.Equal(t, hashes[i], result.meta.Hash)
+		require.Equal(t, int32(1+i), result.meta.Height)
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	require.LessOrEqual(t, source.maxHeld, 2*blockChunkLen)
+	require.Zero(t, source.stillHeld())
+}
 
-			// Arrange: Serve count blocks. In the filter scan,
-			// every filter is missing, which forces each block to
-			// match, so the scan fetches the whole batch either
-			// way.
-			hashes, headers := linkedDisconnectHeaders(
-				*chainParams.GenesisHash, count, 1,
-			)
-			source := newHeldBlockChain(hashes, headers)
-			t.Cleanup(func() { source.AssertExpectations(t) })
+// TestScanBatchWithCFiltersBoundsHeldBlocks verifies that compact-filter
+// catch-up scanning fetches matched blocks in chunks and holds at most one
+// chunk in memory at once without prefetching.
+func TestScanBatchWithCFiltersBoundsHeldBlocks(t *testing.T) {
+	t.Parallel()
 
-			if tc.cfilters {
-				source.On(
-					"GetCFilters", hashes,
-					wire.GCSFilterRegular,
-				).Return(make([]*gcs.Filter, count), nil).Once()
-				source.On("GetBlockHeaders", hashes).Return(
-					headers, nil,
-				).Once()
-			}
+	// Arrange: Serve several chunks plus a partial chunk with nil filters
+	// so every block matches and must be fetched sequentially in chunks.
+	count := 4*blockChunkLen + 3
+	hashes, headers := linkedDisconnectHeaders(
+		*chainParams.GenesisHash, count, 1,
+	)
+	source := newHeldBlockChain(hashes, headers)
+	t.Cleanup(func() {
+		source.AssertExpectations(t)
+	})
 
-			s := newTestSyncer(
-				Config{Chain: source}, nil, nil, nil,
-				&walletmock.Store{}, 0,
-			)
-			scanState := NewRecoveryState(1, &chainParams, nil)
+	source.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(make([]*gcs.Filter, count), nil).Once()
+	source.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
 
-			// Act: Scan the batch.
-			var (
-				results []scanResult
-				err     error
-			)
-			if tc.cfilters {
-				results, err = s.scanBatchWithCFilters(
-					t.Context(), scanState, 1, hashes,
-				)
-			} else {
-				results, err = s.scanBatchWithFullBlocks(
-					t.Context(), scanState, 1, hashes,
-				)
-			}
+	s := newTestSyncer(
+		Config{Chain: source}, nil, nil, nil, &walletmock.Store{}, 0,
+	)
+	scanState := NewRecoveryState(1, &chainParams, nil)
 
-			// Assert: Every block was fetched once and processed
-			// in height order, the scan never held more than the
-			// bound, and the results keep no block alive.
-			require.NoError(t, err)
-			require.Len(t, results, count)
-			require.Equal(t, hashes, source.requested)
+	// Act: Scan the batch through the compact-filter path.
+	results, err := s.scanBatchWithCFilters(
+		t.Context(), scanState, 1, hashes,
+	)
 
-			for i, result := range results {
-				require.Equal(t, hashes[i], result.meta.Hash)
-				require.Equal(t, int32(1+i), result.meta.Height)
-			}
+	// Assert: Every block was fetched once in height order, peak live
+	// blocks never exceeded blockChunkLen, and no block remains held after
+	// the scan returns.
+	require.NoError(t, err)
+	require.Len(t, results, count)
+	require.Equal(t, hashes, source.requested)
 
-			require.LessOrEqual(t, source.maxHeld, tc.bound)
-			require.Zero(t, source.stillHeld())
-		})
+	for i, result := range results {
+		require.Equal(t, hashes[i], result.meta.Hash)
+		require.Equal(t, int32(1+i), result.meta.Height)
 	}
+
+	require.LessOrEqual(t, source.maxHeld, blockChunkLen)
+	require.Zero(t, source.stillHeld())
 }
