@@ -492,8 +492,8 @@ LEFT JOIN accounts AS acc ON da.account_id = acc.id
 WHERE
     t.wallet_id = sqlc.arg('wallet_id')
     AND (acc.id IS NULL OR NOT acc.no_chain_sync)
-    -- This is the outputs_to_watch eligibility without a second ancestry walk
-    -- per credit. An unmined tx that creates a credit is eligible exactly when
+    -- Apply watch-credit eligibility without a second ancestry walk per
+    -- credit. An unmined tx that creates a credit is eligible exactly when
     -- it is on owned_branch: the seed takes every such eligible row, and an
     -- ancestor the recursive step adds is eligible because its ancestry is
     -- part of an eligible descendant's. owned_branch is read twice, so it is
