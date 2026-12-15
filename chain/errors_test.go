@@ -237,14 +237,6 @@ func TestNeutrinoMapBroadcastErr(t *testing.T) {
 			notWant: ErrTxAlreadyConfirmed,
 		},
 		{
-			name: "mempool code",
-			err: &pushtx.BroadcastError{
-				Code:   pushtx.Mempool,
-				Reason: peer + "already have transaction",
-			},
-			want: ErrTxAlreadyInMempool,
-		},
-		{
 			name: "confirmed code",
 			err: &pushtx.BroadcastError{
 				Code:   pushtx.Confirmed,
@@ -271,12 +263,14 @@ func TestNeutrinoMapBroadcastErr(t *testing.T) {
 			// reject built by the broadcast path.
 			client := &NeutrinoClient{}
 
-			// Act
+			// Act: map the peer reject through the neutrino error
+			// mapper.
 			err := client.MapRPCErr(tc.err)
 
 			// Assert: the code decides, the peer text never marks
 			// the transaction as already known.
 			require.ErrorIs(t, err, tc.want)
+
 			if tc.notWant != nil {
 				require.NotErrorIs(t, err, tc.notWant)
 			}

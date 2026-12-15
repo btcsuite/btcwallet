@@ -1229,6 +1229,10 @@ func mapBroadcastErr(broadcastErr *pushtx.BroadcastError) error {
 
 	case pushtx.Confirmed:
 		return ErrTxAlreadyConfirmed
+
+	case pushtx.Invalid, pushtx.InsufficientFee, pushtx.Unknown:
+		// Rejection codes may still refine the failure via peer reason
+		// text below, without turning it into an already-known result.
 	}
 
 	err := mapNeutrinoErrStr(broadcastErr)
@@ -1236,7 +1240,7 @@ func mapBroadcastErr(broadcastErr *pushtx.BroadcastError) error {
 		errors.Is(err, ErrTxAlreadyKnown) ||
 		errors.Is(err, ErrTxAlreadyConfirmed) {
 
-		return fmt.Errorf("%w: %v", ErrUndefined, broadcastErr)
+		return fmt.Errorf("%w: %w", ErrUndefined, broadcastErr)
 	}
 
 	return err
