@@ -12,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -1053,9 +1054,9 @@ func watchedOutPoints(outputs []db.WatchedOutput) []wire.OutPoint {
 }
 
 // newForeignP2WKHInput returns an input that spends a P2WPKH coin the wallet
-// does not own, together with that coin's output script. The witness carries
-// a placeholder signature and the real public key, which is all a watch read
-// needs to derive the spent script.
+// does not own, together with that coin's output script. The witness carries a
+// valid DER signature and compressed secp256k1 public key so WatchInput derives
+// the spent P2WPKH script.
 func newForeignP2WKHInput(t *testing.T) (*wire.TxIn, []byte) {
 	t.Helper()
 
@@ -1071,8 +1072,10 @@ func newForeignP2WKHInput(t *testing.T) (*wire.TxIn, []byte) {
 	script, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
 
-	txIn := wire.NewTxIn(&wire.OutPoint{Hash: RandomHash(), Index: 1}, nil,
-		wire.TxWitness{make([]byte, 71), pubKey})
+	sig := ecdsa.Sign(privKey, script).Serialize()
+	sig = append(sig, byte(txscript.SigHashAll))
+	outPoint := &wire.OutPoint{Hash: RandomHash(), Index: 1}
+	txIn := wire.NewTxIn(outPoint, nil, wire.TxWitness{sig, pubKey})
 
 	return txIn, script
 }

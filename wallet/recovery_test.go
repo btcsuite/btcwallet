@@ -887,22 +887,29 @@ func TestBuildCFilterData(t *testing.T) {
 		Address: addr1,
 	}
 
-	// Add a sample watched outpoint.
+	// Add a sample watched outpoint with a script and one without a script
+	// to verify BuildCFilterData omits empty scripts while WatchListSize
+	// retains both.
 	op := wire.OutPoint{Hash: chainhash.Hash{1}, Index: 0}
 	pkScript := []byte{0x00, 0x14, 0x01, 0x02} // Dummy P2WPKH script
 	rs.outpoints[op] = pkScript
 
-	// Verify WatchListSize reflects the manually added entries.
-	require.Equal(t, 2, rs.WatchListSize())
+	unscriptedOp := wire.OutPoint{Hash: chainhash.Hash{2}, Index: 0}
+	rs.outpoints[unscriptedOp] = nil
 
-	// Build the CFilter data.
+	// Verify WatchListSize reflects all manually added entries, including
+	// the scriptless outpoint.
+	require.Equal(t, 3, rs.WatchListSize())
+
+	// Act: Build the CFilter watchlist data.
 	data, err := rs.BuildCFilterData()
 	require.NoError(t, err)
 
 	// Construct the expected script for addr1.
 	script1, _ := txscript.PayToAddrScript(addr1)
 
-	// Verify the returned data contains both scripts.
+	// Assert: Only the address script and scripted outpoint appear in the
+	// CFilter watchlist; the empty script is omitted.
 	require.Len(t, data, 2)
 	require.Contains(t, data, script1)
 	require.Contains(t, data, pkScript)

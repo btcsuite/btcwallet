@@ -168,6 +168,12 @@ type RecoveryState struct {
 	// at the end to manage memory.
 	outpoints map[wire.OutPoint][]byte
 
+	// unscripted lists the outpoints Initialize added to outpoints without
+	// a script: foreign inputs whose spent script the store could not
+	// derive. No compact filter can select the block that spends one, so
+	// a filter scan reads every block while one of them is watched.
+	unscripted []wire.OutPoint
+
 	// outpointUndo logs the changes filterTx makes to outpoints while one
 	// block is filtered, so ProcessBlock can restore the pre-block set
 	// before a same-block rerun.
@@ -413,6 +419,7 @@ func (rs *RecoveryState) Initialize(accounts []*waddrmgr.AccountProperties,
 	initialAddrs []address.Address, initialUnspent []wtxmgr.Credit) error {
 
 	rs.outpoints = make(map[wire.OutPoint][]byte)
+	rs.unscripted = nil
 	rs.addrFilters = make(map[string]AddrEntry)
 
 	// 1. Sync Horizons & Derive Lookahead.
@@ -444,10 +451,35 @@ func (rs *RecoveryState) Initialize(accounts []*waddrmgr.AccountProperties,
 	// these outpoints to detect when they are spent by a transaction in a
 	// block.
 	for _, u := range initialUnspent {
+		// Preserve an already known non-empty script when multiple
+		// unmined claimants watch the same outpoint, and record
+		// scriptless entries so compact-filter scans fall back to
+		// per-block reads until they are spent.
+		if len(u.PkScript) == 0 {
+			if len(rs.outpoints[u.OutPoint]) > 0 {
+				continue
+			}
+
+			rs.unscripted = append(rs.unscripted, u.OutPoint)
+		}
+
 		rs.outpoints[u.OutPoint] = u.PkScript
 	}
 
 	return nil
+}
+
+// watchesUnscripted reports whether any watched outpoint still lacks a
+// script. Once a processed block spends an outpoint, filterTx deletes it
+// from rs.outpoints, ending compact-filter fallback reads automatically.
+func (rs *RecoveryState) watchesUnscripted() bool {
+	for _, op := range rs.unscripted {
+		if script, ok := rs.outpoints[op]; ok && len(script) == 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // BuildCFilterData constructs the list of scripts (addresses + outpoints) used
@@ -468,7 +500,14 @@ func (rs *RecoveryState) BuildCFilterData() ([][]byte, error) {
 		watchList = append(watchList, script)
 	}
 
+	// Outpoints without a script cannot match a BIP 158 filter, so omit
+	// empty entries from the watchlist; the scan falls back to reading
+	// blocks while any scriptless outpoint remains watched.
 	for _, script := range rs.outpoints {
+		if len(script) == 0 {
+			continue
+		}
+
 		watchList = append(watchList, script)
 	}
 

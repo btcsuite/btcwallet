@@ -2385,6 +2385,51 @@ func (s *syncer) takeMatchedBlock(ctx context.Context,
 	return block, nil
 }
 
+// cfilterScanBlock returns the block at results[0] for a compact filter scan
+// and reports whether the block should be processed. Matched blocks use
+// takeMatchedBlock so bounded chunk fetching is preserved. While any scriptless
+// outpoint remains watched, unmatched blocks are fetched one at a time and
+// returned directly without caching in blocks so memory stays bounded by
+// blockChunkLen and fallback stops on the spending block.
+func (s *syncer) cfilterScanBlock(ctx context.Context,
+	scanState *RecoveryState, results []scanResult,
+	matched map[chainhash.Hash]struct{},
+	blocks map[chainhash.Hash]*wire.MsgBlock) (*wire.MsgBlock, bool,
+	error) {
+
+	hash := results[0].meta.Hash
+	if _, ok := matched[hash]; ok {
+		block, err := s.takeMatchedBlock(ctx, results, matched, blocks)
+		if err != nil {
+			return nil, false, err
+		}
+
+		return block, true, nil
+	}
+
+	if !scanState.watchesUnscripted() {
+		return nil, false, nil
+	}
+
+	// GetBlocks takes no context, so check cancellation before each
+	// per-block fallback fetch over a potentially large batch.
+	if ctx.Err() != nil {
+		return nil, false, fmt.Errorf("context done: %w", ctx.Err())
+	}
+
+	fetched, err := s.cfg.Chain.GetBlocks([]chainhash.Hash{hash})
+	if err != nil {
+		return nil, false, fmt.Errorf("get block %v: %w", hash, err)
+	}
+
+	if len(fetched) != 1 {
+		return nil, false, fmt.Errorf("get block %v: %w: got %d "+
+			"blocks", hash, errShortBlocksReply, len(fetched))
+	}
+
+	return fetched[0], true, nil
+}
+
 // scanBatchWithCFilters implements the fast-path scanning using Compact
 // Filters. It fetches filters, matches them locally, fetches only matched
 // blocks, and handles horizon expansion with an in-place resume logic.
@@ -2427,20 +2472,21 @@ func (s *syncer) scanBatchWithCFilters(ctx context.Context,
 	}
 
 	// Process Blocks: Iterate through the results and process any blocks
-	// that were matched.
+	// that were matched or required by a scriptless outpoint.
 	for i := range results {
 		res := &results[i]
 
-		// If block was not matched, skip processing.
-		if _, ok := matched[res.meta.Hash]; !ok {
-			continue
-		}
-
-		block, err := s.takeMatchedBlock(
-			ctx, results[i:], matched, blocks,
+		block, ok, err := s.cfilterScanBlock(
+			ctx, scanState, results[i:], matched, blocks,
 		)
 		if err != nil {
 			return nil, err
+		}
+
+		// If block was neither filter-matched nor needed for a
+		// scriptless outpoint, skip processing.
+		if !ok {
+			continue
 		}
 
 		processRes, err := scanState.ProcessBlock(block)

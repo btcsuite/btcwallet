@@ -13256,3 +13256,378 @@ func TestSyncerReadyNotify(t *testing.T) {
 		t, readyCh, false, "expected empty channel after draining",
 	)
 }
+
+// newUnscriptedScanBatch builds synthetic blocks whose filters commit only to
+// an unrelated output script while their inputs spend prevOuts.
+func newUnscriptedScanBatch(t *testing.T, prevOuts []wire.OutPoint) (
+	[]*wire.MsgBlock, []chainhash.Hash, []*gcs.Filter,
+	[]*wire.BlockHeader) {
+
+	t.Helper()
+
+	other := []byte{txscript.OP_TRUE}
+	blocks := make([]*wire.MsgBlock, len(prevOuts))
+	hashes := make([]chainhash.Hash, len(prevOuts))
+	filters := make([]*gcs.Filter, len(prevOuts))
+	headers := make([]*wire.BlockHeader, len(prevOuts))
+
+	for i, prevOut := range prevOuts {
+		tx := wire.NewMsgTx(wire.TxVersion)
+		tx.AddTxIn(wire.NewTxIn(&prevOut, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(1_000, other))
+
+		blocks[i] = wire.NewMsgBlock(&wire.BlockHeader{
+			Timestamp: time.Unix(int64(i+1), 0),
+		})
+		require.NoError(t, blocks[i].AddTransaction(tx))
+
+		hashes[i] = blocks[i].BlockHash()
+		headers[i] = &blocks[i].Header
+
+		filter, err := builder.BuildBasicFilter(
+			blocks[i], [][]byte{other},
+		)
+		require.NoError(t, err)
+
+		filters[i] = filter
+	}
+
+	return blocks, hashes, filters, headers
+}
+
+// TestCFilterScanReadsBlocksUntilAllUnscriptedSpent checks that compact-filter
+// scanning falls back to per-block reads while any watched outpoint lacks a
+// script, stays in fallback after only the first of two scriptless outpoints
+// is spent, and returns to filter skipping once the final scriptless outpoint
+// is spent.
+func TestCFilterScanReadsBlocksUntilAllUnscriptedSpent(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Initialize a scan state watching two scriptless outpoints
+	// and construct four unmatched blocks where block 0 spends the first
+	// outpoint, block 1 is unrelated, block 2 spends the second outpoint,
+	// and block 3 is unrelated.
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() {
+		backend.AssertExpectations(t)
+	})
+
+	s := newTestSyncer(
+		Config{Chain: backend}, nil, nil, &mockTxPublisher{}, nil, 0,
+	)
+
+	unscriptedA := wire.OutPoint{Hash: chainhash.Hash{0xf1}}
+	unscriptedB := wire.OutPoint{Hash: chainhash.Hash{0xf2}}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(
+		nil, nil, []wtxmgr.Credit{
+			{
+				OutPoint: unscriptedA,
+			},
+			{
+				OutPoint: unscriptedB,
+			},
+		},
+	))
+
+	prevOuts := []wire.OutPoint{
+		unscriptedA,
+		{
+			Hash: chainhash.Hash{0x02},
+		},
+		unscriptedB,
+		{
+			Hash: chainhash.Hash{0x04},
+		},
+	}
+	blocks, hashes, filters, headers := newUnscriptedScanBatch(t, prevOuts)
+
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+
+	// Expect per-block fallback reads only for blocks 0, 1, and 2; block 3
+	// must be skipped once unscriptedB is spent in block 2.
+	for i := range 3 {
+		backend.On("GetBlocks", []chainhash.Hash{hashes[i]}).
+			Return([]*wire.MsgBlock{blocks[i]}, nil).Once()
+	}
+
+	// Act: Run the compact-filter scan over the four-block batch.
+	results, err := s.scanBatchWithCFilters(
+		t.Context(), scanState, 1, hashes,
+	)
+
+	// Assert: Blocks 0 and 2 recorded the respective spends, block 1 was
+	// still scanned while unscriptedB remained watched, block 3 was
+	// skipped, and watchesUnscripted is cleared.
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	require.Len(t, results[0].RelevantTxs, 1)
+	require.Empty(t, results[1].RelevantTxs)
+	require.Len(t, results[2].RelevantTxs, 1)
+	require.Empty(t, results[3].RelevantTxs)
+	require.False(t, scanState.watchesUnscripted())
+}
+
+// TestCFilterScanUnscriptedContextCancelled checks that compact-filter fallback
+// stops before fetching the next unmatched block when the caller cancels the
+// context during a per-block read.
+func TestCFilterScanUnscriptedContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build two unmatched blocks while watching one scriptless
+	// outpoint, and cancel the scan context during the first fallback
+	// GetBlocks call so the second block is never requested.
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() {
+		backend.AssertExpectations(t)
+	})
+
+	s := newTestSyncer(
+		Config{Chain: backend}, nil, nil, &mockTxPublisher{}, nil, 0,
+	)
+
+	unscripted := wire.OutPoint{Hash: chainhash.Hash{0xf3}}
+	scanState := NewRecoveryState(1, &chainParams, nil)
+	require.NoError(t, scanState.Initialize(
+		nil, nil, []wtxmgr.Credit{
+			{
+				OutPoint: unscripted,
+			},
+		},
+	))
+
+	prevOuts := []wire.OutPoint{
+		{
+			Hash: chainhash.Hash{0x01},
+		},
+		{
+			Hash: chainhash.Hash{0x02},
+		},
+	}
+	blocks, hashes, filters, headers := newUnscriptedScanBatch(t, prevOuts)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+	backend.On("GetBlocks", []chainhash.Hash{hashes[0]}).
+		Run(func(mock.Arguments) {
+			cancel()
+		}).
+		Return([]*wire.MsgBlock{blocks[0]}, nil).Once()
+
+	// Act: Run the compact-filter scan with the cancellable context.
+	results, err := s.scanBatchWithCFilters(ctx, scanState, 1, hashes)
+
+	// Assert: The scan exits with context.Canceled without requesting the
+	// second block.
+	require.Nil(t, results)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// foreignTaprootCatchUpFixture holds a real SQLite wallet synced to height 1,
+// an unmined payment spending a foreign P2TR coin, and three catch-up blocks.
+type foreignTaprootCatchUpFixture struct {
+	w           *Wallet
+	syncer      *syncer
+	backend     *bwmock.Chain
+	hash1       chainhash.Hash
+	hashes      []chainhash.Hash
+	blocks      []*wire.MsgBlock
+	payment     *wire.MsgTx
+	replacement *wire.MsgTx
+}
+
+// newForeignTaprootCatchUpFixture creates a SQLite wallet synced to height 1
+// with an unmined payment spending a foreign P2TR coin and three blocks (2-4,
+// competitor in block 3). If key is non-nil it signs; else it uses witness.
+func newForeignTaprootCatchUpFixture(t *testing.T, pkScript []byte,
+	key *btcec.PrivateKey,
+	witness wire.TxWitness) *foreignTaprootCatchUpFixture {
+
+	t.Helper()
+
+	w := createSQLiteWallet(t, createTestChain(t))
+	backend := &bwmock.Chain{}
+	t.Cleanup(func() { backend.AssertExpectations(t) })
+
+	cfg := w.cfg
+	cfg.Chain, cfg.RecoveryWindow = backend, 1
+	cfg.SyncMethod = SyncMethodCFilters
+	s := newTestSyncer(cfg, nil, nil, w, w.store, w.id)
+
+	sel := NewAccountSelectorByName(
+		waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountName,
+	)
+	walletAddr, err := w.NewAddress(t.Context(), sel, false)
+	require.NoError(t, err)
+
+	walletScript, err := txscript.PayToAddrScript(walletAddr.Addr)
+	require.NoError(t, err)
+
+	h1Time := time.Unix(1, 0)
+	hash1 := chainhash.Hash{0x01}
+	batch := db.ScanBatchParams{
+		WalletID:     w.id,
+		SyncedBlocks: []db.Block{{Height: 1, Hash: hash1, Timestamp: h1Time}},
+	}
+	require.NoError(t, s.store.ApplyScanBatch(t.Context(), batch))
+
+	coin := wire.OutPoint{Hash: chainhash.Hash{0xf0}}
+	other := []byte{txscript.OP_TRUE}
+	payment := wire.NewMsgTx(wire.TxVersion)
+	payment.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	payment.AddTxOut(wire.NewTxOut(50_000, walletScript))
+
+	replacement := wire.NewMsgTx(wire.TxVersion)
+	replacement.AddTxIn(wire.NewTxIn(&coin, nil, nil))
+	replacement.AddTxOut(wire.NewTxOut(49_000, other))
+
+	// Sign/attach witnesses and validate both spends against the P2TR prevout.
+	prevOut := txscript.NewCannedPrevOutputFetcher(pkScript, 51_000)
+	for _, tx := range []*wire.MsgTx{payment, replacement} {
+		sigHashes := txscript.NewTxSigHashes(tx, prevOut)
+		tx.TxIn[0].Witness = witness
+
+		if key != nil {
+			tx.TxIn[0].Witness, err = txscript.TaprootWitnessSignature(
+				tx, sigHashes, 0, 51_000, pkScript,
+				txscript.SigHashDefault, key,
+			)
+			require.NoError(t, err)
+		}
+
+		vm, err := txscript.NewEngine(
+			pkScript, tx, 0, txscript.StandardVerifyFlags, nil,
+			sigHashes, 51_000, prevOut,
+		)
+		require.NoError(t, err)
+		require.NoError(t, vm.Execute())
+	}
+
+	createParams := db.CreateTxParams{
+		WalletID: w.id, Tx: payment, Received: h1Time,
+		Status:  db.TxStatusPublished,
+		Credits: map[uint32]address.Address{0: nil},
+	}
+	require.NoError(t, w.store.CreateTx(t.Context(), createParams))
+
+	txs := []*wire.MsgTx{
+		subscriptionTx(other, 0xa2), replacement, subscriptionTx(other, 0xa4),
+	}
+	// Replacement pays other so block 3's filter matches only on pkScript.
+	filterScripts := [][][]byte{{other}, {pkScript}, {other}}
+	blocks, hashes := make([]*wire.MsgBlock, 3), make([]chainhash.Hash, 3)
+	filters, headers := make([]*gcs.Filter, 3), make([]*wire.BlockHeader, 3)
+
+	prev := hash1
+	for i, tx := range txs {
+		ts := time.Unix(int64(i+2), 0)
+		blocks[i], hashes[i] = newOwnedBlock(t, prev, ts, tx)
+		headers[i] = &blocks[i].Header
+		filters[i], err = builder.BuildBasicFilter(blocks[i], filterScripts[i])
+		require.NoError(t, err)
+
+		prev = hashes[i]
+	}
+
+	backend.On("GetBlockHashes", int64(2), int64(4)).Return(hashes, nil).Once()
+	backend.On("GetCFilters", hashes, wire.GCSFilterRegular).
+		Return(filters, nil).Once()
+	backend.On("GetBlockHeaders", hashes).Return(headers, nil).Once()
+
+	return &foreignTaprootCatchUpFixture{
+		w: w, syncer: s, backend: backend, hash1: hash1, hashes: hashes,
+		blocks: blocks, payment: payment, replacement: replacement,
+	}
+}
+
+// TestCFilterCatchUpForeignTaprootKeyPath verifies that compact-filter catch-up
+// falls back to per-block reads for a scriptless foreign taproot key-path
+// input, replaces the payment at block 3, and skips block 4 once spent.
+func TestCFilterCatchUpForeignTaprootKeyPath(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a key-path P2TR coin and expect sequential GetBlocks
+	// calls only for blocks 2 and 3 (block 4 is skipped after the spend).
+	payerKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x31}, 32))
+	keyNoScript := txscript.ComputeTaprootKeyNoScript(payerKey.PubKey())
+	keyPathScript, err := txscript.PayToTaprootScript(keyNoScript)
+	require.NoError(t, err)
+
+	fx := newForeignTaprootCatchUpFixture(t, keyPathScript, payerKey, nil)
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[0]}).
+		Return([]*wire.MsgBlock{fx.blocks[0]}, nil).Once()
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[1]}).
+		Return([]*wire.MsgBlock{fx.blocks[1]}, nil).Once()
+
+	// Act: Catch up across blocks 2, 3, and 4 using compact filters.
+	stamp := waddrmgr.BlockStamp{Height: 1, Hash: fx.hash1}
+	err = fx.syncer.scanBatch(t.Context(), stamp, 4)
+
+	// Assert: Block 3 confirms replacement, payment is Replaced, and block 4
+	// was never fetched.
+	require.NoError(t, err)
+
+	query := db.GetTxDetailQuery{WalletID: fx.w.id}
+	query.Txid = fx.replacement.TxHash()
+	gotReplace, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.NotNil(t, gotReplace.Block)
+	require.Equal(t, uint32(3), gotReplace.Block.Height)
+
+	query.Txid = fx.payment.TxHash()
+	gotPayment, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusReplaced, gotPayment.Status)
+}
+
+// TestCFilterCatchUpForeignTaprootScriptPath verifies that compact-filter
+// catch-up derives the P2TR script for a foreign script-path spend, fetches
+// only block 3 via filter matching, and marks the unmined payment replaced.
+func TestCFilterCatchUpForeignTaprootScriptPath(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a script-path P2TR coin and expect GetBlocks ONLY for
+	// block 3 via BIP 158 filter matching.
+	payerKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{0x31}, 32))
+	leaf := []byte{txscript.OP_TRUE}
+	tree := txscript.AssembleTaprootScriptTree(txscript.NewBaseTapLeaf(leaf))
+	rootHash := tree.RootNode.TapHash()
+	outKey := txscript.ComputeTaprootOutputKey(payerKey.PubKey(), rootHash[:])
+	scriptPathScript, err := txscript.PayToTaprootScript(outKey)
+	require.NoError(t, err)
+
+	block := tree.LeafMerkleProofs[0].ToControlBlock(payerKey.PubKey())
+	controlBlock, err := block.ToBytes()
+	require.NoError(t, err)
+
+	witness := wire.TxWitness{leaf, controlBlock}
+	fx := newForeignTaprootCatchUpFixture(t, scriptPathScript, nil, witness)
+	fx.backend.On("GetBlocks", []chainhash.Hash{fx.hashes[1]}).
+		Return([]*wire.MsgBlock{fx.blocks[1]}, nil).Once()
+
+	// Act: Catch up across blocks 2, 3, and 4 using compact filters.
+	stamp := waddrmgr.BlockStamp{Height: 1, Hash: fx.hash1}
+	err = fx.syncer.scanBatch(t.Context(), stamp, 4)
+
+	// Assert: Block 3 confirms replacement, payment is Replaced, and blocks
+	// 2 and 4 were skipped.
+	require.NoError(t, err)
+
+	query := db.GetTxDetailQuery{WalletID: fx.w.id}
+	query.Txid = fx.replacement.TxHash()
+	gotReplace, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.NotNil(t, gotReplace.Block)
+	require.Equal(t, uint32(3), gotReplace.Block.Height)
+
+	query.Txid = fx.payment.TxHash()
+	gotPayment, err := fx.w.store.GetTxDetail(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, db.TxStatusReplaced, gotPayment.Status)
+}
