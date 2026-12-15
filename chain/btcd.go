@@ -45,6 +45,14 @@ func (b blockStampSnapshot) current() *waddrmgr.BlockStamp {
 	return b.intake
 }
 
+// btcdTipRetryInterval is how long the tip delivery that follows a websocket
+// reconnect waits before trying again after a failed RPC.
+const btcdTipRetryInterval = time.Second
+
+// errTipBlockMismatch is returned when btcd answers a request for its best
+// block with a different block.
+var errTipBlockMismatch = errors.New("tip block does not match its hash")
+
 // RPCClient represents a persistent client connection to a bitcoin RPC server
 // for information regarding the current best block chain.
 type RPCClient struct {
@@ -787,11 +795,142 @@ func (c *RPCClient) onClientDisconnect() {
 	c.SetReconnectTxFilter(c.eventStream.watchSnapshot())
 }
 
+// onClientConnect runs each time the websocket connection to btcd is
+// established: at startup, and after a reconnect once rpcclient has
+// registered the transaction filter and block notifications again.
 func (c *RPCClient) onClientConnect() {
+	// A subscription that exists now was enrolled on an earlier connection
+	// and survived the reconnect. btcd announced none of the blocks it
+	// connected until block notifications were registered again, so give
+	// its readers the tip. At startup there is no subscription yet.
+	if c.eventStream.hasSubscribers() {
+		c.deliverTip()
+	}
+
 	select {
 	case c.enqueueNotification <- ClientConnected{}:
 	case <-c.quit:
 	}
+}
+
+// deliverTip publishes btcd's best block to the event subscriptions and adds
+// the outputs they indexed from it to btcd's filter, asking again every
+// btcdTipRetryInterval until both worked. It gives up when the client shuts
+// down or loses its connection: the next connection delivers the tip again.
+func (c *RPCClient) deliverTip() {
+	var (
+		published bool
+		received  []wire.OutPoint
+	)
+
+	for {
+		var err error
+		if !published {
+			received, err = c.publishTip()
+			published = err == nil
+		}
+
+		// btcd adds the outputs a reported block pays to watched
+		// addresses to the connection's filter, so that it reports
+		// their spends. It did not report this block, so load them. A
+		// block that spends one of them and arrives before the filter
+		// is loaded is reported without that spend.
+		if err == nil && len(received) > 0 {
+			err = c.LoadTxFilter(false, nil, received)
+		}
+
+		if err == nil {
+			return
+		}
+
+		if c.isQuit() || c.Disconnected() {
+			return
+		}
+
+		log.Errorf("Unable to deliver btcd tip after reconnect: %v",
+			err)
+
+		select {
+		case <-time.After(btcdTipRetryInterval):
+		case <-c.quit:
+			return
+		}
+	}
+}
+
+// publishTip publishes btcd's best block to the event subscriptions as a
+// connected block and returns the outpoints they indexed from it. A reader at
+// that block finds nothing new in it, and one that is behind sees a block
+// that does not extend its own and fetches the ones in between, exactly as it
+// would for the next announced block.
+//
+// btcd's notification carries only the transactions that match the
+// connection's filter. This one passes every transaction of the block and
+// leaves the matching to the subscriptions' own watches, which are what the
+// filter was loaded from.
+//
+// Only the tip is delivered. A reader more than one block behind fetches and
+// filters the blocks in between itself. The notification handler publishes
+// announced blocks on its own goroutine, so a reader can receive this block a
+// second time, or after a later one.
+func (c *RPCClient) publishTip() ([]wire.OutPoint, error) {
+	hash, height, err := c.GetBestBlock()
+	if err != nil {
+		return nil, fmt.Errorf("get best block: %w", err)
+	}
+
+	block, err := c.GetBlock(hash)
+	if err != nil {
+		return nil, fmt.Errorf("get block %v: %w", hash, err)
+	}
+
+	if block.BlockHash() != *hash {
+		return nil, fmt.Errorf("%w: got %v for best block %v",
+			errTipBlockMismatch, block.BlockHash(), hash)
+	}
+
+	recs := make([]*wtxmgr.TxRecord, 0, len(block.Transactions))
+	for _, tx := range block.Transactions {
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(
+			tx, block.Header.Timestamp,
+		)
+		if err != nil {
+			log.Errorf("Cannot create tip block tx: %v", err)
+			continue
+		}
+
+		recs = append(recs, rec)
+	}
+
+	log.Infof("Delivering btcd tip %v (height %d) after reconnect", hash,
+		height)
+
+	_, before := c.eventStream.watchSnapshot()
+
+	c.eventStream.publish(FilteredBlockConnected{
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{Hash: *hash, Height: height},
+			Time:  block.Header.Timestamp,
+		},
+		PrevBlock:   block.Header.PrevBlock,
+		RelevantTxs: recs,
+	})
+
+	_, after := c.eventStream.watchSnapshot()
+
+	known := make(map[wire.OutPoint]struct{}, len(before))
+	for _, op := range before {
+		known[op] = struct{}{}
+	}
+
+	var received []wire.OutPoint
+	for _, op := range after {
+		if _, ok := known[op]; !ok {
+			received = append(received, op)
+		}
+	}
+
+	return received, nil
 }
 
 func (c *RPCClient) onBlockConnected(hash *chainhash.Hash, height int32, time time.Time) {

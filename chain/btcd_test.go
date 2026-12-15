@@ -1574,8 +1574,9 @@ func TestRPCClientStartRejectsWhileStopAwaitsConnect(t *testing.T) {
 
 // TestRPCClientReconnectReplaysFilterAndAutoOutpoint verifies that a btcd
 // websocket reconnect keeps EventSubscription alive, seeds auto-indexed
-// outpoints in OnClientDisconnected before dialing socket 2, and replays
-// LoadTxFilter ahead of NotifyBlocks so post-reconnect spends are delivered.
+// outpoints in OnClientDisconnected before dialing socket 2, replays
+// LoadTxFilter ahead of NotifyBlocks so post-reconnect spends are delivered,
+// and delivers the tip btcd reached while disconnected.
 func TestRPCClientReconnectReplaysFilterAndAutoOutpoint(t *testing.T) {
 	t.Parallel()
 
@@ -1634,6 +1635,14 @@ func TestRPCClientReconnectReplaysFilterAndAutoOutpoint(t *testing.T) {
 	locked = false
 
 	waitForClientConnected(t, legacy)
+
+	// The probe block was connected while no socket was registered for
+	// block notifications, so btcd never announced it. The client delivers
+	// it as the tip once the reconnect is complete.
+	probeEv := waitChainEvent(t, sub.BlockEvents())
+	require.Equal(t, EventBlockConnected, probeEv.Type)
+	require.Equal(t, *probeBlk.Hash(), probeEv.Block.Hash)
+	require.Empty(t, probeEv.RelevantTxs)
 
 	spendTx := signWPKHSpend(
 		t, fundOP, keyA, 10000, keyOther.pkScript, 9000,

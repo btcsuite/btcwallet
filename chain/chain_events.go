@@ -87,6 +87,13 @@ type EventSubscription interface {
 	// closes both BlockEvents and MempoolTxns and retires the subscription
 	// with [ErrEventSubscriptionBufferFull], leaving already-buffered items
 	// readable.
+	//
+	// After a full-node backend's notification connection was
+	// re-established, the client delivers the backend's tip itself, as
+	// blocks connected in between were never announced. That block can be
+	// one the reader already received, an older one, or one several
+	// blocks ahead of the last, in which case the reader must fetch the
+	// blocks in between.
 	BlockEvents() <-chan Event
 
 	// MempoolTxns returns the bounded channel carrying matching unconfirmed
