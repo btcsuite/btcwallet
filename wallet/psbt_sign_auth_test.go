@@ -163,7 +163,7 @@ func TestAuthorizeSignRecordsP2WPKH(t *testing.T) {
 
 // TestAuthorizeSignRecordsUnsetSighash verifies which partial signatures an
 // input that sets no sighash type accepts: SIGHASH_ALL, the BIP 174 default,
-// and the zero byte this wallet signs with, but nothing else.
+// but not the zero byte, which is non-standard for ECDSA, nor anything else.
 func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 	t.Parallel()
 
@@ -178,6 +178,7 @@ func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 	}, {
 		name:    "zero byte",
 		sigHash: txscript.SigHashDefault,
+		wantErr: ErrInvalidSignatureRecord,
 	}, {
 		name:    "other sighash",
 		sigHash: txscript.SigHashNone,
@@ -213,7 +214,7 @@ func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 			// Act: authorize the packet's records.
 			err = authorizeSignRecords(packet, sigHashes, prevOuts)
 
-			// Assert: only the default and the zero byte pass.
+			// Assert: only the default passes.
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
