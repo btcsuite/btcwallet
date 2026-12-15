@@ -7380,6 +7380,7 @@ func TestSyncStateString(t *testing.T) {
 		{syncStateSyncing, "syncing"},
 		{syncStateSynced, "synced"},
 		{syncStateRescanning, "rescanning"},
+		{syncStateLiveSyncing, "live-syncing"},
 		{syncState(99), "unknown sync state"},
 	}
 
@@ -8539,6 +8540,188 @@ func TestLiveWatchSyncBatchCancellation(t *testing.T) {
 	ev.sub.AssertExpectations(t)
 	store.AssertExpectations(t)
 	client.AssertExpectations(t)
+}
+
+// TestPutSyncBatchLiveSyncingAdmission verifies the state transitions of a
+// watch-adding catch-up batch across successful runs. An already-synced wallet
+// moves to syncStateLiveSyncing so tx creation remains admitted across both
+// batch commit and live watch registration, while live readiness stays revoked.
+// A wallet that was not synced must transition to syncStateSyncing and gain no
+// tx admission.
+func TestPutSyncBatchLiveSyncingAdmission(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// start is the state before the batch runs.
+		start syncState
+
+		// expected is the state expected while ApplyScanBatch and
+		// WatchAddrs run and once putSyncBatch returns.
+		expected syncState
+	}{
+		{
+			name:     "synced keeps admission",
+			start:    syncStateSynced,
+			expected: syncStateLiveSyncing,
+		},
+		{
+			name:     "second batch keeps admission",
+			start:    syncStateLiveSyncing,
+			expected: syncStateLiveSyncing,
+		},
+		{
+			name:     "syncing gains no admission",
+			start:    syncStateSyncing,
+			expected: syncStateSyncing,
+		},
+		{
+			name:     "rescanning gains no admission",
+			start:    syncStateRescanning,
+			expected: syncStateSyncing,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Create a syncer in tt.start with an active
+			// live subscription and a batch fixture that carries a
+			// matched tx requiring watch refresh. Record the sync
+			// state during both ApplyScanBatch and WatchAddrs.
+			store := &walletmock.Store{}
+			s := newTestSyncer(Config{}, nil, nil, nil, store, 0)
+			s.state.Store(uint32(tt.start))
+			ev := attachTestSubscription(t, s, nil)
+			fixture := newStoreScanBatchFixture(t)
+			scanState := NewRecoveryState(0, &chainParams, nil)
+			seedScanStateAccountID(scanState, fixture)
+
+			var duringCommit, duringRegister syncState
+			store.On(
+				"ApplyScanBatch", mock.Anything, mock.Anything,
+			).Run(func(mock.Arguments) {
+				duringCommit = s.syncState()
+			}).Return(nil).Once()
+			store.On(
+				"LoadWatchSet", mock.Anything, uint32(0),
+			).Return(db.WatchSet{}, nil).Once()
+			ev.sub.On(
+				"WatchAddrs", mock.Anything,
+				[]address.Address(nil),
+			).Run(func(mock.Arguments) {
+				duringRegister = s.syncState()
+			}).Return(nil).Once()
+
+			// Act: Commit the watch-adding batch and refresh the
+			// subscription watches.
+			err := s.putSyncBatch(
+				t.Context(), scanState,
+				[]scanResult{fixture.result},
+			)
+
+			// Assert: Confirm putSyncBatch succeeds and commit,
+			// watch registration, and return all observe the
+			// expected state with live readiness revoked.
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, duringCommit)
+			require.False(t, duringCommit.isLiveReady())
+			require.Equal(t, tt.expected, duringRegister)
+			require.False(t, duringRegister.isLiveReady())
+			require.Equal(t, tt.expected, s.syncState())
+			ev.sub.AssertExpectations(t)
+			store.AssertExpectations(t)
+		})
+	}
+}
+
+// TestPutSyncBatchLiveSyncingCommitError verifies that a store commit failure
+// during a watch-adding batch revokes syncStateLiveSyncing back to
+// syncStateSyncing so tx creation is no longer admitted.
+func TestPutSyncBatchLiveSyncingCommitError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a synced syncer with an active subscription whose
+	// ApplyScanBatch call captures the pre-commit state and fails.
+	errCommit := errors.New("commit failed")
+	store := &walletmock.Store{}
+	s := newTestSyncer(Config{}, nil, nil, nil, store, 0)
+	s.state.Store(uint32(syncStateSynced))
+	ev := attachTestSubscription(t, s, nil)
+	fixture := newStoreScanBatchFixture(t)
+	scanState := NewRecoveryState(0, &chainParams, nil)
+	seedScanStateAccountID(scanState, fixture)
+
+	var duringCommit syncState
+	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			duringCommit = s.syncState()
+		}).Return(errCommit).Once()
+
+	// Act: Attempt to commit the watch-adding catch-up batch.
+	err := s.putSyncBatch(
+		t.Context(), scanState, []scanResult{fixture.result},
+	)
+
+	// Assert: Confirm the commit error propagates, commit ran under
+	// syncStateLiveSyncing with live readiness revoked, and deferred cleanup
+	// dropped state back to syncStateSyncing.
+	require.ErrorIs(t, err, errCommit)
+	require.Equal(t, syncStateLiveSyncing, duringCommit)
+	require.False(t, duringCommit.isLiveReady())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	ev.sub.AssertExpectations(t)
+	store.AssertExpectations(t)
+}
+
+// TestPutSyncBatchLiveSyncingRegisterError verifies that a live watch
+// registration failure after batch commit revokes syncStateLiveSyncing back to
+// syncStateSyncing so tx creation is no longer admitted.
+func TestPutSyncBatchLiveSyncingRegisterError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Create a synced syncer with an active subscription where
+	// ApplyScanBatch succeeds and WatchAddrs fails while recording the
+	// observed state at both phases.
+	errRegister := errors.New("register failed")
+	store := &walletmock.Store{}
+	s := newTestSyncer(Config{}, nil, nil, nil, store, 0)
+	s.state.Store(uint32(syncStateSynced))
+	ev := attachTestSubscription(t, s, nil)
+	fixture := newStoreScanBatchFixture(t)
+	scanState := NewRecoveryState(0, &chainParams, nil)
+	seedScanStateAccountID(scanState, fixture)
+
+	var duringCommit, duringRegister syncState
+	store.On("ApplyScanBatch", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) {
+			duringCommit = s.syncState()
+		}).Return(nil).Once()
+	store.On("LoadWatchSet", mock.Anything, uint32(0)).
+		Return(db.WatchSet{}, nil).Once()
+	ev.sub.On("WatchAddrs", mock.Anything, []address.Address(nil)).
+		Run(func(mock.Arguments) {
+			duringRegister = s.syncState()
+		}).Return(errRegister).Once()
+
+	// Act: Commit the batch and attempt to register its watches.
+	err := s.putSyncBatch(
+		t.Context(), scanState, []scanResult{fixture.result},
+	)
+
+	// Assert: Confirm the registration error propagates, both commit and
+	// watch registration ran under syncStateLiveSyncing with live readiness
+	// revoked, and deferred cleanup dropped state back to syncStateSyncing.
+	require.ErrorIs(t, err, errRegister)
+	require.Equal(t, syncStateLiveSyncing, duringCommit)
+	require.False(t, duringCommit.isLiveReady())
+	require.Equal(t, syncStateLiveSyncing, duringRegister)
+	require.False(t, duringRegister.isLiveReady())
+	require.Equal(t, syncStateSyncing, s.syncState())
+	ev.sub.AssertExpectations(t)
+	store.AssertExpectations(t)
 }
 
 // TestLiveWatchTargetedBatchCancellation verifies readiness is revoked at the

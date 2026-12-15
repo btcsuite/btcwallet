@@ -128,6 +128,14 @@ const (
 	// syncStateRescanning indicates a historical scan of user-provided
 	// targets without rewinding the Wallet's live synchronization tip.
 	syncStateRescanning
+
+	// syncStateLiveSyncing indicates an already-synced wallet with an open
+	// live subscription is committing a catch-up batch (starting from its
+	// prior committed tip within the catch-up window) and refreshing live
+	// watches before ensureSyncedAtTip restores syncStateSynced. Live
+	// readiness stays revoked, while tx creation stays admitted through
+	// both commit and watch registration.
+	syncStateLiveSyncing
 )
 
 // String returns the string representation of a syncState.
@@ -145,6 +153,9 @@ func (s syncState) String() string {
 	case syncStateRescanning:
 		return "rescanning"
 
+	case syncStateLiveSyncing:
+		return "live-syncing"
+
 	default:
 		return "unknown sync state"
 	}
@@ -153,6 +164,14 @@ func (s syncState) String() string {
 // isLiveReady reports whether live chain delivery is active at the tip.
 func (s syncState) isLiveReady() bool {
 	return s == syncStateSynced || s == syncStateRescanning
+}
+
+// admitsTxCreation reports whether the Store reflects the chain tip closely
+// enough for coin selection. An already-synced wallet keeps admitting tx
+// creation from its prior committed tip across a watch-adding catch-up batch
+// commit and its live watch registration.
+func (s syncState) admitsTxCreation() bool {
+	return s == syncStateSynced || s == syncStateLiveSyncing
 }
 
 // scanType represents the type of rescan being requested.
@@ -1656,6 +1675,17 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 				s.processBlockEventBeforeSync(ctx, pending),
 			)
 		}
+
+		// A failed commit or watch registration leaves the live watch
+		// set incomplete, so drop the tx admission that
+		// syncStateLiveSyncing grants. This runs last so it also sees a
+		// failure from the retained block event above.
+		if resultErr != nil {
+			s.state.CompareAndSwap(
+				uint32(syncStateLiveSyncing),
+				uint32(syncStateSyncing),
+			)
+		}
 	}()
 
 	params, err := s.storeScanBatchParams(scanState, results, true)
@@ -1668,9 +1698,9 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	refreshWatches := sub != nil &&
 		(len(params.Horizons) > 0 || len(params.Transactions) > 0)
 	if refreshWatches {
-		// Clear readiness before publishing the tip. Normal catch-up
-		// restores it only after watch registration succeeds.
-		s.setState(syncStateSyncing)
+		// Clear live readiness before publishing the tip. Normal
+		// catch-up restores it only after watch registration succeeds.
+		s.revokeReadinessForWatches()
 	}
 
 	// ApplyScanBatch persists the batch's synced blocks and advances the
@@ -1696,6 +1726,22 @@ func (s *syncer) putSyncBatch(ctx context.Context, scanState *RecoveryState,
 	}
 
 	return nil
+}
+
+// revokeReadinessForWatches clears live readiness before a catch-up batch that
+// adds watches commits. A wallet that already admits tx creation moves to
+// syncStateLiveSyncing so admission spans both ApplyScanBatch and
+// refreshLiveWatches across single or back-to-back batches. Any other state
+// falls back to syncStateSyncing so a wallet that was not synced gains no
+// admission. Only the syncer goroutine writes state.
+func (s *syncer) revokeReadinessForWatches() {
+	if s.syncState().admitsTxCreation() {
+		s.setState(syncStateLiveSyncing)
+
+		return
+	}
+
+	s.setState(syncStateSyncing)
 }
 
 // mergeScanHorizons records the highest discovered child index per branch scope
@@ -2644,8 +2690,9 @@ func (s *syncer) ensureSyncedAtTip(ctx context.Context,
 	}
 
 	// Keep syncStateRescanning active while an async account rescan runs
-	// so transaction and concurrent scan admission stay gated by
-	// validateSynced even after live catch-up reaches the chain tip.
+	// so transaction creation (canCreateTx) and concurrent scan admission
+	// (validateSynced) stay gated even after live catch-up reaches the
+	// chain tip.
 	if s.activeAccountRescan != nil {
 		s.setState(syncStateRescanning)
 	} else {

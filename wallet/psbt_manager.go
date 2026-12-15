@@ -1011,7 +1011,7 @@ func (w *Wallet) FundPsbt(ctx context.Context, intent *FundIntent) (
 		return nil, err
 	}
 
-	err = w.state.validateSynced()
+	err = w.state.canCreateTx()
 	if err != nil {
 		return nil, err
 	}

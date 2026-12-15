@@ -275,18 +275,41 @@ func (s *walletState) canSign() error {
 }
 
 // validateSynced checks if the wallet is running and fully synchronized.
-// It returns an error if the wallet is not started or if it is currently
-// syncing/rescanning.
+// It enforces strict syncStateSynced for scan operations (Resync and Rescan)
+// and returns an error if the wallet is not started or is not fully synced.
 func (s *walletState) validateSynced() error {
 	err := s.validateStarted()
 	if err != nil {
 		return err
 	}
 
-	// TODO(yy): Should we allow creating txs while syncing?
-	// Currently we enforce sync to ensure accurate coin selection.
+	// Enforce strict tip sync before rewinding or starting a rescan.
 	sync := s.syncState()
 	if sync != syncStateSynced {
+		return fmt.Errorf("%w: wallet is currently %s",
+			ErrStateForbidden, sync)
+	}
+
+	return nil
+}
+
+// canCreateTx checks if the wallet is running and synchronized closely enough
+// to construct a transaction. It admits both fully synced wallets and
+// already-synced wallets in syncStateLiveSyncing, where admission begins at
+// the prior committed tip within the catch-up window and spans both
+// ApplyScanBatch and refreshLiveWatches while live readiness stays revoked.
+func (s *walletState) canCreateTx() error {
+	err := s.validateStarted()
+	if err != nil {
+		return err
+	}
+
+	// TODO(yy): Should we allow creating txs while syncing?
+	// Enforce sync to keep coin selection accurate while allowing
+	// already-synced wallets to keep creating txns across a small live
+	// catch-up batch.
+	sync := s.syncState()
+	if !sync.admitsTxCreation() {
 		return fmt.Errorf("%w: wallet is currently %s",
 			ErrStateForbidden, sync)
 	}
