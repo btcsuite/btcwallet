@@ -430,6 +430,18 @@ var allTestCases = []*testCase{
 		TestFunc: testWalletSyncPrunedCatchUpFilters,
 	},
 	{
+		Name:     "wallet sync backend restart",
+		TestFunc: testWalletSyncBackendRestart,
+	},
+	{
+		Name:     "wallet sync backend outage",
+		TestFunc: testWalletSyncBackendOutage,
+	},
+	{
+		Name:     "wallet sync backend reconnect",
+		TestFunc: testWalletSyncBackendReconnect,
+	},
+	{
 		Name:     "signer derive pubkey paths",
 		TestFunc: testSignerDerivePubKeyPaths,
 	},
