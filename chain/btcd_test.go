@@ -1669,3 +1669,80 @@ func TestRPCClientReconnectReplaysFilterAndAutoOutpoint(t *testing.T) {
 	require.Len(t, spendEv.RelevantTxs, 1)
 	require.Equal(t, spendTx.TxHash(), spendEv.RelevantTxs[0].Hash)
 }
+
+// TestRPCClientReconnectDeliversMissedPayment verifies that a payment
+// confirmed while the websocket was down reaches a subscription that watches
+// its address, and that a later spend of the received output does too.
+//
+// btcd never announces a block it connected while no socket was registered
+// for block notifications. The client delivers the tip after the reconnect
+// with the transactions the subscription watches, and adds the outputs they
+// pay to btcd's filter, which btcd would have done itself had it reported the
+// block.
+func TestRPCClientReconnectDeliversMissedPayment(t *testing.T) {
+	t.Parallel()
+
+	// Arrange a regtest btcd client with NotifyBlocks enabled and a reader
+	// that watches one address.
+	miner, client := setupBtcd(t)
+	legacy := client.Notifications()
+	waitForClientConnected(t, legacy)
+	require.NoError(t, client.NotifyBlocks())
+
+	keyA := newTestWPKHKey(t)
+	keyOther := newTestWPKHKey(t)
+	sub := client.SubscribeChainEvents(t.Context())
+	require.NoError(
+		t, sub.WatchAddrs(t.Context(), []address.Address{keyA.addr}),
+	)
+
+	// Block watchSnapshot inside onClientDisconnect so socket 2 cannot
+	// connect before the payment is mined.
+	locked := true
+
+	client.eventStream.mu.Lock()
+	defer func() {
+		if locked {
+			client.eventStream.mu.Unlock()
+		}
+	}()
+
+	// Act: disconnect socket 1, confirm a payment to the watched address
+	// while no socket is connected, then let the client reconnect.
+	client.Disconnect()
+
+	fundOP := fundConfirmedWPKH(t, miner, keyA)
+	require.True(t, client.Disconnected())
+
+	client.eventStream.mu.Unlock()
+
+	locked = false
+
+	waitForClientConnected(t, legacy)
+
+	// Assert: the block is delivered with the payment.
+	tip, _, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	fundEv := waitChainEvent(t, sub.BlockEvents())
+	require.Equal(t, EventBlockConnected, fundEv.Type)
+	require.Equal(t, *tip, fundEv.Block.Hash)
+	require.Len(t, fundEv.RelevantTxs, 1)
+	require.Equal(t, fundOP.Hash, fundEv.RelevantTxs[0].Hash)
+
+	// A spend of the received output to an unwatched key is matched only
+	// through that output, so it shows btcd's filter holds it.
+	spendTx := signWPKHSpend(
+		t, fundOP, keyA, 10000, keyOther.pkScript, 9000,
+	)
+	spendBlk, err := miner.GenerateAndSubmitBlock(
+		[]*btcutil.Tx{btcutil.NewTx(spendTx)}, -1, time.Time{},
+	)
+	require.NoError(t, err)
+
+	spendEv := waitChainEvent(t, sub.BlockEvents())
+	require.Equal(t, EventBlockConnected, spendEv.Type)
+	require.Equal(t, *spendBlk.Hash(), spendEv.Block.Hash)
+	require.Len(t, spendEv.RelevantTxs, 1)
+	require.Equal(t, spendTx.TxHash(), spendEv.RelevantTxs[0].Hash)
+}
