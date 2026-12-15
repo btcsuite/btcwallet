@@ -2264,6 +2264,37 @@ func TestImportTaprootScript(t *testing.T) {
 	require.True(t, info.Imported)
 }
 
+// TestImportPublicKeyRejectsNilKey verifies that a nil public key returns an
+// error instead of crashing the request handler.
+func TestImportPublicKeyRejectsNilKey(t *testing.T) {
+	t.Parallel()
+
+	// The strict mocks have no expectations, so reaching the Store fails.
+	w, _ := createStartedWalletWithMocks(t)
+
+	err := w.ImportPublicKey(t.Context(), nil, waddrmgr.WitnessPubKey)
+
+	require.ErrorIs(t, err, ErrNilArguments)
+}
+
+// TestImportTaprootScriptRejectsNilOutputKey verifies that a key-only import
+// without its output key returns an error instead of crashing the request
+// handler.
+func TestImportTaprootScriptRejectsNilOutputKey(t *testing.T) {
+	t.Parallel()
+
+	// The strict mocks have no expectations, so reaching the vault or the
+	// Store fails.
+	w, _ := createStartedWalletWithMocks(t)
+
+	info, err := w.ImportTaprootScript(t.Context(), waddrmgr.Tapscript{
+		Type: waddrmgr.TaprootFullKeyOnly,
+	})
+
+	require.ErrorContains(t, err, "full output key is missing")
+	require.Zero(t, info)
+}
+
 // TestImportPublicKeySQLWatchFailureRetries checks that an unsuccessful watch
 // preserves the committed import and a repeated public call registers it while
 // retaining the Wallet's signing root.

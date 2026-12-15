@@ -735,3 +735,54 @@ func TestRatePrecision(t *testing.T) {
 			w.FeeForWeight(NewWeightUnit(payloadWU)))
 	})
 }
+
+// TestZeroValueFeeRateComparisons verifies that a fee rate which was never set
+// compares as a zero rate on either side of every comparison. All units share
+// these comparisons, so one unit covers them.
+func TestZeroValueFeeRateComparisons(t *testing.T) {
+	t.Parallel()
+
+	var unset SatPerKVByte
+
+	zero := ZeroSatPerKVByte
+	one := NewSatPerKVByte(1)
+
+	require.True(t, unset.Equal(zero))
+	require.True(t, zero.Equal(unset))
+
+	require.True(t, unset.LessThan(one))
+	require.False(t, one.LessThan(unset))
+
+	require.True(t, one.GreaterThan(unset))
+	require.False(t, unset.GreaterThan(one))
+
+	require.True(t, unset.LessThanOrEqual(zero))
+	require.True(t, zero.LessThanOrEqual(unset))
+
+	require.True(t, unset.GreaterThanOrEqual(zero))
+	require.True(t, zero.GreaterThanOrEqual(unset))
+}
+
+// TestZeroValueFeeRateString verifies that a fee rate which was never set
+// prints as a zero rate. Each unit formats itself, so all four are checked.
+func TestZeroValueFeeRateString(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "0.000 sat/vb", SatPerVByte{}.String())
+	require.Equal(t, "0.000 sat/kvb", SatPerKVByte{}.String())
+	require.Equal(t, "0.000 sat/kw", SatPerKWeight{}.String())
+	require.Equal(t, "0.000 sat/wu", SatPerWeight{}.String())
+}
+
+// TestZeroValueFeeRateFees verifies that a fee rate which was never set charges
+// no fee, whether the fee is rounded down or up.
+func TestZeroValueFeeRateFees(t *testing.T) {
+	t.Parallel()
+
+	var unset SatPerKWeight
+
+	weight := NewWeightUnit(1000)
+
+	require.Zero(t, unset.FeeForWeight(weight))
+	require.Zero(t, unset.FeeForWeightRoundUp(weight))
+}

@@ -319,6 +319,10 @@ func (*InputsManual) isInputs() {}
 
 // validate performs validation on the manual inputs.
 func (i *InputsManual) validate() error {
+	if i == nil {
+		return ErrMissingInputs
+	}
+
 	return validateOutPoints(i.UTXOs)
 }
 
@@ -328,37 +332,31 @@ func (*InputsPolicy) isInputs() {}
 
 // validate performs validation on the input policy.
 func (i *InputsPolicy) validate() error {
+	if i == nil {
+		return ErrMissingInputs
+	}
+
 	if i.Source == nil {
 		return nil
 	}
 
 	switch source := i.Source.(type) {
-	// If the source is a scoped account, it must have a non-empty account
-	// name.
 	case ScopedAccount:
-		if source.AccountName == "" {
-			return ErrMissingAccountName
-		}
+		return validateAccountSource(&source)
 
 	case *ScopedAccount:
-		if source.AccountName == "" {
-			return ErrMissingAccountName
-		}
+		return validateAccountSource(source)
 
-	// If the source is a list of UTXOs, it must not be empty and must not
-	// contain duplicates.
 	case CoinSourceUTXOs:
-		return validateOutPoints(source.UTXOs)
+		return validateUTXOSource(&source)
 
 	case *CoinSourceUTXOs:
-		return validateOutPoints(source.UTXOs)
+		return validateUTXOSource(source)
 
 	// Any other source type is unsupported.
 	default:
 		return fmt.Errorf("%w: %T", ErrUnsupportedCoinSource, source)
 	}
-
-	return nil
 }
 
 // A compile-time assertion to ensure that all types implementing the Inputs
@@ -404,6 +402,31 @@ func (ScopedAccount) isCoinSource() {}
 // isCoinSource marks CoinSourceUTXOs as an implementation of the CoinSource
 // interface.
 func (CoinSourceUTXOs) isCoinSource() {}
+
+// validateAccountSource checks that an account source is set and names its
+// account.
+func validateAccountSource(source *ScopedAccount) error {
+	if source == nil {
+		return fmt.Errorf("%w: scoped account coin source is nil",
+			ErrNilArguments)
+	}
+
+	if source.AccountName == "" {
+		return ErrMissingAccountName
+	}
+
+	return nil
+}
+
+// validateUTXOSource checks that a UTXO source is set, lists at least one
+// output, and lists none twice.
+func validateUTXOSource(source *CoinSourceUTXOs) error {
+	if source == nil {
+		return fmt.Errorf("%w: utxo coin source is nil", ErrNilArguments)
+	}
+
+	return validateOutPoints(source.UTXOs)
+}
 
 // validateOutPoints checks a slice of `wire.OutPoint`s for emptiness and
 // duplicate entries. It returns `ErrManualInputsEmpty` if the slice is empty

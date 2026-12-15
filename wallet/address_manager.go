@@ -287,6 +287,7 @@ type AddressManager interface {
 	// Success includes chain-watch registration using the Wallet lifetime.
 	// Registration failure preserves committed data for a repeated import.
 	// Neutrino retains its existing notification rescan behavior.
+	// A nil key returns ErrNilArguments.
 	ImportPublicKey(ctx context.Context, pubKey *btcec.PublicKey,
 		addrType waddrmgr.AddressType) error
 
@@ -1549,13 +1550,19 @@ func (w *Wallet) listMultiAccountQueries(ctx context.Context,
 // changing stored data. Full nodes install live watches; Neutrino retains its
 // notification rescan. Historical recovery continues to follow ADR 0005.
 // ErrIndeterminateCommit returns no success and does not automatically retry
-// an uncertain SQL commit.
+// an uncertain SQL commit. A nil key returns ErrNilArguments.
 func (w *Wallet) ImportPublicKey(ctx context.Context, pubKey *btcec.PublicKey,
 	addrType waddrmgr.AddressType) error {
 
 	err := w.state.validateStarted()
 	if err != nil {
 		return err
+	}
+
+	// Reject a nil key before admission. The request handler runs on its own
+	// goroutine, where a nil key would crash the process.
+	if pubKey == nil {
+		return fmt.Errorf("%w: public key is nil", ErrNilArguments)
 	}
 
 	// Admission keeps dependency access joined through concurrent Stop.
