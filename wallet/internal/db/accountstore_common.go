@@ -73,34 +73,64 @@ func CheckAccountIdentity(candidate AccountInfo, accounts []AccountInfo) error {
 func CheckAccountIdentities(candidates []AccountInfo,
 	existing []AccountInfo) error {
 
-	byPayload := make(map[string][]AccountInfo, len(existing)+len(candidates))
-	for _, acct := range existing {
-		if key := string(AccountXPubPayload(acct.PublicKey)); key != "" {
-			byPayload[key] = append(byPayload[key], acct)
-		}
-	}
+	index := NewAccountIdentityIndex(existing, len(candidates))
 
 	// Reject candidates overlapping either committed owners or earlier
 	// candidates so intra-batch collisions fail deterministically.
 	for _, c := range candidates {
-		key := string(AccountXPubPayload(c.PublicKey))
-		if key == "" {
-			continue
+		err := index.Add(c)
+		if err != nil {
+			return err
 		}
-
-		if accountCollidesWithOwners(c, byPayload[key]) {
-			return ErrAccountIdentityCollision
-		}
-
-		byPayload[key] = append(byPayload[key], c)
 	}
 
 	return nil
 }
 
+// AccountIdentityIndex groups account owners by XPub payload so a batch can
+// check each candidate in constant time instead of rescanning every owner.
+type AccountIdentityIndex struct {
+	byPayload map[string][]AccountInfo
+}
+
+// NewAccountIdentityIndex indexes existing owners, reserving room for extra
+// candidates that will be added later.
+func NewAccountIdentityIndex(existing []AccountInfo,
+	extra int) *AccountIdentityIndex {
+
+	index := &AccountIdentityIndex{
+		byPayload: make(map[string][]AccountInfo, len(existing)+extra),
+	}
+	for _, acct := range existing {
+		if key := string(AccountXPubPayload(acct.PublicKey)); key != "" {
+			index.byPayload[key] = append(index.byPayload[key], acct)
+		}
+	}
+
+	return index
+}
+
+// Add returns ErrAccountIdentityCollision when candidate overlaps an indexed
+// owner, and otherwise indexes candidate as an owner. The candidate must not
+// already be indexed.
+func (x *AccountIdentityIndex) Add(candidate AccountInfo) error {
+	key := string(AccountXPubPayload(candidate.PublicKey))
+	if key == "" {
+		return nil
+	}
+
+	if accountCollidesWithOwners(candidate, x.byPayload[key]) {
+		return ErrAccountIdentityCollision
+	}
+
+	x.byPayload[key] = append(x.byPayload[key], candidate)
+
+	return nil
+}
+
 // accountCollidesWithOwners reports whether candidate shares an overlapping
-// branch schema with any existing owner. Batch candidates are pre-insert rows
-// and never carry an existing AccountID.
+// branch schema with any existing owner. Owners never include the candidate's
+// own row, so no AccountID self-match is skipped.
 func accountCollidesWithOwners(candidate AccountInfo,
 	owners []AccountInfo) bool {
 

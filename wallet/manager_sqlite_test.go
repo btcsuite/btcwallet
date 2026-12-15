@@ -612,6 +612,51 @@ func TestManagerCreateUsesCommittedWalletRow(t *testing.T) {
 	require.Equal(t, uint32(7), w.ID())
 }
 
+// TestManagerSQLiteShellGenesisRollbackAllowsRetry verifies through a real
+// SQLite Store that a shell whose second import is refused leaves no wallet
+// row or cached Wallet, so the same Manager can create the corrected shell
+// under the same name.
+func TestManagerSQLiteShellGenesisRollbackAllowsRetry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Give two distinct XPubs the same account name, so the second
+	// insert fails after the wallet and the first import were written.
+	m := testSQLiteManager(t)
+	firstKey, _ := importAccountTestKey(t, 84)
+	secondKey, _ := importAccountTestKey(t, 49)
+	params := managerLifecycleCreateParams("shell-retry")
+	params.InitialAccounts = []ImportAccountParams{
+		{
+			Name:     "shared",
+			XPub:     firstKey,
+			AddrType: waddrmgr.WitnessPubKey,
+		},
+		{
+			Name:     "shared",
+			XPub:     secondKey,
+			AddrType: waddrmgr.WitnessPubKey,
+		},
+	}
+
+	// Act: Create the shell, then retry it with the name corrected.
+	_, createErr := m.Create(params)
+	params.InitialAccounts[1].Name = "second"
+	w, retryErr := m.Create(params)
+
+	// Assert: The refusal kept neither the wallet name nor a cached Wallet,
+	// so the retry commits the shell with both imports.
+	require.ErrorIs(t, createErr, db.ErrAccountNameConflict)
+	require.NoError(t, retryErr)
+
+	accounts, err := w.ListAccounts(t.Context())
+	require.NoError(t, err)
+	require.Len(t, accounts, 2)
+	require.ElementsMatch(
+		t, []string{"shared", "second"},
+		[]string{accounts[0].AccountName, accounts[1].AccountName},
+	)
+}
+
 // sqliteCreateParams returns a spendable seed-import request with a durable
 // identity for tests that exercise the maintained SQL Manager create path.
 func sqliteCreateParams(t *testing.T) CreateWalletParams {
