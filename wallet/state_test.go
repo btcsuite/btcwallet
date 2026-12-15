@@ -242,17 +242,127 @@ func TestValidateSynced(t *testing.T) {
 	// Case 2: Started but not synced.
 	require.NoError(t, s.toStarting())
 	require.NoError(t, s.toStarted())
-	syncer.On("syncState").Return(syncStateSyncing)
+	syncer.On("syncState").Return(syncStateSyncing).Once()
 
 	err = s.validateSynced()
 	require.ErrorIs(t, err, ErrStateForbidden)
 
 	// Case 3: Started and synced.
-	syncer.ExpectedCalls = nil
-	syncer.On("syncState").Return(syncStateSynced)
+	syncer.On("syncState").Return(syncStateSynced).Once()
 
 	err = s.validateSynced()
 	require.NoError(t, err)
+
+	// Case 4: An account rescan still blocks strict sync operations.
+	// Arrange: Configure the mocked syncer to return syncStateRescanning
+	// so concurrent scan requests remain forbidden during an active rescan.
+	syncer.On("syncState").Return(syncStateRescanning).Once()
+
+	// Act: Call validateSynced while an account rescan is active.
+	err = s.validateSynced()
+
+	// Assert: Confirm validateSynced rejects syncStateRescanning with
+	// ErrStateForbidden and verify every sequential syncState expectation.
+	require.ErrorIs(t, err, ErrStateForbidden)
+	syncer.AssertExpectations(t)
+}
+
+// TestCanCreateTxError verifies that canCreateTx rejects started wallets whose
+// sync state does not reflect a synced or live-syncing tip.
+func TestCanCreateTxError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// syncState is the non-admitting syncer state under test.
+		syncState syncState
+	}{
+		{
+			name:      "rejects backend syncing",
+			syncState: syncStateBackendSyncing,
+		},
+		{
+			name:      "rejects syncing",
+			syncState: syncStateSyncing,
+		},
+		{
+			name:      "rejects rescanning",
+			syncState: syncStateRescanning,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Start walletState and configure the mocked
+			// syncer to return the non-admitting syncState once.
+			syncer := &mockChainProcessor{}
+			s := newWalletState(syncer)
+			require.NoError(t, s.toStarting())
+			require.NoError(t, s.toStarted())
+			syncer.On("syncState").Return(test.syncState).Once()
+
+			// Act: Check tx creation admission against walletState.
+			err := s.canCreateTx()
+
+			// Assert: Confirm ErrStateForbidden is returned with
+			// the syncState expectation satisfied.
+			require.ErrorIs(t, err, ErrStateForbidden)
+			syncer.AssertExpectations(t)
+		})
+	}
+}
+
+// TestStateCanCreateTxLifecycle verifies that canCreateTx enforces lifecycle
+// state before consulting the syncer, rejecting initialized and stopped states.
+func TestStateCanCreateTxLifecycle(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// lifecycle is the non-started wallet lifecycle to force.
+		lifecycle lifecycle
+
+		// expected is the sentinel error expected from canCreateTx.
+		expected error
+	}{
+		{
+			name:      "rejects initialized",
+			lifecycle: lifecycleInitialized,
+			expected:  ErrStateForbidden,
+		},
+		{
+			name:      "rejects stopped",
+			lifecycle: lifecycleStopped,
+			expected:  ErrWalletStopped,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Construct walletState with a strict syncer
+			// mock carrying no syncState expectation so any early
+			// sync-state read fails immediately, then force the
+			// lifecycle under test.
+			syncer := &mockChainProcessor{}
+			s := newWalletState(syncer)
+			s.lifecycle.Store(uint32(test.lifecycle))
+
+			// Act: Check tx creation admission in the non-started
+			// lifecycle.
+			err := s.canCreateTx()
+
+			// Assert: Confirm the expected lifecycle sentinel is
+			// returned without querying syncState.
+			require.ErrorIs(t, err, test.expected)
+			syncer.AssertExpectations(t)
+		})
+	}
 }
 
 // TestStateValidateSyncedLifecycle verifies synchronization checks preserve

@@ -2517,6 +2517,24 @@ func TestControllerResync(t *testing.T) {
 		err := w.Resync(t.Context(), 50)
 		require.NoError(t, err)
 	})
+
+	t.Run("LiveSyncing", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Start a wallet whose mocked syncer reports
+		// syncStateLiveSyncing. Omit Chain.GetBestBlock expectations so
+		// bypassing the strict scan gate fails the strict mock.
+		w, deps := createTestWalletWithMocks(t)
+		startLoadedWalletForTest(t, w)
+		deps.syncer.On("syncState").Return(syncStateLiveSyncing).Once()
+
+		// Act: Request a wallet rewind resync during live syncing.
+		err := w.Resync(t.Context(), 50)
+
+		// Assert: Confirm Resync rejects syncStateLiveSyncing with
+		// ErrStateForbidden before querying the chain tip.
+		require.ErrorIs(t, err, ErrStateForbidden)
+	})
 }
 
 // setupPendingResync starts a mocked wallet whose syncer captures a single

@@ -3562,3 +3562,37 @@ func TestGetEligibleUTXOsFromListKeepsStoreCause(t *testing.T) {
 	require.ErrorIs(t, err, ErrUtxoNotEligible)
 	require.ErrorIs(t, err, db.ErrUtxoCacheUnavailable)
 }
+
+// TestCreateTransactionAdmitsLiveSyncing verifies that public CreateTransaction
+// admits syncStateLiveSyncing past canCreateTx and completes tx authoring
+// through mainLoop.
+func TestCreateTransactionAdmitsLiveSyncing(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare a started SQL mock wallet whose syncer reports
+	// syncStateLiveSyncing and whose default BIP0086 account holds one
+	// mature 100,000-sat UTXO spent cleanly by the fixture's 99,700-sat
+	// payment with no change.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	mocks.syncer.On("syncState").Return(syncStateLiveSyncing).Once()
+	fixture := expectDefaultAuthoringSources(t, w, mocks)
+
+	intent := &TxIntent{
+		Outputs: []wire.TxOut{fixture.payment},
+		FeeRate: defaultFeeRate,
+	}
+
+	// Act: Call CreateTransaction while the syncer is live-syncing so the
+	// request passes canCreateTx and executes through mainLoop.
+	authored, err := w.CreateTransaction(t.Context(), intent)
+
+	// Assert: Confirm CreateTransaction succeeded without change and spent
+	// the expected fixture UTXO for the exact payment output.
+	require.NoError(t, err)
+	require.Equal(t, -1, authored.ChangeIndex)
+	require.Len(t, authored.Tx.TxIn, 1)
+	require.Equal(t, fixture.utxo.OutPoint,
+		authored.Tx.TxIn[0].PreviousOutPoint)
+	require.Len(t, authored.Tx.TxOut, 1)
+	require.Equal(t, fixture.payment, *authored.Tx.TxOut[0])
+}

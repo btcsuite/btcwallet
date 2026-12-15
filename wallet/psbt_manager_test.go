@@ -8336,3 +8336,63 @@ func TestFundPsbtNoLease(t *testing.T) {
 		t, "LeaseOutputs", mock.Anything, mock.Anything,
 	)
 }
+
+// TestFundPsbtAdmitsLiveSyncing verifies that public FundPsbt admits
+// syncStateLiveSyncing past canCreateTx and completes PSBT funding through
+// mainLoop.
+func TestFundPsbtAdmitsLiveSyncing(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Prepare a started SQL mock wallet whose syncer reports
+	// syncStateLiveSyncing, one mature UTXO and its store/signer metadata
+	// for PSBT decoration, a funding lease expectation, and an unsigned
+	// packet carrying the fixture's 99,700-sat payment.
+	w, mocks := createStartedSQLWalletWithMocks(t)
+	mocks.syncer.On("syncState").Return(syncStateLiveSyncing).Once()
+	fixture := expectDefaultAuthoringSources(t, w, mocks)
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxOut(&fixture.payment)
+	packet, err := psbt.NewFromUnsignedTx(tx)
+	require.NoError(t, err)
+
+	mocks.store.On("GetUtxo", mock.Anything, db.GetUtxoQuery{
+		WalletID: w.id,
+		OutPoint: fixture.utxo.OutPoint,
+	}).Return(&fixture.utxo, nil).Once()
+	mocks.store.On("GetTxDetail", mock.Anything, db.GetTxDetailQuery{
+		WalletID: w.id,
+		Txid:     fixture.utxo.OutPoint.Hash,
+	}).Return(testStoreTxDetail(
+		fixture.utxo.OutPoint.Hash, wire.NewTxOut(
+			int64(fixture.utxo.Amount), fixture.utxo.PkScript,
+		),
+	), nil).Once()
+
+	expectSignerDerivedAddressInfo(
+		t, w, mocks, fixture.inputAddr, db.WitnessPubKey,
+		fixture.inputKey.PubKey(),
+	)
+
+	leaseID := expectFundingLease(
+		w, mocks, []wire.OutPoint{fixture.utxo.OutPoint}, nil,
+	)
+
+	// Act: Call FundPsbt while the syncer is live-syncing so the request
+	// passes canCreateTx and completes through mainLoop.
+	result, err := w.FundPsbt(t.Context(), &FundIntent{
+		Packet:  packet,
+		Policy:  &InputsPolicy{},
+		FeeRate: defaultFeeRate,
+	})
+
+	// Assert: Confirm FundPsbt succeeded, returned the reserved lease ID,
+	// produced no change output, and funded the packet with the fixture UTXO.
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, *leaseID, result.LeaseID)
+	require.Equal(t, int32(-1), result.ChangeIndex)
+	require.Len(t, result.Packet.UnsignedTx.TxIn, 1)
+	require.Equal(t, fixture.utxo.OutPoint,
+		result.Packet.UnsignedTx.TxIn[0].PreviousOutPoint)
+}

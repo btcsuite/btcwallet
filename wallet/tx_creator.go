@@ -732,7 +732,7 @@ type authoredTxResp struct {
 func (w *Wallet) CreateTransaction(ctx context.Context, intent *TxIntent) (
 	*txauthor.AuthoredTx, error) {
 
-	err := w.state.validateSynced()
+	err := w.state.canCreateTx()
 	if err != nil {
 		return nil, err
 	}
