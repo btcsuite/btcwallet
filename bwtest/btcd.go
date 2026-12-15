@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcwallet/chain"
@@ -112,8 +113,51 @@ func (b *BtcdBackend) ConnectMiner(minerAddr string) error {
 func (b *BtcdBackend) NewChainClient(ctx context.Context) (chain.Interface,
 	func(), error) {
 
-	backendCfg := b.harness.RPCConfig()
-	rpcCfg := backendCfg
+	return b.newChainClient(ctx, b.harness.RPCConfig().Host)
+}
+
+// linkTargets returns btcd's RPC server, over which a chain client also
+// receives notifications.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (b *BtcdBackend) linkTargets() []string {
+	return []string{b.harness.RPCConfig().Host}
+}
+
+// newLinkedChainClient creates a chain client that reaches btcd's RPC server
+// through a link.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (b *BtcdBackend) newLinkedChainClient(ctx context.Context,
+	links []string) (*linkedChainClient, error) {
+
+	client, cleanup, err := b.newChainClient(ctx, links[0])
+	if err != nil {
+		return nil, err
+	}
+
+	// The harness client talks to btcd directly, so it works while the
+	// link is cut.
+	sourceTip := func() (*chainhash.Hash, error) {
+		hash, _, err := b.harness.Client.GetBestBlock()
+
+		return hash, err
+	}
+
+	return &linkedChainClient{
+		client:    client,
+		sourceTip: sourceTip,
+		cleanup:   cleanup,
+	}, nil
+}
+
+// newChainClient creates and starts a chain client that dials host, which is
+// btcd's RPC server or a link to it.
+func (b *BtcdBackend) newChainClient(ctx context.Context,
+	host string) (chain.Interface, func(), error) {
+
+	rpcCfg := b.harness.RPCConfig()
+	rpcCfg.Host = host
 
 	chainConfig := &chain.RPCClientConfig{
 		Conn:              &rpcCfg,
@@ -143,4 +187,7 @@ func (b *BtcdBackend) LogDir() string {
 	return b.logDir
 }
 
-var _ ChainBackend = (*BtcdBackend)(nil)
+var (
+	_ ChainBackend  = (*BtcdBackend)(nil)
+	_ linkedBackend = (*BtcdBackend)(nil)
+)

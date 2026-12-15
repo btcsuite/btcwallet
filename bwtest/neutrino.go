@@ -62,9 +62,38 @@ func (n *NeutrinoBackend) Start() error {
 		return fmt.Errorf("neutrino: %w", errMissingMinerAddr)
 	}
 
+	service, err := startNeutrinoService(context.Background(), n.minerAddr)
+	if err != nil {
+		return err
+	}
+
+	n.dataDir = service.dataDir
+	n.spvdb = service.spvdb
+	n.chainService = service.chainService
+
+	return nil
+}
+
+// neutrinoService is a started ChainService with the resources it owns.
+type neutrinoService struct {
+	// dataDir stores synced Neutrino headers and compact filters.
+	dataDir string
+
+	// spvdb is the backing walletdb for the ChainService.
+	spvdb walletdb.DB
+
+	// chainService is the started service.
+	chainService *neutrino.ChainService
+}
+
+// startNeutrinoService starts a ChainService in a fresh data directory whose
+// only peer is peerAddr.
+func startNeutrinoService(ctx context.Context,
+	peerAddr string) (*neutrinoService, error) {
+
 	dataDir, err := os.MkdirTemp("", "btcwallet-neutrino-")
 	if err != nil {
-		return fmt.Errorf("create neutrino temp dir: %w", err)
+		return nil, fmt.Errorf("create neutrino temp dir: %w", err)
 	}
 
 	spvdb, err := walletdb.Create(
@@ -73,36 +102,85 @@ func (n *NeutrinoBackend) Start() error {
 	)
 	if err != nil {
 		_ = os.RemoveAll(dataDir)
-		return fmt.Errorf("create neutrino db: %w", err)
+		return nil, fmt.Errorf("create neutrino db: %w", err)
 	}
 
 	chainService, err := neutrino.NewChainService(neutrino.Config{
 		DataDir:      dataDir,
 		Database:     spvdb,
 		ChainParams:  *harnessNetParams,
-		ConnectPeers: []string{n.minerAddr},
+		ConnectPeers: []string{peerAddr},
 	})
 	if err != nil {
 		_ = spvdb.Close()
 		_ = os.RemoveAll(dataDir)
 
-		return fmt.Errorf("create neutrino chain service: %w", err)
+		return nil, fmt.Errorf("create neutrino chain service: %w", err)
 	}
 
-	err = chainService.Start(context.Background())
+	err = chainService.Start(ctx)
 	if err != nil {
 		_ = chainService.Stop()
 		_ = spvdb.Close()
 		_ = os.RemoveAll(dataDir)
 
-		return fmt.Errorf("start neutrino chain service: %w", err)
+		return nil, fmt.Errorf("start neutrino chain service: %w", err)
 	}
 
-	n.dataDir = dataDir
-	n.spvdb = spvdb
-	n.chainService = chainService
+	return &neutrinoService{
+		dataDir:      dataDir,
+		spvdb:        spvdb,
+		chainService: chainService,
+	}, nil
+}
 
-	return nil
+// stop shuts down the ChainService, closes its database, and removes its
+// data directory.
+func (s *neutrinoService) stop() error {
+	return errors.Join(
+		s.chainService.Stop(), s.spvdb.Close(), os.RemoveAll(s.dataDir),
+	)
+}
+
+// linkTargets returns the miner's P2P address, the only peer of a
+// ChainService.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (n *NeutrinoBackend) linkTargets() []string {
+	return []string{n.minerAddr}
+}
+
+// newLinkedChainClient starts a ChainService of its own whose peer connection
+// to the miner runs through a link, and a client on it. The shared service
+// cannot be used: cutting its peer connection would affect every later case.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (n *NeutrinoBackend) newLinkedChainClient(ctx context.Context,
+	links []string) (*linkedChainClient, error) {
+
+	service, err := startNeutrinoService(ctx, links[0])
+	if err != nil {
+		return nil, err
+	}
+
+	client := chain.NewNeutrinoClient(harnessNetParams, service.chainService)
+
+	err = client.Start(ctx)
+	if err != nil {
+		_ = service.stop()
+
+		return nil, fmt.Errorf("start neutrino client: %w", err)
+	}
+
+	return &linkedChainClient{
+		client: client,
+		cleanup: func() {
+			client.Stop()
+			client.WaitForShutdown()
+
+			_ = service.stop()
+		},
+	}, nil
 }
 
 // Stop shuts down the shared ChainService, closes spvdb, and removes dataDir.
@@ -161,4 +239,7 @@ func (n *NeutrinoBackend) LogDir() string {
 	return ""
 }
 
-var _ ChainBackend = (*NeutrinoBackend)(nil)
+var (
+	_ ChainBackend  = (*NeutrinoBackend)(nil)
+	_ linkedBackend = (*NeutrinoBackend)(nil)
+)
