@@ -11,10 +11,12 @@ import (
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -836,6 +838,26 @@ func TestValidateCreateTxParams(t *testing.T) {
 			},
 		},
 		{
+			name: "coinbase output above maximum",
+			params: CreateTxParams{
+				Tx: &wire.MsgTx{
+					Version: wire.TxVersion,
+					TxIn: []*wire.TxIn{{
+						PreviousOutPoint: wire.OutPoint{
+							Index: math.MaxUint32,
+						},
+					}},
+					TxOut: []*wire.TxOut{{
+						Value: btcutil.MaxSatoshi + 1,
+					}},
+				},
+				Block:  testBlock(104),
+				Status: TxStatusPublished,
+			},
+			wantErr:      txauthor.ErrOutputValueExceedsMax,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
 			name: "valid published coinbase facts",
 			params: CreateTxParams{
 				Tx:      testCoinbaseMsgTx(),
@@ -886,6 +908,28 @@ func TestNewCreateTxRequest(t *testing.T) {
 	require.Equal(t, wantRawTx, req.RawTx)
 	require.Equal(t, time.UTC, req.Received.Location())
 	require.False(t, req.IsCoinbase)
+}
+
+// TestNewCreateTxRequestIdentifiesInvalidOutput verifies that a refused output
+// amount can be traced to its tx and output index.
+func TestNewCreateTxRequestIdentifiesInvalidOutput(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Append an over-maximum output after a valid one.
+	tx := testRegularMsgTx()
+	tx.AddTxOut(&wire.TxOut{Value: btcutil.MaxSatoshi + 1})
+
+	// Act: Prepare the request.
+	_, err := NewCreateTxRequest(CreateTxParams{
+		Tx:     tx,
+		Status: TxStatusPending,
+	})
+
+	// Assert: The error carries both sentinels, the txid and the index.
+	require.ErrorIs(t, err, ErrInvalidParam)
+	require.ErrorIs(t, err, txauthor.ErrOutputValueExceedsMax)
+	require.ErrorContains(t, err, tx.TxHash().String())
+	require.ErrorContains(t, err, "index 1")
 }
 
 // TestCreateTxWithOpsInsert verifies that the shared CreateTx orchestration
