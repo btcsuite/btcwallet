@@ -81,7 +81,7 @@ jobs:
           trap 'rm -rf "$archives"' EXIT
           BENCH_FIXTURE_RELEASE_URL=https://github.com/lightninglabs/btcwallet-bench-fixtures/releases/download/v1 \
             scripts/restore_benchmark_fixtures.sh "$archives" \
-            2a1bed7f91301906d747d2f2c5cdef4236de731419a9240d79bc1305674edc85 \
+            d03824508a48ab7983943386d572c92da8446d396ffa6e7f04f32e42792f6f68 \
             "$BACKEND" "$WORKLOAD" .worktrees/benchmark-base "$GITHUB_WORKSPACE" \
             2>&1 | tee "$RUNNER_TEMP/fixture-restore.log"
       - name: Collect paired reads and startup sync

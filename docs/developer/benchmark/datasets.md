@@ -172,10 +172,14 @@ on [`lightninglabs/btcwallet-bench-fixtures`][fixtures-repo] under GitHub
 Release [`v1`][fixtures-release-v1], alongside Git-tracked manifests and
 pinned `SHA256SUMS`:
 
-- `lnd-wallet-v1-sqlite-5d5c4bf1.tar.gz`: SQLite read snapshots (`smoke`,
-  `small-node`, `medium-node`, `large-node`)
-- `lnd-wallet-v1-postgres-9b0b7924.tar.gz`: PostgreSQL read snapshots
+- `lnd-wallet-v1-sqlite-3a8d0188.tar.gz`: SQLite schema-v10 read snapshots
   (`smoke`, `small-node`, `medium-node`, `large-node`)
+- `lnd-wallet-v1-postgres-882c8bcb.tar.gz`: PostgreSQL schema-v10 read
+  snapshots (`smoke`, `small-node`, `medium-node`, `large-node`)
+- `lnd-wallet-v1-sqlite-5d5c4bf1.tar.gz`: preserved schema-v9 SQLite read
+  snapshots (for mixed-schema `v0.19.0` comparisons)
+- `lnd-wallet-v1-postgres-9b0b7924.tar.gz`: preserved schema-v9 PostgreSQL
+  read snapshots (for mixed-schema `v0.19.0` comparisons)
 - `lnd-wallet-v2-kvdb.tar.gz`: kvdb read snapshots (`smoke`, `small-node`,
   `medium-node`, `large-node`) shared by maintained and legacy kvdb
 - `start-to-synced-v1-chain-smoke.tar.gz`: closed 10-block `smoke` target chain
@@ -183,10 +187,14 @@ pinned `SHA256SUMS`:
   `empty` target chain
 - `start-to-synced-v1-chain-populated.tar.gz`: closed 1,000-block shared
   `populated` target chain
-- `start-to-synced-v1-sqlite-5d5c4bf1.tar.gz`: SQLite height-104 wallet
-  baselines (all 15 startup cases)
-- `start-to-synced-v1-postgres-9b0b7924.tar.gz`: PostgreSQL height-104 wallet
-  baselines (all 15 startup cases)
+- `start-to-synced-v1-sqlite-3a8d0188.tar.gz`: SQLite schema-v10 height-104
+  wallet baselines (all 15 startup cases)
+- `start-to-synced-v1-postgres-882c8bcb.tar.gz`: PostgreSQL schema-v10
+  height-104 wallet baselines (all 15 startup cases)
+- `start-to-synced-v1-sqlite-5d5c4bf1.tar.gz`: preserved schema-v9 SQLite
+  height-104 wallet baselines (all 15 startup cases)
+- `start-to-synced-v1-postgres-9b0b7924.tar.gz`: preserved schema-v9 PostgreSQL
+  height-104 wallet baselines (all 15 startup cases)
 - `start-to-synced-v1-kvdb.tar.gz`: kvdb height-104 wallet baselines (all 15
   startup cases)
 
@@ -194,7 +202,8 @@ Download `SHA256SUMS` and the needed `.tar.gz` archives to a temporary host
 directory, verify every downloaded archive against `SHA256SUMS`, and unpack
 into a fresh empty volume (default `btcwallet-bench-fixtures-v1`, leaving
 existing `btcwallet-bench-fixtures` caches untouched; omit any archives you do
-not need):
+not need, or add the preserved schema-v9 archives above for mixed-schema
+comparisons):
 
 ```sh
 (
@@ -210,14 +219,14 @@ not need):
     cd "$DL_DIR"
     curl -fsSLO --retry 5 "$RELEASE_URL/SHA256SUMS"
     for asset in \
-      lnd-wallet-v1-sqlite-5d5c4bf1.tar.gz \
-      lnd-wallet-v1-postgres-9b0b7924.tar.gz \
+      lnd-wallet-v1-sqlite-3a8d0188.tar.gz \
+      lnd-wallet-v1-postgres-882c8bcb.tar.gz \
       lnd-wallet-v2-kvdb.tar.gz \
       start-to-synced-v1-chain-smoke.tar.gz \
       start-to-synced-v1-chain-empty.tar.gz \
       start-to-synced-v1-chain-populated.tar.gz \
-      start-to-synced-v1-sqlite-5d5c4bf1.tar.gz \
-      start-to-synced-v1-postgres-9b0b7924.tar.gz \
+      start-to-synced-v1-sqlite-3a8d0188.tar.gz \
+      start-to-synced-v1-postgres-882c8bcb.tar.gz \
       start-to-synced-v1-kvdb.tar.gz; do
       curl -fsSLO --retry 5 "$RELEASE_URL/$asset"
     done
