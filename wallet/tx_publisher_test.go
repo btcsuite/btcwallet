@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -2503,6 +2505,80 @@ func TestBroadcastNeutrinoCancellationRetainsCandidates(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.True(t, credit.HasConflictingTx)
+	}
+}
+
+// TestBroadcastRejectsInvalidOutputAmounts verifies that publication cannot
+// record or send a wallet-relevant tx whose outputs leave the money range when
+// the backend has no mempool precheck to refuse it first.
+func TestBroadcastRejectsInvalidOutputAmounts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		values  []int64
+		wantErr error
+	}{
+		{
+			name:    "output above maximum rejected",
+			values:  []int64{btcutil.MaxSatoshi + 1},
+			wantErr: txauthor.ErrOutputValueExceedsMax,
+		},
+		{
+			name:    "output total above maximum rejected",
+			values:  []int64{btcutil.MaxSatoshi, 1},
+			wantErr: txauthor.ErrOutputTotalExceedsMax,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Neutrino cannot preflight the tx, and every output
+			// pays a wallet script so publication would record credits.
+			client := createTestChain(t)
+			w := createSQLiteWallet(t, client)
+			script, _, _ := storeFundingCredits(t, w)
+
+			tx := wire.NewMsgTx(wire.TxVersion)
+			tx.AddTxIn(wire.NewTxIn(
+				&wire.OutPoint{Hash: chainhash.Hash{9}}, nil, nil,
+			))
+
+			for _, value := range tc.values {
+				tx.AddTxOut(wire.NewTxOut(value, script))
+			}
+
+			client.On("BackEnd").Unset()
+			client.On("BackEnd").Return("neutrino").Maybe()
+			client.On("TestMempoolAccept", mock.Anything, float64(0)).
+				Return(nil, chain.ErrUnimplemented).Once()
+			client.On("SendRawTransaction", mock.Anything, false).
+				Return((*chainhash.Hash)(nil), nil).Maybe()
+
+			// Act: Publish through the public request path.
+			err := w.Broadcast(t.Context(), tx, testTxLabel)
+
+			// Assert: Admission refuses the write, so nothing is retained
+			// or sent.
+			require.ErrorIs(t, err, db.ErrInvalidParam)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotErrorIs(t, err, ErrTxRetained)
+			client.AssertNotCalled(
+				t, "SendRawTransaction", mock.Anything, mock.Anything,
+			)
+
+			_, err = w.store.GetTx(t.Context(), db.GetTxQuery{
+				WalletID: w.id, Txid: tx.TxHash(),
+			})
+			require.ErrorIs(t, err, db.ErrTxNotFound)
+
+			_, err = w.store.GetUtxo(t.Context(), db.GetUtxoQuery{
+				WalletID: w.id, OutPoint: wire.OutPoint{Hash: tx.TxHash()},
+			})
+			require.ErrorIs(t, err, db.ErrUtxoNotFound)
+		})
 	}
 }
 
