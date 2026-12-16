@@ -2,8 +2,7 @@ name: Comment on SQL benchmark results
 
 on:
   workflow_run:
-    # The release entry has a different workflow name and sends no PR comment.
-    workflows: [SQL benchmarks]
+    workflows: [SQL benchmarks, Release benchmarks]
     types: [completed]
 
 permissions:
@@ -17,7 +16,8 @@ jobs:
   comment:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.path == '.github/workflows/benchmarks.yml'
+      (github.event.workflow_run.path == '.github/workflows/benchmarks.yml' ||
+       github.event.workflow_run.path == '.github/workflows/benchmark-release.yml')
     runs-on: ubuntu-24.04
     steps:
       - name: Publish the associated PR result
@@ -29,12 +29,31 @@ jobs:
           run=$(jq -c '.workflow_run' "$GITHUB_EVENT_PATH")
           id=$(jq -er '.id' <<< "$run")
           attempt=$(jq -er '.run_attempt' <<< "$run")
+          path=$(jq -er '.path' <<< "$run")
           jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/attempts/$attempt/jobs")
-          if ! jq -e 'any(.[] | .jobs[];
-            (.name == "SQL benchmark (sqlite)" or .name == "SQL benchmark (postgres)") and
-            .conclusion != "skipped")' <<< "$jobs" >/dev/null; then
-            exit 0
-          fi
+          case "$path" in
+            .github/workflows/benchmarks.yml)
+              label="SQL benchmarks"
+              if ! jq -e 'any(.[] | .jobs[];
+                (.name == "SQL benchmark (sqlite)" or .name == "SQL benchmark (postgres)") and
+                .conclusion != "skipped")' <<< "$jobs" >/dev/null; then
+                exit 0
+              fi
+              ;;
+            .github/workflows/benchmark-release.yml)
+              label="Release benchmarks"
+              if ! jq -e '
+                any(.[] | .jobs[]; .name == "version-bump" and .conclusion == "success") and
+                any(.[] | .jobs[];
+                  (.name == "benchmark / SQL benchmark (sqlite)" or .name == "benchmark / SQL benchmark (postgres)") and
+                  .conclusion != "skipped")' <<< "$jobs" >/dev/null; then
+                exit 0
+              fi
+              ;;
+            *)
+              exit 0
+              ;;
+          esac
 
           # For forks GitHub may omit the linked pulls. Require one corroborated
           # head repository, ref, and commit association before posting anything.
@@ -55,19 +74,29 @@ jobs:
           if [[ $(jq 'length' <<< "$matches") -ne 1 ]]; then exit 0; fi
           number=$(jq -er '.[0]' <<< "$matches")
 
-          # The triggering label is absent from workflow_run. Consult the PR
-          # before writing so changes to fork job names cannot imply opt-in.
-          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
-          if ! jq -e 'any(.labels[]; .name == "run-benchmark")' <<< "$pull" >/dev/null; then
-            exit 0
-          fi
+          # Reverify PR eligibility before posting so fork job-name changes
+          # cannot bypass the maintainer label or version-bump path guard.
+          case "$path" in
+            .github/workflows/benchmarks.yml)
+              pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+              if ! jq -e 'any(.labels[]; .name == "run-benchmark")' <<< "$pull" >/dev/null; then
+                exit 0
+              fi
+              ;;
+            .github/workflows/benchmark-release.yml)
+              files=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$number/files")
+              if ! jq -e 'any(.[][]; .filename == "build/version.go")' <<< "$files" >/dev/null; then
+                exit 0
+              fi
+              ;;
+          esac
 
           # Reruns keep the same run ID. Edit only this bot's existing comment.
           marker="<!-- sql-benchmark-run:$id -->"
           result=$(jq -er '.conclusion' <<< "$run")
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
-          body=$(printf '%s\nSQL benchmarks for %s completed with **%s**. [View results](%s)' \
-            "$marker" "${sha:0:12}" "$result" "$url")
+          body=$(printf '%s\n%s for %s completed with **%s**. [View results](%s)' \
+            "$marker" "$label" "${sha:0:12}" "$result" "$url")
           issue="repos/$GITHUB_REPOSITORY/issues/$number/comments"
           comments=$(gh api --paginate --slurp "$issue")
           comment=$(jq -r --arg marker "$marker" '
