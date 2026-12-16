@@ -37,7 +37,7 @@ const (
 // expectEmptyAccountRescanState configures mock store expectations for an
 // empty imported-bucket account rescan state load repeated count times.
 func expectEmptyAccountRescanState(store *walletmock.Store, count int) {
-	expectAccountRescanPasses(store, count, 0)
+	expectAccountRescanPasses(store, 0, count)
 }
 
 // expectSyncedBlockLookup registers a single-height ListSyncedBlocks mock
@@ -52,14 +52,14 @@ func expectSyncedBlockLookup(store *walletmock.Store, block *db.Block,
 	}).Return([]db.Block{*block}, nil).Times(times)
 }
 
-// expectAccountRescanPasses configures mock store expectations for initial
-// scans (two ListAccounts calls each) plus keyless tail passes (one
-// ListAccounts call each).
-func expectAccountRescanPasses(store *walletmock.Store, initialPasses,
-	keylessTailPasses int, addrs ...db.AddressInfo) {
+// expectAccountRescanPasses configures mock store expectations for full-wallet
+// state loads (two ListAccounts calls each, for horizons and addresses) plus
+// keyless targeted passes (one ListAccounts call each, for addresses).
+func expectAccountRescanPasses(store *walletmock.Store, fullLoads,
+	keylessPasses int, addrs ...db.AddressInfo) {
 
-	totalScans := initialPasses + keylessTailPasses
-	listAccountCalls := initialPasses*2 + keylessTailPasses
+	totalScans := fullLoads + keylessPasses
+	listAccountCalls := fullLoads*2 + keylessPasses
 
 	store.On("ListAccounts", mock.Anything, mock.Anything).
 		Return([]db.AccountInfo(nil), nil).Times(listAccountCalls)
@@ -79,19 +79,17 @@ func newAccountRescanImportedReq() *scanReq {
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets: []AccountSelector{
-			NewAccountSelectorByNumber(
-				waddrmgr.KeyScopeBIP0084,
-				AccountNumber(waddrmgr.ImportedAddrAccount),
-			),
-		},
+		targets: []scanTarget{{
+			Scope:   waddrmgr.KeyScopeBIP0084,
+			Keyless: true,
+		}},
 	}
 }
 
 // deriveFundingScript derives the external script at child index for the
 // funding account in a real SQLite wallet fixture.
 func deriveFundingScript(t *testing.T, s *syncer, walletID uint32,
-	index uint32) ([]byte, AccountSelector) {
+	index uint32) ([]byte, scanTarget) {
 
 	t.Helper()
 
@@ -121,11 +119,10 @@ func deriveFundingScript(t *testing.T, s *syncer, walletID uint32,
 	script, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
 
-	require.NotNil(t, info.AccountNumber)
-	target := NewAccountSelectorByNumber(
-		waddrmgr.KeyScopeBIP0084,
-		AccountNumber(*info.AccountNumber),
-	)
+	target := scanTarget{
+		Scope:     waddrmgr.KeyScopeBIP0084,
+		AccountID: info.AccountID,
+	}
 
 	return script, target
 }
@@ -240,8 +237,8 @@ type sqliteAccountRescanFixture struct {
 	// backend is the mock chain client backing syncer.
 	backend *bwmock.Chain
 
-	// target is the funding account selector targeted by rescans.
-	target AccountSelector
+	// target is the funding account admitted for rescans.
+	target scanTarget
 
 	// script1 is the external funding script at child index 1.
 	script1 []byte
@@ -356,7 +353,7 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	watchedScript, err := txscript.PayToAddrScript(watchedAddr)
 	require.NoError(t, err)
 
-	expectAccountRescanPasses(store, 2, 1, db.AddressInfo{
+	expectAccountRescanPasses(store, 1, 2, db.AddressInfo{
 		ID:           1,
 		KeyScope:     db.KeyScope(waddrmgr.KeyScopeBIP0084),
 		IsImported:   true,
@@ -618,7 +615,7 @@ func TestAccountRescanExtendsToLiveBlocks(t *testing.T) {
 	require.NoError(t, s.requestScan(t.Context(), &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets:    []AccountSelector{fx.target},
+		targets:    []scanTarget{fx.target},
 	}))
 
 	// Act: Launch the initial 1..1 worker, commit its block-1 batch, and
@@ -925,7 +922,7 @@ func TestAccountRescanReconcilesTailReorg(t *testing.T) {
 	require.NoError(t, s.requestScan(t.Context(), &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets:    []AccountSelector{fx.target},
+		targets:    []scanTarget{fx.target},
 	}))
 
 	// Act: Start the initial 1..2 pass, commit its batch (expanding the
@@ -1148,11 +1145,11 @@ func cleanupAccountRescan(t *testing.T, s *syncer,
 }
 
 // newTargetScanReq builds a targeted scanReq starting at start for target.
-func newTargetScanReq(start int32, target AccountSelector) *scanReq {
+func newTargetScanReq(start int32, target scanTarget) *scanReq {
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: start},
-		targets:    []AccountSelector{target},
+		targets:    []scanTarget{target},
 	}
 }
 
@@ -1373,7 +1370,7 @@ func TestAccountRescanRejectsTailPassPrevBlockMismatch(t *testing.T) {
 	// completion launches a height-2 tail pass anchored to block 1, and
 	// return a height-2 header with a mismatched PrevBlock.
 	s, store, backend, ev := newAccountRescanMockSyncer(t, SyncMethodAuto)
-	expectAccountRescanPasses(store, 1, 1)
+	expectAccountRescanPasses(store, 0, 2)
 
 	h1 := &wire.BlockHeader{
 		PrevBlock: *chainParams.GenesisHash,

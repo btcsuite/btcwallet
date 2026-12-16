@@ -3674,26 +3674,30 @@ func TestSyncerRecoveryExcludesNoChainSyncAccounts(t *testing.T) {
 			// as already-materialized watches.
 			s, accounts, scripts := newSQLRecoverySyncer(t)
 			s.cfg.RecoveryWindow = window
-			targets := []AccountSelector{
-				NewAccountSelectorByNumber(
+			targets := mustAdmitScanTargets(
+				t, s, NewAccountSelectorByNumber(
 					waddrmgr.KeyScopeBIP0084,
 					AccountNumber(*accounts[0].AccountNumber),
 				),
-			}
+			)
 
-			allDefaultTargets := make(
+			allDefaultSelectors := make(
 				[]AccountSelector, 0,
 				len(waddrmgr.DefaultKeyScopes),
 			)
 			for _, scope := range waddrmgr.DefaultKeyScopes {
-				allDefaultTargets = append(
-					allDefaultTargets,
+				allDefaultSelectors = append(
+					allDefaultSelectors,
 					NewAccountSelectorByNumber(
 						scope,
 						waddrmgr.DefaultAccountNum,
 					),
 				)
 			}
+
+			allDefaultTargets := mustAdmitScanTargets(
+				t, s, allDefaultSelectors...,
+			)
 
 			// Act: Initialize full recovery, single-account
 			// ordinary targeting, and all-defaults targeting from
@@ -3746,8 +3750,9 @@ func TestSyncerRecoveryExcludesNoChainSyncAccounts(t *testing.T) {
 	}
 }
 
-// TestSyncerRecoveryRejectsPersistedNoChainSync verifies SQL exclusion uses
-// normal target resolution without changing persisted recovery horizons.
+// TestSyncerRecoveryRejectsPersistedNoChainSync verifies admission rejects an
+// explicit SQL NoChainSync target, and that the syncer still refuses one that
+// bypasses admission without changing persisted recovery horizons.
 func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 	t.Parallel()
 
@@ -3764,22 +3769,28 @@ func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 			s, accounts, _ := newSQLRecoverySyncer(t)
 			s.cfg.RecoveryWindow = window
 			before := accounts[1]
-			targets := []AccountSelector{
-				NewAccountSelectorByNumber(
-					waddrmgr.KeyScopeBIP0084,
-					AccountNumber(*before.AccountNumber),
-				),
-			}
+			selector := NewAccountSelectorByNumber(
+				waddrmgr.KeyScopeBIP0084,
+				AccountNumber(*before.AccountNumber),
+			)
+			forced := []scanTarget{{
+				Scope:     waddrmgr.KeyScopeBIP0084,
+				AccountID: before.AccountID,
+			}}
 
-			// Act: Request recovery for the excluded account at
-			// this window size.
+			// Act: Admit the excluded account, then load recovery
+			// for it directly at this window size.
+			admitted, admitErr := admitScanTargets(t, s, selector)
 			state, err := s.loadTargetedScanState(
-				t.Context(), &scanReq{targets: targets},
+				t.Context(), &scanReq{targets: forced},
 			)
 
-			// Assert: SQL excludes the account from target resolution,
-			// which returns the normal missing-account error without
-			// exposing state or advancing either stored branch count.
+			// Assert: Admission names the policy. The syncer's
+			// eligible snapshot omits the account, so a bypassing
+			// target fails as missing without exposing state or
+			// advancing either stored branch count.
+			require.ErrorIs(t, admitErr, ErrNoChainSyncRecoveryTarget)
+			require.Nil(t, admitted)
 			require.ErrorIs(t, err, db.ErrAccountNotFound)
 			require.Nil(t, state)
 			after, err := s.store.GetAccount(
@@ -4071,40 +4082,32 @@ func createImportedXpubAccount(t *testing.T, s *syncer, mgr *waddrmgr.Manager,
 	return internalNumber
 }
 
-// TestStoreScanHorizonsTargetedImportedBucketSkipped verifies that a targeted
-// rescan for the keyless legacy imported-address bucket, addressed by the
-// reserved waddrmgr.ImportedAddrAccount AccountID, produces no horizon for the
-// bucket. The bucket has no account row, so it is carried through unresolved
-// and skipped before any horizon load; a passing run (no error, no horizon)
-// proves it was skipped rather than mis-resolved.
-func TestStoreScanHorizonsTargetedImportedBucketSkipped(t *testing.T) {
+// TestAdmitScanTargetsRejectsImportedBucket verifies that admission refuses
+// both selectors for the keyless raw-import bucket. The bucket has no account
+// key to seed a horizon, so accepting it would scan nothing for that target.
+func TestAdmitScanTargetsRejectsImportedBucket(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: a store-backed syncer over a real manager and a single target
-	// for the keyless imported-address bucket.
+	// Arrange: a KVDB-backed syncer, whose Store can resolve the bucket by
+	// name, and both selector shapes for it.
 	s, _, _ := newStoreScanSyncer(t)
 
-	targets := []AccountSelector{
+	scope := waddrmgr.KeyScopeBIP0084
+	selectors := []AccountSelector{
 		NewAccountSelectorByNumber(
-			waddrmgr.KeyScopeBIP0084,
-			AccountNumber(waddrmgr.ImportedAddrAccount),
+			scope, AccountNumber(waddrmgr.ImportedAddrAccount),
 		),
+		NewAccountSelectorByName(scope, waddrmgr.ImportedAddrAccountName),
 	}
 
-	// Act: resolve the targets and load their horizons through the Store.
-	resolved, initialHorizons, err := s.resolveScanTargets(
-		t.Context(), targets,
-	)
-	require.NoError(t, err)
-	require.Empty(t, initialHorizons)
+	for _, selector := range selectors {
+		// Act: admit the bucket alone.
+		resolved, err := admitScanTargets(t, s, selector)
 
-	scanAccounts, err := s.storeScanHorizons(t.Context(), resolved)
-
-	// Assert: the keyless bucket produced no horizon and no error.
-	require.NoError(t, err)
-
-	props := scanAccountProps(scanAccounts)
-	require.Empty(t, props)
+		// Assert: it is reported as a missing account.
+		require.ErrorIs(t, err, ErrAccountNotFound)
+		require.Nil(t, resolved)
+	}
 }
 
 // TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived checks a targeted
@@ -4137,18 +4140,14 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 
 	// Act: resolve both valid targets and probe the imported internal slot
 	// numerically, then load horizons for the resolved targets.
-	resolved, initialHorizons, err := s.resolveScanTargets(
-		t.Context(), targets,
-	)
-	require.NoError(t, err)
+	resolved := mustAdmitScanTargets(t, s, targets...)
 
-	_, _, errNumImported := s.resolveScanTargets(t.Context(), numericProbe)
-	require.ErrorIs(t, errNumImported, db.ErrAccountNotFound)
+	_, errNumImported := admitScanTargets(t, s, numericProbe...)
+	require.ErrorIs(t, errNumImported, ErrAccountNotFound)
 
 	// Both targets must resolve to their distinct immutable IDs before loading
-	// tail-pass horizons.
+	// horizons.
 	require.Len(t, resolved, 2)
-	require.Len(t, initialHorizons, 2)
 	require.Equal(t, uint32(waddrmgr.DefaultAccountNum),
 		*resolved[0].AccountID)
 	require.Equal(t, importedNumber, *resolved[1].AccountID)
@@ -4180,6 +4179,47 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 	require.True(t, importedProps.IsWatchOnly)
 }
 
+// admitScanTargets resolves targets against the syncer's Store the way
+// Wallet.Rescan admission does, including NoChainSync accounts.
+func admitScanTargets(t *testing.T, s *syncer,
+	targets ...AccountSelector) ([]scanTarget, error) {
+
+	t.Helper()
+
+	accounts, err := s.store.ListAccounts(t.Context(), db.ListAccountsQuery{
+		WalletID:    s.walletID,
+		SkipBalance: true,
+	})
+	require.NoError(t, err)
+
+	return resolveScanTargets(accounts, targets)
+}
+
+// defaultScanTarget admits the BIP84 default account of s's wallet.
+func defaultScanTarget(t *testing.T, s *syncer) scanTarget {
+	t.Helper()
+
+	targets := mustAdmitScanTargets(t, s, NewAccountSelectorByNumber(
+		waddrmgr.KeyScopeBIP0084, waddrmgr.DefaultAccountNum,
+	))
+	require.Len(t, targets, 1)
+
+	return targets[0]
+}
+
+// mustAdmitScanTargets resolves targets like admitScanTargets and fails the
+// test if admission rejects any of them.
+func mustAdmitScanTargets(t *testing.T, s *syncer,
+	targets ...AccountSelector) []scanTarget {
+
+	t.Helper()
+
+	resolved, err := admitScanTargets(t, s, targets...)
+	require.NoError(t, err)
+
+	return resolved
+}
+
 // expectImportedScanAddresses expects the Store scan path to load raw imports
 // using the accountless imported-address query shape.
 func expectImportedScanAddresses(store *walletmock.Store,
@@ -4193,71 +4233,6 @@ func expectImportedScanAddresses(store *walletmock.Store,
 				query.Page.Limit() == scanAddressPageLimit
 		},
 	)).Return(addressIter(items...)).Once()
-}
-
-// TestResolveScanTargetsDoesNotUseSQLAccountID verifies that a matching SQL
-// row ID cannot stand in for a missing or different BIP44 account number.
-func TestResolveScanTargetsDoesNotUseSQLAccountID(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: both rows share the requested number as their SQL identity,
-	// while their known path component is absent or different. These data-only
-	// cases share the refusal fixture and assertions.
-	otherNumber := uint32(12)
-
-	tests := []struct {
-		name   string
-		number *uint32
-	}{
-		{
-			name: "numberless import",
-		},
-		{
-			name:   "mismatched number",
-			number: &otherNumber,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			// Arrange: the bare Store mock supplies one imported row to a
-			// SQL syncer; no legacy manager can translate its internal ID.
-			number := uint32(7)
-			scope := waddrmgr.KeyScopeBIP0084
-			store := &walletmock.Store{}
-			s := newTestSyncer(Config{}, nil, nil, nil, store, 3)
-			store.On("ListAccounts", t.Context(), db.ListAccountsQuery{
-				WalletID:      3,
-				SkipBalance:   true,
-				ChainSyncOnly: true,
-			}).Return([]db.AccountInfo{
-				{
-					AccountID:     &number,
-					AccountNumber: tc.number,
-					AccountName:   "imported-xpub",
-					KeyScope:      db.KeyScope(scope),
-					IsImported:    true,
-				},
-			}, nil).Once()
-
-			// Act: request that coincident row ID as a numeric selector.
-			resolved, horizons, err := s.resolveScanTargets(
-				t.Context(), []AccountSelector{
-					NewAccountSelectorByNumber(
-						scope, AccountNumber(number),
-					),
-				},
-			)
-
-			// Assert: neither row's ID becomes a path, so no target resolves.
-			// The bare mock has no cleanup; verify its one read here.
-			require.ErrorIs(t, err, db.ErrAccountNotFound)
-			require.Nil(t, resolved)
-			require.Nil(t, horizons)
-			store.AssertExpectations(t)
-		})
-	}
 }
 
 // testSyncerAccount builds a minimal BIP84 AccountInfo fixture for syncer
@@ -4275,10 +4250,10 @@ func testSyncerAccount(id, num *uint32, name string, imported bool,
 	}
 }
 
-// TestResolveScanTargetsSQLDerivedOnly verifies SQL numeric selectors match
-// derived accounts only while named selectors resolve coexisting imported rows
-// into immutable (Scope, AccountID) scan targets from one ListAccounts call.
-func TestResolveScanTargetsSQLDerivedOnly(t *testing.T) {
+// TestStoreScanHorizonsSQLDerivedOnly verifies SQL numeric selectors match
+// derived accounts only, while named selectors admit coexisting imported rows
+// whose horizons keep their real BIP44 account numbers.
+func TestStoreScanHorizonsSQLDerivedOnly(t *testing.T) {
 	t.Parallel()
 
 	// Arrange: Build one derived account 0 and two imported accounts in the
@@ -4312,20 +4287,21 @@ func TestResolveScanTargetsSQLDerivedOnly(t *testing.T) {
 		WalletID:      3,
 		SkipBalance:   true,
 		ChainSyncOnly: true,
-	}).Return(snapshot, nil).Twice()
+	}).Return(snapshot, nil).Once()
 
-	// Act: Resolve derived 0 and imported "ext-zero", then probe numeric 5.
-	resolved, horizons, err := s.resolveScanTargets(
-		t.Context(), []AccountSelector{
-			NewAccountSelectorByNumber(scope, 0),
-			NewAccountSelectorByName(scope, "ext-zero"),
-		},
-	)
-	_, _, errNumImported := s.resolveScanTargets(
-		t.Context(), []AccountSelector{
-			NewAccountSelectorByNumber(scope, 5),
-		},
-	)
+	// Act: Admit derived 0 and imported "ext-zero", probe numeric 5, then
+	// load horizons for the admitted targets.
+	resolved, err := resolveScanTargets(snapshot, []AccountSelector{
+		NewAccountSelectorByNumber(scope, 0),
+		NewAccountSelectorByName(scope, "ext-zero"),
+	})
+	require.NoError(t, err)
+
+	_, errNumImported := resolveScanTargets(snapshot, []AccountSelector{
+		NewAccountSelectorByNumber(scope, 5),
+	})
+
+	horizons, err := s.storeScanHorizons(t.Context(), resolved)
 
 	// Assert: Numeric 0 resolves derivedID, named "ext-zero" resolves
 	// importedID preserving its real AccountNumber, and numeric 5 rejects the
@@ -4337,14 +4313,13 @@ func TestResolveScanTargetsSQLDerivedOnly(t *testing.T) {
 	require.Equal(t, importedID, *resolved[1].AccountID)
 	require.Equal(t, &derivedNum, horizons[0].derivedAccountNumber)
 	require.Equal(t, &importedNum, horizons[1].derivedAccountNumber)
-	require.ErrorIs(t, errNumImported, db.ErrAccountNotFound)
+	require.ErrorIs(t, errNumImported, ErrAccountNotFound)
 	store.AssertExpectations(t)
 }
 
-// TestLoadTargetedScanDataTailPassTracksRenamedID verifies Pass 1 calls
-// ListAccounts once for horizon resolution and tail passes match by immutable
-// (Scope, AccountID) even after the account is renamed and its prior name is
-// reused by another account.
+// TestLoadTargetedScanDataTailPassTracksRenamedID verifies every pass loads
+// the admitted account by immutable (Scope, AccountID), even after the account
+// is renamed and its prior name is reused by another account.
 func TestLoadTargetedScanDataTailPassTracksRenamedID(t *testing.T) {
 	t.Parallel()
 
@@ -4398,10 +4373,13 @@ func TestLoadTargetedScanDataTailPassTracksRenamedID(t *testing.T) {
 		[]db.UtxoInfo(nil), nil,
 	).Twice()
 
-	req := &scanReq{
-		typ:     scanTypeTargeted,
-		targets: []AccountSelector{NewAccountSelectorByName(scope, "alpha")},
-	}
+	// Admission resolved "alpha" to ID 10 before the rename.
+	targets, err := resolveScanTargets(passOneAccounts, []AccountSelector{
+		NewAccountSelectorByName(scope, "alpha"),
+	})
+	require.NoError(t, err)
+
+	req := &scanReq{typ: scanTypeTargeted, targets: targets}
 
 	// Act: Execute Pass 1, then Pass 2 on the mutated account table.
 	horizonsPass1, _, _, errPass1 := s.loadTargetedScanData(t.Context(), req)
@@ -4411,9 +4389,8 @@ func TestLoadTargetedScanDataTailPassTracksRenamedID(t *testing.T) {
 	// than switching to ID 20 ("alpha" after reuse).
 	require.NoError(t, errPass1)
 	require.NoError(t, errPass2)
-	require.Len(t, req.resolvedTargets, 1)
-	require.Equal(t, idOne, *req.resolvedTargets[0].AccountID)
 	require.Len(t, horizonsPass1, 1)
+	require.Equal(t, idOne, *horizonsPass1[0].accountID)
 	require.Equal(t, "alpha", horizonsPass1[0].props.AccountName)
 	require.Len(t, horizonsPass2, 1)
 	require.Equal(t, idOne, *horizonsPass2[0].accountID)
@@ -4981,10 +4958,6 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 		Config{ChainParams: &chainParams}, nil, nil, &mockTxPublisher{},
 		store, walletID,
 	)
-	target := NewAccountSelectorByNumber(
-		waddrmgr.KeyScopeBIP0084,
-		AccountNumber(waddrmgr.ImportedAddrAccount),
-	)
 	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
 		WalletID:      walletID,
 		SkipBalance:   true,
@@ -4994,7 +4967,7 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 			AccountName: "eligible",
 			KeyScope:    db.KeyScopeBIP0084,
 		},
-	}, nil).Twice()
+	}, nil).Once()
 
 	// Distinct scripts identify the eligible account address and raw import.
 	var addresses []address.Address
@@ -5040,8 +5013,11 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 	// having no derivation horizon must not narrow the persisted wallet reads.
 	horizons, addrs, unspent, err := s.loadTargetedScanData(
 		t.Context(), &scanReq{
-			typ:     scanTypeTargeted,
-			targets: []AccountSelector{target},
+			typ: scanTypeTargeted,
+			targets: []scanTarget{{
+				Scope:   waddrmgr.KeyScopeBIP0084,
+				Keyless: true,
+			}},
 		},
 	)
 
@@ -5338,11 +5314,7 @@ func TestWaitForEventTargetedScanErrors(t *testing.T) {
 			require.NoError(t, s.requestScan(t.Context(), &scanReq{
 				typ:        scanTypeTargeted,
 				startBlock: waddrmgr.BlockStamp{Height: 0},
-				targets: []AccountSelector{
-					NewAccountSelectorByNumber(
-						waddrmgr.KeyScopeBIP0084, 0,
-					),
-				},
+				targets:    []scanTarget{defaultScanTarget(t, s)},
 			}))
 
 			// Act: Drive the queued account rescan through
@@ -6604,12 +6576,7 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			req := &scanReq{
 				typ:        scanTypeTargeted,
 				startBlock: syncedToBefore,
-				targets: []AccountSelector{
-					NewAccountSelectorByNumber(
-						waddrmgr.KeyScopeBIP0084,
-						waddrmgr.DefaultAccountNum,
-					),
-				},
+				targets:    []scanTarget{defaultScanTarget(t, s)},
 			}
 
 			blockHashes := []chainhash.Hash{syncedToBefore.Hash}
@@ -7037,12 +7004,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 
 		req := &scanReq{
 			startBlock: waddrmgr.BlockStamp{Height: 100},
-			targets: []AccountSelector{
-				NewAccountSelectorByNumber(
-					waddrmgr.KeyScopeBIP0084,
-					waddrmgr.DefaultAccountNum,
-				),
-			},
+			targets:    []scanTarget{defaultScanTarget(t, s)},
 		}
 
 		mockChain.On("GetBlockHashes", mock.Anything,
@@ -7063,18 +7025,16 @@ func TestScanWithTargets_Errors(t *testing.T) {
 	t.Run("unknown scope not found", func(t *testing.T) {
 		t.Parallel()
 
-		// Arrange: a real-backend syncer targeting an account in a scope
-		// with no registered accounts. resolveScanTargets resolves every
-		// non-imported target through the Store up front, so the missing
-		// account surfaces there -- before any Store horizon lookup.
+		// Arrange: a real-backend syncer given an admitted target whose
+		// account no longer appears in the eligible snapshot, here one in
+		// a scope with no registered accounts.
 		s, _, _ := newStoreScanSyncer(t)
 
-		targets := []AccountSelector{
-			NewAccountSelectorByNumber(
-				waddrmgr.KeyScope{Purpose: 99, Coin: 0},
-				waddrmgr.DefaultAccountNum,
-			),
-		}
+		accountID := uint32(waddrmgr.DefaultAccountNum)
+		targets := []scanTarget{{
+			Scope:     waddrmgr.KeyScope{Purpose: 99, Coin: 0},
+			AccountID: &accountID,
+		}}
 
 		// Act: Start the account rescan worker and receive its
 		// target-lookup error from the worker result channel.
@@ -7086,7 +7046,7 @@ func TestScanWithTargets_Errors(t *testing.T) {
 
 		res := <-s.activeAccountRescan.results
 
-		// Assert: The failure surfaces as not-found from target lookup.
+		// Assert: The failure surfaces as not-found from horizon lookup.
 		require.ErrorIs(t, res.err, db.ErrAccountNotFound)
 	})
 }
@@ -9147,12 +9107,7 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 	require.NoError(t, s.requestScan(t.Context(), &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
-		targets: []AccountSelector{
-			NewAccountSelectorByNumber(
-				waddrmgr.KeyScopeBIP0084,
-				waddrmgr.DefaultAccountNum,
-			),
-		},
+		targets:    []scanTarget{defaultScanTarget(t, s)},
 	}))
 
 	// Act: Drive the queued account rescan through single-shot
@@ -11883,16 +11838,15 @@ func seedScannedBlock(t *testing.T, ctx context.Context, s *syncer,
 
 // newDefaultTargetedScanReq builds a targeted scan request for the default
 // BIP84 account starting at height.
-func newDefaultTargetedScanReq(height int32) *scanReq {
+func newDefaultTargetedScanReq(t *testing.T, s *syncer,
+	height int32) *scanReq {
+
+	t.Helper()
+
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: height},
-		targets: []AccountSelector{
-			NewAccountSelectorByNumber(
-				waddrmgr.KeyScopeBIP0084,
-				waddrmgr.DefaultAccountNum,
-			),
-		},
+		targets:    []scanTarget{defaultScanTarget(t, s)},
 	}
 }
 
@@ -12119,7 +12073,7 @@ func TestSyncerTargetedBatchDefersTxNotificationsUntilSynced(t *testing.T) {
 	require.True(t, initialSynced)
 	requireWalletSynced(t, ctx, w, true)
 
-	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(1)))
+	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(t, s, 1)))
 
 	// Act: Consume the queued account rescan through single-shot
 	// waitForEvent turns so completion restores Synced while the tip moves
@@ -12253,7 +12207,7 @@ func TestSyncerTargetedBatchWatchRefreshErrorDefersNotify(t *testing.T) {
 		return err == nil && info.Synced
 	}, 5*time.Second, time.Millisecond)
 
-	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(1)))
+	require.NoError(t, s.requestScan(ctx, newDefaultTargetedScanReq(t, s, 1)))
 
 	<-failing
 
