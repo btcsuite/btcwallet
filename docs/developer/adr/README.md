@@ -43,7 +43,8 @@ relationship metadata, but do not rewrite its historical decision body.
   Rewind](./0004-targeted-rescan-vs-rewind.md) introduces targeted rescans in
   place of global rewinds; amended by ADR 0005 for explicit import recovery,
   by ADR 0015 for SQL targeted-rescan ownership, and by ADR 0019 for async
-  off-loop account-rescan fetching.
+  off-loop account-rescan fetching. Section 5 records synchronous
+  `AccountSelector` target admission.
 - [ADR 0005: Explicit Rescan on Import](./0005-no-auto-rescan-on-import.md)
   requires callers to initiate historical recovery after imports and amends
   ADR 0004's import trigger and target scope.
