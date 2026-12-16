@@ -2294,6 +2294,10 @@ func TestBroadcastRecordingFailureStopsSubmission(t *testing.T) {
 			map[uint32]address.Address{0: addr},
 		),
 	).Return(errDummy).Once()
+	mocks.store.On("GetTx", mock.Anything, db.GetTxQuery{
+		WalletID: w.id,
+		Txid:     tx.TxHash(),
+	}).Return(nil, db.ErrTxNotFound).Once()
 
 	// Act: Publish through the public admitted request path.
 	err = w.Broadcast(t.Context(), tx, testTxLabel)
@@ -2301,6 +2305,48 @@ func TestBroadcastRecordingFailureStopsSubmission(t *testing.T) {
 	// Assert: The database cause reaches the caller before backend submission;
 	// fixture cleanup verifies every required mock call exactly once.
 	require.ErrorIs(t, err, errDummy)
+}
+
+// TestBroadcastRecordingFailureReportsRetention verifies that a refused write
+// still tells the caller when an earlier attempt claims the tx inputs, as for a
+// tx recorded before admission started checking its amounts.
+func TestBroadcastRecordingFailureReportsRetention(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: The Store refuses the retry of a tx it already holds as active
+	// history. Strict mocks contain no watch or send expectation.
+	w, mocks := createStartedWalletWithMocks(t)
+	addr := mustNewStandalonePubKeyAddr(t)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{1}}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(10_000, script))
+	mocks.chain.On("TestMempoolAccept", mock.Anything, float64(0)).
+		Return(nil, chain.ErrUnimplemented).Once()
+	mocks.store.On(
+		"ResolveOwnedAddresses", mock.Anything,
+		matchResolveOwnedAddressesQuery(w.id, script),
+	).Return(ownedAddrsResult(script), nil).Once()
+	mocks.store.On(
+		"CreateTx", mock.Anything,
+		matchCreateTxParams(
+			w.id, tx, testTxLabel,
+			map[uint32]address.Address{0: addr},
+		),
+	).Return(db.ErrInvalidParam).Once()
+	mocks.store.On("GetTx", mock.Anything, db.GetTxQuery{
+		WalletID: w.id,
+		Txid:     tx.TxHash(),
+	}).Return(&db.TxInfo{Status: db.TxStatusPublished}, nil).Once()
+
+	// Act: Retry publication through the public request path.
+	err = w.Broadcast(t.Context(), tx, testTxLabel)
+
+	// Assert: The caller sees both the refusal and the retained claims.
+	require.ErrorIs(t, err, db.ErrInvalidParam)
+	require.ErrorIs(t, err, ErrTxRetained)
 }
 
 // TestBroadcastDelayedReplyKeepsSyncerCandidate verifies a held send reply
