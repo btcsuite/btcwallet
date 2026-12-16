@@ -24,6 +24,10 @@
 > loaded wallet-wide. A targeted rescan still does not rewind the global
 > `SyncedTo` watermark.
 
+> **Target admission:** Section 2.2's address and script targets predate the
+> `AccountSelector` API. Section 5 records how `Rescan(...)` resolves and
+> admits account targets before it returns.
+
 ## 1. Context
 
 In `btcwallet`, discovering missing transactions has historically required a "Rescan." The legacy implementation treated all rescans as a "Rewind":
@@ -76,3 +80,39 @@ To prevent race conditions during these operations, we enforce strict access con
 ### Cons
 *   **Complexity:** The `Syncer` logic must handle two different "modes" of operation (Global Loop vs. Ad-hoc Job).
 *   **Database Complexity:** We must ensure that inserting transactions during a targeted rescan doesn't conflict with the global sync loop if they happen to overlap (though the design serializes them in the `chainLoop`).
+
+## 5. Target Admission
+
+`Rescan(ctx, startHeight, []AccountSelector)` resolves every target before it
+returns. Only admitted accounts derive new addresses; per ADR 0005, every
+persisted address and watched output outside `NoChainSync` accounts stays in
+the scan.
+
+| Selector | Account | Result |
+| :--- | :--- | :--- |
+| `ByNumber` | Wallet-derived account | Admitted |
+| `ByName` | Wallet-derived account | Admitted |
+| `ByName` | Imported XPub, with or without a BIP44 number | Admitted |
+| `ByNumber` | Imported XPub | `ErrAccountNotFound` |
+| `"imported"` or `ImportedAddrAccount` | Keyless raw-import bucket | `ErrAccountNotFound` |
+| Either | No such account or scope | `ErrAccountNotFound` |
+| Either | SQL account stored with `NoChainSync` | `ErrNoChainSyncRecoveryTarget` |
+| Several | One durable account | Scanned once |
+
+*   **Timing:** Admission reads one account snapshot, including `NoChainSync`
+    accounts, after the Wallet accepts the request and before the tip read or
+    the transfer to the `Syncer`. The read runs under the Wallet lifetime, so
+    caller cancellation cannot hide an accepted scan (ADR 0015 Section 3.2).
+*   **All or nothing:** One rejected target fails the whole request, and no
+    scan starts.
+*   **Identity:** Admitted targets carry the internal durable account identity.
+    A rename after admission does not change which account is scanned, and
+    the identity is never public.
+*   **Backends:** kvdb ignores `NoChainSync`, so it never returns
+    `ErrNoChainSyncRecoveryTarget`.
+*   **Raw imports:** They cannot be named as targets, since they have no
+    account key to derive from. Their persisted addresses stay watched by
+    every targeted scan. A wallet with no selectable account must use
+    `Resync(...)` instead, which rewinds the Wallet: the requested height
+    becomes the synced tip, so pass the height before the first block to
+    scan.
