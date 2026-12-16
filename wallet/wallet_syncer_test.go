@@ -3771,7 +3771,7 @@ func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 			before := accounts[1]
 			targets := []scanTarget{{
 				Scope:     waddrmgr.KeyScopeBIP0084,
-				AccountID: before.AccountID,
+				AccountID: *before.AccountID,
 			}}
 
 			// Act: Load recovery for the excluded account at this
@@ -3805,13 +3805,13 @@ func TestSyncerRecoveryRejectsPersistedNoChainSync(t *testing.T) {
 }
 
 // TestStoreScanHorizonsGetAccountKeepsImportedXpub verifies that targeted scan
-// horizon reads skip only keyless targets while preserving both derived and
-// imported xpub targets matched by immutable (Scope, AccountID).
+// horizon reads preserve both derived and imported xpub targets matched by
+// immutable (Scope, AccountID).
 func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Build one derived account, one keyless target, and one
-	// imported xpub account with distinct immutable store IDs.
+	// Arrange: Build one derived account and one imported xpub account
+	// with distinct immutable store IDs.
 	const walletID uint32 = 22
 
 	store := &walletmock.Store{}
@@ -3848,25 +3848,21 @@ func TestStoreScanHorizonsGetAccountKeepsImportedXpub(t *testing.T) {
 		ChainSyncOnly: true,
 	}).Return([]db.AccountInfo{derivedInfo, importedXpubInfo}, nil).Once()
 
-	// Act: Load targeted scan horizons across derived, keyless, and imported
-	// xpub targets.
+	// Act: Load targeted scan horizons for the derived and imported xpub
+	// targets.
 	scanAccounts, err := s.storeScanHorizons(t.Context(), []scanTarget{
 		{
 			Scope:     waddrmgr.KeyScopeBIP0084,
-			AccountID: &derivedID,
-		},
-		{
-			Scope:   waddrmgr.KeyScopeBIP0084,
-			Keyless: true,
+			AccountID: derivedID,
 		},
 		{
 			Scope:     waddrmgr.KeyScopeBIP0084,
-			AccountID: &importedID,
+			AccountID: importedID,
 		},
 	})
 
-	// Assert: The keyless target was skipped while both keyed accounts emitted
-	// horizons under their immutable AccountIDs.
+	// Assert: Both accounts emitted horizons under their immutable
+	// AccountIDs.
 	require.NoError(t, err)
 
 	props := scanAccountProps(scanAccounts)
@@ -4113,8 +4109,8 @@ func TestStoreScanHorizonsTargetedImportedNotResolvedAsDerived(t *testing.T) {
 	// horizons.
 	require.Len(t, resolved, 2)
 	require.Equal(t, uint32(waddrmgr.DefaultAccountNum),
-		*resolved[0].AccountID)
-	require.Equal(t, importedNumber, *resolved[1].AccountID)
+		resolved[0].AccountID)
+	require.Equal(t, importedNumber, resolved[1].AccountID)
 
 	scanAccounts, err := s.storeScanHorizons(t.Context(), resolved)
 	require.NoError(t, err)
@@ -4245,8 +4241,8 @@ func TestStoreScanHorizonsCoexistingNumbers(t *testing.T) {
 
 	// Act: Load horizons for both accounts by ID.
 	horizons, err := s.storeScanHorizons(t.Context(), []scanTarget{
-		{Scope: scope, AccountID: &derivedID},
-		{Scope: scope, AccountID: &importedID},
+		{Scope: scope, AccountID: derivedID},
+		{Scope: scope, AccountID: importedID},
 	})
 
 	// Assert: Each horizon has its own ID and its real account number.
@@ -4886,13 +4882,15 @@ func TestStoreScanUnspent(t *testing.T) {
 	store.AssertExpectations(t)
 }
 
-// TestLoadStoreScanDataTargetedWalletWide verifies an address-only rescan
-// retains wallet-wide persisted inputs without an account horizon.
+// TestLoadStoreScanDataTargetedWalletWide verifies a one-account rescan
+// limits derivation horizons to that account while keeping every persisted
+// wallet address and watched output (ADR 0005).
 func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Request the raw-import bucket while the wallet also owns an
-	// eligible account address and an output needing historical recovery.
+	// Arrange: Target one account while the wallet also owns another
+	// account's address, a raw import, and an output needing historical
+	// recovery.
 	const walletID uint32 = 18
 
 	store := &walletmock.Store{}
@@ -4900,23 +4898,31 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 		Config{ChainParams: &chainParams}, nil, nil, &mockTxPublisher{},
 		store, walletID,
 	)
+
+	targetID, otherID := uint32(1), uint32(2)
 	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
 		WalletID:      walletID,
 		SkipBalance:   true,
 		ChainSyncOnly: true,
 	}).Return([]db.AccountInfo{
 		{
-			AccountName: "eligible",
+			AccountID:   &targetID,
+			AccountName: "target",
 			KeyScope:    db.KeyScopeBIP0084,
 		},
-	}, nil).Once()
+		{
+			AccountID:   &otherID,
+			AccountName: "other",
+			KeyScope:    db.KeyScopeBIP0084,
+		},
+	}, nil).Twice()
 
-	// Distinct scripts identify the eligible account address and raw import.
+	// Distinct scripts identify each account's address and the raw import.
 	var addresses []address.Address
 
 	var scripts [][]byte
 
-	for i := byte(1); i <= 2; i++ {
+	for i := byte(1); i <= 3; i++ {
 		addr, err := address.NewAddressPubKeyHash(
 			bytes.Repeat([]byte{i}, 20), &chainParams,
 		)
@@ -4928,16 +4934,22 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 		scripts = append(scripts, script)
 	}
 
-	store.On("IterAddresses", mock.Anything, mock.MatchedBy(
-		func(query db.ListAddressesQuery) bool {
-			return query.WalletID == walletID &&
-				query.AccountName != nil &&
-				*query.AccountName == "eligible" &&
-				query.Scope != nil && *query.Scope == db.KeyScopeBIP0084
-		},
-	)).Return(addressIter(db.AddressInfo{ScriptPubKey: scripts[0]})).Once()
+	for i, name := range []string{"target", "other"} {
+		store.On("IterAddresses", mock.Anything, mock.MatchedBy(
+			func(query db.ListAddressesQuery) bool {
+				return query.WalletID == walletID &&
+					query.AccountName != nil &&
+					*query.AccountName == name &&
+					query.Scope != nil &&
+					*query.Scope == db.KeyScopeBIP0084
+			},
+		)).Return(addressIter(
+			db.AddressInfo{ScriptPubKey: scripts[i]},
+		)).Once()
+	}
+
 	expectImportedScanAddresses(
-		store, walletID, db.AddressInfo{ScriptPubKey: scripts[1]},
+		store, walletID, db.AddressInfo{ScriptPubKey: scripts[2]},
 	)
 
 	outpoint := wire.OutPoint{Hash: chainhash.Hash{0x18}, Index: 1}
@@ -4945,28 +4957,28 @@ func TestLoadStoreScanDataTargetedWalletWide(t *testing.T) {
 		[]db.UtxoInfo{
 			{
 				OutPoint: outpoint,
-				PkScript: scripts[0],
+				PkScript: scripts[1],
 				Height:   db.UnminedHeight,
 			},
 		}, nil,
 	).Once()
 
-	// Act: Resolve the address-only selection and load its scan inputs;
-	// having no derivation horizon must not narrow the persisted wallet reads.
+	// Act: Load the scan inputs for the one admitted account.
 	horizons, addrs, unspent, err := s.loadTargetedScanData(
 		t.Context(), &scanReq{
 			typ: scanTypeTargeted,
 			targets: []scanTarget{{
-				Scope:   waddrmgr.KeyScopeBIP0084,
-				Keyless: true,
+				Scope:     waddrmgr.KeyScopeBIP0084,
+				AccountID: targetID,
 			}},
 		},
 	)
 
-	// Assert: Both wallet addresses and the watched output survive despite
-	// the requested raw-import bucket having no horizon to derive from.
+	// Assert: Only the target derives, while the other account's address,
+	// the raw import, and the watched output all stay in the scan.
 	require.NoError(t, err)
-	require.Empty(t, horizons)
+	require.Len(t, horizons, 1)
+	require.Equal(t, &targetID, horizons[0].accountID)
 	require.ElementsMatch(t, addresses, addrs)
 	require.Len(t, unspent, 1)
 	require.Equal(t, outpoint, unspent[0].OutPoint)
@@ -6972,10 +6984,9 @@ func TestScanWithTargets_Errors(t *testing.T) {
 		// a scope with no registered accounts.
 		s, _, _ := newStoreScanSyncer(t)
 
-		accountID := uint32(waddrmgr.DefaultAccountNum)
 		targets := []scanTarget{{
 			Scope:     waddrmgr.KeyScope{Purpose: 99, Coin: 0},
-			AccountID: &accountID,
+			AccountID: waddrmgr.DefaultAccountNum,
 		}}
 
 		// Act: Start the account rescan worker and receive its

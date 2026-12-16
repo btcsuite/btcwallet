@@ -2326,14 +2326,23 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		}).Return(nil, nil).Once()
 
 		// Complete startup from one empty snapshot, then keep historical
-		// scan reads empty so the rescan reaches its failing commit.
+		// scan reads empty so the rescan of one account with no
+		// addresses reaches its failing commit.
 		deps.store.On("LoadWatchSet", mock.Anything, w.id).
 			Return(db.WatchSet{}, nil).Once()
+
+		account := newRescanTestAccount(waddrmgr.KeyScopeBIP0084, 0, 1)
 		deps.store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
 			WalletID:      w.id,
 			SkipBalance:   true,
 			ChainSyncOnly: true,
-		}).Return([]db.AccountInfo(nil), nil).Once()
+		}).Return([]db.AccountInfo{account}, nil).Twice()
+		deps.store.On("IterAddresses", mock.Anything, mock.MatchedBy(
+			func(query db.ListAddressesQuery) bool {
+				return query.AccountName != nil &&
+					*query.AccountName == account.AccountName
+			},
+		)).Return(addressIter()).Once()
 		deps.store.On("ListOutputsToWatch", mock.Anything, w.id).
 			Return([]db.UtxoInfo(nil), nil).Once()
 		deps.chain.On(
@@ -2377,10 +2386,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		require.NoError(t, s.requestScan(t.Context(), &scanReq{
 			typ:        scanTypeTargeted,
 			startBlock: waddrmgr.BlockStamp{Height: 100},
-			targets: []scanTarget{{
-				Scope:   waddrmgr.KeyScopeBIP0084,
-				Keyless: true,
-			}},
+			targets:    []scanTarget{rescanTestTarget(account)},
 		}))
 
 		synctest.Wait()
@@ -3692,7 +3698,7 @@ func newRescanTestAccount(scope waddrmgr.KeyScope, number,
 func rescanTestTarget(account db.AccountInfo) scanTarget {
 	return scanTarget{
 		Scope:     waddrmgr.KeyScope(account.KeyScope),
-		AccountID: account.AccountID,
+		AccountID: *account.AccountID,
 	}
 }
 

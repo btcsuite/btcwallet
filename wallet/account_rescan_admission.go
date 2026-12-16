@@ -72,7 +72,7 @@ func resolveScanTargets(accounts []db.AccountInfo,
 
 		resolved = append(resolved, scanTarget{
 			Scope:     target.keyScope,
-			AccountID: &accountID,
+			AccountID: accountID,
 		})
 	}
 

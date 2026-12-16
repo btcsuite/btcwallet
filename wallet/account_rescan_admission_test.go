@@ -89,7 +89,7 @@ func TestResolveScanTargets(t *testing.T) {
 	target := func(label string) scanTarget {
 		return scanTarget{
 			Scope:     scope,
-			AccountID: snapshot[label].AccountID,
+			AccountID: *snapshot[label].AccountID,
 		}
 	}
 	byName := func(name string) AccountSelector {
