@@ -6,15 +6,18 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -836,6 +839,86 @@ func TestValidateCreateTxParams(t *testing.T) {
 			},
 		},
 		{
+			name: "negative output rejected",
+			params: CreateTxParams{
+				Tx:     testMsgTxWithOutputs(1, -1),
+				Status: TxStatusPending,
+			},
+			wantErr:      txauthor.ErrOutputValueNegative,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
+			name: "output above max rejected",
+			params: CreateTxParams{
+				Tx:     testMsgTxWithOutputs(btcutil.MaxSatoshi + 1),
+				Status: TxStatusPending,
+			},
+			wantErr:      txauthor.ErrOutputValueExceedsMax,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
+			name: "output total above max rejected",
+			params: CreateTxParams{
+				Tx: testMsgTxWithOutputs(
+					btcutil.MaxSatoshi, 1,
+				),
+				Status: TxStatusPending,
+			},
+			wantErr:      txauthor.ErrOutputTotalExceedsMax,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
+			// 4393 maximum outputs wrap an unchecked int64 sum.
+			name: "overflowing output total rejected",
+			params: CreateTxParams{
+				Tx: testMsgTxWithOutputs(
+					slices.Repeat(
+						[]int64{btcutil.MaxSatoshi}, 4393,
+					)...,
+				),
+				Status: TxStatusPending,
+			},
+			wantErr:      txauthor.ErrOutputTotalExceedsMax,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
+			name: "coinbase output above max rejected",
+			params: CreateTxParams{
+				Tx:     testCoinbaseMsgTxWithValue(btcutil.MaxSatoshi + 1),
+				Block:  testBlock(104),
+				Status: TxStatusPublished,
+			},
+			wantErr:      txauthor.ErrOutputValueExceedsMax,
+			wantParamErr: ErrInvalidParam,
+		},
+		{
+			name: "zero output accepted",
+			params: CreateTxParams{
+				Tx:      testMsgTxWithOutputs(0),
+				Status:  TxStatusPending,
+				Credits: map[uint32]address.Address{0: nil},
+			},
+		},
+		{
+			name: "outputs totaling max accepted",
+			params: CreateTxParams{
+				Tx: testMsgTxWithOutputs(
+					btcutil.MaxSatoshi-1, 1, 0,
+				),
+				Status:  TxStatusPending,
+				Credits: map[uint32]address.Address{0: nil},
+			},
+		},
+		{
+			name: "coinbase max output accepted",
+			params: CreateTxParams{
+				Tx:      testCoinbaseMsgTxWithValue(btcutil.MaxSatoshi),
+				Block:   testBlock(105),
+				Status:  TxStatusPublished,
+				Credits: map[uint32]address.Address{0: nil},
+			},
+		},
+		{
 			name: "valid published coinbase facts",
 			params: CreateTxParams{
 				Tx:      testCoinbaseMsgTx(),
@@ -886,6 +969,28 @@ func TestNewCreateTxRequest(t *testing.T) {
 	require.Equal(t, wantRawTx, req.RawTx)
 	require.Equal(t, time.UTC, req.Received.Location())
 	require.False(t, req.IsCoinbase)
+}
+
+// TestNewCreateTxRequestOutputDiagnostics verifies that an out-of-range output
+// is rejected before preparation and that the error names the tx and output.
+func TestNewCreateTxRequestOutputDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Only the second output exceeds the money range.
+	tx := testMsgTxWithOutputs(1, btcutil.MaxSatoshi+1)
+
+	// Act: Prepare the request through the shared admission step.
+	req, err := NewCreateTxRequest(CreateTxParams{
+		Tx:     tx,
+		Status: TxStatusPending,
+	})
+
+	// Assert: No request is prepared and the cause is diagnosable.
+	require.ErrorIs(t, err, ErrInvalidParam)
+	require.ErrorIs(t, err, txauthor.ErrOutputValueExceedsMax)
+	require.ErrorContains(t, err, tx.TxHash().String())
+	require.ErrorContains(t, err, "index 1")
+	require.Equal(t, CreateTxRequest{}, req)
 }
 
 // TestCreateTxWithOpsInsert verifies that the shared CreateTx orchestration
@@ -1335,6 +1440,30 @@ func testCoinbaseMsgTx() *wire.MsgTx {
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Index: ^uint32(0)}})
 	tx.AddTxOut(&wire.TxOut{Value: 1, PkScript: []byte{0x51}})
+
+	return tx
+}
+
+// testMsgTxWithOutputs builds a non-coinbase transaction fixture with one
+// output per value.
+func testMsgTxWithOutputs(values ...int64) *wire.MsgTx {
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{1}},
+	})
+
+	for _, value := range values {
+		tx.AddTxOut(&wire.TxOut{Value: value, PkScript: []byte{0x51}})
+	}
+
+	return tx
+}
+
+// testCoinbaseMsgTxWithValue builds a coinbase transaction fixture whose
+// single output carries value.
+func testCoinbaseMsgTxWithValue(value int64) *wire.MsgTx {
+	tx := testCoinbaseMsgTx()
+	tx.TxOut[0].Value = value
 
 	return tx
 }
