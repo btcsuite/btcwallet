@@ -32,12 +32,16 @@ const (
 	testRescanTipTwo      int32  = 2
 	testRescanTipThree    int32  = 3
 	testRescanTipTen      int32  = 10
+
+	// testRescanAccountID is the store row ID of the mock funding account
+	// that mock-backed account rescans target.
+	testRescanAccountID uint32 = 1
 )
 
 // expectEmptyAccountRescanState configures mock store expectations for an
-// empty imported-bucket account rescan state load repeated count times.
+// account rescan state load with no persisted addresses, repeated count times.
 func expectEmptyAccountRescanState(store *walletmock.Store, count int) {
-	expectAccountRescanPasses(store, 0, count)
+	expectAccountRescanPasses(store, count)
 }
 
 // expectSyncedBlockLookup registers a single-height ListSyncedBlocks mock
@@ -52,36 +56,47 @@ func expectSyncedBlockLookup(store *walletmock.Store, block *db.Block,
 	}).Return([]db.Block{*block}, nil).Times(times)
 }
 
-// expectAccountRescanPasses configures mock store expectations for full-wallet
-// state loads (two ListAccounts calls each, for horizons and addresses) plus
-// keyless targeted passes (one ListAccounts call each, for addresses).
-func expectAccountRescanPasses(store *walletmock.Store, fullLoads,
-	keylessPasses int, addrs ...db.AddressInfo) {
+// expectAccountRescanPasses configures mock store expectations for loads scan
+// state loads. Each lists the mock funding account twice, for horizons and
+// addresses, then reads its addresses, the raw imports (addrs), and the
+// watched outputs once.
+func expectAccountRescanPasses(store *walletmock.Store, loads int,
+	addrs ...db.AddressInfo) {
 
-	totalScans := fullLoads + keylessPasses
-	listAccountCalls := fullLoads*2 + keylessPasses
+	accountID := testRescanAccountID
+	account := db.AccountInfo{
+		AccountID:   &accountID,
+		AccountName: testRescanAccountName,
+		KeyScope:    db.KeyScopeBIP0084,
+	}
 
 	store.On("ListAccounts", mock.Anything, mock.Anything).
-		Return([]db.AccountInfo(nil), nil).Times(listAccountCalls)
+		Return([]db.AccountInfo{account}, nil).Times(loads * 2)
 
-	for range totalScans {
+	for range loads {
+		store.On("IterAddresses", mock.Anything, mock.MatchedBy(
+			func(query db.ListAddressesQuery) bool {
+				return query.WalletID == testRescanWalletID &&
+					query.AccountName != nil &&
+					*query.AccountName == testRescanAccountName
+			},
+		)).Return(addressIter()).Once()
 		expectImportedScanAddresses(store, testRescanWalletID, addrs...)
 	}
 
 	store.On("ListOutputsToWatch", mock.Anything, testRescanWalletID).
-		Return([]db.UtxoInfo(nil), nil).Times(totalScans)
+		Return([]db.UtxoInfo(nil), nil).Times(loads)
 }
 
-// newAccountRescanImportedReq returns a valid targeted scan request starting
-// at height 1 scoped to the BIP84 imported-address bucket so unit fixtures
-// match Wallet.Rescan admission.
-func newAccountRescanImportedReq() *scanReq {
+// newAccountRescanReq returns a valid targeted scan request starting at
+// height 1 for the mock funding account.
+func newAccountRescanReq() *scanReq {
 	return &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 1},
 		targets: []scanTarget{{
-			Scope:   waddrmgr.KeyScopeBIP0084,
-			Keyless: true,
+			Scope:     waddrmgr.KeyScopeBIP0084,
+			AccountID: testRescanAccountID,
 		}},
 	}
 }
@@ -121,7 +136,7 @@ func deriveFundingScript(t *testing.T, s *syncer, walletID uint32,
 
 	target := scanTarget{
 		Scope:     waddrmgr.KeyScopeBIP0084,
-		AccountID: info.AccountID,
+		AccountID: *info.AccountID,
 	}
 
 	return script, target
@@ -353,7 +368,7 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	watchedScript, err := txscript.PayToAddrScript(watchedAddr)
 	require.NoError(t, err)
 
-	expectAccountRescanPasses(store, 1, 2, db.AddressInfo{
+	expectAccountRescanPasses(store, 3, db.AddressInfo{
 		ID:           1,
 		KeyScope:     db.KeyScope(waddrmgr.KeyScopeBIP0084),
 		IsImported:   true,
@@ -513,7 +528,7 @@ func TestAccountRescanDoesNotBlockLiveEvents(t *testing.T) {
 	// Act: Queue the account rescan and run one sync step to launch the
 	// worker, then wait until its historical GetBlocks RPC is held.
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 	require.NoError(t, s.runSyncStep(t.Context()))
 	<-fetchHeld
@@ -705,7 +720,7 @@ func TestAccountRescanPreservesQueuedRequest(t *testing.T) {
 	})
 
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 
 	// Act: Start scan 1 via single-shot waitForEvent, enqueue scan 2 while
@@ -713,7 +728,7 @@ func TestAccountRescanPreservesQueuedRequest(t *testing.T) {
 	require.NoError(t, s.waitForEvent(t.Context()))
 	<-fetchStarted
 
-	s.scanReqChan <- newAccountRescanImportedReq()
+	s.scanReqChan <- newAccountRescanReq()
 
 	queuedMidScan := len(s.scanReqChan)
 
@@ -787,7 +802,7 @@ func TestAccountRescanShutdownJoinsWorker(t *testing.T) {
 
 		require.NoError(
 			t, s.requestScan(
-				t.Context(), newAccountRescanImportedReq(),
+				t.Context(), newAccountRescanReq(),
 			),
 		)
 
@@ -1278,7 +1293,7 @@ func TestAccountRescanRejectsBrokenPrevBlock(t *testing.T) {
 	cleanupAccountRescan(t, s, ev.sub, store, backend)
 
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 
 	// Act: Drive the account rescan to completion through waitForEvent.
@@ -1349,7 +1364,7 @@ func TestAccountRescanRejectsCrossBatchPrevBlockMismatch(t *testing.T) {
 	cleanupAccountRescan(t, s, ev.sub, store, backend)
 
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 
 	// Act: Drive both batches through single-shot waitForEvent turns.
@@ -1370,7 +1385,7 @@ func TestAccountRescanRejectsTailPassPrevBlockMismatch(t *testing.T) {
 	// completion launches a height-2 tail pass anchored to block 1, and
 	// return a height-2 header with a mismatched PrevBlock.
 	s, store, backend, ev := newAccountRescanMockSyncer(t, SyncMethodAuto)
-	expectAccountRescanPasses(store, 0, 2)
+	expectAccountRescanPasses(store, 2)
 
 	h1 := &wire.BlockHeader{
 		PrevBlock: *chainParams.GenesisHash,
@@ -1416,7 +1431,7 @@ func TestAccountRescanRejectsTailPassPrevBlockMismatch(t *testing.T) {
 	cleanupAccountRescan(t, s, ev.sub, store, backend)
 
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 
 	// Act: Commit pass 1, queue connected live block 2 so completion
@@ -1474,7 +1489,7 @@ func TestAccountRescanRejectsSourceHashMismatch(t *testing.T) {
 	cleanupAccountRescan(t, s, ev.sub, store, backend)
 
 	require.NoError(
-		t, s.requestScan(t.Context(), newAccountRescanImportedReq()),
+		t, s.requestScan(t.Context(), newAccountRescanReq()),
 	)
 
 	// Act: Drive the account rescan to termination.
@@ -1750,7 +1765,7 @@ func TestAccountRescanPreBirthdayBatchSuccess(t *testing.T) {
 	// Act: Run a 1..1 worker and commit its pre-birthday batch.
 	s.state.Store(uint32(syncStateRescanning))
 	s.startAccountRescan(
-		t.Context(), newAccountRescanImportedReq(), 1, 1, nil,
+		t.Context(), newAccountRescanReq(), 1, 1, nil,
 	)
 
 	res, ok := <-s.activeAccountRescan.results
@@ -2070,7 +2085,7 @@ func TestAccountRescanRejectsNonFinalBatchWithoutBlockingLiveEvents(
 
 				require.NoError(t, s.requestScan(
 					t.Context(),
-					newAccountRescanImportedReq(),
+					newAccountRescanReq(),
 				))
 
 				// Act: Pull batch 1 so batch 2 blocks in
@@ -2221,7 +2236,7 @@ func TestAccountRescanApplyBatchErrAfterDisconnect(t *testing.T) {
 			// Act: Start the height-1 worker, pull its batch,
 			// queue disconnect(2), and handle the batch result.
 			s.startAccountRescan(
-				t.Context(), newAccountRescanImportedReq(),
+				t.Context(), newAccountRescanReq(),
 				1, 1, nil,
 			)
 

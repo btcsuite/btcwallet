@@ -222,13 +222,8 @@ type scanTarget struct {
 	// Scope is the key scope of the targeted account.
 	Scope waddrmgr.KeyScope
 
-	// AccountID is the durable store row ID resolved for the account, or
-	// nil when Keyless is true.
-	AccountID *uint32
-
-	// Keyless identifies the legacy raw-import bucket (or any account
-	// without an HD xpub), which contributes no recovery horizon.
-	Keyless bool
+	// AccountID is the durable store row ID resolved for the account.
+	AccountID uint32
 }
 
 // scanAccountIDKey indexes accounts by scope and immutable store row ID.
@@ -3319,9 +3314,8 @@ func (s *syncer) scanWithRewind(ctx context.Context, req *scanReq) error {
 }
 
 // storeScanHorizons dispatches full horizon loading when targets is empty, or
-// loads the admitted immutable (Scope, AccountID) scan targets (and skips
-// explicit keyless entries) so renames or shared BIP44 account numbers cannot
-// redirect any pass.
+// loads the admitted immutable (Scope, AccountID) scan targets so renames or
+// shared BIP44 account numbers cannot redirect any pass.
 func (s *syncer) storeScanHorizons(ctx context.Context,
 	targets []scanTarget) ([]storeScanAccount, error) {
 
@@ -3382,10 +3376,6 @@ func (s *syncer) storeFullScanHorizons(
 func (s *syncer) storeTargetedScanHorizons(ctx context.Context,
 	targets []scanTarget) ([]storeScanAccount, error) {
 
-	if !hasKeyedScanTarget(targets) {
-		return nil, nil
-	}
-
 	accounts, err := s.store.ListAccounts(ctx, db.ListAccountsQuery{
 		WalletID:      s.walletID,
 		SkipBalance:   true,
@@ -3399,17 +3389,13 @@ func (s *syncer) storeTargetedScanHorizons(ctx context.Context,
 
 	scanAccounts := make([]storeScanAccount, 0, len(targets))
 	for _, target := range targets {
-		if target.Keyless {
-			continue
-		}
-
 		info, ok := byID[scanAccountIDKey{
 			scope: target.Scope,
-			id:    *target.AccountID,
+			id:    target.AccountID,
 		}]
 		if !ok {
 			return nil, fmt.Errorf("get scan account %d: %w",
-				*target.AccountID, db.ErrAccountNotFound)
+				target.AccountID, db.ErrAccountNotFound)
 		}
 
 		scanAccount, err := s.storeScanAccount(info)
@@ -3421,18 +3407,6 @@ func (s *syncer) storeTargetedScanHorizons(ctx context.Context,
 	}
 
 	return scanAccounts, nil
-}
-
-// hasKeyedScanTarget reports whether targets includes at least one keyed
-// account selector requiring a persisted scan horizon.
-func hasKeyedScanTarget(targets []scanTarget) bool {
-	for _, target := range targets {
-		if !target.Keyless {
-			return true
-		}
-	}
-
-	return false
 }
 
 // indexScanAccountsByID indexes account metadata rows by their immutable
