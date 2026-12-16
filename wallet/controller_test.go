@@ -2333,7 +2333,7 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 			WalletID:      w.id,
 			SkipBalance:   true,
 			ChainSyncOnly: true,
-		}).Return([]db.AccountInfo(nil), nil).Twice()
+		}).Return([]db.AccountInfo(nil), nil).Once()
 		deps.store.On("ListOutputsToWatch", mock.Anything, w.id).
 			Return([]db.UtxoInfo(nil), nil).Once()
 		deps.chain.On(
@@ -2377,14 +2377,10 @@ func TestControllerTargetedScanFailureKeepsWorker(t *testing.T) {
 		require.NoError(t, s.requestScan(t.Context(), &scanReq{
 			typ:        scanTypeTargeted,
 			startBlock: waddrmgr.BlockStamp{Height: 100},
-			targets: []AccountSelector{
-				NewAccountSelectorByNumber(
-					waddrmgr.KeyScopeBIP0084,
-					AccountNumber(
-						waddrmgr.ImportedAddrAccount,
-					),
-				),
-			},
+			targets: []scanTarget{{
+				Scope:   waddrmgr.KeyScopeBIP0084,
+				Keyless: true,
+			}},
 		}))
 
 		synctest.Wait()
@@ -2452,10 +2448,12 @@ func TestControllerSmallGapAllowsRescan(t *testing.T) {
 	targets := []AccountSelector{
 		NewAccountSelectorByNumber(waddrmgr.KeyScopeBIP0084, 0),
 	}
+	account := newRescanTestAccount(waddrmgr.KeyScopeBIP0084, 0, 1)
+	expectRescanAccounts(deps.store, w.id, account)
 	deps.syncer.On("requestScan", mock.Anything, &scanReq{
 		typ:        scanTypeTargeted,
 		startBlock: waddrmgr.BlockStamp{Height: 50},
-		targets:    targets,
+		targets:    []scanTarget{rescanTestTarget(account)},
 	}).Return(nil).Once()
 
 	// Establish that exact public status is false before exercising the
@@ -2774,6 +2772,10 @@ func TestControllerRescanPostAdmissionCancelPreservesTransfer(t *testing.T) {
 		}),
 	).Return(nil).Once()
 
+	expectRescanAccounts(
+		deps.store, w.id, newRescanTestAccount(waddrmgr.KeyScope{}, 1, 1),
+	)
+
 	ctx, cancel := context.WithCancel(t.Context())
 	targets := []AccountSelector{
 		NewAccountSelectorByNumber(waddrmgr.KeyScope{}, 1),
@@ -2791,6 +2793,67 @@ func TestControllerRescanPostAdmissionCancelPreservesTransfer(t *testing.T) {
 	// Assert: The admitted targeted Rescan still completes transfer and
 	// reports its real transfer outcome.
 	require.NoError(t, <-resultChan)
+}
+
+// TestControllerRescanAdmissionReadOutlivesCaller verifies ADR 0015 admission
+// semantics for target resolution: canceling the caller while mainLoop's
+// handler reads the account snapshot neither cancels that read nor hides the
+// accepted scan.
+func TestControllerRescanAdmissionReadOutlivesCaller(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Gate the admission read so the test can cancel the caller
+	// while it runs, and capture the context the read used.
+	w, deps := createTestWalletWithMocks(t)
+	startLoadedWalletForTest(t, w)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	readErr := make(chan error, 1)
+
+	deps.syncer.On("syncState").Return(syncStateSynced).Once()
+	deps.store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:    w.id,
+		SkipBalance: true,
+	}).Run(func(args mock.Arguments) {
+		close(entered)
+		<-release
+
+		// Report the read context's state after the caller canceled.
+		err := fmt.Errorf("unexpected context %T", args.Get(0))
+		if readCtx, ok := args.Get(0).(context.Context); ok {
+			err = readCtx.Err()
+		}
+
+		readErr <- err
+	}).Return(
+		[]db.AccountInfo{newRescanTestAccount(waddrmgr.KeyScope{}, 1, 1)},
+		nil,
+	).Once()
+	deps.chain.On("GetBestBlock").Return(
+		&chainhash.Hash{}, int32(100), nil,
+	).Once()
+	deps.syncer.On("requestScan", mock.Anything, mock.Anything).
+		Return(nil).Once()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	targets := []AccountSelector{
+		NewAccountSelectorByNumber(waddrmgr.KeyScope{}, 1),
+	}
+
+	// Act: Submit Rescan, cancel the caller during the admission read, then
+	// let the read finish.
+	resultChan := make(chan error, 1)
+	go func() { resultChan <- w.Rescan(ctx, 50, targets) }()
+
+	<-entered
+	cancel()
+	close(release)
+
+	// Assert: The read ran under a context the caller could not cancel,
+	// and the accepted scan still reports its transfer outcome.
+	require.NoError(t, <-resultChan)
+	require.NoError(t, <-readErr)
 }
 
 // TestControllerRescan verifies the Rescan method.
@@ -2824,6 +2887,10 @@ func TestControllerRescan(t *testing.T) {
 		startLoadedWalletForTest(t, w)
 
 		deps.syncer.On("syncState").Return(syncStateSynced)
+		expectRescanAccounts(
+			deps.store, w.id,
+			newRescanTestAccount(waddrmgr.KeyScope{}, 1, 1),
+		)
 
 		targets := []AccountSelector{
 			NewAccountSelectorByNumber(waddrmgr.KeyScope{}, 1),
@@ -2843,48 +2910,6 @@ func TestControllerRescan(t *testing.T) {
 		err := w.Rescan(t.Context(), 50, targets)
 		require.NoError(t, err)
 	})
-}
-
-// TestControllerRescanClonesTargets verifies that Wallet.Rescan snapshots the
-// caller's targets slice before returning asynchronously so later caller
-// mutations cannot alter the request retained by the syncer.
-func TestControllerRescanClonesTargets(t *testing.T) {
-	t.Parallel()
-
-	// Arrange: Set up a started mock wallet that captures the scanReq
-	// transferred to the syncer.
-	w, deps := createTestWalletWithMocks(t)
-	startLoadedWalletForTest(t, w)
-
-	original := NewAccountSelectorByNumber(waddrmgr.KeyScopeBIP0084, 1)
-	targets := []AccountSelector{original}
-
-	var submitted *scanReq
-
-	deps.syncer.On("syncState").Return(syncStateSynced).Once()
-	deps.chain.On("GetBestBlock").Return(
-		&chainhash.Hash{}, int32(100), nil,
-	).Once()
-	deps.syncer.On("requestScan", mock.Anything, mock.MatchedBy(
-		func(req *scanReq) bool {
-			submitted = req
-
-			return true
-		},
-	)).Return(nil).Once()
-
-	// Act: Submit the rescan and immediately overwrite the caller's slice.
-	err := w.Rescan(t.Context(), 50, targets)
-	targets[0] = NewAccountSelectorByNumber(
-		waddrmgr.KeyScope{Purpose: 999, Coin: 0}, 9,
-	)
-
-	// Assert: The syncer request retains the original target snapshot.
-	require.NoError(t, err)
-	require.NotNil(t, submitted)
-	require.Equal(t, []AccountSelector{original}, submitted.targets)
-	deps.chain.AssertExpectations(t)
-	deps.syncer.AssertExpectations(t)
 }
 
 // TestControllerStart_VerifyBirthdayFail verifies start fails when
@@ -3648,4 +3673,36 @@ func TestControllerWaitForSyncWalletStoppedWhileWaiting(t *testing.T) {
 		require.NoError(t, stopErr)
 		require.ErrorIs(t, <-waitErr, ErrWalletStopped)
 	})
+}
+
+// newRescanTestAccount returns a wallet-derived account row for Rescan
+// admission fixtures.
+func newRescanTestAccount(scope waddrmgr.KeyScope, number,
+	id uint32) db.AccountInfo {
+
+	return db.AccountInfo{
+		AccountID:     &id,
+		AccountNumber: &number,
+		AccountName:   fmt.Sprintf("account-%d", number),
+		KeyScope:      db.KeyScope(scope),
+	}
+}
+
+// rescanTestTarget returns the scan target admission resolves for account.
+func rescanTestTarget(account db.AccountInfo) scanTarget {
+	return scanTarget{
+		Scope:     waddrmgr.KeyScope(account.KeyScope),
+		AccountID: account.AccountID,
+	}
+}
+
+// expectRescanAccounts serves accounts as the one snapshot Rescan admission
+// reads before transferring a targeted scan.
+func expectRescanAccounts(store *walletmock.Store, walletID uint32,
+	accounts ...db.AccountInfo) {
+
+	store.On("ListAccounts", mock.Anything, db.ListAccountsQuery{
+		WalletID:    walletID,
+		SkipBalance: true,
+	}).Return(accounts, nil).Once()
 }
