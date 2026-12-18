@@ -406,6 +406,19 @@ type Manager struct {
 	// manager is already unlocked.  The hash is zeroed each lock.
 	privPassphraseSalt   [saltSize]byte
 	hashedPrivPassphrase [sha512.Size]byte
+
+	// watchAddrMtx guards watchAddrs.
+	watchAddrMtx sync.Mutex
+
+	// watchAddrs memoizes the address each persisted row decodes to in
+	// ForEachWatchAddress, by scope and then by row key. Decoding a row
+	// costs public key derivation, which dominates a walk over a large
+	// wallet, and the chain syncer walks every watched address on each
+	// catch-up batch. A row key is the hash of its address's script
+	// address and the scope fixes the address type, so an entry never goes
+	// stale. Entries are only read for rows present in the walk's own
+	// snapshot.
+	watchAddrs map[KeyScope]map[string]address.Address
 }
 
 // Ensure Manager exposes the address-store operations used by KVDB.
@@ -561,6 +574,11 @@ func (m *Manager) Close() {
 	// Remove clear text public master and crypto keys from memory.
 	m.cryptoKeyPub.Zero()
 	m.masterKeyPub.Zero()
+
+	// Release the watch address memo along with the keys that filled it.
+	m.watchAddrMtx.Lock()
+	m.watchAddrs = nil
+	m.watchAddrMtx.Unlock()
 
 	m.closed = true
 }
@@ -1091,7 +1109,9 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 
 		defaultScope := IsDefaultScope(scope)
 
-		return forEachActiveAddress(ns, &scope, func(row any) error {
+		return forEachAddressRow(ns, &scope, func(key []byte,
+			row any) error {
+
 			// Unlike opening the view, advancing the address scan
 			// can stop before decoding and deriving the next row.
 			err := ctx.Err()
@@ -1108,22 +1128,78 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 				return nil
 			}
 
-			// Protect the key from Close during decoding. Release
-			// the root lock before invoking the callback so it can
-			// read manager metadata.
-			addr, err := func() (ManagedAddress, error) {
-				m.mtx.RLock()
-				defer m.mtx.RUnlock()
-
-				return scoped.rowInterfaceToManaged(ns, row)
-			}()
+			// Release the root lock before invoking the callback so
+			// it can read manager metadata.
+			addr, err := m.watchAddr(ns, scoped, key, row)
 			if err != nil {
 				return err
 			}
 
-			return fn(addr.Address())
+			return fn(addr)
 		})
 	})
+}
+
+// watchAddr returns the address of the persisted row with the given key in
+// scoped's scope. It serves the address from the memo when an earlier walk
+// decoded the row, and otherwise decodes the row with scoped and memoizes it.
+//
+// This function MUST be called with scoped's lock held for writes.
+func (m *Manager) watchAddr(ns walletdb.ReadBucket, scoped *ScopedKeyManager,
+	key []byte, row any) (address.Address, error) {
+
+	addr, ok := m.cachedWatchAddr(scoped.scope, key)
+	if ok {
+		return addr, nil
+	}
+
+	// Protect the key from Close during decoding.
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
+	managed, err := scoped.rowInterfaceToManaged(ns, row)
+	if err != nil {
+		return nil, err
+	}
+
+	addr = managed.Address()
+	m.cacheWatchAddr(scoped.scope, key, addr)
+
+	return addr, nil
+}
+
+// cachedWatchAddr returns the memoized address of the row with the given key
+// in scope, if an earlier ForEachWatchAddress walk decoded it.
+func (m *Manager) cachedWatchAddr(scope KeyScope,
+	key []byte) (address.Address, bool) {
+
+	m.watchAddrMtx.Lock()
+	defer m.watchAddrMtx.Unlock()
+
+	addr, ok := m.watchAddrs[scope][string(key)]
+
+	return addr, ok
+}
+
+// cacheWatchAddr memoizes the address decoded from the row with the given key
+// in scope. The key is copied, so it may come from a read transaction.
+func (m *Manager) cacheWatchAddr(scope KeyScope, key []byte,
+	addr address.Address) {
+
+	m.watchAddrMtx.Lock()
+	defer m.watchAddrMtx.Unlock()
+
+	if m.watchAddrs == nil {
+		m.watchAddrs = make(map[KeyScope]map[string]address.Address)
+	}
+
+	scopeAddrs, ok := m.watchAddrs[scope]
+	if !ok {
+		scopeAddrs = make(map[string]address.Address)
+		m.watchAddrs[scope] = scopeAddrs
+	}
+
+	scopeAddrs[string(key)] = addr
 }
 
 // ForEachAccountAddress calls the given function with each address of
