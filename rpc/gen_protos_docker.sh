@@ -1,16 +1,18 @@
 #!/bin/sh
+set -eu
 
-# golang docker image version used in this script.
-GO_IMAGE=docker.io/library/golang:1.27.3-alpine
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)
 
-# protobuf generator version with legacy plugins=grpc support. Using v1.4.3 to
-# maintain backward compatibility - generates single file instead of separate
-# .pb.go and _grpc.pb.go files (modern approach).
-PROTOC_GEN_GO_VERSION=v1.4.3
+# Ensure the local btcwallet-tools image includes the pinned protobuf tooling
+# unless the caller (such as Make's rpc target) already satisfied docker-tools.
+if [ "${SKIP_TOOLS_BUILD:-0}" != "1" ]; then
+    make -C "${REPO_ROOT}" docker-tools
+fi
 
-docker run --rm --volume "$(pwd):/workspace" --workdir /workspace \
-    ${GO_IMAGE} sh -c "
-    apk add --no-cache protobuf-dev && \
-    go install github.com/golang/protobuf/protoc-gen-go@${PROTOC_GEN_GO_VERSION} && \
-    protoc -I. api.proto --go_out=plugins=grpc:walletrpc && \
-    chown -R $(id -u):$(id -g) walletrpc"
+docker run --rm \
+    --user "$(id -u):$(id -g)" \
+    --volume "${SCRIPT_DIR}:/workspace" \
+    --workdir /workspace \
+    btcwallet-tools \
+    protoc -I. api.proto --go_out=plugins=grpc:walletrpc

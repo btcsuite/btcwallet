@@ -1605,6 +1605,14 @@ func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 		return nil, err
 	}
 
+	return fetchAddressFromScopedBucket(scopedBucket, addrHash)
+}
+
+// fetchAddressFromScopedBucket loads and deserializes one address row from an
+// already-opened scope bucket by its SHA-256 script address hash.
+func fetchAddressFromScopedBucket(scopedBucket walletdb.ReadBucket,
+	addrHash []byte) (interface{}, error) {
+
 	bucket := scopedBucket.NestedReadBucket(addrBucketName)
 
 	serializedRow := bucket.Get(addrHash)
@@ -1906,15 +1914,67 @@ func fetchAddrAccount(ns walletdb.ReadBucket, scope *KeyScope,
 		return 0, err
 	}
 
-	bucket := scopedBucket.NestedReadBucket(addrAcctIdxBucketName)
-
 	addrHash := sha256.Sum256(addressID)
-	val := bucket.Get(addrHash[:])
-	if val == nil {
+
+	account, found, err := fetchAddrAccountFromScopedBucket(
+		scopedBucket, addrHash[:],
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	if !found {
 		str := "address not found"
 		return 0, managerError(ErrAddressNotFound, str, nil)
 	}
-	return binary.LittleEndian.Uint32(val), nil
+
+	return account, nil
+}
+
+// probeScopedAccount opens the scope bucket under scopeRoot and checks its
+// address-account index for addrHash without allocating missing-scope errors.
+func probeScopedAccount(scopeRoot walletdb.ReadBucket, scope *KeyScope,
+	addrHash []byte) (walletdb.ReadBucket, uint32, bool, error) {
+
+	scopeKey := scopeToBytes(scope)
+
+	scopedBucket := scopeRoot.NestedReadBucket(scopeKey[:])
+	if scopedBucket == nil {
+		return nil, 0, false, nil
+	}
+
+	account, found, err := fetchAddrAccountFromScopedBucket(
+		scopedBucket, addrHash,
+	)
+	if err != nil || !found {
+		return nil, 0, false, err
+	}
+
+	return scopedBucket, account, true, nil
+}
+
+// fetchAddrAccountFromScopedBucket reads and decodes the account number for
+// addrHash from an already-opened scope bucket.
+func fetchAddrAccountFromScopedBucket(scopedBucket walletdb.ReadBucket,
+	addrHash []byte) (uint32, bool, error) {
+
+	bucket := scopedBucket.NestedReadBucket(addrAcctIdxBucketName)
+
+	val := bucket.Get(addrHash)
+	if val == nil {
+		return 0, false, nil
+	}
+
+	const accountIDSize = 4
+	if len(val) < accountIDSize {
+		str := fmt.Sprintf(
+			"corrupt account index entry length %d", len(val),
+		)
+
+		return 0, false, managerError(ErrDatabase, str, nil)
+	}
+
+	return binary.LittleEndian.Uint32(val), true, nil
 }
 
 // forEachAccountAddress calls the given function with each address of the

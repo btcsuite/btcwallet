@@ -1,0 +1,98 @@
+// Copyright (c) 2025 The btcsuite developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package wallet
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/internal/keyvault"
+)
+
+// errWatchOnlyAccountDerivation is returned by the wallet-side account
+// derivation helper when called against a watch-only wallet. Hardened
+// derivation along m/purpose'/coin'/account' requires the master HD private
+// key, which a watch-only wallet does not hold; new derived accounts must
+// instead be imported through the watch-only account import path.
+var errWatchOnlyAccountDerivation = errors.New(
+	"cannot derive new account: wallet is watch-only",
+)
+
+// newAccountDeriveFn returns the kvdb db.AccountDerivationFunc closure that
+// the shared store workflow invokes after allocating an account number. The
+// closure derives the account-level extended keys at
+// m/purpose'/coin'/account' from the captured master HD private key,
+// encrypts the resulting private key via vault, and returns the
+// DerivedAccountData that the backend persists alongside the row. SQL wallets
+// derive through keyvault.Vault.DeriveAccount instead, so the master key
+// never leaves their vault; remove this with kvdb support.
+//
+// masterPrivKey must be the wallet's decrypted master HD private key. The
+// closure does not access w.store or open any database transaction, so it
+// is safe to construct and invoke after the store's transactional checks.
+//
+// The fingerprint argument is the BIP32 master-key fingerprint corresponding
+// to masterPrivKey (computed once by Wallet.NewAccount via
+// masterKeyFingerprint).
+func newAccountDeriveFn(masterPrivKey *hdkeychain.ExtendedKey,
+	vault keyvault.Vault, fingerprint uint32) db.AccountDerivationFunc {
+
+	return func(_ context.Context, scope db.KeyScope, accountNumber uint32,
+		walletIsWatchOnly bool) (*db.DerivedAccountData, error) {
+
+		if walletIsWatchOnly {
+			return nil, errWatchOnlyAccountDerivation
+		}
+
+		if !masterPrivKey.IsPrivate() {
+			return nil, fmt.Errorf("derive account: %w",
+				hdkeychain.ErrNotPrivExtKey)
+		}
+
+		acctPriv, err := keyvault.DeriveAccountKey(
+			masterPrivKey, waddrmgr.KeyScope(scope), accountNumber,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("derive account: %w", err)
+		}
+		defer acctPriv.Zero()
+
+		acctPub, err := acctPriv.Neuter()
+		if err != nil {
+			return nil, fmt.Errorf("neuter account key: %w", err)
+		}
+
+		encPriv, err := vault.Encrypt(
+			waddrmgr.CKTPrivate, []byte(acctPriv.String()),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt account priv: %w", err)
+		}
+
+		return &db.DerivedAccountData{
+			PublicKey:            []byte(acctPub.String()),
+			EncryptedPrivateKey:  encPriv,
+			MasterKeyFingerprint: fingerprint,
+		}, nil
+	}
+}
+
+// masterKeyFingerprint returns the BIP32 master-key fingerprint (the first
+// four bytes of HASH160(serialized compressed master pubkey)) for the given
+// master extended key. The fingerprint identifies the BIP32 root in a key
+// origin reference and is stored on each derived account row so PSBT signing
+// and hardware-wallet flows can present a proper origin path.
+func masterKeyFingerprint(masterKey *hdkeychain.ExtendedKey) (uint32, error) {
+	pubKey, err := masterKey.ECPubKey()
+	if err != nil {
+		return 0, fmt.Errorf("master pubkey: %w", err)
+	}
+
+	return db.MasterKeyFingerprint(pubKey), nil
+}

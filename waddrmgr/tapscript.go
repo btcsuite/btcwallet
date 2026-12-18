@@ -1,6 +1,7 @@
 package waddrmgr
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -68,7 +69,8 @@ type Tapscript struct {
 
 // TaprootKey calculates the tweaked taproot key from the given internal key and
 // the tree information in this tapscript struct. If any information required to
-// calculate the root hash is missing, this method returns an error.
+// calculate the root hash, or the full output key of a key-only tapscript, is
+// missing, this method returns an error.
 func (t *Tapscript) TaprootKey() (*btcec.PublicKey, error) {
 	if t.Type != TaprootFullKeyOnly &&
 		(t.ControlBlock == nil || t.ControlBlock.InternalKey == nil) {
@@ -108,6 +110,10 @@ func (t *Tapscript) TaprootKey() (*btcec.PublicKey, error) {
 		), nil
 
 	case TaprootFullKeyOnly:
+		if t.FullOutputKey == nil {
+			return nil, errors.New("full output key is missing")
+		}
+
 		return t.FullOutputKey, nil
 
 	default:

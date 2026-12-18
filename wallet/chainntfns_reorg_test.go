@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
@@ -44,10 +44,10 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 			wantHeight int32
 			wantHash   chainhash.Hash
 		}{
-			{"behind", 0, *chaincfg.TestNet3Params.GenesisHash,
-				0, *chaincfg.TestNet3Params.GenesisHash},
+			{"behind", 0, *chainParams.GenesisHash,
+				0, *chainParams.GenesisHash},
 			{"matching", 1, chainhash.Hash{1},
-				0, *chaincfg.TestNet3Params.GenesisHash},
+				0, *chainParams.GenesisHash},
 			{"replacement", 1, chainhash.Hash{2},
 				1, chainhash.Hash{2}},
 			{"sparse", 2, chainhash.Hash{5},
@@ -57,17 +57,37 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 				func(t *testing.T) {
 					t.Parallel()
 
-					w, cleanup := testWalletWatchingOnly(t)
-					t.Cleanup(cleanup)
+					// Arrange a real legacy wallet and recorded history; the
+					// shared mock supplies only the required chain lookups.
+					w := testWalletWatchingOnly(t)
 					t.Cleanup(func() {
+						w.StopDeprecated()
+						w.WaitForShutdown()
 						require.NoError(t, w.db.Close())
 					})
 					w.SetChainSynced(synced)
-					w.chainClient = &mockChainClient{
-						getBlockHeader: &wire.BlockHeader{
-							Timestamp: time.Unix(1, 0),
-						},
+					// Arrange the shared mock for history lookup and the final
+					// delayed disconnect; only a matching initial tip also
+					// requires an earlier predecessor header.
+					client := &bwmock.Chain{}
+					t.Cleanup(func() { client.AssertExpectations(t) })
+					client.On("Stop").Return().Once()
+					client.On("GetBestBlock").Return(
+						&chainhash.Hash{}, int32(0), nil,
+					).Once()
+
+					headerCalls := 1
+					if tip.name == "matching" {
+						headerCalls++
 					}
+
+					client.On("GetBlockHeader", chainParams.GenesisHash).
+						Return(&wire.BlockHeader{
+							Timestamp: time.Unix(1, 0),
+						}, nil).Times(headerCalls)
+
+					w.chainClient = client
+					defer w.StopDeprecated()
 
 					old := &wtxmgr.BlockMeta{
 						Block: wtxmgr.Block{
@@ -94,16 +114,20 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 						})
 					require.NoError(t, err)
 
+					// Act by delivering the disconnect through the legacy
+					// transaction boundary, including the duplicate delivery.
 					err = walletdb.Update(w.db,
 						func(tx walletdb.ReadWriteTx) error {
 							return w.disconnectBlock(tx, *old)
 						})
 					require.NoError(t, err)
 
+					// Assert the exact retained tip before checking public
+					// transaction results and replacement-block survival.
 					require.Equal(
-						t, tip.wantHeight, w.Manager.SyncedTo().Height,
+						t, tip.wantHeight, w.addrStore.SyncedTo().Height,
 					)
-					require.Equal(t, tip.wantHash, w.Manager.SyncedTo().Hash)
+					require.Equal(t, tip.wantHash, w.addrStore.SyncedTo().Hash)
 
 					err = walletdb.Update(w.db,
 						func(tx walletdb.ReadWriteTx) error {
@@ -112,6 +136,8 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 					require.NoError(t, err)
 
 					// A replayed disconnect must not remove the replacement.
+					// Act by delivering the disconnect through the legacy
+					// transaction boundary, including the duplicate delivery.
 					err = walletdb.Update(w.db,
 						func(tx walletdb.ReadWriteTx) error {
 							return w.disconnectBlock(tx, *old)
@@ -129,6 +155,8 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 					notifications := w.NtfnServer.TransactionNotifications()
 					t.Cleanup(notifications.Done)
 
+					// Act by delivering the disconnect through the legacy
+					// transaction boundary, including the duplicate delivery.
 					err = walletdb.Update(w.db,
 						func(tx walletdb.ReadWriteTx) error {
 							return w.disconnectBlock(tx, *old)
@@ -136,9 +164,9 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, waddrmgr.BlockStamp{
 						Height:    0,
-						Hash:      *chaincfg.TestNet3Params.GenesisHash,
+						Hash:      *chainParams.GenesisHash,
 						Timestamp: time.Unix(1, 0),
-					}, w.Manager.SyncedTo())
+					}, w.addrStore.SyncedTo())
 					require.NotNil(t, w.NtfnServer.currentTxNtfn)
 					require.Equal(t, []*chainhash.Hash{&old.Hash},
 						w.NtfnServer.currentTxNtfn.DetachedBlocks)
@@ -164,30 +192,12 @@ func TestDisconnectBlockDuringSync(t *testing.T) {
 
 var errReorgBackend = errors.New("reorg backend unavailable")
 
-// reorgChainClient supplies canonical block hashes, including lookup failures.
+// reorgChainClient keeps canonical fixture data beside the shared mock.
+// Its chain methods are the existing testify implementation.
 type reorgChainClient struct {
-	*mockChainClient
+	*bwmock.Chain
 
 	blockHashes map[int64]chainhash.Hash
-	bestErr     error
-}
-
-func (c *reorgChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
-	if c.bestErr != nil {
-		return nil, 0, c.bestErr
-	}
-
-	return c.mockChainClient.GetBestBlock()
-}
-
-func (c *reorgChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
-	hash, ok := c.blockHashes[height]
-	if !ok {
-		return nil, fmt.Errorf("block hash at height %d: %w",
-			height, errReorgBackend)
-	}
-
-	return &hash, nil
 }
 
 type mixedHistoryCase struct {
@@ -224,24 +234,26 @@ func TestDisconnectMixedHistory(t *testing.T) {
 				func(t *testing.T) {
 					t.Parallel()
 
-					w, cleanup := testWalletWatchingOnly(t)
-					t.Cleanup(cleanup)
-					t.Cleanup(func() { require.NoError(t, w.db.Close()) })
+					// Arrange a real legacy wallet and recorded history; the
+					// shared mock supplies only the required chain lookups.
+					w := testWalletWatchingOnly(t)
+					t.Cleanup(func() {
+						w.StopDeprecated()
+						w.WaitForShutdown()
+						require.NoError(t, w.db.Close())
+					})
 
+					// Arrange canonical responses on the shared mock; fixture
+					// maps describe the same history as the upstream test.
 					client := &reorgChainClient{
-						mockChainClient: &mockChainClient{
-							getBestBlockHeight: test.tip,
-							getBlockHeader: &wire.BlockHeader{
-								Timestamp: time.Unix(1, 0),
-							},
-						},
+						Chain:       &bwmock.Chain{},
 						blockHashes: map[int64]chainhash.Hash{1: {9}},
 					}
-					if test.bestErr {
-						client.bestErr = errReorgBackend
-					}
+					t.Cleanup(func() { client.AssertExpectations(t) })
+					client.On("Stop").Return().Once()
 
 					w.chainClient = client
+					defer w.StopDeprecated()
 
 					old := reorgBlock(1)
 					replacement := old
@@ -250,7 +262,7 @@ func TestDisconnectMixedHistory(t *testing.T) {
 						t, stored, test, client,
 					)
 
-					delete(client.blockHashes, test.missing)
+					client.expectHistory(test, heights)
 
 					wantErr := test.bestErr || test.missing != 0
 					if wantErr {
@@ -271,16 +283,20 @@ func TestDisconnectMixedHistory(t *testing.T) {
 							return w.connectBlock(tx, old)
 						}))
 
+					// Act on the mixed history in one database update; a
+					// lookup failure must abort every recorded effect.
 					err := walletdb.Update(w.db,
 						func(tx walletdb.ReadWriteTx) error {
 							return w.disconnectBlock(tx, old)
 						})
+					// Assert rollback or atomic failure using persisted
+					// history, balances, and the address-manager tip.
 					if wantErr {
 						require.ErrorIs(t, err, errReorgBackend)
-						require.Equal(t, old.Hash, w.Manager.SyncedTo().Hash)
+						require.Equal(t, old.Hash, w.addrStore.SyncedTo().Hash)
 					} else {
 						require.NoError(t, err)
-						require.Zero(t, w.Manager.SyncedTo().Height)
+						require.Zero(t, w.addrStore.SyncedTo().Height)
 					}
 
 					assertReorgHistory(t, w, records, wantHeights)
@@ -295,6 +311,45 @@ func TestDisconnectMixedHistory(t *testing.T) {
 					}
 				})
 		}
+	}
+}
+
+// expectHistory declares exactly the lookups reachable before the tip or
+// first backend failure, so missing or excess queries fail the shared mock.
+func (c *reorgChainClient) expectHistory(test mixedHistoryCase,
+	heights []int32) {
+
+	c.On("GetBlockHeader", chainParams.GenesisHash).
+		Return(&wire.BlockHeader{
+			Timestamp: time.Unix(1, 0),
+		}, nil).Once()
+
+	var bestErr error
+	if test.bestErr {
+		bestErr = errReorgBackend
+	}
+
+	c.On("GetBestBlock").Return(
+		&chainhash.Hash{}, test.tip, bestErr,
+	).Once()
+
+	// Lookup stops at the backend tip or first reported
+	// failure, so later records must never be requested.
+	for _, height := range heights {
+		if test.bestErr || height > test.tip {
+			break
+		}
+
+		if int64(height) == test.missing {
+			c.On("GetBlockHash", int64(height)).
+				Return(nil, errReorgBackend).Once()
+
+			break
+		}
+
+		hash := c.blockHashes[int64(height)]
+		c.On("GetBlockHash", int64(height)).
+			Return(&hash, nil).Once()
 	}
 }
 
@@ -347,7 +402,7 @@ func addReorgCredit(t *testing.T, w *Wallet, tx walletdb.ReadWriteTx,
 
 	t.Helper()
 	require.NoError(t, w.addRelevantTx(tx, record, block))
-	require.NoError(t, w.TxStore.AddCredit(
+	require.NoError(t, w.txStore.AddCredit(
 		tx.ReadWriteBucket(wtxmgrNamespaceKey), record, block, 0, change,
 	))
 }
@@ -361,7 +416,7 @@ func assertReorgHistory(t *testing.T, w *Wallet,
 
 		var wantConfirmed int64
 		for i, record := range records {
-			detail, err := w.TxStore.TxDetails(ns, &record.Hash)
+			detail, err := w.txStore.TxDetails(ns, &record.Hash)
 			require.NoError(t, err)
 			require.NotNil(t, detail)
 			require.Equal(t, heights[i], detail.Block.Height)
@@ -378,11 +433,11 @@ func assertReorgHistory(t *testing.T, w *Wallet,
 			}
 		}
 
-		confirmed, err := w.TxStore.Balance(ns, 1, 4)
+		confirmed, err := w.txStore.Balance(ns, 1, 4)
 		require.NoError(t, err)
 		require.EqualValues(t, wantConfirmed, confirmed)
 
-		total, err := w.TxStore.Balance(ns, 0, 4)
+		total, err := w.txStore.Balance(ns, 0, 4)
 		require.NoError(t, err)
 		require.EqualValues(t, len(records)*1000, total)
 
