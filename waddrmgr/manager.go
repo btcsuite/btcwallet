@@ -1109,6 +1109,15 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 
 		defaultScope := IsDefaultScope(scope)
 
+		// Rows of one branch share its key, so derive each branch key
+		// once per walk instead of once per row.
+		branchKeys := make(map[watchBranch]*hdkeychain.ExtendedKey)
+		defer func() {
+			for _, key := range branchKeys {
+				key.Zero()
+			}
+		}()
+
 		return forEachAddressRow(ns, &scope, func(key []byte,
 			row any) error {
 
@@ -1130,7 +1139,7 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 
 			// Release the root lock before invoking the callback so
 			// it can read manager metadata.
-			addr, err := m.watchAddr(ns, scoped, key, row)
+			addr, err := m.watchAddr(ns, scoped, key, row, branchKeys)
 			if err != nil {
 				return err
 			}
@@ -1146,7 +1155,9 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 //
 // This function MUST be called with scoped's lock held for writes.
 func (m *Manager) watchAddr(ns walletdb.ReadBucket, scoped *ScopedKeyManager,
-	key []byte, row any) (address.Address, error) {
+	key []byte, row any,
+	branchKeys map[watchBranch]*hdkeychain.ExtendedKey) (address.Address,
+	error) {
 
 	addr, ok := m.cachedWatchAddr(scoped.scope, key)
 	if ok {
@@ -1157,12 +1168,23 @@ func (m *Manager) watchAddr(ns walletdb.ReadBucket, scoped *ScopedKeyManager,
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	managed, err := scoped.rowInterfaceToManaged(ns, row)
-	if err != nil {
-		return nil, err
+	chained, ok := row.(*dbChainAddressRow)
+	if ok {
+		var err error
+
+		addr, err = scoped.watchChainAddress(ns, chained, branchKeys)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		managed, err := scoped.rowInterfaceToManaged(ns, row)
+		if err != nil {
+			return nil, err
+		}
+
+		addr = managed.Address()
 	}
 
-	addr = managed.Address()
 	m.cacheWatchAddr(scoped.scope, key, addr)
 
 	return addr, nil

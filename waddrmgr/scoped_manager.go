@@ -1184,9 +1184,76 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	return ma, nil
 }
 
+// watchBranch names one branch of one account within a scope.
+type watchBranch struct {
+	account uint32
+	branch  uint32
+}
+
+// watchChainAddress returns the public address of a chained address row. It
+// derives the child from the row's branch key in branchKeys, deriving and
+// adding the branch key on first use, so a walk over many rows of one branch
+// derives one key per row rather than two. The address is the one
+// chainAddressRowToManaged returns for a locked manager.
+//
+// This function MUST be called with the manager lock held for writes.
+func (s *ScopedKeyManager) watchChainAddress(ns walletdb.ReadBucket,
+	row *dbChainAddressRow,
+	branchKeys map[watchBranch]*hdkeychain.ExtendedKey) (address.Address,
+	error) {
+
+	acctInfo, err := s.loadAccountInfo(ns, row.account)
+	if err != nil {
+		return nil, err
+	}
+
+	branch := watchBranch{account: row.account, branch: row.branch}
+
+	branchKey, ok := branchKeys[branch]
+	if !ok {
+		//nolint:staticcheck
+		branchKey, err = acctInfo.acctKeyPub.DeriveNonStandard(
+			row.branch,
+		)
+		if err != nil {
+			str := fmt.Sprintf("failed to derive extended key "+
+				"branch %d", row.branch)
+
+			return nil, managerError(ErrKeyChain, str, err)
+		}
+
+		branchKeys[branch] = branchKey
+	}
+
+	addrKey, err := branchKey.DeriveNonStandard(row.index) //nolint:staticcheck
+	if err != nil {
+		str := fmt.Sprintf("failed to derive child extended key -- "+
+			"branch %d, child %d", row.branch, row.index)
+
+		return nil, managerError(ErrKeyChain, str, err)
+	}
+
+	// The address is all a watch needs, so skip unlock tracking.
+	ma, err := s.keyToManagedMode(
+		addrKey, DerivationPath{
+			InternalAccount:      row.account,
+			Account:              acctInfo.acctKeyPub.ChildIndex(),
+			Branch:               row.branch,
+			Index:                row.index,
+			MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+		}, acctInfo, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return ma.Address(), nil
+}
+
 // importedAddressRowToManaged returns a new managed address based on imported
 // address data loaded from the database.
-func (s *ScopedKeyManager) importedAddressRowToManaged(row *dbImportedAddressRow) (ManagedAddress, error) {
+func (s *ScopedKeyManager) importedAddressRowToManaged(
+	row *dbImportedAddressRow) (ManagedAddress, error) {
 
 	// Use the crypto public key to decrypt the imported public key.
 	pubBytes, err := s.rootManager.cryptoKeyPub.Decrypt(row.encryptedPubKey)
