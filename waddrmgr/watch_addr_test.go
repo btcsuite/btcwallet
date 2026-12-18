@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/stretchr/testify/require"
@@ -77,17 +78,12 @@ func deriveWatchAddrs(tb testing.TB, db walletdb.DB, mgr *Manager,
 	return addrs
 }
 
-// watchAddrMemoLen returns the number of rows memoized across all scopes.
+// watchAddrMemoLen returns the number of rows memoized.
 func watchAddrMemoLen(mgr *Manager) int {
 	mgr.watchAddrMtx.Lock()
 	defer mgr.watchAddrMtx.Unlock()
 
-	var n int
-	for _, scopeAddrs := range mgr.watchAddrs {
-		n += len(scopeAddrs)
-	}
-
-	return n
+	return len(mgr.watchAddrs)
 }
 
 // TestForEachWatchAddressMemo verifies that ForEachWatchAddress decodes each
@@ -131,7 +127,11 @@ func TestForEachWatchAddressMemo(t *testing.T) {
 	// Arrange: Replace the memo entry of one persisted row with a sentinel
 	// address that the row cannot decode to.
 	target := derived[0].Address()
-	key := sha256.Sum256(target.ScriptAddress())
+	key := watchAddrKey{
+		scope:   KeyScopeBIP0084,
+		account: DefaultAccountNum,
+		id:      sha256.Sum256(target.ScriptAddress()),
+	}
 
 	sentinel, err := address.NewAddressPubKeyHash(
 		make([]byte, 20), &chaincfg.MainNetParams,
@@ -139,7 +139,7 @@ func TestForEachWatchAddressMemo(t *testing.T) {
 	require.NoError(t, err)
 
 	mgr.watchAddrMtx.Lock()
-	mgr.watchAddrs[KeyScopeBIP0084][string(key[:])] = sentinel
+	mgr.watchAddrs[key] = sentinel
 	mgr.watchAddrMtx.Unlock()
 
 	// Act: Walk again.
@@ -169,6 +169,133 @@ func TestForEachWatchAddressMemo(t *testing.T) {
 
 	// Assert: Close releases the memo.
 	require.Zero(t, watchAddrMemoLen(mgr))
+}
+
+// TestForEachWatchAddressAccountRewrite verifies that a memoized row rewritten
+// by another account decodes to the new account's address. P2PKH and P2WKH of
+// one key share a row key, so an account with a P2PKH schema that derives the
+// same key as a P2WKH account rewrites that row in place.
+func TestForEachWatchAddressAccountRewrite(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	t.Cleanup(teardown)
+
+	// Arrange: Derive the first external P2WKH address of the default
+	// account and walk once so the memo holds its row.
+	p2wkh := deriveWatchAddrs(t, db, mgr, KeyScopeBIP0084, false, 1)[0]
+	collectWatchAddrs(t, db, mgr)
+
+	// Import the same account key as a watch-only account with a P2PKH
+	// schema, and derive its first external address. It has the same key
+	// hash as the P2WKH address, so it rewrites that row.
+	scoped, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	var p2pkh []ManagedAddress
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		props, err := scoped.AccountProperties(ns, DefaultAccountNum)
+		if err != nil {
+			return err
+		}
+
+		account, err := scoped.NewAccountWatchingOnly(
+			ns, "rewrite", props.AccountPubKey, 0,
+			&ScopeAddrSchema{
+				ExternalAddrType: PubKeyHash,
+				InternalAddrType: PubKeyHash,
+			},
+		)
+		if err != nil {
+			return err
+		}
+
+		p2pkh, err = scoped.NextExternalAddresses(ns, account, 1)
+
+		return err
+	})
+	require.NoError(t, err)
+	require.Equal(
+		t, p2wkh.Address().ScriptAddress(),
+		p2pkh[0].Address().ScriptAddress(),
+	)
+
+	// Act: Walk again.
+	addrs := collectWatchAddrs(t, db, mgr)
+
+	// Assert: The walk decodes the rewritten row as the P2PKH address
+	// rather than serving the P2WKH address memoized for the old row.
+	require.Equal(t, []string{p2pkh[0].Address().String()}, addrs)
+}
+
+// TestForEachWatchAddressRowKinds verifies that the memo leaves the walk's
+// selection unchanged: a custom scope's external rows stay out of the walk and
+// the memo, and an imported key row is decoded and memoized like a derived one.
+func TestForEachWatchAddressRowKinds(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	t.Cleanup(teardown)
+
+	// Arrange: Create a custom scope, derive both branches in it, and import
+	// a raw public key into a default scope.
+	customScope := KeyScope{Purpose: 1017, Coin: 1}
+
+	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		err := mgr.Unlock(ns, privPassphrase)
+		if err != nil {
+			return err
+		}
+
+		_, err = mgr.NewScopedKeyManager(
+			ns, customScope, ScopeAddrMap[KeyScopeBIP0084],
+		)
+
+		return err
+	})
+	require.NoError(t, err)
+
+	deriveWatchAddrs(t, db, mgr, customScope, false, 2)
+	internal := deriveWatchAddrs(t, db, mgr, customScope, true, 2)
+
+	scoped, err := mgr.FetchScopedKeyManager(KeyScopeBIP0084)
+	require.NoError(t, err)
+
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	var imported ManagedAddress
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		imported, err = scoped.ImportPublicKey(
+			ns, privKey.PubKey(), nil,
+		)
+
+		return err
+	})
+	require.NoError(t, err)
+
+	want := []string{imported.Address().String()}
+	for _, addr := range internal {
+		want = append(want, addr.Address().String())
+	}
+
+	// Act: Walk twice.
+	first := collectWatchAddrs(t, db, mgr)
+	second := collectWatchAddrs(t, db, mgr)
+
+	// Assert: Both walks return the custom scope's internal rows and the
+	// imported row, and the memo holds exactly those rows.
+	require.ElementsMatch(t, want, first)
+	require.Equal(t, first, second)
+	require.Equal(t, len(want), watchAddrMemoLen(mgr))
 }
 
 // TestForEachWatchAddressConcurrent verifies that concurrent walks share the

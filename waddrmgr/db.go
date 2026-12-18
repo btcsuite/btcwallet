@@ -133,6 +133,12 @@ type dbAddressRow struct {
 	rawData    []byte // Varies based on address type field.
 }
 
+// addressAccount returns the account the address row belongs to. Every address
+// row type embeds dbAddressRow, so each one has this method.
+func (r *dbAddressRow) addressAccount() uint32 {
+	return r.account
+}
+
 // dbChainAddressRow houses additional information stored about a chained
 // address in the database.
 type dbChainAddressRow struct {
