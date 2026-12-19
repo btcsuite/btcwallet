@@ -130,7 +130,7 @@ func testControllerChangePassphraseLifecycle(h *bwtest.HarnessTest) {
 	_, err := manager.Start(h.Context())
 	require.NoError(h, err, "failed to start wallet manager")
 
-	w, err := manager.Create(h.TestWalletParams())
+	w, err := manager.Create(h.Context(), h.TestWalletParams())
 	require.NoError(h, err, "failed to create wallet")
 	h.RegisterWallet(manager, w)
 

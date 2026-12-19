@@ -1245,7 +1245,7 @@ func TestControllerUnlockRepeatedPreservesSchedule(t *testing.T) {
 			testSQLiteManager(t),
 		} {
 			pass := []byte("private")
-			w, err := manager.Create(CreateWalletParams{
+			w, err := manager.Create(t.Context(), CreateWalletParams{
 				Name:              testWalletName,
 				Mode:              ModeImportSeed,
 				Seed:              fixedTestSeed(),

@@ -279,7 +279,7 @@ func TestManagerRetainsRuntimeSnapshot(t *testing.T) {
 	params.Name = "mutated"
 	params.PowLimit.SetInt64(1)
 
-	w, err := m.Create(CreateWalletParams{
+	w, err := m.Create(t.Context(), CreateWalletParams{
 		Name:          testWalletName,
 		Mode:          ModeShell,
 		WatchOnly:     true,

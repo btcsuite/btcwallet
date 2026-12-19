@@ -2,6 +2,7 @@ package keyvault
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
@@ -309,6 +310,97 @@ func TestCreateWalletSecretsCiphertextOnly(t *testing.T) {
 	))
 }
 
+// cancelOnCheckContext cancels itself on its cancelAt-th Err call, so a test
+// can cancel at a chosen cancellation check of genesis secret derivation.
+//
+//nolint:containedctx // Wrap the caller to control its Err observation.
+type cancelOnCheckContext struct {
+	context.Context
+
+	cancel   context.CancelFunc
+	checks   int
+	cancelAt int
+}
+
+// Err counts the check, cancels on the chosen one, and reports the result.
+func (c *cancelOnCheckContext) Err() error {
+	c.checks++
+	if c.checks == c.cancelAt {
+		c.cancel()
+	}
+
+	return c.Context.Err()
+}
+
+// TestCreateWalletSecretsCancellation verifies that each cancellation check
+// in genesis secret derivation returns the caller's error and no secrets, and
+// that derivation stops at the check that observed it.
+func TestCreateWalletSecretsCancellation(t *testing.T) {
+	t.Parallel()
+
+	passphrase := []byte("correct horse battery staple")
+	rootKey := testGenesisRootKey(t)
+
+	// Checks run once on entry, once after scrypt, then once before each
+	// default account.
+	lastAccountCheck := 2 + len(waddrmgr.DefaultKeyScopes)
+
+	tests := []struct {
+		name       string
+		passphrase []byte
+		rootKey    *hdkeychain.ExtendedKey
+		watchOnly  bool
+		cancelAt   int
+	}{{
+		// An empty passphrase fails validation, so only the entry check
+		// can return the caller's error.
+		name:     "cancel before validation",
+		rootKey:  rootKey,
+		cancelAt: 1,
+	}, {
+		// Watch-only derivation ends after scrypt, so only the second
+		// check can stop it.
+		name:       "cancel after scrypt",
+		passphrase: passphrase,
+		watchOnly:  true,
+		cancelAt:   2,
+	}, {
+		name:       "cancel before last default account",
+		passphrase: passphrase,
+		rootKey:    rootKey,
+		cancelAt:   lastAccountCheck,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Cancel on the chosen check.
+			inner, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			ctx := &cancelOnCheckContext{
+				Context:  inner,
+				cancel:   cancel,
+				cancelAt: tc.cancelAt,
+			}
+
+			// Act: Derive the wallet secrets.
+			secrets, initAccts, err := createWalletSecretsWithScrypt(
+				ctx, tc.passphrase, tc.rootKey, tc.watchOnly,
+				&waddrmgr.FastScryptOptions,
+			)
+
+			// Assert: Derivation returned the cancellation from the
+			// chosen check without running any later one.
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, secrets)
+			require.Nil(t, initAccts)
+			require.Equal(t, tc.cancelAt, ctx.checks)
+		})
+	}
+}
+
 // createWalletSecretsFast is CreateWalletSecrets at a key-derivation cost cheap
 // enough for tests. The exported path's production cost is asserted separately
 // by TestCreateWalletSecretsUsesProductionScrypt.
@@ -317,7 +409,7 @@ func createWalletSecretsFast(privatePassphrase []byte,
 	[]db.InitialDerivedAccount, error) {
 
 	return createWalletSecretsWithScrypt(
-		privatePassphrase, hdRootKey, watchOnly,
+		context.Background(), privatePassphrase, hdRootKey, watchOnly,
 		&waddrmgr.FastScryptOptions,
 	)
 }
@@ -332,7 +424,9 @@ func createWalletSecretsFast(privatePassphrase []byte,
 func TestCreateWalletSecretsUsesProductionScrypt(t *testing.T) {
 	t.Parallel()
 
-	secrets, _, err := CreateWalletSecrets([]byte("passphrase"), nil, true)
+	secrets, _, err := CreateWalletSecrets(
+		t.Context(), []byte("passphrase"), nil, true,
+	)
 	require.NoError(t, err)
 
 	var masterKey snacl.SecretKey
