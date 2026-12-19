@@ -357,6 +357,194 @@ func testControllerRescanBounds(h *bwtest.HarnessTest) {
 	require.ErrorIs(h, err, wallet.ErrTxNotFound)
 }
 
+// testControllerRescanRejectsTargets verifies Rescan returns
+// ErrAccountNotFound at call time for every target admission cannot resolve,
+// and rejects a request with one bad target as a whole before any scan runs.
+func testControllerRescanRejectsTargets(h *bwtest.HarnessTest) {
+	// Arrange: Import a funded account so one row can pair a valid target
+	// with a bad one, and another can select the import by number.
+	ctx := h.Context()
+	w, _ := h.NewWallet(bwtest.WalletFixture{WatchOnly: true})
+	target, funding := h.FundUnimportedAccount(w, oneBTC)
+	start := uint32(funding.BlockHeight)
+
+	imported, err := w.GetAccount(ctx, target)
+	require.NoError(h, err)
+
+	scope := imported.KeyScope
+	bip84 := waddrmgr.KeyScopeBIP0084
+
+	tests := []struct {
+		name    string
+		targets []wallet.AccountSelector
+	}{
+		{
+			name: "unknown name",
+			targets: []wallet.AccountSelector{
+				wallet.NewAccountSelectorByName(scope, "missing"),
+			},
+		},
+		{
+			name: "unknown scope",
+			targets: []wallet.AccountSelector{
+				wallet.NewAccountSelectorByNumber(
+					waddrmgr.KeyScope{Purpose: 4242}, 0,
+				),
+			},
+		},
+		{
+			name: "imported by number",
+			targets: []wallet.AccountSelector{
+				wallet.NewAccountSelectorByNumber(
+					scope, *imported.AccountNumber,
+				),
+			},
+		},
+		{
+			name: "raw import by name",
+			targets: []wallet.AccountSelector{
+				wallet.NewAccountSelectorByName(
+					bip84, waddrmgr.ImportedAddrAccountName,
+				),
+			},
+		},
+		{
+			name: "raw import by number",
+			targets: []wallet.AccountSelector{
+				wallet.NewAccountSelectorByNumber(
+					bip84, waddrmgr.ImportedAddrAccount,
+				),
+			},
+		},
+		{
+			name: "one bad target",
+			targets: []wallet.AccountSelector{
+				target,
+				wallet.NewAccountSelectorByName(scope, "missing"),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		// Act: Request a rescan of the row's targets.
+		err := w.Rescan(ctx, start, tc.targets)
+
+		// Assert: The call itself reports the missing account.
+		require.ErrorIs(h, err, wallet.ErrAccountNotFound, tc.name)
+	}
+}
+
+// testControllerRescanNoChainSyncTarget verifies Rescan refuses an explicit
+// NoChainSync account at call time with ErrNoChainSyncRecoveryTarget rather
+// than reporting it missing.
+func testControllerRescanNoChainSyncTarget(h *bwtest.HarnessTest) {
+	// Skip kvdb because it ignores NoChainSync and stores the account as
+	// an ordinary one, so there is no excluded account to target.
+	if !isSQLBackend() {
+		h.Skip("kvdb ignores NoChainSync")
+	}
+
+	// Arrange: Create a key-only account excluded from chain sync.
+	ctx := h.Context()
+	w, _ := h.NewWallet(bwtest.WalletFixture{Unlocked: true})
+	number := wallet.AccountNumber(7)
+	scope := waddrmgr.KeyScopeBIP0084
+	account, err := w.NewAccount(ctx, wallet.NewAccountParams{
+		Scope:         scope,
+		Name:          "key only",
+		AccountNumber: &number,
+		NoChainSync:   true,
+	})
+	require.NoError(h, err)
+
+	// Rescan admits work only on a synced Wallet, and nothing above waited
+	// for the new Wallet's initial sync.
+	h.AssertWalletSynced(w)
+
+	selectors := []wallet.AccountSelector{
+		wallet.NewAccountSelectorByName(scope, account.AccountName),
+		wallet.NewAccountSelectorByNumber(scope, number),
+	}
+
+	for _, selector := range selectors {
+		// Act: Request a rescan of the excluded account.
+		err := w.Rescan(ctx, 0, []wallet.AccountSelector{selector})
+
+		// Assert: The call names the policy that excludes it.
+		require.ErrorIs(h, err, wallet.ErrNoChainSyncRecoveryTarget)
+	}
+}
+
+// testControllerRescanDuplicateTargets verifies Rescan accepts several
+// selectors for one account and recovers its payment once.
+func testControllerRescanDuplicateTargets(h *bwtest.HarnessTest) {
+	// Arrange: Fund an imported account the Wallet has not scanned yet.
+	ctx := h.Context()
+	w, _ := h.NewWallet(bwtest.WalletFixture{WatchOnly: true})
+	target, funding := h.FundUnimportedAccount(w, oneBTC)
+	payment := funding.WalletOutpoints[0]
+
+	// Act: Rescan the account through the same selector twice.
+	err := w.Rescan(
+		ctx, uint32(funding.BlockHeight),
+		[]wallet.AccountSelector{target, target},
+	)
+	require.NoError(h, err)
+
+	// Assert: The payment is recovered as one coin of the account.
+	err = wait.NoError(func() error {
+		_, err := w.GetTx(ctx, payment.Hash)
+
+		return err
+	}, pollTimeout)
+	require.NoError(h, err, "rescan did not recover the payment")
+
+	h.AssertWalletSynced(w)
+
+	account, err := w.GetAccount(ctx, target)
+	require.NoError(h, err)
+	require.Equal(h, btcutil.Amount(oneBTC), account.ConfirmedBalance)
+}
+
+// testControllerRescanRenamedTarget verifies Rescan resolves a name selector
+// against the account's current name: the old name is no longer a target,
+// and the new one recovers the account's payment.
+func testControllerRescanRenamedTarget(h *bwtest.HarnessTest) {
+	// Arrange: Fund an imported account, then rename it.
+	ctx := h.Context()
+	w, _ := h.NewWallet(bwtest.WalletFixture{WatchOnly: true})
+	oldTarget, funding := h.FundUnimportedAccount(w, oneBTC)
+	payment := funding.WalletOutpoints[0]
+	start := uint32(funding.BlockHeight)
+
+	account, err := w.GetAccount(ctx, oldTarget)
+	require.NoError(h, err)
+
+	const newName = "renamed funding"
+
+	err = w.RenameAccount(
+		ctx, account.KeyScope, account.AccountName, newName,
+	)
+	require.NoError(h, err)
+
+	newTarget := wallet.NewAccountSelectorByName(account.KeyScope, newName)
+
+	// Act: Rescan by the old name, then by the new one.
+	oldErr := w.Rescan(ctx, start, []wallet.AccountSelector{oldTarget})
+	newErr := w.Rescan(ctx, start, []wallet.AccountSelector{newTarget})
+
+	// Assert: Only the current name selects the account.
+	require.ErrorIs(h, oldErr, wallet.ErrAccountNotFound)
+	require.NoError(h, newErr)
+
+	err = wait.NoError(func() error {
+		_, err := w.GetTx(ctx, payment.Hash)
+
+		return err
+	}, pollTimeout)
+	require.NoError(h, err, "rescan did not recover the payment")
+}
+
 // testControllerRescanImportedCoexistingZero verifies targeted rescans recover
 // funds for an imported BIP84 account whose XPub shares account zero with the
 // wallet's derived default account.

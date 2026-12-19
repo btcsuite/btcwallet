@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcwallet/waddrmgr"
 )
@@ -71,4 +72,17 @@ func (s AccountSelector) validate() error {
 	}
 
 	return nil
+}
+
+// describe names the selected account for error messages.
+func (s AccountSelector) describe() string {
+	if s.accountNumber != nil {
+		return fmt.Sprintf("%s account %d", s.keyScope, *s.accountNumber)
+	}
+
+	if s.accountName != nil {
+		return fmt.Sprintf("%s account %q", s.keyScope, *s.accountName)
+	}
+
+	return s.keyScope.String() + " account <unset>"
 }
