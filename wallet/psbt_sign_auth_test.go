@@ -163,7 +163,7 @@ func TestAuthorizeSignRecordsP2WPKH(t *testing.T) {
 
 // TestAuthorizeSignRecordsUnsetSighash verifies which partial signatures an
 // input that sets no sighash type accepts: SIGHASH_ALL, the BIP 174 default,
-// and the zero byte this wallet signs with, but nothing else.
+// but not the zero byte, which is non-standard for ECDSA, nor anything else.
 func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 	t.Parallel()
 
@@ -178,6 +178,7 @@ func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 	}, {
 		name:    "zero byte",
 		sigHash: txscript.SigHashDefault,
+		wantErr: ErrInvalidSignatureRecord,
 	}, {
 		name:    "other sighash",
 		sigHash: txscript.SigHashNone,
@@ -213,7 +214,7 @@ func TestAuthorizeSignRecordsUnsetSighash(t *testing.T) {
 			// Act: authorize the packet's records.
 			err = authorizeSignRecords(packet, sigHashes, prevOuts)
 
-			// Assert: only the default and the zero byte pass.
+			// Assert: only the default passes.
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
@@ -2071,6 +2072,119 @@ func TestSignPsbtEcdsaEffectiveKey(t *testing.T) {
 				)
 				require.Empty(t, second.SignedInputs)
 				require.Equal(t, signed, packet)
+			})
+		}
+	}
+}
+
+// TestSignPsbtEcdsaSighash tests the sighash SignPsbt signs an ECDSA input
+// with. An input that sets none is signed with SIGHASH_ALL, the BIP 174
+// default, since the zero byte is non-standard for ECDSA; a set type is kept.
+// The input's own field is left as the caller set it, and the script engine
+// judges each signature under standard policy.
+func TestSignPsbtEcdsaSighash(t *testing.T) {
+	t.Parallel()
+
+	_, basePub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+	key := basePub.SerializeCompressed()
+
+	// The segwit and legacy signers add the sighash byte in different
+	// places, so one form of each is signed.
+	forms := []struct {
+		name     string
+		purpose  uint32
+		pkScript []byte
+		legacy   bool
+	}{{
+		name: "p2wpkh", purpose: 84,
+		pkScript: testScript(t, txscript.OP_0, address.Hash160(key)),
+	}, {
+		name: "p2pkh", purpose: 44,
+		pkScript: testScript(
+			t, txscript.OP_DUP, txscript.OP_HASH160,
+			address.Hash160(key), txscript.OP_EQUALVERIFY,
+			txscript.OP_CHECKSIG,
+		),
+		legacy: true,
+	}}
+
+	sighashes := []struct {
+		name  string
+		input txscript.SigHashType
+		want  txscript.SigHashType
+	}{{
+		name:  "unset",
+		input: txscript.SigHashDefault,
+		want:  txscript.SigHashAll,
+	}, {
+		name:  "none",
+		input: txscript.SigHashNone,
+		want:  txscript.SigHashNone,
+	}, {
+		name:  "all anyonecanpay",
+		input: txscript.SigHashAll | txscript.SigHashAnyOneCanPay,
+		want:  txscript.SigHashAll | txscript.SigHashAnyOneCanPay,
+	}}
+
+	for _, form := range forms {
+		for _, sh := range sighashes {
+			t.Run(form.name+" "+sh.name, func(t *testing.T) {
+				t.Parallel()
+
+				// Arrange: an owned input asking for the case's
+				// sighash.
+				packet := testEcdsaSignPacket(
+					t, form.pkScript, nil, nil,
+					form.purpose,
+				)
+				packet.Inputs[0].SighashType = sh.input
+
+				w, mocks := createUnlockedWalletWithMocks(t)
+				_, _ = expectVaultSigner(
+					t, mocks, waddrmgr.KeyScope{
+						Purpose: form.purpose, Coin: 1,
+					},
+					waddrmgr.DerivationPath{},
+				)
+
+				// Act: sign the packet.
+				params := &SignPsbtParams{Packet: packet}
+				result, err := w.SignPsbt(t.Context(), params)
+				require.NoError(t, err)
+
+				// Assert: the record ends in the wanted
+				// sighash, the input's field is unchanged, and
+				// the signature spends under standard policy.
+				require.Equal(
+					t, []uint32{0}, result.SignedInputs,
+				)
+				require.Equal(
+					t, sh.input,
+					packet.Inputs[0].SighashType,
+				)
+
+				records := packet.Inputs[0].PartialSigs
+				require.Len(t, records, 1)
+
+				sig := records[0].Signature
+				require.Equal(
+					t, byte(sh.want), sig[len(sig)-1],
+				)
+
+				var (
+					sigScript []byte
+					witness   wire.TxWitness
+				)
+
+				if form.legacy {
+					sigScript = testScript(t, sig, key)
+				} else {
+					witness = wire.TxWitness{sig, key}
+				}
+
+				requireInputSpends(
+					t, packet, 0, sigScript, witness,
+				)
 			})
 		}
 	}
