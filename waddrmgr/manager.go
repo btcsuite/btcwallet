@@ -406,6 +406,31 @@ type Manager struct {
 	// manager is already unlocked.  The hash is zeroed each lock.
 	privPassphraseSalt   [saltSize]byte
 	hashedPrivPassphrase [sha512.Size]byte
+
+	// watchAddrMtx guards watchAddrs.
+	watchAddrMtx sync.Mutex
+
+	// watchAddrs memoizes the address each persisted row decodes to in
+	// ForEachWatchAddress. Decoding a row costs public key derivation,
+	// which dominates a walk over a large wallet, and the chain syncer
+	// walks every watched address on each catch-up batch. Entries are only
+	// read for rows present in the walk's own snapshot. See watchAddrKey
+	// for why an entry cannot go stale.
+	watchAddrs map[watchAddrKey]address.Address
+}
+
+// watchAddrKey names a persisted address row in the watch address memo. The
+// row key is the hash of the address's script address, which leaves only the
+// address type open: P2PKH and P2WKH of one key share a script address. The
+// type comes from the schema of the row's account, falling back to the
+// scope's. A scope schema is written once, and callers never rewrite an
+// account slot once created (the KVDB import rejects an occupied one). So the
+// scope, account and row key together determine the address, even if another
+// account later rewrites the row under the same key.
+type watchAddrKey struct {
+	scope   KeyScope
+	account uint32
+	id      [sha256.Size]byte
 }
 
 // Ensure Manager exposes the address-store operations used by KVDB.
@@ -561,6 +586,11 @@ func (m *Manager) Close() {
 	// Remove clear text public master and crypto keys from memory.
 	m.cryptoKeyPub.Zero()
 	m.masterKeyPub.Zero()
+
+	// Release the watch address memo along with the keys that filled it.
+	m.watchAddrMtx.Lock()
+	m.watchAddrs = nil
+	m.watchAddrMtx.Unlock()
 
 	m.closed = true
 }
@@ -1091,7 +1121,18 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 
 		defaultScope := IsDefaultScope(scope)
 
-		return forEachActiveAddress(ns, &scope, func(row any) error {
+		// Rows of one branch share its key, so derive each branch key
+		// once per walk instead of once per row.
+		branchKeys := make(map[watchBranch]*hdkeychain.ExtendedKey)
+		defer func() {
+			for _, key := range branchKeys {
+				key.Zero()
+			}
+		}()
+
+		return forEachAddressRow(ns, &scope, func(key []byte,
+			row any) error {
+
 			// Unlike opening the view, advancing the address scan
 			// can stop before decoding and deriving the next row.
 			err := ctx.Err()
@@ -1108,22 +1149,96 @@ func (m *Manager) ForEachWatchAddress(ctx context.Context,
 				return nil
 			}
 
-			// Protect the key from Close during decoding. Release
-			// the root lock before invoking the callback so it can
-			// read manager metadata.
-			addr, err := func() (ManagedAddress, error) {
-				m.mtx.RLock()
-				defer m.mtx.RUnlock()
-
-				return scoped.rowInterfaceToManaged(ns, row)
-			}()
+			// The callback runs after watchAddr releases the root
+			// lock, so it can read manager metadata.
+			addr, err := m.watchAddr(ns, scoped, key, row, branchKeys)
 			if err != nil {
 				return err
 			}
 
-			return fn(addr.Address())
+			return fn(addr)
 		})
 	})
+}
+
+// watchAddr returns the address of the persisted row with the given key in
+// scoped's scope. It serves the address from the memo when an earlier walk
+// decoded the row, and otherwise decodes the row with scoped and memoizes it.
+//
+// This function MUST be called with scoped's lock held for writes.
+func (m *Manager) watchAddr(ns walletdb.ReadBucket, scoped *ScopedKeyManager,
+	key []byte, row any,
+	branchKeys map[watchBranch]*hdkeychain.ExtendedKey) (address.Address,
+	error) {
+
+	acctRow, ok := row.(interface{ addressAccount() uint32 })
+	if !ok {
+		str := fmt.Sprintf("unsupported address type %T", row)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
+
+	memoKey := watchAddrKey{
+		scope:   scoped.scope,
+		account: acctRow.addressAccount(),
+	}
+	copy(memoKey.id[:], key)
+
+	addr, ok := m.cachedWatchAddr(memoKey)
+	if ok {
+		return addr, nil
+	}
+
+	// Protect the key from Close during decoding.
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
+	chained, ok := row.(*dbChainAddressRow)
+	if ok {
+		var err error
+
+		addr, err = scoped.watchChainAddress(ns, chained, branchKeys)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		managed, err := scoped.rowInterfaceToManaged(ns, row)
+		if err != nil {
+			return nil, err
+		}
+
+		addr = managed.Address()
+	}
+
+	// Close drops the memo under the write lock. Don't refill it from a
+	// walk that was already running.
+	if !m.closed {
+		m.cacheWatchAddr(memoKey, addr)
+	}
+
+	return addr, nil
+}
+
+// cachedWatchAddr returns the memoized address of the given row, if an
+// earlier ForEachWatchAddress walk decoded it.
+func (m *Manager) cachedWatchAddr(key watchAddrKey) (address.Address, bool) {
+	m.watchAddrMtx.Lock()
+	defer m.watchAddrMtx.Unlock()
+
+	addr, ok := m.watchAddrs[key]
+
+	return addr, ok
+}
+
+// cacheWatchAddr memoizes the address decoded from the given row.
+func (m *Manager) cacheWatchAddr(key watchAddrKey, addr address.Address) {
+	m.watchAddrMtx.Lock()
+	defer m.watchAddrMtx.Unlock()
+
+	if m.watchAddrs == nil {
+		m.watchAddrs = make(map[watchAddrKey]address.Address)
+	}
+
+	m.watchAddrs[key] = addr
 }
 
 // ForEachAccountAddress calls the given function with each address of

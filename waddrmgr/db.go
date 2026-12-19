@@ -133,6 +133,12 @@ type dbAddressRow struct {
 	rawData    []byte // Varies based on address type field.
 }
 
+// addressAccount returns the account the address row belongs to. Every address
+// row type embeds dbAddressRow, so each one has this method.
+func (r *dbAddressRow) addressAccount() uint32 {
+	return r.account
+}
+
 // dbChainAddressRow houses additional information stored about a chained
 // address in the database.
 type dbChainAddressRow struct {
@@ -2026,6 +2032,18 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 	fn func(rowInterface interface{}) error) error {
 
+	return forEachAddressRow(ns, scope, func(_ []byte, row any) error {
+		return fn(row)
+	})
+}
+
+// forEachAddressRow calls the given function with the key and decoded row of
+// each address stored in the scope, breaking early on error. The key is the
+// address ID: the hash of the address's script address. It is only valid until
+// fn returns.
+func forEachAddressRow(ns walletdb.ReadBucket, scope *KeyScope,
+	fn func(key []byte, row any) error) error {
+
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
 		return err
@@ -2052,7 +2070,7 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 			return err
 		}
 
-		return fn(addrRow)
+		return fn(k, addrRow)
 	})
 	if err != nil {
 		return maybeConvertDbError(err)

@@ -269,34 +269,40 @@ func emptyDB(t *testing.T) (tearDownFunc func(), db walletdb.DB) {
 // and race under -race, despite each test only reading from its own view. The
 // value being identical is what makes this safe -- derived addresses and the
 // expected constants below are unchanged.
-func testRootKey(t *testing.T) *hdkeychain.ExtendedKey {
-	t.Helper()
+func testRootKey(tb testing.TB) *hdkeychain.ExtendedKey {
+	tb.Helper()
 
 	rootKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	return rootKey
 }
 
 // setupManager creates a new address manager and returns a teardown function
 // that should be invoked to ensure it is closed and removed upon completion.
-func setupManager(t *testing.T) (tearDownFunc func(), db walletdb.DB, mgr *Manager) {
+func setupManager(tb testing.TB) (func(), walletdb.DB, *Manager) {
+	tb.Helper()
+
 	// Create a new manager in a temp directory.
-	dirName := t.TempDir()
+	dirName := tb.TempDir()
 
 	dbPath := filepath.Join(dirName, "mgrtest.db")
 	db, err := walletdb.Create("bdb", dbPath, true, defaultDBTimeout, false)
 	if err != nil {
 		_ = os.RemoveAll(dirName)
-		t.Fatalf("createDbNamespace: unexpected error: %v", err)
+
+		tb.Fatalf("createDbNamespace: unexpected error: %v", err)
 	}
+
+	var mgr *Manager
+
 	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
 		if err != nil {
 			return err
 		}
 		err = Create(
-			ns, testRootKey(t), pubPassphrase, privPassphrase,
+			ns, testRootKey(tb), pubPassphrase, privPassphrase,
 			&chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
 		if err != nil {
@@ -307,12 +313,16 @@ func setupManager(t *testing.T) (tearDownFunc func(), db walletdb.DB, mgr *Manag
 	})
 	if err != nil {
 		db.Close()
+
 		_ = os.RemoveAll(dirName)
-		t.Fatalf("Failed to create Manager: %v", err)
+
+		tb.Fatalf("Failed to create Manager: %v", err)
 	}
-	tearDownFunc = func() {
+
+	tearDownFunc := func() {
 		mgr.Close()
 		db.Close()
 	}
+
 	return tearDownFunc, db, mgr
 }
