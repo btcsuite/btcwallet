@@ -1,0 +1,10 @@
+name = "formal"
+defaultTargets = ["Formal", "wallet-oracle"]
+
+[[lean_lib]]
+name = "Formal"
+
+[[lean_exe]]
+name = "wallet-oracle"
+root = "WalletOracle"
+srcDir = "scripts"
