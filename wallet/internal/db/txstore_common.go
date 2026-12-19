@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 )
 
 var (
@@ -707,8 +708,10 @@ func buildTxDetailsFromBases(bases []TxDetailBase, msgTxs []*wire.MsgTx,
 	return details, nil
 }
 
-// validateCreateTxParams enforces the CreateTx invariants shared by both SQL
-// backends after serializeMsgTx has already verified that params.Tx is non-nil.
+// validateCreateTxParams enforces the CreateTx invariants shared by every
+// backend after serializeMsgTx has already verified that params.Tx is non-nil.
+// It includes the output amount bounds, so direct and batch writes reject an
+// out-of-range output before any tx effect is written.
 func validateCreateTxParams(params CreateTxParams) error {
 	isCoinbase := blockchain.IsCoinBaseTx(params.Tx)
 
@@ -731,6 +734,15 @@ func validateCreateTxParams(params CreateTxParams) error {
 	if len(params.CreditCandidates) > 0 {
 		return fmt.Errorf("%w: unresolved credit candidates",
 			ErrInvalidParam)
+	}
+
+	// Stored credits take their amounts from these outputs, so each value and
+	// their total must stay in 0..MaxSatoshi. Coinbase outputs are checked
+	// too, so this runs before the coinbase return below.
+	_, err = txauthor.CheckOutputsAmount(params.Tx.TxOut)
+	if err != nil {
+		return fmt.Errorf("%w: tx %v outputs: %w", ErrInvalidParam,
+			params.Tx.TxHash(), err)
 	}
 
 	// Coinbase transactions only enter wallet history once a block already

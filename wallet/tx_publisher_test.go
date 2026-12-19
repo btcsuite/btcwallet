@@ -8,12 +8,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -22,6 +24,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -2259,46 +2262,105 @@ func TestBroadcastReorgPublishFailureRetainsSpend(t *testing.T) {
 }
 
 // TestBroadcastRecordingFailureStopsSubmission verifies a failed pre-send write
-// cannot submit a wallet-relevant transaction without its durable input facts.
+// cannot submit a wallet-relevant transaction without its durable input facts,
+// and reports when an earlier attempt still claims the inputs.
 func TestBroadcastRecordingFailureStopsSubmission(t *testing.T) {
 	t.Parallel()
 
-	// Arrange: Ownership resolves normally, but the ordinary Store write fails.
-	// Strict mocks contain no watch or send expectation after that failure.
-	w, mocks := createStartedWalletWithMocks(t)
-	addr := mustNewStandalonePubKeyAddr(t)
-	script, err := txscript.PayToAddrScript(addr)
-	require.NoError(t, err)
+	invalidErr := fmt.Errorf("%w: output amount", db.ErrInvalidParam)
 
-	tx := wire.NewMsgTx(wire.TxVersion)
-	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{1}}, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(10_000, script))
-	mocks.chain.On("TestMempoolAccept", mock.Anything, float64(0)).
-		Return(
-			[]*btcjson.TestMempoolAcceptResult{
-				{
-					Allowed: true,
-				},
-			}, nil,
-		).Once()
-	mocks.store.On(
-		"ResolveOwnedAddresses", mock.Anything,
-		matchResolveOwnedAddressesQuery(w.id, script),
-	).Return(ownedAddrsResult(script), nil).Once()
-	mocks.store.On(
-		"CreateTx", mock.Anything,
-		matchCreateTxParams(
-			w.id, tx, testTxLabel,
-			map[uint32]address.Address{0: addr},
-		),
-	).Return(errDummy).Once()
+	tests := []struct {
+		name         string
+		createErr    error
+		existing     *db.TxInfo
+		lookupErr    error
+		wantErrs     []error
+		wantRetained bool
+	}{
+		{
+			name:      "new attempt returns write error",
+			createErr: errDummy,
+			lookupErr: db.ErrTxNotFound,
+			wantErrs:  []error{errDummy},
+		},
+		{
+			// An older version may have recorded a tx that admission
+			// now refuses; its input claims are still active.
+			name:      "earlier active attempt reports retention",
+			createErr: invalidErr,
+			existing: &db.TxInfo{
+				Status: db.TxStatusPublished,
+			},
+			wantErrs:     []error{db.ErrInvalidParam},
+			wantRetained: true,
+		},
+		{
+			name:      "lookup failure joins both causes",
+			createErr: errDummy,
+			lookupErr: errRpc,
+			wantErrs:  []error{errDummy, errRpc},
+		},
+	}
 
-	// Act: Publish through the public admitted request path.
-	err = w.Broadcast(t.Context(), tx, testTxLabel)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	// Assert: The database cause reaches the caller before backend submission;
-	// fixture cleanup verifies every required mock call exactly once.
-	require.ErrorIs(t, err, errDummy)
+			// Arrange: Ownership resolves normally, but the ordinary
+			// Store write fails. Strict mocks contain no watch or send
+			// expectation after that failure.
+			w, mocks := createStartedWalletWithMocks(t)
+			addr := mustNewStandalonePubKeyAddr(t)
+			script, err := txscript.PayToAddrScript(addr)
+			require.NoError(t, err)
+
+			tx := wire.NewMsgTx(wire.TxVersion)
+			tx.AddTxIn(wire.NewTxIn(
+				&wire.OutPoint{Hash: chainhash.Hash{1}}, nil, nil,
+			))
+			tx.AddTxOut(wire.NewTxOut(10_000, script))
+			mocks.chain.On("TestMempoolAccept", mock.Anything, float64(0)).
+				Return(
+					[]*btcjson.TestMempoolAcceptResult{
+						{
+							Allowed: true,
+						},
+					}, nil,
+				).Once()
+			mocks.store.On(
+				"ResolveOwnedAddresses", mock.Anything,
+				matchResolveOwnedAddressesQuery(w.id, script),
+			).Return(ownedAddrsResult(script), nil).Once()
+			mocks.store.On(
+				"CreateTx", mock.Anything,
+				matchCreateTxParams(
+					w.id, tx, testTxLabel,
+					map[uint32]address.Address{0: addr},
+				),
+			).Return(tc.createErr).Once()
+			mocks.store.On("GetTx", mock.Anything, db.GetTxQuery{
+				WalletID: w.id,
+				Txid:     tx.TxHash(),
+			}).Return(tc.existing, tc.lookupErr).Once()
+
+			// Act: Publish through the public admitted request path.
+			err = w.Broadcast(t.Context(), tx, testTxLabel)
+
+			// Assert: The database cause reaches the caller before
+			// backend submission, marked retained only while an earlier
+			// attempt is active; fixture cleanup verifies every required
+			// mock call exactly once.
+			for _, wantErr := range tc.wantErrs {
+				require.ErrorIs(t, err, wantErr)
+			}
+
+			if tc.wantRetained {
+				require.ErrorIs(t, err, ErrTxRetained)
+			} else {
+				require.NotErrorIs(t, err, ErrTxRetained)
+			}
+		})
+	}
 }
 
 // TestBroadcastDelayedReplyKeepsSyncerCandidate verifies a held send reply
@@ -2503,6 +2565,80 @@ func TestBroadcastNeutrinoCancellationRetainsCandidates(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.True(t, credit.HasConflictingTx)
+	}
+}
+
+// TestBroadcastRejectsInvalidOutputAmounts verifies that publication cannot
+// record or send a wallet-relevant tx whose outputs leave the money range when
+// the backend has no mempool precheck to refuse it first.
+func TestBroadcastRejectsInvalidOutputAmounts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		values  []int64
+		wantErr error
+	}{
+		{
+			name:    "output above maximum rejected",
+			values:  []int64{btcutil.MaxSatoshi + 1},
+			wantErr: txauthor.ErrOutputValueExceedsMax,
+		},
+		{
+			name:    "output total above maximum rejected",
+			values:  []int64{btcutil.MaxSatoshi, 1},
+			wantErr: txauthor.ErrOutputTotalExceedsMax,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Neutrino cannot preflight the tx, and every output
+			// pays a wallet script so publication would record credits.
+			client := createTestChain(t)
+			w := createSQLiteWallet(t, client)
+			script, _, _ := storeFundingCredits(t, w)
+
+			tx := wire.NewMsgTx(wire.TxVersion)
+			tx.AddTxIn(wire.NewTxIn(
+				&wire.OutPoint{Hash: chainhash.Hash{9}}, nil, nil,
+			))
+
+			for _, value := range tc.values {
+				tx.AddTxOut(wire.NewTxOut(value, script))
+			}
+
+			client.On("BackEnd").Unset()
+			client.On("BackEnd").Return("neutrino").Maybe()
+			client.On("TestMempoolAccept", mock.Anything, float64(0)).
+				Return(nil, chain.ErrUnimplemented).Once()
+			client.On("SendRawTransaction", mock.Anything, false).
+				Return((*chainhash.Hash)(nil), nil).Maybe()
+
+			// Act: Publish through the public request path.
+			err := w.Broadcast(t.Context(), tx, testTxLabel)
+
+			// Assert: Admission refuses the write, so nothing is retained
+			// or sent.
+			require.ErrorIs(t, err, db.ErrInvalidParam)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotErrorIs(t, err, ErrTxRetained)
+			client.AssertNotCalled(
+				t, "SendRawTransaction", mock.Anything, mock.Anything,
+			)
+
+			_, err = w.store.GetTx(t.Context(), db.GetTxQuery{
+				WalletID: w.id, Txid: tx.TxHash(),
+			})
+			require.ErrorIs(t, err, db.ErrTxNotFound)
+
+			_, err = w.store.GetUtxo(t.Context(), db.GetUtxoQuery{
+				WalletID: w.id, OutPoint: wire.OutPoint{Hash: tx.TxHash()},
+			})
+			require.ErrorIs(t, err, db.ErrUtxoNotFound)
+		})
 	}
 }
 
