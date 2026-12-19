@@ -112,6 +112,71 @@ and one diagnostic sample for large-node. The
 [listing schedule](#listaddresses-collection) gives the call counts and
 run order.
 
+## Full write collection
+
+Reproducing the published write reports requires a worktree checked out at their
+exact measured revision (`54b2a026a2b095fdd3341e198422141b2949be29`, collected
+on `master` revision `d47a89b96bcabef60de787258c1a4aa84331cb8e`) against an
+isolated Docker fixture volume (`btcwallet-write-bench-d47a89b96`), keeping
+saved snapshots read-only across private restorations. The kvdb snapshots
+(`lnd-wallet/v2/kvdb`) were reused from the prebuilt `v1` archive
+(`lnd-wallet-v2-kvdb.tar.gz`), while the SQLite (`3a8d0188...`) and PostgreSQL
+(`882c8bcb...`) snapshots were seeded once at that measured revision because
+migration `000010_drop_outputs_to_watch` changed both SQL schema keys beyond the
+published `v1` SQL archives. Verify that `HEAD` equals the exact measured
+revision and that the checkout's SQLite and PostgreSQL schema keys match the
+saved snapshot directories before launching (to seed missing SQL snapshots or
+avoid regenerating existing ones):
+
+```sh
+(
+  set -e
+  test "$(git rev-parse HEAD)" = "54b2a026a2b095fdd3341e198422141b2949be29"
+  sqlite_key=$(cat wallet/internal/sql/sqlite/bootstrap/*.sql \
+    wallet/internal/sql/sqlite/migrations/*.sql \
+    | shasum -a 256 | cut -d ' ' -f 1)
+  pg_key=$(cat wallet/internal/sql/pg/bootstrap/*.sql \
+    wallet/internal/sql/pg/migrations/*.sql \
+    | shasum -a 256 | cut -d ' ' -f 1)
+  vol="${BENCH_FIXTURE_VOLUME:-btcwallet-write-bench-d47a89b96}"
+  docker run --rm -v "$vol:/fixtures:ro" alpine sh -ec \
+    "test -f '/fixtures/lnd-wallet/v1/$sqlite_key/sqlite/small-node.db' && \
+     test -f '/fixtures/lnd-wallet/v1/$pg_key/postgres/small-node.db'"
+)
+```
+
+- **Small-node and medium-node (`db=all`):** `db=all` automatically expands to
+  all eight four-backend rotations (`LKPS KPSL PSLK SLKP PKLS KLSP LSPK SPKL`)
+  for the nine legacy-matched APIs, and all six three-backend permutations
+  (`KPS PSK SKP KSP SPK PKS`) for `allocate-next-key` and
+  `delete-unconfirmed-tx`.
+- **Large-node (scalar backend invocations):** Because `db=all` always expands
+  to 8 or 6 passes regardless of case, `large-node` runs explicit scalar
+  `db=<backend>` invocations across the four-pass prefix (`LKPS KPSL PSLK SLKP`,
+  16 runs per legacy-matched API) or three-pass prefix (`KPS PSK SKP`, 9 runs
+  for maintained-only APIs), placing each backend in every position once:
+
+```sh
+for round in "legacy kvdb postgres sqlite" "kvdb postgres sqlite legacy" \
+             "postgres sqlite legacy kvdb" "sqlite legacy kvdb postgres"; do
+  for backend in $round; do
+    BENCH_FIXTURE_VOLUME=btcwallet-write-bench-d47a89b96 \
+      make bench method=broadcast db="$backend" case=large-node duration=20x
+  done
+done
+```
+
+- **Sampling counts:** Reset-free `label-tx` uses the default `3s` target.
+  All ten callback-bearing write APIs (`broadcast`, `new-address`,
+  `allocate-next-key`, `lease-output`, `release-output`, `create-transaction`,
+  `fund-psbt`, `delete-unconfirmed-tx`, `new-account`, `import-account`) run
+  with fixed `duration=20x` across all backends (1 untimed warmup plus 20
+  measured calls per sample) so untimed `fsync` resets and KVDB account scans
+  stay bounded near baseline.
+- **Run manifest verification:** Each invocation records wall-clock start/end
+  and elapsed seconds, rotation order, actual `N`, printed `HEAD` SHA, and
+  pre/post fixture volume checksums before aggregating unrounded medians.
+
 ## Run and repeat
 
 Run from the repository root with Docker available, including its socket for
@@ -129,10 +194,15 @@ BENCH_PACKAGE=./wallet BENCH_CASE='^$' \
   make bench method=compile-only db=kvdb case=smoke
 ```
 
-Installed consumers can use `list-unspent`, `get-utxo`, `list-addresses`,
+Installed read consumers can use `list-unspent`, `get-utxo`, `list-addresses`,
 `get-address-info`, `get-tx`, `list-txns`, `get-account` or `list-accounts`.
-Select `db=legacy|kvdb|sqlite|postgres`. Explicit inputs take precedence and
-select one leaf; collection shortcuts require an installed method selector.
+Installed write consumers can use `broadcast`, `new-address`,
+`allocate-next-key`, `lease-output`, `release-output`, `create-transaction`,
+`fund-psbt`, `label-tx`, `delete-unconfirmed-tx`, `new-account` or
+`import-account`. Select `db=legacy|kvdb|sqlite|postgres` (`allocate-next-key`
+and `delete-unconfirmed-tx` reject `db=legacy`). Explicit inputs take
+precedence and select one leaf; collection shortcuts require an installed
+method selector.
 
 Use one affected backend and the default `smoke` case during development.
 Complete review and obtain run approval before full preparation or measurement.

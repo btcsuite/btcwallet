@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -655,4 +656,89 @@ func TestSyncBenchmarkUniqueHitBlocks(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestNodeBenchmarkWorkloadSyncedTip verifies that SyncedTip matches the final
+// confirmed block tip produced by Batch on the shared smoke workload.
+func TestNodeBenchmarkWorkloadSyncedTip(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: prepare deterministic dummy P2TR scripts covering the ordinary
+	// address count of the smoke workload and generate its transaction batch.
+	workload := NodeBenchmarkCases()[3]
+	scripts := make([][]byte, workload.NumAddresses)
+
+	externalScript := NodeBenchmarkExternalScript(t)
+	for i := range scripts {
+		scripts[i] = externalScript
+	}
+
+	batch := workload.Batch(1, scripts)
+	require.NotNil(t, batch.SyncedTo)
+
+	// Act: compute the tip height and block hash directly from the workload
+	// counters without consulting the generated batch from Arrange.
+	gotHash, gotHeight := workload.SyncedTip()
+
+	// Assert: SyncedTip matches the final confirmed block height and hash from
+	// Batch without building the full transaction slice.
+	require.Equal(t, int32(batch.SyncedTo.Height), gotHeight)
+	require.Equal(t, batch.SyncedTo.Hash, gotHash)
+}
+
+// TestNodeBenchmarkChainBlockHashes verifies that NodeBenchmarkChain serves
+// deterministic reference block hashes across inclusive height ranges up to tip
+// and omits heights past tip.
+func TestNodeBenchmarkChainBlockHashes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: build NodeBenchmarkChain for the smoke workload and fetch its
+	// expected final confirmed tip hash and height.
+	workload := NodeBenchmarkCases()[3]
+	chain := NewNodeBenchmarkChain(workload)
+	tipHash, tipHeight := workload.SyncedTip()
+
+	// Act: request a block hash range spanning across the chain tip height.
+	hashes, err := chain.GetBlockHashes(
+		int64(tipHeight-1), int64(tipHeight+5),
+	)
+
+	// Assert: only confirmed heights up to tip are returned, ending at tipHash.
+	require.NoError(t, err)
+	require.Len(t, hashes, 2)
+	require.Equal(
+		t, lndReferenceBlockHash(uint32(tipHeight-1)), hashes[0],
+	)
+	require.Equal(t, tipHash, hashes[1])
+}
+
+// TestNodeBenchmarkImportAccountKeyDistinct verifies that consecutive
+// NodeBenchmarkImportAccountKey calls derive distinct neutered regtest BIP84
+// keys configured with WitnessPubKey.
+func TestNodeBenchmarkImportAccountKeyDistinct(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: select two distinct account derivation indexes for import-key
+	// comparison under regtest parameters.
+	const (
+		firstIndex  = 0
+		secondIndex = 1
+	)
+
+	// Act: derive two import keys by varying only the seed index while
+	// holding the regtest BIP84 derivation path constant so each key stays
+	// distinct across ImportAccount iterations.
+	key0, fp0, addrType0 := NodeBenchmarkImportAccountKey(t, firstIndex)
+	key1, fp1, addrType1 := NodeBenchmarkImportAccountKey(t, secondIndex)
+
+	// Assert: both keys are neutered regtest BIP84 keys with distinct
+	// serialized XPubs and fingerprints.
+	require.False(t, key0.IsPrivate())
+	require.False(t, key1.IsPrivate())
+	require.True(t, key0.IsForNet(&chaincfg.RegressionNetParams))
+	require.True(t, key1.IsForNet(&chaincfg.RegressionNetParams))
+	require.Equal(t, waddrmgr.WitnessPubKey, addrType0)
+	require.Equal(t, waddrmgr.WitnessPubKey, addrType1)
+	require.NotEqual(t, key0.String(), key1.String())
+	require.NotEqual(t, fp0, fp1)
 }

@@ -105,16 +105,16 @@ func writeBenchmarkHeap(tb testing.TB, path string) {
 	require.NoError(tb, pprof.WriteHeapProfile(file))
 }
 
-// BenchmarkRead measures a prepared native read after one untimed first call.
-// The first b.Loop resets time and allocations; loop exit stops timing. Finish
-// diagnostics here so neither fixture preparation nor shutdown enters profiles.
-func BenchmarkRead(b *testing.B, read func() error) {
+// benchmarkLoop primes one untimed call before measuring repeated calls under
+// b.Loop. Reset time and allocations are handled by b.Loop on entry, and
+// profiles conclude before benchmark teardown begins.
+func benchmarkLoop(b *testing.B, opName string, op func() error) {
 	b.Helper()
 
 	// Prime the selected request on the measured Wallet before diagnostics.
-	err := read()
+	err := op()
 	if err != nil {
-		b.Fatalf("prepare read: %v", err)
+		b.Fatalf("prepare %s: %v", opName, err)
 	}
 
 	finishProfile := StartBenchmarkProfile(b)
@@ -123,11 +123,106 @@ func BenchmarkRead(b *testing.B, read func() error) {
 	// Measure completed calls, including normal database I/O, and stop on
 	// operation errors without inspecting results or validating the fixture.
 	for b.Loop() {
-		err := read()
+		err := op()
 		if err != nil {
-			b.Fatalf("read: %v", err)
+			b.Fatalf("%s: %v", opName, err)
 		}
 	}
 
 	finishProfile()
+}
+
+// BenchmarkRead measures a prepared native read after one untimed first call.
+// The first b.Loop resets time and allocations; loop exit stops timing. Finish
+// diagnostics here so neither fixture preparation nor shutdown enters profiles.
+func BenchmarkRead(b *testing.B, read func() error) {
+	b.Helper()
+
+	benchmarkLoop(b, "read", read)
+}
+
+// WriteBenchmarkOps pairs a timed write callback with optional untimed setup
+// and reset callbacks invoked before and after each measured iteration.
+type WriteBenchmarkOps struct {
+	// Prepare runs outside measurement before each timed Write call when set.
+	Prepare func() error
+
+	// Write executes the native write operation under measurement.
+	Write func() error
+
+	// Reset runs outside measurement after each timed Write call when set.
+	Reset func() error
+}
+
+// runBenchmarkWriteCycle executes one Prepare -> Write -> Reset cycle, enabling
+// the benchmark timer only around Write when timed is true.
+func runBenchmarkWriteCycle(b *testing.B, ops WriteBenchmarkOps, timed bool) {
+	b.Helper()
+
+	// Prepare establishes the identical iteration precondition outside
+	// measurement for both the untimed warmup cycle and measured cycles.
+	if ops.Prepare != nil {
+		err := ops.Prepare()
+		if err != nil {
+			b.Fatalf("prepare write: %v", err)
+		}
+	}
+
+	// Timer transitions bracket only the measured Write call so warmup,
+	// setup, and fixture resets never leak into write latency metrics.
+	if timed {
+		b.StartTimer()
+	}
+
+	err := ops.Write()
+
+	if timed {
+		b.StopTimer()
+	}
+
+	if err != nil {
+		b.Fatalf("write: %v", err)
+	}
+
+	// Reset runs outside measurement after each successful write to restore
+	// steady-state preconditions before the next cycle begins.
+	if ops.Reset != nil {
+		err := ops.Reset()
+		if err != nil {
+			b.Fatalf("reset write: %v", err)
+		}
+	}
+}
+
+// BenchmarkWrite measures a write workload while keeping setup, warmup, and
+// optional Prepare/Reset callbacks out of timing. Reset-free workloads reuse
+// benchmarkLoop directly; callback-bearing workloads reject profiling because
+// StartBenchmarkProfile spans the whole loop and ignores b.StopTimer.
+func BenchmarkWrite(b *testing.B, ops WriteBenchmarkOps) {
+	b.Helper()
+
+	if ops.Prepare == nil && ops.Reset == nil {
+		benchmarkLoop(b, "write", ops.Write)
+		return
+	}
+
+	// Process-wide CPU profiles and heap deltas cannot pause during untimed
+	// Prepare/Reset callbacks, so reject profiling when callbacks are present.
+	if os.Getenv("BTCWALLET_BENCH_PROFILE") != "" {
+		b.Fatal("write benchmark profiling requires nil Prepare and " +
+			"Reset callbacks")
+	}
+
+	b.StopTimer()
+
+	// Run one untimed warmup cycle so caches and resets settle before timing.
+	runBenchmarkWriteCycle(b, ops, false)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	// Measure only ops.Write inside the stopped loop so callbacks are untimed.
+	for range b.N {
+		runBenchmarkWriteCycle(b, ops, true)
+	}
 }
