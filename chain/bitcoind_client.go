@@ -753,6 +753,15 @@ func (c *BitcoindClient) ntfnHandler() {
 			c.bestBlockMtx.RLock()
 			bestBlock := c.bestBlock
 			c.bestBlockMtx.RUnlock()
+
+			// The connection delivers the tip itself after a ZMQ
+			// reconnect, so the same block can arrive twice. The
+			// second copy changes nothing, and passing it to reorg
+			// would disconnect and connect our best block again.
+			if newBlock.BlockHash() == bestBlock.Hash {
+				continue
+			}
+
 			if newBlock.Header.PrevBlock == bestBlock.Hash {
 				newBlockHeight := bestBlock.Height + 1
 				_ = c.filterBlock(newBlock, newBlockHeight, true)

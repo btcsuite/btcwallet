@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,9 @@ const (
 	// chain client. They match the static rpcauth entry below.
 	bitcoindRPCUser = "weks"
 	bitcoindRPCPass = "weks"
+
+	// zmqTCPScheme prefixes the ZMQ endpoints bitcoind publishes on.
+	zmqTCPScheme = "tcp://"
 
 	// bitcoindLogFilePerm protects daemon stdout/stderr logs written by the
 	// harness.
@@ -96,6 +100,10 @@ type BitcoindBackend struct {
 	// noBlockFilterIndex disables the compact filter index, so wallets must
 	// fall back to full block scans.
 	noBlockFilterIndex bool
+
+	// noZMQ starts the daemon without its ZMQ publishers, so nothing it
+	// connects is announced to chain clients.
+	noZMQ bool
 }
 
 // NewBitcoindBackend creates a new BitcoindBackend.
@@ -121,8 +129,8 @@ func NewBitcoindBackend(t *testing.T, logDir string) *BitcoindBackend {
 	rpcPort := port.NextAvailablePort()
 	p2pPort := port.NextAvailablePort()
 
-	zmqBlockHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqBlockPort)
-	zmqTxHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqTxPort)
+	zmqBlockHost := fmt.Sprintf("%s127.0.0.1:%d", zmqTCPScheme, zmqBlockPort)
+	zmqTxHost := fmt.Sprintf("%s127.0.0.1:%d", zmqTCPScheme, zmqTxPort)
 
 	return &BitcoindBackend{
 		binary:       bitcoindBinary,
@@ -166,6 +174,20 @@ func (b *BitcoindBackend) indexArgs() []string {
 	}
 
 	return args
+}
+
+// zmqArgs returns the flags for the daemon's ZMQ publishers (blocks + txs),
+// which give chain clients low-latency chain updates, or none when the daemon
+// is to run without them.
+func (b *BitcoindBackend) zmqArgs() []string {
+	if b.noZMQ {
+		return nil
+	}
+
+	return []string{
+		"-zmqpubrawblock=" + b.zmqBlockHost,
+		"-zmqpubrawtx=" + b.zmqTxHost,
+	}
 }
 
 // Start launches the backend daemon without Core wallet resources.
@@ -218,10 +240,6 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		fmt.Sprintf("-rpcport=%d", b.rpcPort),
 		fmt.Sprintf("-port=%d", b.p2pPort),
 
-		// Use ZMQ notifications (blocks + txs) for low-latency chain updates.
-		"-zmqpubrawblock=" + b.zmqBlockHost,
-		"-zmqpubrawtx=" + b.zmqTxHost,
-
 		// Reduce resource usage for test environments.
 		//
 		// NOTE: bitcoind performs a file descriptor sanity check on startup.
@@ -231,6 +249,7 @@ func (b *BitcoindBackend) start(disableWallet bool) error {
 		fmt.Sprintf("-maxmempool=%d", bitcoindMaxMempoolMB),
 	}
 
+	args = append(args, b.zmqArgs()...)
 	args = append(args, b.indexArgs()...)
 
 	cmdCtx, cmdCancel := context.WithCancel(context.Background())
@@ -468,8 +487,67 @@ func (b *BitcoindBackend) ConnectMiner(minerAddr string) error {
 func (b *BitcoindBackend) NewChainClient(ctx context.Context) (chain.Interface,
 	func(), error) {
 
+	return b.newChainClient(
+		ctx, b.rpcHost(), b.zmqBlockHost, b.zmqTxHost,
+	)
+}
+
+// rpcHost returns the address of the daemon's RPC server.
+func (b *BitcoindBackend) rpcHost() string {
+	return fmt.Sprintf("127.0.0.1:%d", b.rpcPort)
+}
+
+// linkTargets returns the daemon's RPC server and its block and transaction
+// ZMQ publishers.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (b *BitcoindBackend) linkTargets() []string {
+	return []string{
+		b.rpcHost(), strings.TrimPrefix(b.zmqBlockHost, zmqTCPScheme),
+		strings.TrimPrefix(b.zmqTxHost, zmqTCPScheme),
+	}
+}
+
+// newLinkedChainClient creates a chain client that reaches the daemon's RPC
+// server and both ZMQ publishers through links.
+//
+// NOTE: This is part of the linkedBackend interface.
+func (b *BitcoindBackend) newLinkedChainClient(ctx context.Context,
+	links []string) (*linkedChainClient, error) {
+
+	client, cleanup, err := b.newChainClient(
+		ctx, links[0], zmqTCPScheme+links[1], zmqTCPScheme+links[2],
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The tip probe talks to the daemon directly, so it works while the
+	// links are cut.
+	probe, err := rpcclient.New(b.rpcConfig(), nil)
+	if err != nil {
+		cleanup()
+
+		return nil, fmt.Errorf("create bitcoind tip probe: %w", err)
+	}
+
+	return &linkedChainClient{
+		client:    client,
+		sourceTip: probe.GetBestBlockHash,
+		cleanup: func() {
+			probe.Shutdown()
+			probe.WaitForShutdown()
+			cleanup()
+		},
+	}, nil
+}
+
+// newChainClient creates and starts a chain client that uses the given RPC
+// and ZMQ endpoints, which are the daemon's own or links to them.
+func (b *BitcoindBackend) newChainClient(ctx context.Context, host,
+	zmqBlockHost, zmqTxHost string) (chain.Interface, func(), error) {
+
 	// Create a fresh chain connection for each subtest.
-	host := fmt.Sprintf("127.0.0.1:%d", b.rpcPort)
 	cfg := &chain.BitcoindConfig{
 		ChainParams: harnessNetParams,
 		Host:        host,
@@ -486,8 +564,8 @@ func (b *BitcoindBackend) NewChainClient(ctx context.Context) (chain.Interface,
 		// ZMQ endpoints are passed in the same block/tx order used by the
 		// daemon startup flags above.
 		ZMQConfig: &chain.ZMQConfig{
-			ZMQBlockHost:           b.zmqBlockHost,
-			ZMQTxHost:              b.zmqTxHost,
+			ZMQBlockHost:           zmqBlockHost,
+			ZMQTxHost:              zmqTxHost,
 			ZMQReadDeadline:        bitcoindZMQReadDeadline,
 			MempoolPollingInterval: bitcoindMempoolPollingInterval,
 		},
@@ -540,4 +618,7 @@ func (b *BitcoindBackend) LogDir() string {
 	return b.logDir
 }
 
-var _ ChainBackend = (*BitcoindBackend)(nil)
+var (
+	_ ChainBackend  = (*BitcoindBackend)(nil)
+	_ linkedBackend = (*BitcoindBackend)(nil)
+)

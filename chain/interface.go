@@ -103,7 +103,10 @@ type Interface interface {
 	// re-registered. Overflowing BlockEvents closes both delivery channels
 	// and ends the subscription with [ErrEventSubscriptionBufferFull],
 	// whereas a full MempoolTxns buffer drops incoming mempool txns without
-	// retiring the subscription. Check [EventSubscription.Err] after
+	// retiring the subscription. After a backend reconnect the client
+	// delivers the backend's tip, which can repeat or precede a block
+	// already delivered; see [EventSubscription.BlockEvents]. Check
+	// [EventSubscription.Err] after
 	// [EventSubscription.Done] closes (Cancel and ctx cancellation report
 	// the context error; source shutdown reports nil), and call
 	// [EventSubscription.Cancel] or cancel ctx when finished.
