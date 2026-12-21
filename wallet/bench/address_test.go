@@ -114,3 +114,81 @@ func runListAddressesBenchmark(b *testing.B, includeDetails bool) {
 		},
 	)
 }
+
+// BenchmarkNewAddress measures NewAddress derivation on one native SQL backend
+// with untimed derived-branch resets between iterations.
+func BenchmarkNewAddress(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, fixture *sqlBenchmarkFixture,
+			w *wallet.Wallet, _ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			// Seeded BIP84 external addresses are all backed by UTXOs, so each
+			// timed NewAddress call takes the derived-address allocation path;
+			// resetting the branch outside timing keeps every run identical.
+			branch := fixture.captureDerivedBranch(
+				b, w.ID(), waddrmgr.KeyScopeBIP0084,
+				waddrmgr.DefaultAccountNum, false,
+			)
+			selector := wallet.NewAccountSelectorByName(
+				waddrmgr.KeyScopeBIP0084,
+				waddrmgr.DefaultAccountName,
+			)
+
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					info, err := w.NewAddress(
+						ctx, selector, false,
+					)
+					runtime.KeepAlive(info)
+
+					return err
+				},
+				Reset: func() error {
+					return branch.reset(ctx)
+				},
+			}
+		},
+	)
+}
+
+// BenchmarkAllocateNextKey measures AllocateNextKey derivation on one native
+// SQL backend with untimed derived-branch resets between iterations.
+func BenchmarkAllocateNextKey(b *testing.B) {
+	RunSQLWriteBenchmark(
+		b,
+		func(b *testing.B, fixture *sqlBenchmarkFixture,
+			w *wallet.Wallet, _ *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			scope := bwtest.NodeBenchmarkChannelScope()
+			// Snapshot the external branch of channel key family 0 so each
+			// untimed reset deletes the newly allocated channel key row.
+			branch := fixture.captureDerivedBranch(
+				b, w.ID(), scope, 0, false,
+			)
+			selector := wallet.NewAccountSelectorByNumber(scope, 0)
+
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					key, err := w.AllocateNextKey(
+						ctx, selector, false,
+					)
+					runtime.KeepAlive(key)
+
+					return err
+				},
+				Reset: func() error {
+					return branch.reset(ctx)
+				},
+			}
+		},
+	)
+}

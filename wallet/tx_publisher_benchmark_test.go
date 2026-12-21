@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	bwmock "github.com/btcsuite/btcwallet/bwtest/mock"
 	"github.com/btcsuite/btcwallet/waddrmgr"
+	"github.com/btcsuite/btcwallet/wallet/internal/bwtest"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
 	"github.com/stretchr/testify/require"
 )
@@ -234,6 +235,58 @@ func BenchmarkBroadcastAPI(b *testing.B) {
 			)
 		})
 	}
+
+	b.Run("matched", func(b *testing.B) {
+		before := func(b *testing.B, w *Wallet,
+			chain *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			tx := prepareKVDBBroadcastTx(b, w, true)
+
+			// Reset both the simulated mempool and legacy wtxmgr unmined
+			// bucket outside timing so each PublishTransaction re-inserts a
+			// fresh unconfirmed tx without colliding on prior state.
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					return w.PublishTransaction(tx, "")
+				},
+				Reset: func() error {
+					chain.Reset()
+
+					return removeLegacyUnminedTx(w, tx)
+				},
+			}
+		}
+
+		after := func(b *testing.B, w *Wallet,
+			chain *bwtest.NodeBenchmarkChain,
+			_ bwtest.NodeBenchmarkWorkload) bwtest.WriteBenchmarkOps {
+
+			b.Helper()
+
+			ctx := b.Context()
+			tx := prepareKVDBBroadcastTx(b, w, false)
+			txHash := tx.TxHash()
+
+			// Reset both the simulated mempool and unconfirmed wallet tx record
+			// outside timing so each Broadcast repeats full unconfirmed tx
+			// persistence on an unchanged database snapshot.
+			return bwtest.WriteBenchmarkOps{
+				Write: func() error {
+					return w.Broadcast(ctx, tx, "")
+				},
+				Reset: func() error {
+					chain.Reset()
+
+					return w.DeleteUnconfirmedTx(ctx, txHash)
+				},
+			}
+		}
+
+		RunKVDBWriteBenchmark(b, before, after)
+	})
 }
 
 // BenchmarkBroadcastAPIConcurrently benchmarks the Broadcast API against the
