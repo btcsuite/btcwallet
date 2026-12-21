@@ -430,8 +430,9 @@ var (
 	// function.
 	ErrTxCannotBeNil = errors.New("tx cannot be nil")
 
-	// ErrTxRetained wraps failures after recording when active history and
-	// input claims remain or a failed readback cannot establish their state.
+	// ErrTxRetained wraps publication failures when active history and input
+	// claims remain, including from an earlier attempt whose retry could not
+	// be recorded, or when a failed readback cannot establish their state.
 	// Later validation/conflict/deletion can release claims; leases cannot.
 	ErrTxRetained = errors.New("transaction retained after publication failure")
 
@@ -601,24 +602,38 @@ func (w *Wallet) checkMempool(ctx context.Context,
 		err = fmt.Errorf("tx rejected by mempool: %w", err)
 
 		// Preflight writes nothing, but an earlier attempt may still
-		// claim the inputs. Report that fact without hiding a read failure.
-		existing, lookupErr := w.store.GetTx(ctx, db.GetTxQuery{
-			WalletID: w.id,
-			Txid:     tx.TxHash(),
-		})
-		switch {
-		case errors.Is(lookupErr, db.ErrTxNotFound):
-		case lookupErr != nil:
-			err = errors.Join(err, lookupErr)
-		case existing.Block == nil && db.IsUnminedStatus(existing.Status):
-			err = fmt.Errorf("%w: %w", ErrTxRetained, err)
-		}
-
-		return err
+		// claim the inputs.
+		return w.reportRetainedAttempt(ctx, tx, err)
 
 	// Otherwise, the tx is valid and we can publish it.
 	default:
 		return nil
+	}
+}
+
+// reportRetainedAttempt wraps err in ErrTxRetained when an earlier attempt of
+// tx is still active unmined history, so its input claims remain. A failed
+// lookup is joined to err rather than hiding either cause.
+func (w *Wallet) reportRetainedAttempt(ctx context.Context, tx *wire.MsgTx,
+	err error) error {
+
+	existing, lookupErr := w.store.GetTx(ctx, db.GetTxQuery{
+		WalletID: w.id,
+		Txid:     tx.TxHash(),
+	})
+
+	switch {
+	case errors.Is(lookupErr, db.ErrTxNotFound):
+		return err
+
+	case lookupErr != nil:
+		return errors.Join(err, lookupErr)
+
+	case existing.Block == nil && db.IsUnminedStatus(existing.Status):
+		return fmt.Errorf("%w: %w", ErrTxRetained, err)
+
+	default:
+		return err
 	}
 }
 
@@ -789,7 +804,9 @@ func (w *Wallet) recordTxAndCredits(ctx context.Context, tx *wire.MsgTx,
 		Credits:  credits,
 	})
 	if err != nil && !errors.Is(err, db.ErrTxAlreadyExists) {
-		return err
+		// A refused write leaves any earlier attempt in place, such as one
+		// recorded before the current admission rules.
+		return w.reportRetainedAttempt(ctx, tx, err)
 	}
 
 	// SQL can replay successfully while KVDB reports a duplicate. Inspect
