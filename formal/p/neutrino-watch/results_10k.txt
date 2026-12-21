@@ -1,0 +1,104 @@
+random tc_V0181_s0_t6_m0 PASS 0/10000
+random tc_V0181_s1_t1_m0 PASS 0/10000
+random tc_V0181_s1_t6_m0 PASS 0/10000
+random tc_V0181_s2_t6_m0 PASS 0/10000
+random tc_V0181_s3_t6_m0 PASS 0/10000
+random tc_V0181_s4_t1_m0 PASS 0/10000
+random tc_V0181_s4_t6_m0 PASS 0/10000
+random tc_V0181_s5_t6_m0 PASS 0/10000
+random tc_V0181_s6_t1_m0 PASS 0/10000
+random tc_V0181_s6_t6_m0 PASS 0/10000
+random tc_V0181_s7_t6_m0 PASS 0/10000
+random tc_V0181_s8_t6_m0 BUG 6794/10000 buggy (67.94%): 0: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+random tc_V0190_s0_t6_m0 BUG 14/10000 buggy (0.14%): 
+random tc_V0190_s1_t1_m0 BUG 3/10000 buggy (0.03%): 
+random tc_V0190_s1_t6_m0 PASS 0/10000
+random tc_V0190_s2_t6_m0 PASS 0/10000
+random tc_V0190_s3_t6_m0 BUG 916/10000 buggy (9.16%): 
+random tc_V0190_s4_t1_m0 BUG 11/10000 buggy (0.11%): 
+random tc_V0190_s4_t6_m0 BUG 19/10000 buggy (0.19%): 
+random tc_V0190_s5_t6_m0 BUG 4/10000 buggy (0.04%): 
+random tc_V0190_s6_t1_m0 BUG 28/10000 buggy (0.28%): 
+random tc_V0190_s6_t6_m0 BUG 17/10000 buggy (0.17%): 
+random tc_V0190_s7_t6_m0 BUG 15/10000 buggy (0.15%): 
+random tc_V0190_s8_t6_m0 BUG 1/10000 buggy (0.01%): 
+random tc_VFIX_s0_t6_m0 PASS 0/10000
+random tc_VFIX_s0_t6_m1 BUG 654/10000 buggy (6.54%): wallet never converged to the chain tip
+random tc_VFIX_s0_t6_m3 PASS 0/10000
+random tc_VFIX_s1_t1_m0 PASS 0/10000
+random tc_VFIX_s1_t6_m0 PASS 0/10000
+random tc_VFIX_s1_t6_m1 BUG 374/10000 buggy (3.74%): wallet never converged to the chain tip
+random tc_VFIX_s1_t6_m2 BUG 1/10000 buggy (0.01%): 2: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 3
+random tc_VFIX_s1_t6_m3 PASS 0/10000
+random tc_VFIX_s2_t6_m0 PASS 0/10000
+random tc_VFIX_s2_t6_m1 BUG 633/10000 buggy (6.33%): wallet never converged to the chain tip
+random tc_VFIX_s2_t6_m2 PASS 0/10000
+random tc_VFIX_s3_t6_m0 PASS 0/10000
+random tc_VFIX_s3_t6_m3 PASS 0/10000
+random tc_VFIX_s4_t1_m0 PASS 0/10000
+random tc_VFIX_s4_t1_m3 PASS 0/10000
+random tc_VFIX_s4_t6_m0 PASS 0/10000
+random tc_VFIX_s4_t6_m3 PASS 0/10000
+random tc_VFIX_s5_t6_m0 PASS 0/10000
+random tc_VFIX_s5_t6_m3 PASS 0/10000
+random tc_VFIX_s6_t1_m0 PASS 0/10000
+random tc_VFIX_s6_t6_m0 PASS 0/10000
+random tc_VFIX_s6_t6_m1 BUG 361/10000 buggy (3.61%): wallet never converged to the chain tip
+random tc_VFIX_s6_t6_m2 PASS 0/10000
+random tc_VFIX_s6_t6_m3 PASS 0/10000
+random tc_VFIX_s7_t6_m0 PASS 0/10000
+random tc_VFIX_s7_t6_m3 PASS 0/10000
+random tc_VFIX_s8_t6_m0 PASS 0/10000
+random tc_VFIX_s8_t6_m3 PASS 0/10000
+pct3 tc_V0181_s0_t6_m0 PASS 0/10000
+pct3 tc_V0181_s1_t1_m0 PASS 0/10000
+pct3 tc_V0181_s1_t6_m0 PASS 0/10000
+pct3 tc_V0181_s2_t6_m0 PASS 0/10000
+pct3 tc_V0181_s3_t6_m0 PASS 0/10000
+pct3 tc_V0181_s4_t1_m0 PASS 0/10000
+pct3 tc_V0181_s4_t6_m0 PASS 0/10000
+pct3 tc_V0181_s5_t6_m0 PASS 0/10000
+pct3 tc_V0181_s6_t1_m0 PASS 0/10000
+pct3 tc_V0181_s6_t6_m0 PASS 0/10000
+pct3 tc_V0181_s7_t6_m0 PASS 0/10000
+pct3 tc_V0181_s8_t6_m0 BUG 5646/10000 buggy (56.46%): 0: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s0_t6_m0 BUG 1381/10000 buggy (13.81%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 2
+pct3 tc_V0190_s1_t1_m0 BUG 940/10000 buggy (9.40%): 1: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s1_t6_m0 BUG 928/10000 buggy (9.28%): 1: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s2_t6_m0 PASS 0/10000
+pct3 tc_V0190_s3_t6_m0 BUG 1070/10000 buggy (10.70%): 1: confirmed spend of wallet output 500 by tx 6 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s4_t1_m0 BUG 937/10000 buggy (9.37%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s4_t6_m0 BUG 916/10000 buggy (9.16%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s5_t6_m0 BUG 121/10000 buggy (1.21%): 1: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_V0190_s6_t1_m0 BUG 2847/10000 buggy (28.47%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 6
+pct3 tc_V0190_s6_t6_m0 BUG 2851/10000 buggy (28.51%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 6
+pct3 tc_V0190_s7_t6_m0 BUG 1379/10000 buggy (13.79%): 1: confirmed spend of wallet output 100 by tx 7 is not recorded; wallet still counts it unspent at tip 2
+pct3 tc_V0190_s8_t6_m0 BUG 2253/10000 buggy (22.53%): 1: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_VFIX_s0_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s0_t6_m1 BUG 10/10000 buggy (0.10%): wallet never converged to the chain tip
+pct3 tc_VFIX_s0_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s1_t1_m0 PASS 0/10000
+pct3 tc_VFIX_s1_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s1_t6_m1 BUG 11/10000 buggy (0.11%): wallet never converged to the chain tip
+pct3 tc_VFIX_s1_t6_m2 BUG 6/10000 buggy (0.06%): 2: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_VFIX_s1_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s2_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s2_t6_m1 BUG 10/10000 buggy (0.10%): wallet never converged to the chain tip
+pct3 tc_VFIX_s2_t6_m2 PASS 0/10000
+pct3 tc_VFIX_s3_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s3_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s4_t1_m0 BUG 77/10000 buggy (0.77%): 2: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_VFIX_s4_t1_m3 PASS 0/10000
+pct3 tc_VFIX_s4_t6_m0 BUG 62/10000 buggy (0.62%): 2: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_VFIX_s4_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s5_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s5_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s6_t1_m0 PASS 0/10000
+pct3 tc_VFIX_s6_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s6_t6_m1 BUG 21/10000 buggy (0.21%): wallet never converged to the chain tip
+pct3 tc_VFIX_s6_t6_m2 BUG 5/10000 buggy (0.05%): 2: confirmed spend of wallet output 300 by tx 4 is not recorded; wallet still counts it unspent at tip 6
+pct3 tc_VFIX_s6_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s7_t6_m0 PASS 0/10000
+pct3 tc_VFIX_s7_t6_m3 PASS 0/10000
+pct3 tc_VFIX_s8_t6_m0 BUG 2015/10000 buggy (20.15%): 2: confirmed spend of wallet output 100 by tx 2 is not recorded; wallet still counts it unspent at tip 3
+pct3 tc_VFIX_s8_t6_m3 PASS 0/10000
