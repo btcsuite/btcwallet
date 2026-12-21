@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcwallet/chain"
 	walletmock "github.com/btcsuite/btcwallet/wallet/internal/bwtest/mock"
 	"github.com/btcsuite/btcwallet/wallet/internal/db"
+	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -2504,6 +2506,42 @@ func TestBroadcastNeutrinoCancellationRetainsCandidates(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, credit.HasConflictingTx)
 	}
+}
+
+// TestBroadcastRejectsInvalidOutputAmount verifies that a wallet-relevant tx
+// with an over-maximum output is neither recorded nor sent when the backend has
+// no mempool precheck to refuse it first.
+func TestBroadcastRejectsInvalidOutputAmount(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Pay a wallet script so publication would record a credit, over
+	// a backend that cannot preflight the tx.
+	client := createTestChain(t)
+	w := createSQLiteWallet(t, client)
+	script, _, _ := storeFundingCredits(t, w)
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{9}}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(btcutil.MaxSatoshi+1, script))
+
+	client.On("TestMempoolAccept", mock.Anything, float64(0)).
+		Return(nil, chain.ErrUnimplemented).Once()
+	client.On("SendRawTransaction", mock.Anything, false).
+		Return((*chainhash.Hash)(nil), nil).Maybe()
+
+	// Act: Publish through the public request path.
+	err := w.Broadcast(t.Context(), tx, testTxLabel)
+
+	// Assert: Admission refuses the tx before it is stored or sent.
+	require.ErrorIs(t, err, txauthor.ErrOutputValueExceedsMax)
+	client.AssertNotCalled(
+		t, "SendRawTransaction", mock.Anything, mock.Anything,
+	)
+
+	_, err = w.store.GetTx(t.Context(), db.GetTxQuery{
+		WalletID: w.id, Txid: tx.TxHash(),
+	})
+	require.ErrorIs(t, err, db.ErrTxNotFound)
 }
 
 // TestRebroadcastStaleSnapshotKeepsDeletedBranch prevents a syncer snapshot
