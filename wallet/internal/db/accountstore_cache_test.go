@@ -469,7 +469,7 @@ func TestCacheAccountsWithoutUtxoView(t *testing.T) {
 
 	// Arrange a cache whose UTXO view a lost commit disabled.
 	cache, _ := newTestAccountCache()
-	cache.utxoErr = ErrUtxoCacheUnavailable
+	cache.utxoUnavailable.Store(true)
 
 	name, bip44 := defaultAccountName, KeyScopeBIP0044
 	query := GetAccountQuery{
@@ -683,7 +683,7 @@ func TestCacheUnknownCommits(t *testing.T) {
 
 			// Assert.
 			require.ErrorIs(t, err, dbruntime.ErrAmbiguousTxCommit)
-			require.Equal(t, tc.wantUtxoErr, cache.utxoErr != nil)
+			require.Equal(t, tc.wantUtxoErr, cache.utxoUnavailable.Load())
 			require.Equal(t, tc.wantStale, view.accountsStale)
 			require.Equal(t, tc.wantAllStale, cache.accountsStale)
 			require.Equal(t, tc.wantUtxoReads, utxoErr == nil)
@@ -699,7 +699,7 @@ func TestCacheAdmitsAccountWritesWithoutUtxoView(t *testing.T) {
 
 	// Arrange one cache without a UTXO view and one closed cache.
 	unavailable, _ := newTestAccountCache()
-	unavailable.utxoErr = ErrUtxoCacheUnavailable
+	unavailable.utxoUnavailable.Store(true)
 
 	closed, _ := newTestAccountCache()
 	closed.Close()

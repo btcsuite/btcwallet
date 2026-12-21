@@ -141,6 +141,11 @@ type CreateWalletOps interface {
 func CreateWalletWithOps(ctx context.Context, params CreateWalletParams,
 	ops CreateWalletOps) (*WalletInfo, error) {
 
+	err := params.Admission.Claim()
+	if err != nil {
+		return nil, err
+	}
+
 	walletID, err := ops.CreateWallet(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("create wallet: %w", err)

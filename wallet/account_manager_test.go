@@ -3158,7 +3158,9 @@ func TestImportAccountNumberedKVDB(t *testing.T) {
 	// Arrange: use a started watch-only kvdb Wallet and an account-zero XPub.
 	// Declaring its scope must select the exact slot, including a zero number.
 	m := testKVDBManager(t)
-	w, err := m.Create(managerLifecycleCreateParams("numbered-kvdb"))
+	w, err := m.Create(
+		t.Context(), managerLifecycleCreateParams("numbered-kvdb"),
+	)
 	require.NoError(t, err)
 	key, _ := importAccountTestKey(t, 84)
 	fingerprint := MasterFingerprint(0)

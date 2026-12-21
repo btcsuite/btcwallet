@@ -189,7 +189,9 @@ func generateBenchmarkRoot(tb testing.TB,
 	require.NoError(tb, err)
 
 	passphrase := []byte("private")
-	secrets, _, err := keyvault.CreateWalletSecrets(passphrase, root, false)
+	secrets, _, err := keyvault.CreateWalletSecrets(
+		tb.Context(), passphrase, root, false,
+	)
 	require.NoError(tb, err)
 
 	tables["wallets"].Rows = [][]any{

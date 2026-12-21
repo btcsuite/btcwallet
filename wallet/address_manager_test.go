@@ -3204,7 +3204,7 @@ func TestNewBulkAddressesReplaysCommittedBatch(t *testing.T) {
 	require.NoError(t, err)
 
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		info, err := w.SyncInfo(t.Context())
@@ -3542,7 +3542,7 @@ func TestAllocateNextKeyKvdbDurability(t *testing.T) {
 		dbPath := testKVDBPath(t)
 		manager := testKVDBManagerAt(t, dbPath)
 		params := sqliteCreateParams(t)
-		w, err := manager.Create(params)
+		w, err := manager.Create(t.Context(), params)
 		require.NoError(t, err)
 		require.NotZero(t, w.masterFingerprint)
 
@@ -3680,7 +3680,7 @@ func newReceivingSQLiteWallet(t *testing.T, path string,
 	require.NoError(t, err)
 
 	params := sqliteCreateParams(t)
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NoError(t, w.keyVault.Unlock(
 		t.Context(), params.PrivatePassphrase,
@@ -3878,7 +3878,7 @@ func TestNewAddressKVDBAllocatesSuccessive(t *testing.T) {
 
 	params := sqliteCreateParams(t)
 	params.PubPassphrase = []byte("public")
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 	require.NotNil(t, w.addrStore)
 
@@ -3939,7 +3939,7 @@ func TestNewAddressKVDBWatchesOnActiveSubscription(t *testing.T) {
 
 	params := sqliteCreateParams(t)
 	params.PubPassphrase = []byte("public")
-	w, err := m.Create(params)
+	w, err := m.Create(t.Context(), params)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
