@@ -197,10 +197,10 @@ type Controller interface {
 	// returning. Forward catch-up scanning then continues asynchronously.
 	Resync(ctx context.Context, startHeight uint32) error
 
-	// Rescan initiates a targeted rescan for specific accounts or addresses
-	// starting from the given block height. This operation scans for
-	// relevant transactions without rewinding the wallet's global
-	// synchronization state.
+	// Rescan initiates a targeted rescan of the selected accounts starting
+	// from the given block height without rewinding the wallet's global
+	// synchronization state. Targets are resolved before the call returns
+	// and the scan runs asynchronously.
 	Rescan(ctx context.Context, startHeight uint32,
 		targets []AccountSelector) error
 }
@@ -609,7 +609,8 @@ type infoResp struct {
 	err      error
 }
 
-// rescanReq transfers the target list to the existing joined syncer.
+// rescanReq carries the caller's selectors to admission, which resolves them
+// before transferring the scan to the existing joined syncer.
 type rescanReq struct {
 	reqCtx
 
@@ -843,10 +844,24 @@ func (w *Wallet) Resync(ctx context.Context, startHeight uint32) error {
 	)
 }
 
-// Rescan initiates a targeted rescan for specific accounts or addresses
-// starting from the given block height. This operation scans for
-// relevant transactions without rewinding the wallet's global
-// synchronization state.
+// Rescan initiates a targeted rescan of the selected accounts starting from
+// the given block height. This operation scans for relevant transactions
+// without rewinding the wallet's global synchronization state.
+//
+// Targets are resolved before the call returns: ByName selects a derived or
+// imported XPub account, and ByNumber selects a wallet-derived account only.
+// Selectors naming the same account scan it once. The call returns
+// ErrAccountNotFound for a missing target, including an imported account
+// selected by number and the keyless "imported" raw-import alias, and
+// ErrNoChainSyncRecoveryTarget for an account stored with NoChainSync. Any
+// rejected target fails the whole request before a scan starts.
+//
+// The scan itself runs asynchronously. Only the selected accounts derive new
+// addresses, while every persisted address and watched output outside
+// NoChainSync accounts stays watched, raw imports included. Raw imports cannot
+// be selected, so a wallet with no selectable account recovers their history
+// with Resync instead, which rewinds the wallet: pass the height before the
+// first block to scan, because that height becomes the synced tip.
 func (w *Wallet) Rescan(ctx context.Context, startHeight uint32,
 	targets []AccountSelector) error {
 
@@ -861,10 +876,10 @@ func (w *Wallet) Rescan(ctx context.Context, startHeight uint32,
 		}
 	}
 
-	// Clone targets before returning asynchronously so caller slice reuse
-	// cannot race with or corrupt the initial scan or follow-up tail scans.
+	// Targets are resolved before this call returns, so the scan never reads
+	// the caller's slice afterwards.
 	return w.submitRescanRequest(
-		ctx, scanTypeTargeted, startHeight, slices.Clone(targets),
+		ctx, scanTypeTargeted, startHeight, targets,
 	)
 }
 
@@ -971,6 +986,23 @@ func (w *Wallet) handleRescanReq(r rescanReq) {
 
 	startHeightInt32 := int32(startHeight)
 
+	// Resolve targeted accounts before any chain access so a bad target
+	// fails the call instead of the background scan. Admission is settled
+	// once mainLoop accepts the request, so read under the Wallet lifetime
+	// rather than the caller context (ADR 0015 §3.2).
+	var (
+		targets []scanTarget
+		err     error
+	)
+	if r.typ == scanTypeTargeted {
+		targets, err = w.resolveRescanTargets(w.lifetimeCtx, r.targets)
+		if err != nil {
+			r.respChan <- rescanResp{err: err}
+
+			return
+		}
+	}
+
 	// Fetch the current best block to ensure we don't resync past the tip.
 	_, bestHeightInt32, err := w.cfg.Chain.GetBestBlock()
 	if err != nil {
@@ -997,7 +1029,7 @@ func (w *Wallet) handleRescanReq(r rescanReq) {
 		startBlock: waddrmgr.BlockStamp{
 			Height: startHeightInt32,
 		},
-		targets: r.targets,
+		targets: targets,
 	}
 
 	// Targeted scans stay bound strictly to Wallet lifetime once admitted

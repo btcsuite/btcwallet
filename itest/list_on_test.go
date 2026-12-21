@@ -398,6 +398,22 @@ var allTestCases = []*testCase{
 		TestFunc: testControllerRescanImportedCoexistingZero,
 	},
 	{
+		Name:     "controller rescan rejects targets",
+		TestFunc: testControllerRescanRejectsTargets,
+	},
+	{
+		Name:     "controller rescan nochainsync target",
+		TestFunc: testControllerRescanNoChainSyncTarget,
+	},
+	{
+		Name:     "controller rescan duplicate targets",
+		TestFunc: testControllerRescanDuplicateTargets,
+	},
+	{
+		Name:     "controller rescan renamed target",
+		TestFunc: testControllerRescanRenamedTarget,
+	},
+	{
 		Name:     "wallet sync rollback",
 		TestFunc: testWalletSyncRollback,
 	},
