@@ -4,7 +4,10 @@
 
 package cfgutil
 
-import "net"
+import (
+	"net"
+	"net/netip"
+)
 
 // NormalizeAddress returns the normalized form of the address, adding a default
 // port if necessary.  An error is returned if the address, even without a port,
@@ -18,6 +21,15 @@ func NormalizeAddress(addr string, defaultPort string) (hostport string, err err
 	if origErr == nil {
 		return net.JoinHostPort(host, port), nil
 	}
+
+	// JoinHostPort adds its own brackets around IPv6 literals.
+	if len(addr) > 2 && addr[0] == '[' && addr[len(addr)-1] == ']' {
+		host := addr[1 : len(addr)-1]
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+			addr = host
+		}
+	}
+
 	addr = net.JoinHostPort(addr, defaultPort)
 	_, _, err = net.SplitHostPort(addr)
 	if err != nil {
