@@ -302,6 +302,24 @@ type normalizedListTxDetailsQuery struct {
 	hasConfirmed   bool
 }
 
+// ListConfirmedTxDetailsQuery selects the confirmed rows ListTxDetailsOps loads
+// for one ListTxDetails call.
+type ListConfirmedTxDetailsQuery struct {
+	// WalletID is the ID of the wallet to query.
+	WalletID uint32
+
+	// StartHeight is the inclusive lower block height. It is never above
+	// EndHeight.
+	StartHeight int32
+
+	// EndHeight is the inclusive upper block height.
+	EndHeight int32
+
+	// Reverse lists blocks from EndHeight down to StartHeight while keeping
+	// the row order inside each block.
+	Reverse bool
+}
+
 // ListTxDetailsOps is the small semantic adapter ListTxDetails needs from one
 // SQL backend.
 //
@@ -324,10 +342,9 @@ type ListTxDetailsOps interface {
 	// rows that no longer have a confirming block.
 	ListUnmined(ctx context.Context, walletID uint32) ([]TxDetailBase, error)
 
-	// ListConfirmed loads the confirmed height-range rows for the normalized
-	// query.
-	ListConfirmed(ctx context.Context, walletID uint32, startHeight,
-		endHeight int32, reverse bool) ([]TxDetailBase, error)
+	// ListConfirmed loads the confirmed height-range rows selected by query.
+	ListConfirmed(ctx context.Context,
+		query ListConfirmedTxDetailsQuery) ([]TxDetailBase, error)
 
 	// LoadOwnedOutputs loads every wallet-owned output created by
 	// the provided tx row IDs and groups them by creating tx ID, in
@@ -658,10 +675,12 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 	}
 
 	if normalized.hasConfirmed {
-		confirmed, err := ops.ListConfirmed(
-			ctx, walletID, normalized.confirmedStart, normalized.confirmedEnd,
-			normalized.reverse,
-		)
+		confirmed, err := ops.ListConfirmed(ctx, ListConfirmedTxDetailsQuery{
+			WalletID:    walletID,
+			StartHeight: normalized.confirmedStart,
+			EndHeight:   normalized.confirmedEnd,
+			Reverse:     normalized.reverse,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("list confirmed tx details: %w", err)
 		}

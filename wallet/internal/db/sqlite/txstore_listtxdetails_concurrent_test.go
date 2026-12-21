@@ -35,12 +35,10 @@ func (o *rowsHookOps) ListUnmined(ctx context.Context,
 }
 
 // ListConfirmed reads the confirmed rows, then runs the hook.
-func (o *rowsHookOps) ListConfirmed(ctx context.Context, walletID uint32,
-	startHeight, endHeight int32, reverse bool) ([]db.TxDetailBase, error) {
+func (o *rowsHookOps) ListConfirmed(ctx context.Context,
+	query db.ListConfirmedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.listTxDetailsOps.ListConfirmed(
-		ctx, walletID, startHeight, endHeight, reverse,
-	)
+	rows, err := o.listTxDetailsOps.ListConfirmed(ctx, query)
 	o.runHook()
 
 	return rows, err

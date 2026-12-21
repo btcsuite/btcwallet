@@ -68,14 +68,14 @@ func (o *listTxDetailsOps) ListUnmined(ctx context.Context,
 
 // ListConfirmed loads the confirmed height-range view used by ListTxDetails
 // when callers query mined history.
-func (o *listTxDetailsOps) ListConfirmed(ctx context.Context, walletID uint32,
-	startHeight, endHeight int32, reverse bool) ([]db.TxDetailBase, error) {
+func (o *listTxDetailsOps) ListConfirmed(ctx context.Context,
+	query db.ListConfirmedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
 	rows, err := o.q.ListTransactionsByHeightRange(
 		ctx, sqlc.ListTransactionsByHeightRangeParams{
-			WalletID:    int64(walletID),
-			StartHeight: int64(startHeight),
-			EndHeight:   int64(endHeight),
+			WalletID:    int64(query.WalletID),
+			StartHeight: int64(query.StartHeight),
+			EndHeight:   int64(query.EndHeight),
 		},
 	)
 	if err != nil {
@@ -103,7 +103,7 @@ func (o *listTxDetailsOps) ListConfirmed(ctx context.Context, walletID uint32,
 		}
 	}
 
-	if reverse {
+	if query.Reverse {
 		db.ReverseTxDetailBasesByBlock(bases)
 	}
 
