@@ -199,6 +199,73 @@ func (c *BitcoindClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return hash, bcinfo.Blocks, nil
 }
 
+// GetBestBlockStamp returns bitcoind's best block stamp from one
+// getblockchaininfo reply on v23+, or via a header lookup on older versions.
+func (c *BitcoindClient) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	return c.bestBlockStamp(ctx.Err)
+}
+
+// bestBlockStamp returns bitcoind's best block stamp from one getblockchaininfo
+// reply on v23+, or via a header lookup on older versions, consulting
+// checkCancel before each RPC when non-nil.
+func (c *BitcoindClient) bestBlockStamp(
+	checkCancel func() error) (*waddrmgr.BlockStamp, error) {
+
+	if checkCancel == nil {
+		checkCancel = func() error { return nil }
+	}
+
+	// Abort before issuing an RPC when the caller already canceled.
+	err := checkCancel()
+	if err != nil {
+		return nil, err
+	}
+
+	// Read raw JSON so we capture v23+ time alongside canonical fields.
+	raw, err := c.chainConn.client.RawRequest("getblockchaininfo", nil)
+	if err != nil {
+		return nil, fmt.Errorf("getblockchaininfo: %w", err)
+	}
+
+	var info struct {
+		btcjson.GetBlockChainInfoResult
+
+		Time int64 `json:"time"`
+	}
+
+	err = json.Unmarshal(raw, &info)
+	if err != nil {
+		return nil, fmt.Errorf("decode getblockchaininfo: %w", err)
+	}
+
+	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("parse best block hash: %w", err)
+	}
+
+	// Pre-v23 bitcoind omits time, so fall back to GetBlockHeaderVerbose.
+	tipTime := info.Time
+	if tipTime == 0 {
+		err = checkCancel()
+		if err != nil {
+			return nil, err
+		}
+
+		header, err := c.chainConn.client.GetBlockHeaderVerbose(hash)
+		if err != nil {
+			return nil, fmt.Errorf("get best block header: %w", err)
+		}
+
+		tipTime = header.Time
+	}
+
+	return &waddrmgr.BlockStamp{
+		Height: info.Blocks, Hash: *hash, Timestamp: time.Unix(tipTime, 0),
+	}, nil
+}
+
 // GetBlockHeight returns the height for the hash, if known, or returns an
 // error.
 func (c *BitcoindClient) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
@@ -244,15 +311,12 @@ func (c *BitcoindClient) GetBlockHeaderVerbose(
 // IsCurrent returns whether the chain backend considers its view of the network
 // as "current".
 func (c *BitcoindClient) IsCurrent() bool {
-	bestHash, _, err := c.GetBestBlock()
+	best, err := c.bestBlockStamp(nil)
 	if err != nil {
 		return false
 	}
-	bestHeader, err := c.GetBlockHeader(bestHash)
-	if err != nil {
-		return false
-	}
-	return bestHeader.Timestamp.After(time.Now().Add(-isCurrentDelta))
+
+	return best.Timestamp.After(time.Now().Add(-isCurrentDelta))
 }
 
 // GetRawTransactionVerbose returns a TxRawResult from the tx hash.
@@ -475,22 +539,14 @@ func (c *BitcoindClient) NotifyBlocks() error {
 	// Re-evaluate our known best block since it's possible that blocks have
 	// occurred between now and when the client was created. This ensures we
 	// don't detect a new notified block as a potential reorg.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	best, err := c.bestBlockStamp(nil)
 	if err != nil {
 		atomic.StoreUint32(&c.notifyBlocks, 0)
 		return fmt.Errorf("unable to retrieve best block: %w", err)
 	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		atomic.StoreUint32(&c.notifyBlocks, 0)
-		return fmt.Errorf("unable to retrieve header for best block: "+
-			"%w", err)
-	}
 
 	c.bestBlockMtx.Lock()
-	c.bestBlock.Hash = *bestHash
-	c.bestBlock.Height = bestHeight
-	c.bestBlock.Timestamp = time.Unix(bestHeader.Time, 0)
+	c.bestBlock = *best
 	c.bestBlockMtx.Unlock()
 
 	// Include the client in the set of rescan clients of the backing
@@ -637,7 +693,7 @@ func (c *BitcoindClient) Rescan(blockHash *chainhash.Hash,
 // A failed tip lookup leaves startup retryable.
 //
 // NOTE: This is part of the chain.Interface interface.
-func (c *BitcoindClient) Start(_ context.Context) error {
+func (c *BitcoindClient) Start(ctx context.Context) error {
 	// A repeat start must succeed even if later tip RPCs would fail.
 	c.bestBlockMtx.RLock()
 	started := c.eventStream != nil
@@ -648,14 +704,9 @@ func (c *BitcoindClient) Start(_ context.Context) error {
 	}
 
 	// Resolve the tip first so a failed RPC leaves the queue untouched.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	best, err := c.GetBestBlockStamp(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to retrieve best block: %w", err)
-	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		return fmt.Errorf("unable to retrieve header for best block: "+
-			"%w", err)
 	}
 
 	c.bestBlockMtx.Lock()
@@ -671,11 +722,7 @@ func (c *BitcoindClient) Start(_ context.Context) error {
 		return ErrBitcoindClientShuttingDown
 	}
 
-	c.bestBlock = waddrmgr.BlockStamp{
-		Hash:      *bestHash,
-		Height:    bestHeight,
-		Timestamp: time.Unix(bestHeader.Time, 0),
-	}
+	c.bestBlock = *best
 
 	stream := newChainEventStream(c.chainConn.cfg.ChainParams, c)
 
@@ -1102,18 +1149,9 @@ func (c *BitcoindClient) rescan(start chainhash.Hash) error {
 	// the height, as the hash can change during a reorganization, which we
 	// catch by testing connectivity from known blocks to the previous
 	// block.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	bestBlock, err := c.bestBlockStamp(nil)
 	if err != nil {
 		return err
-	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		return err
-	}
-	bestBlock := waddrmgr.BlockStamp{
-		Hash:      *bestHash,
-		Height:    bestHeight,
-		Timestamp: time.Unix(bestHeader.Time, 0),
 	}
 
 	// Create a list of headers sorted in forward order. We'll use this in
@@ -1254,22 +1292,16 @@ func (c *BitcoindClient) rescan(start chainhash.Hash) error {
 		// blocks. If it has, update the best known block and continue
 		// to rescan to that point.
 		if i == bestBlock.Height {
-			bestHash, bestHeight, err = c.GetBestBlock()
+			bestBlock, err = c.bestBlockStamp(nil)
 			if err != nil {
 				return err
 			}
-			bestHeader, err = c.GetBlockHeaderVerbose(bestHash)
-			if err != nil {
-				return err
-			}
-
-			bestBlock.Hash = *bestHash
-			bestBlock.Height = bestHeight
-			bestBlock.Timestamp = time.Unix(bestHeader.Time, 0)
 		}
 	}
 
-	c.onRescanFinished(bestHash, bestHeight, time.Unix(bestHeader.Time, 0))
+	c.onRescanFinished(
+		&bestBlock.Hash, bestBlock.Height, bestBlock.Timestamp,
+	)
 
 	return nil
 }

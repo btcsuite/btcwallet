@@ -6569,6 +6569,9 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 			bestBlock := mockChain.On("GetBestBlock").Return(
 				&syncedToBefore.Hash, syncedToBefore.Height, nil,
 			)
+			bestStamp := mockChain.On(
+				"GetBestBlockStamp", mock.Anything,
+			).Return(&syncedToBefore, nil).Times(6)
 
 			wallets := make([]*Wallet, 0, 2)
 			for _, syncer := range []*syncer{s, other} {
@@ -6643,9 +6646,16 @@ func TestScanWithTargetsPreservesLiveSyncState(t *testing.T) {
 					midOtherState = other.state.Load()
 
 					if tc.advanceTip {
+						nextHash := chainhash.Hash{1}
+						nextHeight := syncedToBefore.Height + 1
 						bestBlock.Return(
-							&chainhash.Hash{1},
-							syncedToBefore.Height+1, nil,
+							&nextHash, nextHeight, nil,
+						)
+						bestStamp.Return(
+							&waddrmgr.BlockStamp{
+								Hash:   nextHash,
+								Height: nextHeight,
+							}, nil,
 						)
 					}
 
@@ -8760,8 +8770,8 @@ func TestLiveWatchTargetedBatchCancellation(t *testing.T) {
 		Return(&db.WalletInfo{
 			SyncedTo: &db.Block{},
 		}, nil).Once()
-	client.On("GetBestBlock").
-		Return(&chainhash.Hash{}, int32(0), nil).Once()
+	client.On("GetBestBlockStamp", mock.Anything).
+		Return(&waddrmgr.BlockStamp{}, nil).Once()
 
 	fixture := newStoreScanBatchFixture(t)
 	scanState := NewRecoveryState(0, &chainParams, nil)
@@ -8838,8 +8848,8 @@ func TestLiveWatchTargetedCommitUncertainty(t *testing.T) {
 	deps.store.On("GetWallet", mock.Anything, "").Return(&db.WalletInfo{
 		SyncedTo: &db.Block{},
 	}, nil).Once()
-	deps.chain.On("GetBestBlock").
-		Return(&chainhash.Hash{}, int32(0), nil).Once()
+	deps.chain.On("GetBestBlockStamp", mock.Anything).
+		Return(&waddrmgr.BlockStamp{}, nil).Once()
 
 	params, err := s.storeScanBatchParams(
 		scanState, []scanResult{fixture.result}, false,
@@ -8962,6 +8972,13 @@ func TestLiveWatchScanRetry(t *testing.T) {
 		}).Return(nil).Once()
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(chainParams.GenesisHash, int32(0), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{
+			Hash:   *chainParams.GenesisHash,
+			Height: 0,
+		}, nil,
+	)
 	client.On("GetBlockHashes", int64(1), int64(2)).
 		Return([]chainhash.Hash{hash, hash2}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{hash, hash2}).
@@ -9023,6 +9040,10 @@ func TestLiveWatchScanRetry(t *testing.T) {
 
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&hash2, int32(2), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: hash2, Height: 2}, nil,
+	).Twice()
 
 	// Act: Deliver a 2-block forward-gap connect event matching the new
 	// chain tip so live mode exits back to advanceChainSync, which scans
@@ -9117,6 +9138,10 @@ func TestLiveWatchTargetedScanFailure(t *testing.T) {
 	}))
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&hash, int32(1), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: hash, Height: 1}, nil,
+	).Twice()
 	attachTestSubscription(t, s, client)
 
 	finished, err := s.advanceChainSync(t.Context())
@@ -10355,7 +10380,10 @@ func TestWalletRemainsSyncedAfterStaleDisconnect(t *testing.T) {
 	// catches an implementation that briefly revokes and restores readiness.
 	var during *SyncInfo
 
-	source.On("GetBestBlock").Return(&tip, height, nil).Times(6)
+	source.On("GetBestBlock").Return(&tip, height, nil).Times(3)
+	source.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: tip, Height: height}, nil,
+	).Times(3)
 
 	source.On("IsCurrent").Return(true).Once()
 	source.On("GetBlockHash", int64(0)).Run(func(mock.Arguments) {
@@ -11917,6 +11945,10 @@ func TestSyncerCatchUpDefersTxNotificationsUntilSynced(t *testing.T) {
 
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&block1Hash, int32(1), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: block1Hash, Height: 1}, nil,
+	).Times(3)
 	client.On("GetBlockHashes", int64(1), int64(1)).
 		Return([]chainhash.Hash{block1Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
@@ -12004,7 +12036,13 @@ func TestSyncerSmallGapCatchUpDefersTxNotificationUntilSynced(t *testing.T) {
 	client.On("GetBestBlock").
 		Return(&block1Hash, int32(1), nil).Once()
 	client.On("GetBestBlock").
-		Return(&block2Hash, int32(2), nil).Times(4)
+		Return(&block2Hash, int32(2), nil).Twice()
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).
+		Return(&waddrmgr.BlockStamp{
+			Hash:   block2Hash,
+			Height: 2,
+		}, nil).Twice()
 	client.On("GetBlockHashes", int64(2), int64(2)).
 		Return([]chainhash.Hash{block2Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block2Hash}).
@@ -12096,7 +12134,13 @@ func TestSyncerTargetedBatchDefersTxNotificationsUntilSynced(t *testing.T) {
 	ev := attachTestSubscription(t, s, client)
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").
-		Return(&block1Hash, int32(1), nil).Twice()
+		Return(&block1Hash, int32(1), nil).Once()
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).
+		Return(&waddrmgr.BlockStamp{
+			Hash:   block1Hash,
+			Height: 1,
+		}, nil).Once()
 	client.On("GetBlockHashes", int64(1), int64(1)).
 		Return([]chainhash.Hash{block1Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block1Hash}).
@@ -12108,7 +12152,12 @@ func TestSyncerTargetedBatchDefersTxNotificationsUntilSynced(t *testing.T) {
 		Return(nil).Once()
 	client.On("GetBestBlock").
 		Return(&block2Hash, int32(2), nil).
-		Times(4).NotBefore(notifySpent)
+		Twice().NotBefore(notifySpent)
+	client.On("GetBestBlockStamp", mock.Anything).
+		Return(&waddrmgr.BlockStamp{
+			Hash:   block2Hash,
+			Height: 2,
+		}, nil).Twice().NotBefore(notifySpent)
 	client.On("GetBlockHashes", int64(2), int64(2)).
 		Return([]chainhash.Hash{block2Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block2Hash}).
@@ -12209,6 +12258,10 @@ func TestSyncerTargetedBatchWatchRefreshErrorDefersNotify(t *testing.T) {
 
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&block1Hash, int32(1), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: block1Hash, Height: 1}, nil,
+	)
 	client.On("GetBlockHashes", int64(0), int64(1)).Return(
 		[]chainhash.Hash{*chainParams.GenesisHash, block1Hash}, nil,
 	).Twice()
@@ -12313,6 +12366,10 @@ func TestSyncerLiveBlockDefersTxNotificationUntilTipConfirmed(t *testing.T) {
 
 	client.On("GetBestBlock").Unset()
 	client.On("GetBestBlock").Return(&block2Hash, int32(2), nil)
+	client.On("GetBestBlockStamp", mock.Anything).Unset()
+	client.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: block2Hash, Height: 2}, nil,
+	).Twice()
 	client.On("GetBlockHashes", int64(2), int64(2)).
 		Return([]chainhash.Hash{block2Hash}, nil).Once()
 	client.On("GetBlocks", []chainhash.Hash{block2Hash}).

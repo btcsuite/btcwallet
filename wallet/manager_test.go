@@ -3156,6 +3156,13 @@ func TestManagerStartImmediateFatalSubLossSuccess(t *testing.T) {
 		backend.On("close").Return(nil).Once()
 
 		source := newLifecycleGenesisChain()
+		source.On("GetBestBlockStamp", mock.Anything).Return(
+			&waddrmgr.BlockStamp{
+				Hash:      *chainParams.GenesisHash,
+				Height:    0,
+				Timestamp: chainParams.GenesisBlock.Header.Timestamp,
+			}, nil,
+		).Once()
 		subOne := newMockEventSub(source)
 		close(subOne.blockEvents)
 		close(subOne.mempoolTxns)

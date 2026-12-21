@@ -92,6 +92,20 @@ func (c *MempoolChain) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return nil, 0, nil
 }
 
+// GetBestBlockStamp implements chain.Interface. This mempool fixture has no
+// block state, so it checks ctx like its other context-aware methods and
+// returns a zero-valued stamp to satisfy the non-nil success contract.
+func (c *MempoolChain) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	return &waddrmgr.BlockStamp{}, nil
+}
+
 // GetBlock implements the chain.Interface interface.
 func (c *MempoolChain) GetBlock(*chainhash.Hash) (*wire.MsgBlock, error) {
 	return nil, nil

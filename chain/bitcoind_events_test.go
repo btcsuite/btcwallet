@@ -43,6 +43,45 @@ const (
 	defaultTestTimeout = 30 * time.Second
 )
 
+// newBitcoindRPCTestClientForHost builds a BitcoindClient for host without
+// background event polling, registering RPC and client cleanup on t.
+func newBitcoindRPCTestClientForHost(t *testing.T,
+	host string) *BitcoindClient {
+
+	t.Helper()
+
+	// Supply explicit credentials so rpcclient targets this test server
+	// without looking for a local bitcoind cookie.
+	cfg := rpcclient.ConnConfig{
+		Host:         host,
+		User:         "test-rpc-user",
+		Pass:         "test-rpc-user",
+		HTTPPostMode: true,
+		DisableTLS:   true,
+	}
+	rpc, err := rpcclient.New(&cfg, nil)
+	require.NoError(t, err)
+
+	t.Cleanup(rpc.WaitForShutdown)
+	t.Cleanup(rpc.Shutdown)
+
+	conn := &BitcoindConn{
+		cfg: BitcoindConfig{
+			Host: cfg.Host,
+			User: cfg.User,
+			Pass: cfg.Pass,
+		},
+		client: rpc,
+	}
+	client, err := conn.NewBitcoindClient()
+	require.NoError(t, err)
+
+	t.Cleanup(client.WaitForShutdown)
+	t.Cleanup(client.Stop)
+
+	return client
+}
+
 // newBitcoindStartupTestClient gives the real client a local RPC endpoint
 // whose tip request can fail before the notification queue is published.
 func newBitcoindStartupTestClient(t *testing.T,
@@ -98,36 +137,9 @@ func newBitcoindStartupTestClient(t *testing.T,
 	server := httptest.NewServer(http.HandlerFunc(serve))
 	t.Cleanup(server.Close)
 
-	// Supply explicit credentials so rpcclient targets this test server
-	// without looking for a local bitcoind cookie.
-	cfg := rpcclient.ConnConfig{
-		Host:         strings.TrimPrefix(server.URL, "http://"),
-		User:         "test",
-		Pass:         "test",
-		HTTPPostMode: true,
-		DisableTLS:   true,
-	}
-	rpc, err := rpcclient.New(&cfg, nil)
-	require.NoError(t, err)
-
-	t.Cleanup(rpc.WaitForShutdown)
-	t.Cleanup(rpc.Shutdown)
-
-	conn := &BitcoindConn{
-		cfg: BitcoindConfig{
-			Host: cfg.Host,
-			User: cfg.User,
-			Pass: cfg.Pass,
-		},
-		client: rpc,
-	}
-	client, err := conn.NewBitcoindClient()
-	require.NoError(t, err)
-
-	t.Cleanup(client.WaitForShutdown)
-	t.Cleanup(client.Stop)
-
-	return client
+	return newBitcoindRPCTestClientForHost(
+		t, strings.TrimPrefix(server.URL, "http://"),
+	)
 }
 
 // TestBitcoindSubscriptionLiveDelivery checks that native history is excluded

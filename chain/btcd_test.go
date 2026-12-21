@@ -1660,3 +1660,30 @@ func TestRPCClientReconnectReplaysFilterAndAutoOutpoint(t *testing.T) {
 	require.Len(t, spendEv.RelevantTxs, 1)
 	require.Equal(t, spendTx.TxHash(), spendEv.RelevantTxs[0].Hash)
 }
+
+// TestRPCClientGetBestBlockStamp verifies that btcd's stamp returns the
+// miner's best block hash, height, and header timestamp.
+func TestRPCClientGetBestBlockStamp(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Start a btcd node with a mined chain and read the miner's
+	// current tip and header directly for comparison.
+	miner, client := setupBtcd(t)
+
+	tipHash, tipHeight, err := miner.Client.GetBestBlock()
+	require.NoError(t, err)
+
+	tipHeader, err := miner.Client.GetBlockHeader(tipHash)
+	require.NoError(t, err)
+
+	// Act: Request the best block stamp from the btcd RPC client.
+	stamp, err := client.GetBestBlockStamp(t.Context())
+
+	// Assert: The stamp matches the miner's tip hash, height, and time.
+	require.NoError(t, err)
+	require.Equal(t, waddrmgr.BlockStamp{
+		Hash:      *tipHash,
+		Height:    tipHeight,
+		Timestamp: tipHeader.Timestamp,
+	}, *stamp)
+}

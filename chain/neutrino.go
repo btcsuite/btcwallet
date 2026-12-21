@@ -252,6 +252,28 @@ func (s *NeutrinoClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return &chainTip.Hash, chainTip.Height, nil
 }
 
+// GetBestBlockStamp returns Neutrino's best block stamp from one call.
+func (s *NeutrinoClient) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	// Abort before entering the chain service since BestBlock ignores ctx.
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	chainTip, err := s.CS.BestBlock()
+	if err != nil {
+		return nil, fmt.Errorf("get neutrino best block: %w", err)
+	}
+
+	// BestBlock includes the header time atomically, needing no header read.
+	return &waddrmgr.BlockStamp{
+		Height: chainTip.Height, Hash: chainTip.Hash,
+		Timestamp: chainTip.Timestamp,
+	}, nil
+}
+
 // BlockStamp returns the latest block notified by the client, or an error
 // if the client has been shut down.
 func (s *NeutrinoClient) BlockStamp() (*waddrmgr.BlockStamp, error) {

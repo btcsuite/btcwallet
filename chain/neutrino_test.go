@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/lightninglabs/neutrino"
 	"github.com/lightninglabs/neutrino/blockntfns"
 	"github.com/lightninglabs/neutrino/headerfs"
@@ -1521,5 +1522,35 @@ func TestNeutrinoEventSubscriptionSkipsScriptlessOutputs(t *testing.T) {
 
 	// Assert: Only the scripted output triggered a rescan update.
 	require.Equal(t, 1, rescan.updateArgs.Len())
+	service.AssertExpectations(t)
+}
+
+// TestNeutrinoClientGetBestBlockStamp verifies that Neutrino's stamp comes
+// from a single BestBlock call, time included, with no header lookup.
+func TestNeutrinoClientGetBestBlockStamp(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Script BestBlock on the mock chain service without a
+	// GetBlockHeader expectation so any follow-up lookup panics.
+	tip := &headerfs.BlockStamp{
+		Hash:      chainhash.Hash{7},
+		Height:    700,
+		Timestamp: time.Unix(1_800_000_000, 0),
+	}
+	service := &mockChainService{}
+	service.On("BestBlock").Return(tip, nil).Once()
+
+	client := &NeutrinoClient{CS: service}
+
+	// Act: Request the best block stamp from the Neutrino client.
+	stamp, err := client.GetBestBlockStamp(t.Context())
+
+	// Assert: Hash, height, and timestamp come directly from BestBlock.
+	require.NoError(t, err)
+	require.Equal(t, waddrmgr.BlockStamp{
+		Hash:      tip.Hash,
+		Height:    tip.Height,
+		Timestamp: tip.Timestamp,
+	}, *stamp)
 	service.AssertExpectations(t)
 }

@@ -78,6 +78,13 @@ func NewGenesisChain(tb testing.TB, current bool) *Chain {
 	m.On("GetBestBlock").Return(
 		params.GenesisHash, int32(0), nil,
 	).Maybe()
+	m.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{
+			Hash:      *params.GenesisHash,
+			Height:    0,
+			Timestamp: params.GenesisBlock.Header.Timestamp,
+		}, nil,
+	).Maybe()
 	m.On("GetBlockHash", int64(0)).Return(
 		params.GenesisHash, nil,
 	).Maybe()
@@ -113,6 +120,16 @@ func (m *Chain) GetBestBlock() (*chainhash.Hash, int32, error) {
 	hash, _ := args.Get(0).(*chainhash.Hash)
 
 	return hash, args.Get(1).(int32), args.Error(2)
+}
+
+// GetBestBlockStamp implements the chain.Interface interface.
+func (m *Chain) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	args := m.Called(ctx)
+	stamp, _ := args.Get(0).(*waddrmgr.BlockStamp)
+
+	return stamp, args.Error(1)
 }
 
 // GetBlock implements the chain.Interface interface.

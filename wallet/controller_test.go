@@ -2081,8 +2081,8 @@ func TestControllerInfoSyncTipErrors(t *testing.T) {
 			&db.WalletInfo{}, nil,
 		).Once()
 		deps.syncer.On("syncState").Return(syncStateSynced).Once()
-		deps.chain.On("GetBestBlock").Return(
-			&chainhash.Hash{}, int32(0), nil,
+		deps.chain.On("GetBestBlockStamp", mock.Anything).Return(
+			&waddrmgr.BlockStamp{}, nil,
 		).Once()
 
 		// Act: Compare the missing wallet tip with the live chain tip.
@@ -2111,6 +2111,7 @@ func TestControllerSyncInfoExactStatus(t *testing.T) {
 		walletTip   *db.Block
 		chainHash   chainhash.Hash
 		chainHeight int32
+		chainTime   time.Time
 		expectSync  bool
 	}{
 		{
@@ -2165,6 +2166,7 @@ func TestControllerSyncInfoExactStatus(t *testing.T) {
 			walletTip:   &db.Block{Hash: syncedHash, Height: 99},
 			chainHash:   syncedHash,
 			chainHeight: 100,
+			chainTime:   time.Unix(1_700_000_000, 0),
 			expectSync:  false,
 		},
 		{
@@ -2186,23 +2188,39 @@ func TestControllerSyncInfoExactStatus(t *testing.T) {
 			w, deps := createTestWalletWithMocks(t)
 			startLoadedWalletForTest(t, w)
 
+			ctx := t.Context()
+			wantTip := waddrmgr.BlockStamp{
+				Hash:      testCase.chainHash,
+				Height:    testCase.chainHeight,
+				Timestamp: testCase.chainTime,
+			}
+
 			deps.store.On("GetWallet", mock.Anything, "").Return(
 				&db.WalletInfo{SyncedTo: testCase.walletTip}, nil,
 			).Once()
 			deps.syncer.On("syncState").Return(
 				testCase.syncState,
 			).Once()
-			deps.chain.On("GetBestBlock").Return(
-				&testCase.chainHash, testCase.chainHeight, nil,
+			deps.chain.On("GetBestBlockStamp", ctx).Return(
+				&wantTip, nil,
 			).Once()
 
 			// Act: Compare the committed Wallet tip with the source tip.
-			info, err := w.SyncInfo(t.Context())
+			info, err := w.SyncInfo(ctx)
 
 			// Assert: Readiness alone is insufficient; both tip fields
-			// must identify the same block.
+			// must identify the same block, and ChainTip echoes the
+			// backend stamp.
 			require.NoError(t, err)
 			require.Equal(t, testCase.expectSync, info.Synced)
+			require.Equal(t, wantTip, info.ChainTip)
+			require.Equal(
+				t, testCase.walletTip.Hash, info.SyncedTo.Hash,
+			)
+			require.Equal(
+				t, int32(testCase.walletTip.Height),
+				info.SyncedTo.Height,
+			)
 		})
 	}
 }
@@ -2238,7 +2256,14 @@ func TestControllerSyncInfoWorkerBackoff(t *testing.T) {
 		deps.chain.On("NotifyBlocks").Return(nil).Once()
 		deps.chain.On("GetBestBlock").Return(
 			&tip.Hash, int32(tip.Height), nil,
-		).Times(4)
+		).Twice()
+		deps.chain.On("GetBestBlockStamp", mock.Anything).Return(
+			&waddrmgr.BlockStamp{
+				Hash:      tip.Hash,
+				Height:    int32(tip.Height),
+				Timestamp: tip.Timestamp,
+			}, nil,
+		).Twice()
 
 		// Complete startup registration with no stored watches so the
 		// worker reaches the maintenance failure exercised below.
@@ -2416,8 +2441,8 @@ func TestControllerSyncInfoChainTipError(t *testing.T) {
 			Hash: chainhash.Hash{100}, Height: 100,
 		}}, nil,
 	).Once()
-	deps.chain.On("GetBestBlock").Return(
-		(*chainhash.Hash)(nil), int32(0), errBestBlock,
+	deps.chain.On("GetBestBlockStamp", mock.Anything).Return(
+		(*waddrmgr.BlockStamp)(nil), errBestBlock,
 	).Once()
 
 	// Act: Request live sync status while the chain tip is unavailable.
@@ -2447,7 +2472,10 @@ func TestControllerSmallGapAllowsRescan(t *testing.T) {
 	deps.syncer.On("syncState").Return(syncStateSynced).Twice()
 	deps.chain.On("GetBestBlock").Return(
 		&bestHash, int32(100), nil,
-	).Twice()
+	).Once()
+	deps.chain.On("GetBestBlockStamp", mock.Anything).Return(
+		&waddrmgr.BlockStamp{Hash: bestHash, Height: 100}, nil,
+	).Once()
 
 	targets := []AccountSelector{
 		NewAccountSelectorByNumber(waddrmgr.KeyScopeBIP0084, 0),

@@ -116,6 +116,9 @@ type SyncInfo struct {
 
 	// SyncedTo is the wallet's last committed block.
 	SyncedTo waddrmgr.BlockStamp
+
+	// ChainTip is the observed tip returned by the chain backend.
+	ChainTip waddrmgr.BlockStamp
 }
 
 // ChangePassphraseRequest contains the parameters for changing wallet
@@ -634,7 +637,7 @@ func (w *Wallet) Info(ctx context.Context) (*Info, error) {
 }
 
 // SyncInfo compares the wallet's last committed block with the chain source's
-// current tip and returns an error if that tip is unavailable.
+// current tip and returns both stamps, or an error if that tip is unavailable.
 func (w *Wallet) SyncInfo(ctx context.Context) (*SyncInfo, error) {
 	result := w.requestInfo(ctx, true)
 
@@ -779,7 +782,7 @@ func (w *Wallet) handleInfo(r infoReq) {
 	// Only live status depends on chain availability. Both paths report
 	// the same committed tip from the Store.
 	if r.checkSync {
-		bestHash, bestHeight, err := w.cfg.Chain.GetBestBlock()
+		chainTip, err := w.cfg.Chain.GetBestBlockStamp(r.ctx)
 		if err != nil {
 			r.respChan <- infoResp{
 				err: fmt.Errorf("get chain tip: %w", err),
@@ -790,13 +793,14 @@ func (w *Wallet) handleInfo(r infoReq) {
 
 		liveReady := w.sync.syncState().isLiveReady()
 
-		synced := liveReady && syncedTo.Height == bestHeight &&
-			syncedTo.Hash.IsEqual(bestHash)
+		synced := liveReady && syncedTo.Height == chainTip.Height &&
+			syncedTo.Hash.IsEqual(&chainTip.Hash)
 
 		r.respChan <- infoResp{
 			syncInfo: &SyncInfo{
 				Synced:   synced,
 				SyncedTo: syncedTo,
+				ChainTip: *chainTip,
 			},
 		}
 

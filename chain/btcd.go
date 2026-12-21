@@ -513,6 +513,37 @@ func (c *RPCClient) Stop() {
 	c.batchClients.WaitForShutdown()
 }
 
+// GetBestBlockStamp returns btcd's best block with its header timestamp.
+func (c *RPCClient) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	// Abort before issuing the tip RPC if ctx is canceled.
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	hash, height, err := c.GetBestBlock()
+	if err != nil {
+		return nil, fmt.Errorf("get best block: %w", err)
+	}
+
+	// Recheck ctx before the follow-up header lookup.
+	err = ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
+	header, err := c.GetBlockHeader(hash)
+	if err != nil {
+		return nil, fmt.Errorf("get best block header: %w", err)
+	}
+
+	return &waddrmgr.BlockStamp{
+		Height: height, Hash: *hash, Timestamp: header.Timestamp,
+	}, nil
+}
+
 // IsCurrent returns whether the chain backend considers its view of the network
 // as "current".
 func (c *RPCClient) IsCurrent() bool {
