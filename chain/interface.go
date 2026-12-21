@@ -45,6 +45,13 @@ type Interface interface {
 	Stop()
 	WaitForShutdown()
 	GetBestBlock() (*chainhash.Hash, int32, error)
+
+	// GetBestBlockStamp returns a non-nil BlockStamp on success with the
+	// best block hash, height, and header time. bitcoind v23+ and Neutrino
+	// answer atomically; btcd and pre-v23 bitcoind read the header. ctx
+	// cancels before each call; in-flight reads still finish after cancel.
+	GetBestBlockStamp(ctx context.Context) (*waddrmgr.BlockStamp, error)
+
 	GetBlock(*chainhash.Hash) (*wire.MsgBlock, error)
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
