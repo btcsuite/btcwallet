@@ -145,9 +145,13 @@ func authorizePartialSig(tx *wire.MsgTx, idx int, utxo *wire.TxOut,
 	}
 
 	sigHash := txscript.SigHashType(sig.Signature[len(sig.Signature)-1])
-	if !ecdsaSigHashAllowed(sigHash, hashType) {
+
+	// An input that sets no sighash type allows only SIGHASH_ALL, the type
+	// the wallet signs it with.
+	wantSigHash := ecdsaSigHash(hashType)
+	if sigHash != wantSigHash {
 		return fmt.Errorf("partial signature sighash %#x, input "+
-			"requests %#x", uint32(sigHash), uint32(hashType))
+			"requires %#x", uint32(sigHash), uint32(wantSigHash))
 	}
 
 	parsed, err := parseStrictDER(sig.Signature[:len(sig.Signature)-1])
@@ -170,21 +174,6 @@ func authorizePartialSig(tx *wire.MsgTx, idx int, utxo *wire.TxOut,
 
 	return errors.New("partial signature does not verify against a " +
 		"signature check that uses its key")
-}
-
-// ecdsaSigHashAllowed reports whether a partial signature's sighash is one its
-// input allows. An input that sets a sighash type allows only that type. One
-// that sets none allows SIGHASH_ALL, the BIP 174 default, and the zero byte
-// this wallet currently signs with in that case.
-func ecdsaSigHashAllowed(sigHash, inputSigHash txscript.SigHashType) bool {
-	if inputSigHash != txscript.SigHashDefault {
-		return sigHash == inputSigHash
-	}
-
-	// TODO: drop the zero byte once the wallet signs such inputs with
-	// SIGHASH_ALL. A spend that uses it is non-standard.
-	return sigHash == txscript.SigHashAll ||
-		sigHash == txscript.SigHashDefault
 }
 
 // scriptCodes returns the script codes an ECDSA signature by a key may sign:

@@ -4340,16 +4340,13 @@ func testFinalizeTweak(t *testing.T) (*btcec.PrivateKey, *btcec.PublicKey) {
 
 // testPrependOwnedInput puts an owned P2WPKH input, which FinalizePsbt signs,
 // before the packet's only input.
-func testPrependOwnedInput(t *testing.T, packet *psbt.Packet,
-	hashType txscript.SigHashType) {
-
+func testPrependOwnedInput(t *testing.T, packet *psbt.Packet) {
 	t.Helper()
 
 	_, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
 	owned := testEcdsaSignPacket(
 		t, testP2WPKHScript(t, walletPub), nil, nil, 84,
 	)
-	owned.Inputs[0].SighashType = hashType
 
 	txIn := owned.UnsignedTx.TxIn[0]
 	txIn.PreviousOutPoint.Index = 4
@@ -4763,6 +4760,70 @@ func TestFinalizePsbtAutoSignsUntweakedKeys(t *testing.T) {
 	}
 }
 
+// TestFinalizePsbtEcdsaUnsetSighash tests that FinalizePsbt signs an owned
+// ECDSA input that sets no sighash type with SIGHASH_ALL. The PSBT finalizer
+// rejects a zero-byte signature on such an input, and the script engine checks
+// the final input under standard policy.
+func TestFinalizePsbtEcdsaUnsetSighash(t *testing.T) {
+	t.Parallel()
+
+	_, walletPub := deriveLeafKeys(t, testAccountXPrv(t), 0, 0)
+
+	// The finalizer checks the sighash byte separately for witness and
+	// non-witness inputs, so one form of each is finalized.
+	tests := []struct {
+		name     string
+		purpose  uint32
+		pkScript []byte
+	}{{
+		name:     "p2wpkh",
+		purpose:  84,
+		pkScript: testP2WPKHScript(t, walletPub),
+	}, {
+		name:    "p2pkh",
+		purpose: 44,
+		pkScript: testScript(
+			t, txscript.OP_DUP, txscript.OP_HASH160,
+			address.Hash160(walletPub.SerializeCompressed()),
+			txscript.OP_EQUALVERIFY, txscript.OP_CHECKSIG,
+		),
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: an owned input with no sighash type.
+			packet := testEcdsaSignPacket(
+				t, tc.pkScript, nil, nil, tc.purpose,
+			)
+			packet.Inputs[0].SighashType = txscript.SigHashDefault
+			testSetUtxoForm(packet, testBothUtxos)
+
+			// The finalizer drops the UTXO fields of a legacy
+			// input, so the spend is checked against a copy.
+			unsigned := clonePacket(packet)
+
+			w, mocks := createUnlockedWalletWithMocks(t)
+			expectFinalizeSignerKey(t, mocks, w.id, tc.purpose)
+
+			// Act: finalize the packet.
+			err := w.FinalizePsbt(t.Context(), packet)
+			require.NoError(t, err)
+
+			// Assert: the extracted input spends under standard
+			// policy.
+			tx, err := psbt.Extract(packet)
+			require.NoError(t, err)
+
+			requireInputSpends(
+				t, unsigned, 0, tx.TxIn[0].SignatureScript,
+				tx.TxIn[0].Witness,
+			)
+		})
+	}
+}
+
 // TestFinalizePsbtRequiresSignatureBeforeKeyLookup tests that an input the
 // wallet holds a derivation for but does not auto-sign, because it needs a
 // tweak or spends a script, fails FinalizePsbt when unsigned. The call fails
@@ -4825,7 +4886,7 @@ func TestFinalizePsbtRequiresSignatureBeforeKeyLookup(t *testing.T) {
 				)
 			}
 
-			testPrependOwnedInput(t, packet, txscript.SigHashAll)
+			testPrependOwnedInput(t, packet)
 
 			before := clonePacket(packet)
 			w, mocks := createUnlockedWalletWithMocks(t)
@@ -4897,7 +4958,7 @@ func TestFinalizePsbtRefusesRecordNamingAnotherKey(t *testing.T) {
 					tweakedPub.SerializeCompressed()
 			}
 
-			testPrependOwnedInput(t, packet, txscript.SigHashAll)
+			testPrependOwnedInput(t, packet)
 
 			before := clonePacket(packet)
 
@@ -5257,67 +5318,29 @@ func TestFinalizePsbtLeavesCallerPacketOnError(t *testing.T) {
 
 // TestFinalizePsbtOwnedInputLeavesCallerPacketOnError tests that FinalizePsbt
 // fails after signing an owned input, when a foreign input beside it is
-// unsigned or the owned input's unset sighash cannot be finalized, and leaves
-// the caller's packet unchanged.
+// unsigned, and leaves the caller's packet unchanged.
 func TestFinalizePsbtOwnedInputLeavesCallerPacketOnError(t *testing.T) {
 	t.Parallel()
 
+	// Arrange: an owned input ahead of an unsigned foreign P2WPKH input.
 	foreign := testAuthKeys()[0]
-
-	tests := []struct {
-		name string
-
-		// foreignSigned adds the foreign key's signature.
-		foreignSigned bool
-
-		// ownedSigHash is the owned input's sighash type.
-		ownedSigHash txscript.SigHashType
-
-		wantErr error
-	}{{
-		name:         "unsigned foreign input",
-		ownedSigHash: txscript.SigHashAll,
-		wantErr:      psbt.ErrNotFinalizable,
-	}, {
-		name:          "owned input with an unset sighash",
-		foreignSigned: true,
-		ownedSigHash:  txscript.SigHashDefault,
-		wantErr:       psbt.ErrInvalidSigHashFlags,
-	}}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			// Arrange: an owned input ahead of a foreign P2WPKH
-			// input.
-			utxo := &wire.TxOut{
-				Value:    1000,
-				PkScript: testP2WPKHScript(t, foreign.PubKey()),
-			}
-			packet, _, _ := testAuthPacket(
-				t, utxo, txscript.SigHashAll,
-			)
-			testPrependOwnedInput(t, packet, tc.ownedSigHash)
-
-			// Sign last, once the transaction is complete.
-			if tc.foreignSigned {
-				testAddP2WPKHSig(t, packet, 1, foreign, 1000)
-			}
-
-			before := clonePacket(packet)
-			w, mocks := createUnlockedWalletWithMocks(t)
-			expectFinalizeSignerKey(t, mocks, w.id, 84)
-
-			// Act: finalize the packet.
-			err := w.FinalizePsbt(t.Context(), packet)
-
-			// Assert: the call fails and the caller's packet is
-			// unchanged.
-			require.ErrorIs(t, err, tc.wantErr)
-			require.Equal(t, before, clonePacket(packet))
-		})
+	utxo := &wire.TxOut{
+		Value:    1000,
+		PkScript: testP2WPKHScript(t, foreign.PubKey()),
 	}
+	packet, _, _ := testAuthPacket(t, utxo, txscript.SigHashAll)
+	testPrependOwnedInput(t, packet)
+
+	before := clonePacket(packet)
+	w, mocks := createUnlockedWalletWithMocks(t)
+	expectFinalizeSignerKey(t, mocks, w.id, 84)
+
+	// Act: finalize the packet.
+	err := w.FinalizePsbt(t.Context(), packet)
+
+	// Assert: the call fails and the caller's packet is unchanged.
+	require.ErrorIs(t, err, psbt.ErrNotFinalizable)
+	require.Equal(t, before, clonePacket(packet))
 }
 
 // TestValidatePsbtMerge tests the validatePsbtMerge helper function.

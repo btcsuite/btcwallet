@@ -2724,6 +2724,18 @@ func refuseSingleWithoutOutput(packet *psbt.Packet, idx int) error {
 		"output at its index", ErrUnsafeSighash, idx)
 }
 
+// ecdsaSigHash returns the sighash type an ECDSA signature for a PSBT input
+// that asks for inputSigHash is made with. An input that sets none is signed
+// with SIGHASH_ALL, the BIP 174 default: the zero type is defined only for
+// Taproot and makes an ECDSA spend non-standard.
+func ecdsaSigHash(inputSigHash txscript.SigHashType) txscript.SigHashType {
+	if inputSigHash == txscript.SigHashDefault {
+		return txscript.SigHashAll
+	}
+
+	return inputSigHash
+}
+
 // planBip32PsbtInput plans the signature for a single non-Taproot
 // (Legacy/SegWit) input of a PSBT, without signing it or reading its key.
 //
@@ -2808,7 +2820,7 @@ func (w *Wallet) planBip32Origin(packet *psbt.Packet, idx int,
 		InputIndex: idx,
 		Output:     utxo,
 		SigHashes:  sigHashes,
-		HashType:   pInput.SighashType,
+		HashType:   ecdsaSigHash(pInput.SighashType),
 		Path:       path,
 		Tweak:      tweak,
 		Details:    details,
