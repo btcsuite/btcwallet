@@ -1370,6 +1370,104 @@ func TestListTxnsSummaryBoundedRange(t *testing.T) {
 	}, txHashes(infos))
 }
 
+// TestListTxDetailsLabelFilter verifies that the kvdb ListTxDetails label
+// filter keeps only exact matches from both the confirmed and unmined legs, in
+// range order, and returns an empty, non-nil slice when nothing matches.
+func TestListTxDetailsLabelFilter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Label two of three confirmed transactions, one per block,
+	// and one unmined transaction "batch". The third label differs only in
+	// case.
+	dbConn, cleanup := newTestDB(t)
+	t.Cleanup(cleanup)
+
+	newAddrmgrNamespace(t, dbConn)
+	txStore := newTxStore(t, dbConn)
+	store := NewStore(dbConn, txStore, nil)
+
+	first := insertConfirmedTxWithSeed(t, dbConn, txStore, 144, 1)
+	other := insertConfirmedTxWithSeed(t, dbConn, txStore, 145, 2)
+	second := insertConfirmedTxWithSeed(t, dbConn, txStore, 146, 3)
+
+	err := walletdb.Update(dbConn, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		require.NotNil(t, ns)
+
+		labels := map[chainhash.Hash]string{
+			first.Hash:  "batch",
+			other.Hash:  "BATCH",
+			second.Hash: "batch",
+		}
+		for hash, label := range labels {
+			err := txStore.PutTxLabel(ns, hash, label)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	// The unmined transaction spends a wallet credit so the store keeps it.
+	unminedTx := newOwnedSpendTx(t, dbConn, txStore, 4)
+	unminedTx.AddTxOut(&wire.TxOut{Value: 8_000, PkScript: []byte{0x51}})
+	require.NoError(t, store.CreateTx(t.Context(), db.CreateTxParams{
+		WalletID: 0,
+		Tx:       unminedTx,
+		Received: time.Unix(1710004400, 0),
+		Status:   db.TxStatusPublished,
+		Label:    "batch",
+	}))
+
+	tests := []struct {
+		name  string
+		label string
+		want  []chainhash.Hash
+	}{
+		{
+			name:  "match in both legs",
+			label: "batch",
+			want: []chainhash.Hash{
+				first.Hash, second.Hash, unminedTx.TxHash(),
+			},
+		},
+		{
+			name:  "no match",
+			label: "missing",
+			want:  []chainhash.Hash{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: List the confirmed blocks and then the unmined rows.
+			details, err := store.ListTxDetails(
+				t.Context(), db.ListTxDetailsQuery{
+					WalletID:    0,
+					StartHeight: 144,
+					EndHeight:   -1,
+					Label:       test.label,
+				},
+			)
+
+			// Assert: Only matching rows remain, in range order.
+			require.NoError(t, err)
+			require.NotNil(t, details)
+
+			got := make([]chainhash.Hash, 0, len(details))
+			for _, detail := range details {
+				got = append(got, detail.Hash)
+			}
+
+			require.Equal(t, test.want, got)
+		})
+	}
+}
+
 // TestListTxDetailsCopiesMsgTx verifies that each returned detail keeps its own
 // stable MsgTx pointer even when RangeTransactions reuses the callback slice.
 func TestListTxDetailsCopiesMsgTx(t *testing.T) {

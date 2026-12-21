@@ -508,6 +508,45 @@ func TestListTxDetailsWithOpsEmptyResult(t *testing.T) {
 	require.Empty(t, details)
 }
 
+// TestListTxDetailsWithOpsLabelPushdown verifies that the shared ListTxDetails
+// workflow hands the label to both base-row legs, so the backend picks its
+// labeled queries instead of returning every row in the range.
+func TestListTxDetailsWithOpsLabelPushdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Query both legs with a label and expect it on each.
+	query := ListTxDetailsQuery{
+		WalletID:    15,
+		StartHeight: -1,
+		EndHeight:   20,
+		Label:       "batch",
+	}
+
+	ops := &mockListTxDetailsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 15,
+		Label:    "batch",
+	}).Return([]TxDetailBase{}, nil).Once()
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    15,
+		StartHeight: 20,
+		EndHeight:   math.MaxInt32,
+		Reverse:     true,
+		Label:       "batch",
+	}).Return([]TxDetailBase{}, nil).Once()
+
+	// Act: Run the shared list-detail workflow.
+	details, err := ListTxDetailsWithOps(context.Background(), query, ops)
+
+	// Assert: Both legs were asked for the label alone.
+	require.NoError(t, err)
+	require.Empty(t, details)
+}
+
 // TestListTxDetailsWithOpsOwnedOutputError verifies that the list workflow
 // reports an owned-output load failure and stops before the input load.
 func TestListTxDetailsWithOpsOwnedOutputError(t *testing.T) {
