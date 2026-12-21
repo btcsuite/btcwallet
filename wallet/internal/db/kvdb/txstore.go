@@ -1339,7 +1339,9 @@ func (s *Store) GetTxDetail(_ context.Context, query db.GetTxDetailQuery) (
 }
 
 // ListTxDetails lists detailed wallet-scoped transaction views through the
-// legacy wtxmgr range path.
+// legacy wtxmgr range path. wtxmgr still decodes every record in the range, so
+// a label filter only saves the status read and owner resolution of the rows
+// it drops.
 func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 	[]db.TxDetailInfo, error) {
 
@@ -1378,6 +1380,12 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 			ns, query.StartHeight, query.EndHeight,
 			func(txDetails []wtxmgr.TxDetails) (bool, error) {
 				for i := range txDetails {
+					// Skip label mismatches before the status
+					// read and owner lookups they would cost.
+					if !labelMatches(txDetails[i].Label, query.Label) {
+						continue
+					}
+
 					status, err := readLegacyTxStatus(
 						ns, txDetails[i].Hash,
 					)
@@ -1419,6 +1427,12 @@ func (s *Store) ListTxDetails(_ context.Context, query db.ListTxDetailsQuery) (
 	}
 
 	return details, nil
+}
+
+// labelMatches reports whether a transaction label passes the ListTxDetails
+// label filter want. An empty want matches every label.
+func labelMatches(label, want string) bool {
+	return want == "" || label == want
 }
 
 // memoReadBucket wraps a read-only walletdb bucket and opens each nested

@@ -42,11 +42,11 @@ var _ db.ListTxDetailsOps = (*listTxDetailsOps)(nil)
 // ListUnmined loads every transaction row that currently has no confirming
 // block. This includes the active unmined set together with any retained
 // invalid history that rollback or invalidation flows left without a confirming
-// block.
+// block. A non-empty label keeps only rows whose label equals it exactly.
 func (o *listTxDetailsOps) ListUnmined(ctx context.Context,
-	walletID uint32) ([]db.TxDetailBase, error) {
+	query db.ListUnminedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.q.ListTransactionsWithoutBlock(ctx, int64(walletID))
+	rows, err := o.unminedRows(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("list tx details without block: %w", err)
 	}
@@ -67,17 +67,12 @@ func (o *listTxDetailsOps) ListUnmined(ctx context.Context,
 }
 
 // ListConfirmed loads the confirmed height-range view used by ListTxDetails
-// when callers query mined history.
+// when callers query mined history. A non-empty label keeps only rows whose
+// label equals it exactly.
 func (o *listTxDetailsOps) ListConfirmed(ctx context.Context,
 	query db.ListConfirmedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.q.ListTransactionsByHeightRange(
-		ctx, sqlc.ListTransactionsByHeightRangeParams{
-			WalletID:    int64(query.WalletID),
-			StartHeight: int64(query.StartHeight),
-			EndHeight:   int64(query.EndHeight),
-		},
-	)
+	rows, err := o.confirmedRows(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("list confirmed tx details: %w", err)
 	}
@@ -108,4 +103,70 @@ func (o *listTxDetailsOps) ListConfirmed(ctx context.Context,
 	}
 
 	return bases, nil
+}
+
+// unminedRows reads the rows without a confirming block. A labeled query reads
+// them through the label index and returns the same columns, so its rows
+// convert to the unlabeled row type.
+func (o *listTxDetailsOps) unminedRows(ctx context.Context,
+	query db.ListUnminedTxDetailsQuery) (
+	[]sqlc.ListTransactionsWithoutBlockRow, error) {
+
+	if query.Label == "" {
+		return o.q.ListTransactionsWithoutBlock(ctx, int64(query.WalletID))
+	}
+
+	labeled, err := o.q.ListLabeledTransactionsWithoutBlock(
+		ctx, sqlc.ListLabeledTransactionsWithoutBlockParams{
+			WalletID: int64(query.WalletID),
+			Label:    query.Label,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]sqlc.ListTransactionsWithoutBlockRow, len(labeled))
+	for i, row := range labeled {
+		rows[i] = sqlc.ListTransactionsWithoutBlockRow(row)
+	}
+
+	return rows, nil
+}
+
+// confirmedRows reads the rows in the height range. A labeled query reads them
+// through the label index and returns the same columns, so its rows convert to
+// the unlabeled row type.
+func (o *listTxDetailsOps) confirmedRows(ctx context.Context,
+	query db.ListConfirmedTxDetailsQuery) (
+	[]sqlc.ListTransactionsByHeightRangeRow, error) {
+
+	if query.Label == "" {
+		return o.q.ListTransactionsByHeightRange(
+			ctx, sqlc.ListTransactionsByHeightRangeParams{
+				WalletID:    int64(query.WalletID),
+				StartHeight: int64(query.StartHeight),
+				EndHeight:   int64(query.EndHeight),
+			},
+		)
+	}
+
+	labeled, err := o.q.ListLabeledTransactionsByHeightRange(
+		ctx, sqlc.ListLabeledTransactionsByHeightRangeParams{
+			WalletID:    int64(query.WalletID),
+			Label:       query.Label,
+			StartHeight: int64(query.StartHeight),
+			EndHeight:   int64(query.EndHeight),
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]sqlc.ListTransactionsByHeightRangeRow, len(labeled))
+	for i, row := range labeled {
+		rows[i] = sqlc.ListTransactionsByHeightRangeRow(row)
+	}
+
+	return rows, nil
 }

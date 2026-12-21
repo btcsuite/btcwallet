@@ -166,7 +166,9 @@ func TestListTxDetailsWithOpsUnminedFirst(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListUnmined", mock.Anything, uint32(9)).Return(
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 9,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(t, 71, unminedTx, nil, TxStatusPending, "u"),
 		}, nil,
@@ -277,7 +279,9 @@ func TestListTxDetailsWithOpsUnminedLast(t *testing.T) {
 		callOrder = append(callOrder, "confirmed")
 	}).Once()
 
-	ops.On("ListUnmined", mock.Anything, uint32(10)).Return(
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 10,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(t, 82, unminedTx, nil, TxStatusPending, "u"),
 		}, nil,
@@ -1599,9 +1603,9 @@ var _ ListTxDetailsOps = (*mockListTxDetailsOps)(nil)
 
 // ListUnmined implements ListTxDetailsOps.
 func (m *mockListTxDetailsOps) ListUnmined(ctx context.Context,
-	walletID uint32) ([]TxDetailBase, error) {
+	query ListUnminedTxDetailsQuery) ([]TxDetailBase, error) {
 
-	args := m.Called(ctx, walletID)
+	args := m.Called(ctx, query)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}

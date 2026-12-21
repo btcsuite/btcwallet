@@ -318,6 +318,19 @@ type ListConfirmedTxDetailsQuery struct {
 	// Reverse lists blocks from EndHeight down to StartHeight while keeping
 	// the row order inside each block.
 	Reverse bool
+
+	// Label, when non-empty, keeps only rows whose label equals it exactly.
+	Label string
+}
+
+// ListUnminedTxDetailsQuery selects the rows without a confirming block that
+// ListTxDetailsOps loads for one ListTxDetails call.
+type ListUnminedTxDetailsQuery struct {
+	// WalletID is the ID of the wallet to query.
+	WalletID uint32
+
+	// Label, when non-empty, keeps only rows whose label equals it exactly.
+	Label string
 }
 
 // ListTxDetailsOps is the small semantic adapter ListTxDetails needs from one
@@ -326,7 +339,8 @@ type ListConfirmedTxDetailsQuery struct {
 // The shared ListTxDetails algorithm is intentionally ordered:
 //   - normalize the wallet tx-reader range semantics first
 //   - load the rows visible to the unmined leg before or after confirmed rows
-//     as required by that normalized view
+//     as required by that normalized view, with the backend dropping rows
+//     that fail the label filter so later stages never see them
 //   - collect the selected tx row IDs in the final output order next
 //   - load wallet-owned outputs for that exact ID set
 //   - derive previous outpoints from those raw transactions and load any
@@ -337,10 +351,11 @@ type ListConfirmedTxDetailsQuery struct {
 // nullable field shapes, and binding helpers while ListTxDetailsWithOps keeps
 // the shared sequencing and tx-reader semantics in one place.
 type ListTxDetailsOps interface {
-	// ListUnmined loads the rows visible to the tx-reader unmined leg. This
-	// includes current unmined rows together with any retained history
-	// rows that no longer have a confirming block.
-	ListUnmined(ctx context.Context, walletID uint32) ([]TxDetailBase, error)
+	// ListUnmined loads the rows visible to the tx-reader unmined leg
+	// selected by query. This includes current unmined rows together with
+	// any retained history rows that no longer have a confirming block.
+	ListUnmined(ctx context.Context,
+		query ListUnminedTxDetailsQuery) ([]TxDetailBase, error)
 
 	// ListConfirmed loads the confirmed height-range rows selected by query.
 	ListConfirmed(ctx context.Context,
@@ -367,7 +382,7 @@ func ListTxDetailsWithOps(ctx context.Context, query ListTxDetailsQuery,
 
 	normalized := normalizeListTxDetailsQuery(query)
 
-	bases, err := listTxDetailBases(ctx, query.WalletID, normalized, ops)
+	bases, err := listTxDetailBases(ctx, query, normalized, ops)
 	if err != nil {
 		return nil, err
 	}
@@ -658,15 +673,21 @@ func normalizeListTxDetailsQuery(
 }
 
 // listTxDetailBases loads the normalized base rows for one ListTxDetails call
-// in the final output order required by the wallet tx reader.
-func listTxDetailBases(ctx context.Context, walletID uint32,
+// in the final output order required by the wallet tx reader. Only rows
+// matching query.Label are loaded.
+func listTxDetailBases(ctx context.Context, query ListTxDetailsQuery,
 	normalized normalizedListTxDetailsQuery,
 	ops ListTxDetailsOps) ([]TxDetailBase, error) {
+
+	unminedQuery := ListUnminedTxDetailsQuery{
+		WalletID: query.WalletID,
+		Label:    query.Label,
+	}
 
 	var bases []TxDetailBase
 
 	if normalized.includeUnmined && normalized.unminedFirst {
-		unmined, err := ops.ListUnmined(ctx, walletID)
+		unmined, err := ops.ListUnmined(ctx, unminedQuery)
 		if err != nil {
 			return nil, fmt.Errorf("list unmined tx details: %w", err)
 		}
@@ -676,10 +697,11 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 
 	if normalized.hasConfirmed {
 		confirmed, err := ops.ListConfirmed(ctx, ListConfirmedTxDetailsQuery{
-			WalletID:    walletID,
+			WalletID:    query.WalletID,
 			StartHeight: normalized.confirmedStart,
 			EndHeight:   normalized.confirmedEnd,
 			Reverse:     normalized.reverse,
+			Label:       query.Label,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("list confirmed tx details: %w", err)
@@ -694,7 +716,7 @@ func listTxDetailBases(ctx context.Context, walletID uint32,
 	}
 
 	if normalized.includeUnmined && !normalized.unminedFirst {
-		unmined, err := ops.ListUnmined(ctx, walletID)
+		unmined, err := ops.ListUnmined(ctx, unminedQuery)
 		if err != nil {
 			return nil, fmt.Errorf("list unmined tx details: %w", err)
 		}

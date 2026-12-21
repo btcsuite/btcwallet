@@ -26,9 +26,9 @@ type rowsHookOps struct {
 
 // ListUnmined reads the rows without a block, then runs the hook.
 func (o *rowsHookOps) ListUnmined(ctx context.Context,
-	walletID uint32) ([]db.TxDetailBase, error) {
+	query db.ListUnminedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.listTxDetailsOps.ListUnmined(ctx, walletID)
+	rows, err := o.listTxDetailsOps.ListUnmined(ctx, query)
 	o.runHook()
 
 	return rows, err

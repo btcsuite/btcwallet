@@ -1482,6 +1482,11 @@ type ListTxDetailsQuery struct {
 
 	// EndHeight is the ending height in wallet tx-reader semantics.
 	EndHeight int32
+
+	// Label, when non-empty, keeps only transactions whose label equals it
+	// exactly, case-sensitively. An empty Label lists every transaction in
+	// the range. Filtering does not change the order of the rows it keeps.
+	Label string
 }
 
 // ListTxnsQuery contains the parameters for listing transactions.
