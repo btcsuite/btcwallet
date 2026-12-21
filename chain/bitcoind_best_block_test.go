@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,4 +172,121 @@ func TestBitcoindBestBlockStampCanceledContext(t *testing.T) {
 	// Assert: The call returns context.Canceled without touching the RPC.
 	require.Nil(t, stamp)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// newReplicaRPCServer starts an in-process bitcoind v23+ JSON-RPC replica that
+// answers only getblockchaininfo and fails immediately on any other RPC.
+func newReplicaRPCServer(t *testing.T, tip waddrmgr.BlockStamp,
+	chainInfoCalls *atomic.Int64) *url.URL {
+
+	t.Helper()
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		var req btcjson.Request
+
+		err := json.NewDecoder(r.Body).Decode(&req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+
+		if req.Method != rpcMethodGetBlockChainInfo {
+			t.Errorf("unexpected RPC %q", req.Method)
+			return
+		}
+
+		chainInfoCalls.Add(1)
+
+		resp := btcjson.Response{
+			Jsonrpc: req.Jsonrpc,
+			ID:      &req.ID,
+			Result: json.RawMessage(fmt.Sprintf(
+				`{"blocks":%d,"bestblockhash":%q,"time":%d}`,
+				tip.Height, tip.Hash.String(),
+				tip.Timestamp.Unix(),
+			)),
+		}
+
+		err = json.NewEncoder(w).Encode(resp)
+		if err != nil {
+			t.Error(err)
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(server.Close)
+
+	target, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	return target
+}
+
+// TestBitcoindBestBlockStampLoadBalanced verifies GetBestBlockStamp and
+// IsCurrent against two round-robin in-process v23+ JSON-RPC replicas at
+// different heights. Because each replica rejects any RPC other than
+// getblockchaininfo, any follow-up getblockheader lookup fails immediately.
+func TestBitcoindBestBlockStampLoadBalanced(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build two replicas at heights 102 and 101 routed in order
+	// through a round-robin reverse proxy.
+	now := time.Now().Truncate(time.Second)
+	tipA := waddrmgr.BlockStamp{
+		Hash:      chainhash.Hash{0xaa},
+		Height:    102,
+		Timestamp: now,
+	}
+	tipB := waddrmgr.BlockStamp{
+		Hash:      chainhash.Hash{0xbb},
+		Height:    101,
+		Timestamp: now.Add(-time.Minute),
+	}
+
+	var chainInfoCalls atomic.Int64
+
+	urlA := newReplicaRPCServer(t, tipA, &chainInfoCalls)
+	urlB := newReplicaRPCServer(t, tipB, &chainInfoCalls)
+
+	var next atomic.Uint64
+
+	targets := []*url.URL{urlA, urlB}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(targets[(next.Add(1)-1)%2])
+		},
+	}
+	lb := httptest.NewServer(proxy)
+	t.Cleanup(lb.Close)
+
+	client := newBitcoindRPCTestClientForHost(
+		t, lb.Listener.Addr().String(),
+	)
+
+	// Act: Call GetBestBlockStamp and IsCurrent across alternating
+	// replicas and capture each result alongside cumulative RPC counts.
+	stampA, errA := client.GetBestBlockStamp(t.Context())
+	callsAfterStampA := chainInfoCalls.Load()
+
+	stampB, errB := client.GetBestBlockStamp(t.Context())
+	callsAfterStampB := chainInfoCalls.Load()
+
+	currentA := client.IsCurrent()
+	callsAfterCurrentA := chainInfoCalls.Load()
+
+	currentB := client.IsCurrent()
+	callsAfterCurrentB := chainInfoCalls.Load()
+
+	// Assert: Each call returns its replica's tip with exactly one
+	// getblockchaininfo RPC and zero fallback lookups.
+	require.NoError(t, errA)
+	require.NoError(t, errB)
+	require.Equal(t, tipA, *stampA)
+	require.Equal(t, tipB, *stampB)
+	require.True(t, currentA)
+	require.True(t, currentB)
+	require.EqualValues(t, 1, callsAfterStampA)
+	require.EqualValues(t, 2, callsAfterStampB)
+	require.EqualValues(t, 3, callsAfterCurrentA)
+	require.EqualValues(t, 4, callsAfterCurrentB)
 }
