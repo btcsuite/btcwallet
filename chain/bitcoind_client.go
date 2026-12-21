@@ -199,6 +199,73 @@ func (c *BitcoindClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return hash, bcinfo.Blocks, nil
 }
 
+// GetBestBlockStamp returns bitcoind's best block stamp from one
+// getblockchaininfo reply on v23+, or via a header lookup on older versions.
+func (c *BitcoindClient) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	return c.bestBlockStamp(ctx.Err)
+}
+
+// bestBlockStamp returns bitcoind's best block stamp from one getblockchaininfo
+// reply on v23+, or via a header lookup on older versions, consulting
+// checkCancel before each RPC when non-nil.
+func (c *BitcoindClient) bestBlockStamp(
+	checkCancel func() error) (*waddrmgr.BlockStamp, error) {
+
+	if checkCancel == nil {
+		checkCancel = func() error { return nil }
+	}
+
+	// Abort before issuing an RPC when the caller already canceled.
+	err := checkCancel()
+	if err != nil {
+		return nil, err
+	}
+
+	// Read raw JSON so we capture v23+ time alongside canonical fields.
+	raw, err := c.chainConn.client.RawRequest("getblockchaininfo", nil)
+	if err != nil {
+		return nil, fmt.Errorf("getblockchaininfo: %w", err)
+	}
+
+	var info struct {
+		btcjson.GetBlockChainInfoResult
+
+		Time int64 `json:"time"`
+	}
+
+	err = json.Unmarshal(raw, &info)
+	if err != nil {
+		return nil, fmt.Errorf("decode getblockchaininfo: %w", err)
+	}
+
+	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("parse best block hash: %w", err)
+	}
+
+	// Pre-v23 bitcoind omits time, so fall back to GetBlockHeaderVerbose.
+	tipTime := info.Time
+	if tipTime == 0 {
+		err = checkCancel()
+		if err != nil {
+			return nil, err
+		}
+
+		header, err := c.chainConn.client.GetBlockHeaderVerbose(hash)
+		if err != nil {
+			return nil, fmt.Errorf("get best block header: %w", err)
+		}
+
+		tipTime = header.Time
+	}
+
+	return &waddrmgr.BlockStamp{
+		Height: info.Blocks, Hash: *hash, Timestamp: time.Unix(tipTime, 0),
+	}, nil
+}
+
 // GetBlockHeight returns the height for the hash, if known, or returns an
 // error.
 func (c *BitcoindClient) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
