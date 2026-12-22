@@ -26,6 +26,9 @@ func Bytes(b []byte) {
 // specifically clears the underlying bytes whereas simply setting the value
 // does not.  This is mostly useful to forcefully clear private keys.
 func BigInt(x *big.Int) {
+	if x == nil {
+		return
+	}
 	b := x.Bits()
 	for i := range b {
 		b[i] = 0
