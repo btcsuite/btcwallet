@@ -559,6 +559,52 @@ func BenchmarkListTxnsAPI(b *testing.B) {
 	})
 }
 
+// BenchmarkListTxnsLabelAPI looks one transaction up by its label over the
+// same full range as BenchmarkListTxnsAPI. The legacy API has no label filter,
+// so its baseline is skipped. Compare with the ListTxns result to see what the
+// filter saves over listing the history and filtering it in the caller.
+func BenchmarkListTxnsLabelAPI(b *testing.B) {
+	b.Run("matched", func(b *testing.B) {
+		RunKVDBBenchmark(b, nil, func(b *testing.B, w *Wallet,
+			_ bwtest.NodeBenchmarkWorkload) func() error {
+
+			b.Helper()
+
+			ctx := b.Context()
+			query := TxQuery{
+				StartHeight: 0,
+				EndHeight:   -1,
+			}
+
+			txns, err := w.ListTxns(ctx, query)
+			require.NoError(b, err)
+
+			// The saved history carries no labels. Give every
+			// transaction of the private copy its own one.
+			for i, txn := range txns {
+				err := w.LabelTx(ctx, txn.Hash, fmt.Sprintf("send-%d", i))
+				require.NoError(b, err)
+			}
+
+			// An empty result would time as a fast read, so check the
+			// match once before timing.
+			target := len(txns) / 2
+			query.Label = fmt.Sprintf("send-%d", target)
+
+			matches, err := w.ListTxns(ctx, query)
+			require.NoError(b, err)
+			require.Len(b, matches, 1)
+			require.Equal(b, txns[target].Hash, matches[0].Hash)
+
+			return func() error {
+				_, err := w.ListTxns(ctx, query)
+
+				return err
+			}
+		})
+	})
+}
+
 // BenchmarkListTxnsAPIConcurrently benchmarks ListTxns API and its deprecated
 // variant GetTransactions using identical test data under concurrent load.
 // Test names start with complexity metrics to group API comparisons for
