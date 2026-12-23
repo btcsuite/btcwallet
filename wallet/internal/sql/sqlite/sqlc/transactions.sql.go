@@ -429,6 +429,204 @@ func (q *Queries) InsertTransaction(ctx context.Context, arg InsertTransactionPa
 	return id, err
 }
 
+const ListLabeledTransactionsByHeightRange = `-- name: ListLabeledTransactionsByHeightRange :many
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+INNER JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+WHERE
+    t.wallet_id = ?1
+    AND t.tx_label = cast(?2 AS TEXT)
+    AND t.tx_label != ''
+    AND +t.block_height >= cast(?3 AS INTEGER)
+    AND +t.block_height <= cast(?4 AS INTEGER)
+ORDER BY +t.block_height, t.confirmed_order, t.id
+`
+
+type ListLabeledTransactionsByHeightRangeParams struct {
+	WalletID    int64
+	Label       string
+	StartHeight int64
+	EndHeight   int64
+}
+
+type ListLabeledTransactionsByHeightRangeRow struct {
+	ID             int64
+	TxHash         []byte
+	RawTx          []byte
+	ReceivedTime   time.Time
+	BlockHeight    sql.NullInt64
+	BlockHash      []byte
+	BlockTimestamp int64
+	IsCoinbase     bool
+	TxStatus       int64
+	TxLabel        string
+}
+
+// Lists the confirmed transactions in the provided height range whose label
+// equals a non-empty label exactly.
+//
+// How:
+//   - Same rows and order as ListTransactionsByHeightRange, keeping only the
+//     label's rows.
+//   - Selects the same columns in the same order, so the Go code can convert its
+//     row type to that query's.
+//
+// Performance:
+//   - The literal `tx_label != ”` repeats the partial label index predicate, so
+//     the planner can seek that index.
+//   - Without planner statistics, SQLite scans the block-range index and checks
+//     the label on every row in the range. The unary `+` on the height bounds
+//     and on the leading ORDER BY key makes it seek the label index and sort the
+//     few matches instead. Both are needed: either alone still leads SQLite to
+//     the block-range index.
+//   - The plan is fixed, so a label shared by many rows, such as a fixed sweep
+//     label, reads all of the wallet's rows with that label before the height
+//     bounds drop the ones outside the range.
+func (q *Queries) ListLabeledTransactionsByHeightRange(ctx context.Context, arg ListLabeledTransactionsByHeightRangeParams) ([]ListLabeledTransactionsByHeightRangeRow, error) {
+	rows, err := q.query(ctx, q.listLabeledTransactionsByHeightRangeStmt, ListLabeledTransactionsByHeightRange,
+		arg.WalletID,
+		arg.Label,
+		arg.StartHeight,
+		arg.EndHeight,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLabeledTransactionsByHeightRangeRow
+	for rows.Next() {
+		var i ListLabeledTransactionsByHeightRangeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TxHash,
+			&i.RawTx,
+			&i.ReceivedTime,
+			&i.BlockHeight,
+			&i.BlockHash,
+			&i.BlockTimestamp,
+			&i.IsCoinbase,
+			&i.TxStatus,
+			&i.TxLabel,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListLabeledTransactionsWithoutBlock = `-- name: ListLabeledTransactionsWithoutBlock :many
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
+WHERE
+    t.wallet_id = ?1
+    AND t.tx_label = cast(?2 AS TEXT)
+    AND t.tx_label != ''
+    AND t.block_height IS NULL
+ORDER BY +t.received_time DESC, t.id DESC
+`
+
+type ListLabeledTransactionsWithoutBlockParams struct {
+	WalletID int64
+	Label    string
+}
+
+type ListLabeledTransactionsWithoutBlockRow struct {
+	ID             int64
+	TxHash         []byte
+	RawTx          []byte
+	ReceivedTime   time.Time
+	BlockHeight    sql.NullInt64
+	BlockHash      []byte
+	BlockTimestamp sql.NullInt64
+	IsCoinbase     bool
+	TxStatus       int64
+	TxLabel        string
+}
+
+// Lists the transaction rows with no confirming block whose label equals a
+// non-empty label exactly.
+//
+// How:
+//   - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+//     label's rows.
+//   - Selects the same columns in the same order, so the Go code can convert its
+//     row type to that query's.
+//
+// Performance:
+//   - The literal `tx_label != ”` repeats the partial label index predicate, so
+//     the planner can seek that index.
+//   - Without planner statistics, SQLite walks the unmined-history index for its
+//     order and checks the label on every row. The unary `+` on the leading
+//     ORDER BY key makes it seek the label index and sort the few matches
+//     instead.
+func (q *Queries) ListLabeledTransactionsWithoutBlock(ctx context.Context, arg ListLabeledTransactionsWithoutBlockParams) ([]ListLabeledTransactionsWithoutBlockRow, error) {
+	rows, err := q.query(ctx, q.listLabeledTransactionsWithoutBlockStmt, ListLabeledTransactionsWithoutBlock, arg.WalletID, arg.Label)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLabeledTransactionsWithoutBlockRow
+	for rows.Next() {
+		var i ListLabeledTransactionsWithoutBlockRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TxHash,
+			&i.RawTx,
+			&i.ReceivedTime,
+			&i.BlockHeight,
+			&i.BlockHash,
+			&i.BlockTimestamp,
+			&i.IsCoinbase,
+			&i.TxStatus,
+			&i.TxLabel,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListOwnedInputPrevOutputsByTxHashes = `-- name: ListOwnedInputPrevOutputsByTxHashes :many
 WITH hash_list AS (
     SELECT cast(?2 AS TEXT) AS hashes_json

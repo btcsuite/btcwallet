@@ -166,7 +166,9 @@ func TestListTxDetailsWithOpsUnminedFirst(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListUnmined", mock.Anything, uint32(9)).Return(
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 9,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(t, 71, unminedTx, nil, TxStatusPending, "u"),
 		}, nil,
@@ -174,8 +176,12 @@ func TestListTxDetailsWithOpsUnminedFirst(t *testing.T) {
 		callOrder = append(callOrder, "unmined")
 	}).Once()
 
-	ops.On("ListConfirmed", mock.Anything, uint32(9), int32(100),
-		int32(math.MaxInt32), true).Return(
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    9,
+		StartHeight: 100,
+		EndHeight:   math.MaxInt32,
+		Reverse:     true,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(
 				t, 72, confirmedTx, testBlock(100), TxStatusPublished, "c",
@@ -259,8 +265,11 @@ func TestListTxDetailsWithOpsUnminedLast(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(10), int32(5),
-		int32(math.MaxInt32), false).Return(
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    10,
+		StartHeight: 5,
+		EndHeight:   math.MaxInt32,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(
 				t, 81, confirmedTx, testBlock(5), TxStatusPublished, "c",
@@ -270,7 +279,9 @@ func TestListTxDetailsWithOpsUnminedLast(t *testing.T) {
 		callOrder = append(callOrder, "confirmed")
 	}).Once()
 
-	ops.On("ListUnmined", mock.Anything, uint32(10)).Return(
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 10,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(t, 82, unminedTx, nil, TxStatusPending, "u"),
 		}, nil,
@@ -368,8 +379,11 @@ func TestListTxDetailsWithOpsListedParentInputs(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(12), int32(9), int32(9),
-		false).Return(
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    12,
+		StartHeight: 9,
+		EndHeight:   9,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(
 				t, 91, parent, testBlock(9), TxStatusPublished, "",
@@ -433,8 +447,11 @@ func TestListTxDetailsWithOpsAllParentsListed(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(14), int32(9), int32(9),
-		false).Return(
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    14,
+		StartHeight: 9,
+		EndHeight:   9,
+	}).Return(
 		[]TxDetailBase{
 			testTxDetailBase(
 				t, 93, parent, testBlock(9), TxStatusPublished, "",
@@ -475,8 +492,11 @@ func TestListTxDetailsWithOpsEmptyResult(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(11), int32(50), int32(50),
-		false).Return([]TxDetailBase{}, nil).Once()
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    11,
+		StartHeight: 50,
+		EndHeight:   50,
+	}).Return([]TxDetailBase{}, nil).Once()
 
 	// Act: Run the shared list-detail workflow.
 	details, err := ListTxDetailsWithOps(context.Background(), query, ops)
@@ -485,6 +505,45 @@ func TestListTxDetailsWithOpsEmptyResult(t *testing.T) {
 	// the helper does not attempt owned-edge loads for an empty base set.
 	require.NoError(t, err)
 	require.NotNil(t, details)
+	require.Empty(t, details)
+}
+
+// TestListTxDetailsWithOpsLabelPushdown verifies that the shared ListTxDetails
+// workflow hands the label to both base-row legs, so the backend picks its
+// labeled queries instead of returning every row in the range.
+func TestListTxDetailsWithOpsLabelPushdown(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Query both legs with a label and expect it on each.
+	query := ListTxDetailsQuery{
+		WalletID:    15,
+		StartHeight: -1,
+		EndHeight:   20,
+		Label:       "batch",
+	}
+
+	ops := &mockListTxDetailsOps{}
+	t.Cleanup(func() {
+		ops.AssertExpectations(t)
+	})
+
+	ops.On("ListUnmined", mock.Anything, ListUnminedTxDetailsQuery{
+		WalletID: 15,
+		Label:    "batch",
+	}).Return([]TxDetailBase{}, nil).Once()
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    15,
+		StartHeight: 20,
+		EndHeight:   math.MaxInt32,
+		Reverse:     true,
+		Label:       "batch",
+	}).Return([]TxDetailBase{}, nil).Once()
+
+	// Act: Run the shared list-detail workflow.
+	details, err := ListTxDetailsWithOps(context.Background(), query, ops)
+
+	// Assert: Both legs were asked for the label alone.
+	require.NoError(t, err)
 	require.Empty(t, details)
 }
 
@@ -500,8 +559,11 @@ func TestListTxDetailsWithOpsOwnedOutputError(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(13), int32(7), int32(7),
-		false).Return(
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    13,
+		StartHeight: 7,
+		EndHeight:   7,
+	}).Return(
 		[]TxDetailBase{testTxDetailBase(
 			t, 101, testRegularMsgTxWithSeed(52), testBlock(7),
 			TxStatusPublished, "c",
@@ -541,8 +603,11 @@ func TestListTxDetailsWithOpsRejectsCorruptRawTx(t *testing.T) {
 		ops.AssertExpectations(t)
 	})
 
-	ops.On("ListConfirmed", mock.Anything, uint32(14), int32(9), int32(9),
-		false).Return([]TxDetailBase{base}, nil).Once()
+	ops.On("ListConfirmed", mock.Anything, ListConfirmedTxDetailsQuery{
+		WalletID:    14,
+		StartHeight: 9,
+		EndHeight:   9,
+	}).Return([]TxDetailBase{base}, nil).Once()
 
 	// Act: Run the shared list-detail workflow.
 	_, err := ListTxDetailsWithOps(
@@ -1577,9 +1642,9 @@ var _ ListTxDetailsOps = (*mockListTxDetailsOps)(nil)
 
 // ListUnmined implements ListTxDetailsOps.
 func (m *mockListTxDetailsOps) ListUnmined(ctx context.Context,
-	walletID uint32) ([]TxDetailBase, error) {
+	query ListUnminedTxDetailsQuery) ([]TxDetailBase, error) {
 
-	args := m.Called(ctx, walletID)
+	args := m.Called(ctx, query)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -1594,10 +1659,9 @@ func (m *mockListTxDetailsOps) ListUnmined(ctx context.Context,
 
 // ListConfirmed implements ListTxDetailsOps.
 func (m *mockListTxDetailsOps) ListConfirmed(ctx context.Context,
-	walletID uint32, startHeight, endHeight int32,
-	reverse bool) ([]TxDetailBase, error) {
+	query ListConfirmedTxDetailsQuery) ([]TxDetailBase, error) {
 
-	args := m.Called(ctx, walletID, startHeight, endHeight, reverse)
+	args := m.Called(ctx, query)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}

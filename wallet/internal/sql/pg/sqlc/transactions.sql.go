@@ -418,6 +418,186 @@ func (q *Queries) InsertTransaction(ctx context.Context, arg InsertTransactionPa
 	return id, err
 }
 
+const ListLabeledTransactionsByHeightRange = `-- name: ListLabeledTransactionsByHeightRange :many
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+INNER JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+WHERE
+    t.wallet_id = $1
+    AND t.tx_label = $2::TEXT
+    AND t.tx_label != ''
+    AND t.block_height BETWEEN
+    $3::INTEGER
+    AND $4::INTEGER
+ORDER BY t.block_height, t.confirmed_order, t.id
+`
+
+type ListLabeledTransactionsByHeightRangeParams struct {
+	WalletID    int64
+	Label       string
+	StartHeight int32
+	EndHeight   int32
+}
+
+type ListLabeledTransactionsByHeightRangeRow struct {
+	ID             int64
+	TxHash         []byte
+	RawTx          []byte
+	ReceivedTime   time.Time
+	BlockHeight    sql.NullInt32
+	BlockHash      []byte
+	BlockTimestamp int64
+	IsCoinbase     bool
+	TxStatus       int16
+	TxLabel        string
+}
+
+// Lists the confirmed transactions in the provided height range whose label
+// equals a non-empty label exactly.
+//
+// How:
+//   - Same rows and order as ListTransactionsByHeightRange, keeping only the
+//     label's rows.
+//   - Selects the same columns in the same order, so the Go code can convert its
+//     row type to that query's.
+//
+// Performance:
+//   - The literal `tx_label != ”` repeats the partial label index predicate, so
+//     the planner can seek that index for any label, including in generic plans,
+//     and sorts only the matching rows. With a bound label it may still prefer
+//     the block-range index for a common label over a short range.
+func (q *Queries) ListLabeledTransactionsByHeightRange(ctx context.Context, arg ListLabeledTransactionsByHeightRangeParams) ([]ListLabeledTransactionsByHeightRangeRow, error) {
+	rows, err := q.db.Query(ctx, ListLabeledTransactionsByHeightRange,
+		arg.WalletID,
+		arg.Label,
+		arg.StartHeight,
+		arg.EndHeight,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLabeledTransactionsByHeightRangeRow
+	for rows.Next() {
+		var i ListLabeledTransactionsByHeightRangeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TxHash,
+			&i.RawTx,
+			&i.ReceivedTime,
+			&i.BlockHeight,
+			&i.BlockHash,
+			&i.BlockTimestamp,
+			&i.IsCoinbase,
+			&i.TxStatus,
+			&i.TxLabel,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const ListLabeledTransactionsWithoutBlock = `-- name: ListLabeledTransactionsWithoutBlock :many
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    NULL::BYTEA AS block_hash,
+    NULL::BIGINT AS block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+WHERE
+    t.wallet_id = $1
+    AND t.tx_label = $2::TEXT
+    AND t.tx_label != ''
+    AND t.block_height IS NULL
+ORDER BY t.received_time DESC, t.id DESC
+`
+
+type ListLabeledTransactionsWithoutBlockParams struct {
+	WalletID int64
+	Label    string
+}
+
+type ListLabeledTransactionsWithoutBlockRow struct {
+	ID             int64
+	TxHash         []byte
+	RawTx          []byte
+	ReceivedTime   time.Time
+	BlockHeight    sql.NullInt32
+	BlockHash      []byte
+	BlockTimestamp sql.NullInt64
+	IsCoinbase     bool
+	TxStatus       int16
+	TxLabel        string
+}
+
+// Lists the transaction rows with no confirming block whose label equals a
+// non-empty label exactly.
+//
+// How:
+//   - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+//     label's rows.
+//   - Selects the same columns in the same order, so the Go code can convert its
+//     row type to that query's.
+//
+// Performance:
+//   - The literal `tx_label != ”` repeats the partial label index predicate, so
+//     the planner can seek that index for any label, including in generic plans,
+//     and sorts only the matching rows.
+func (q *Queries) ListLabeledTransactionsWithoutBlock(ctx context.Context, arg ListLabeledTransactionsWithoutBlockParams) ([]ListLabeledTransactionsWithoutBlockRow, error) {
+	rows, err := q.db.Query(ctx, ListLabeledTransactionsWithoutBlock, arg.WalletID, arg.Label)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLabeledTransactionsWithoutBlockRow
+	for rows.Next() {
+		var i ListLabeledTransactionsWithoutBlockRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TxHash,
+			&i.RawTx,
+			&i.ReceivedTime,
+			&i.BlockHeight,
+			&i.BlockHash,
+			&i.BlockTimestamp,
+			&i.IsCoinbase,
+			&i.TxStatus,
+			&i.TxLabel,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ListOwnedInputPrevOutputsByTxHashes = `-- name: ListOwnedInputPrevOutputsByTxHashes :many
 SELECT
     t.tx_hash,

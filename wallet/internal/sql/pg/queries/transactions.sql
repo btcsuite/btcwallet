@@ -264,6 +264,77 @@ WHERE
     AND sqlc.arg('end_height')::INTEGER
 ORDER BY t.block_height, t.confirmed_order, t.id;
 
+-- name: ListLabeledTransactionsWithoutBlock :many
+-- Lists the transaction rows with no confirming block whose label equals a
+-- non-empty label exactly.
+--
+-- How:
+-- - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+--   label's rows.
+-- - Selects the same columns in the same order, so the Go code can convert its
+--   row type to that query's.
+-- Performance:
+-- - The literal `tx_label != ''` repeats the partial label index predicate, so
+--   the planner can seek that index for any label, including in generic plans,
+--   and sorts only the matching rows.
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    NULL::BYTEA AS block_hash,
+    NULL::BIGINT AS block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_label = sqlc.arg('label')::TEXT
+    AND t.tx_label != ''
+    AND t.block_height IS NULL
+ORDER BY t.received_time DESC, t.id DESC;
+
+-- name: ListLabeledTransactionsByHeightRange :many
+-- Lists the confirmed transactions in the provided height range whose label
+-- equals a non-empty label exactly.
+--
+-- How:
+-- - Same rows and order as ListTransactionsByHeightRange, keeping only the
+--   label's rows.
+-- - Selects the same columns in the same order, so the Go code can convert its
+--   row type to that query's.
+-- Performance:
+-- - The literal `tx_label != ''` repeats the partial label index predicate, so
+--   the planner can seek that index for any label, including in generic plans,
+--   and sorts only the matching rows. With a bound label it may still prefer
+--   the block-range index for a common label over a short range.
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+INNER JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_label = sqlc.arg('label')::TEXT
+    AND t.tx_label != ''
+    AND t.block_height BETWEEN
+    sqlc.arg('start_height')::INTEGER
+    AND sqlc.arg('end_height')::INTEGER
+ORDER BY t.block_height, t.confirmed_order, t.id;
+
 -- name: ListOwnedOutputsByTxIDs :many
 -- ListOwnedOutputsByTxIDs lists wallet-owned outputs created by the selected
 -- transaction rows.

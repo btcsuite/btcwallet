@@ -26,21 +26,19 @@ type rowsHookOps struct {
 
 // ListUnmined reads the rows without a block, then runs the hook.
 func (o *rowsHookOps) ListUnmined(ctx context.Context,
-	walletID uint32) ([]db.TxDetailBase, error) {
+	query db.ListUnminedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.listTxDetailsOps.ListUnmined(ctx, walletID)
+	rows, err := o.listTxDetailsOps.ListUnmined(ctx, query)
 	o.runHook()
 
 	return rows, err
 }
 
 // ListConfirmed reads the confirmed rows, then runs the hook.
-func (o *rowsHookOps) ListConfirmed(ctx context.Context, walletID uint32,
-	startHeight, endHeight int32, reverse bool) ([]db.TxDetailBase, error) {
+func (o *rowsHookOps) ListConfirmed(ctx context.Context,
+	query db.ListConfirmedTxDetailsQuery) ([]db.TxDetailBase, error) {
 
-	rows, err := o.listTxDetailsOps.ListConfirmed(
-		ctx, walletID, startHeight, endHeight, reverse,
-	)
+	rows, err := o.listTxDetailsOps.ListConfirmed(ctx, query)
 	o.runHook()
 
 	return rows, err

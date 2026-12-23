@@ -126,6 +126,208 @@ func TestListTxDetailsOwnedOutputsPerRow(t *testing.T) {
 	}, got)
 }
 
+// TestListTxDetailsLabelFilter verifies that a ListTxDetails label keeps only
+// the wallet's rows whose label matches it exactly and that fall in the
+// requested range, in the order the unfiltered range returns them.
+//
+// Scenario:
+//   - Block H holds A ("batch"), B ("other") and C ("batch"), in that order.
+//     Block H+1 holds D ("batch").
+//   - Unmined rows E ("batch"), F (no label), G ("BATCH") and E2 ("batch")
+//     arrive in that order, so the unmined leg lists them newest first.
+//   - Another wallet holds one confirmed row at H and one unmined row, both
+//     labeled "batch".
+//
+// Setup:
+//   - Record every transaction with one credit so each stays wallet history.
+//
+// Action:
+//   - List one range and label per case.
+//
+// Assertions:
+//   - Each case returns exactly the matching hashes in tx-reader order, and
+//     a label without matches returns an empty, non-nil slice.
+func TestListTxDetailsLabelFilter(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Record the labeled confirmed and unmined rows.
+	store := NewTestStore(t)
+	walletID := newWallet(t, store, "wallet-list-tx-details-label")
+	createDerivedAccount(t, store, walletID, db.KeyScopeBIP0084, "labels")
+	addr := newDerivedAddress(
+		t, store, walletID, db.KeyScopeBIP0084, "labels", false,
+	)
+
+	otherWallet := newWallet(t, store, "wallet-list-tx-details-label-other")
+	createDerivedAccount(t, store, otherWallet, db.KeyScopeBIP0084, "labels")
+	otherAddr := newDerivedAddress(
+		t, store, otherWallet, db.KeyScopeBIP0084, "labels", false,
+	)
+
+	const height = 900
+
+	block := CreateBlockFixture(t, store.Queries(), walletID, height)
+	nextBlock := CreateBlockFixture(t, store.Queries(), walletID, height+1)
+	otherBlock := CreateBlockFixture(t, store.Queries(), otherWallet, height)
+
+	// record stores one payment to a wallet's address in the given block, or
+	// unmined when the block is nil. Each call gets a later receive time.
+	var received int64 = 1710009000
+
+	record := func(walletID uint32, addr *db.AddressInfo, block *db.Block,
+		label string) chainhash.Hash {
+
+		t.Helper()
+
+		tx := newRegularTx(
+			[]wire.OutPoint{randomOutPoint()},
+			[]*wire.TxOut{{Value: 10_000, PkScript: addr.ScriptPubKey}},
+		)
+
+		params := db.CreateTxParams{
+			WalletID: walletID,
+			Tx:       tx,
+			Received: time.Unix(received, 0),
+			Block:    block,
+			Status:   db.TxStatusPending,
+			Label:    label,
+			Credits:  map[uint32]address.Address{0: nil},
+		}
+		if block != nil {
+			params.Status = db.TxStatusPublished
+		}
+
+		require.NoError(t, store.CreateTx(t.Context(), params))
+
+		received++
+
+		return tx.TxHash()
+	}
+
+	a := record(walletID, addr, &block, "batch")
+	record(walletID, addr, &block, "other")
+	c := record(walletID, addr, &block, "batch")
+	d := record(walletID, addr, &nextBlock, "batch")
+	e := record(walletID, addr, nil, "batch")
+	record(walletID, addr, nil, "")
+	g := record(walletID, addr, nil, "BATCH")
+	e2 := record(walletID, addr, nil, "batch")
+
+	otherMined := record(otherWallet, otherAddr, &otherBlock, "batch")
+	otherUnmined := record(otherWallet, otherAddr, nil, "batch")
+
+	tests := []struct {
+		name        string
+		walletID    uint32
+		startHeight int32
+		endHeight   int32
+		label       string
+		want        []chainhash.Hash
+	}{
+		{
+			name:        "unmined only",
+			walletID:    walletID,
+			startHeight: -1,
+			endHeight:   -1,
+			label:       "batch",
+			want:        []chainhash.Hash{e2, e},
+		},
+		{
+			name:        "range excludes later block",
+			walletID:    walletID,
+			startHeight: height,
+			endHeight:   height,
+			label:       "batch",
+			want:        []chainhash.Hash{a, c},
+		},
+		{
+			name:        "range excludes earlier block",
+			walletID:    walletID,
+			startHeight: height + 1,
+			endHeight:   height + 1,
+			label:       "batch",
+			want:        []chainhash.Hash{d},
+		},
+		{
+			name:        "confirmed reverse range",
+			walletID:    walletID,
+			startHeight: height + 1,
+			endHeight:   height,
+			label:       "batch",
+			want:        []chainhash.Hash{d, a, c},
+		},
+		{
+			name:        "confirmed then unmined",
+			walletID:    walletID,
+			startHeight: height,
+			endHeight:   -1,
+			label:       "batch",
+			want:        []chainhash.Hash{a, c, d, e2, e},
+		},
+		{
+			name:        "unmined then reverse confirmed",
+			walletID:    walletID,
+			startHeight: -1,
+			endHeight:   height,
+			label:       "batch",
+			want:        []chainhash.Hash{e2, e, d, a, c},
+		},
+		{
+			name:        "case sensitive",
+			walletID:    walletID,
+			startHeight: height,
+			endHeight:   -1,
+			label:       "BATCH",
+			want:        []chainhash.Hash{g},
+		},
+		{
+			name:        "no match",
+			walletID:    walletID,
+			startHeight: height,
+			endHeight:   -1,
+			label:       "missing",
+			want:        []chainhash.Hash{},
+		},
+		{
+			// The other wallet's rows exist, so the cases above also
+			// prove that they never leak into this wallet's results.
+			name:        "other wallet",
+			walletID:    otherWallet,
+			startHeight: height,
+			endHeight:   -1,
+			label:       "batch",
+			want:        []chainhash.Hash{otherMined, otherUnmined},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Act: List the range with the case's label.
+			details, err := store.ListTxDetails(
+				t.Context(), db.ListTxDetailsQuery{
+					WalletID:    test.walletID,
+					StartHeight: test.startHeight,
+					EndHeight:   test.endHeight,
+					Label:       test.label,
+				},
+			)
+
+			// Assert: Only matching rows remain, in tx-reader order.
+			require.NoError(t, err)
+			require.NotNil(t, details)
+
+			got := make([]chainhash.Hash, 0, len(details))
+			for _, detail := range details {
+				got = append(got, detail.Hash)
+			}
+
+			require.Equal(t, test.want, got)
+		})
+	}
+}
+
 // TestListTxDetailsOwnedInputsSharedParent verifies that ListTxDetails
 // resolves owned inputs from a parent outside the requested range, and never
 // includes another wallet's credit from the same parent.

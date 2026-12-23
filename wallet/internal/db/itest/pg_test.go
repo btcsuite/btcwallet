@@ -1081,3 +1081,21 @@ func outputsToWatchViewExists(t *testing.T, dbConn *sql.DB) bool {
 
 	return count > 0
 }
+
+// txLabelIndexExists checks the PostgreSQL catalog for the transaction label
+// index inside the wallet schema.
+func txLabelIndexExists(t *testing.T, dbConn *sql.DB) bool {
+	t.Helper()
+
+	var count int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		"SELECT COUNT(*) FROM pg_indexes "+
+			"WHERE schemaname = $1 AND indexname = $2",
+		pgschema.WalletSchemaName, "idx_transactions_by_label",
+	).Scan(&count)
+	require.NoError(t, err)
+
+	return count > 0
+}

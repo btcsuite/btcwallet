@@ -581,6 +581,7 @@ func TestListTxnsStatus(t *testing.T) {
 
 // TestListTxnsAccountFilter verifies that TxQuery.Account filters listed txns
 // by wallet-owned outputs and inputs and returns an empty slice on no match.
+// It also checks that TxQuery.Label reaches the store query.
 func TestListTxnsAccountFilter(t *testing.T) {
 	t.Parallel()
 
@@ -643,6 +644,7 @@ func TestListTxnsAccountFilter(t *testing.T) {
 	testCases := []struct {
 		name       string
 		account    string
+		label      string
 		wantHashes []chainhash.Hash
 	}{
 		{
@@ -655,6 +657,12 @@ func TestListTxnsAccountFilter(t *testing.T) {
 			account:    "unknown",
 			wantHashes: []chainhash.Hash{},
 		},
+		{
+			name:       "label forwarded to store",
+			account:    "savings",
+			label:      "batch",
+			wantHashes: []chainhash.Hash{outputOnly.Hash, inputOnly.Hash},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -662,20 +670,23 @@ func TestListTxnsAccountFilter(t *testing.T) {
 			t.Parallel()
 
 			// Arrange: Configure the mocked store to return all three
-			// distinct transaction rows.
+			// distinct transaction rows for the forwarded query.
 			w, mocks := createStartedWalletWithMocks(t)
 			mocks.store.On(
 				"ListTxDetails", mock.Anything,
 				db.ListTxDetailsQuery{
 					WalletID:  w.id,
 					EndHeight: -1,
+					Label:     tc.label,
 				},
 			).Return(records, nil).Once()
 
-			// Act: Query tx history filtered by the requested account.
+			// Act: Query tx history filtered by the requested account
+			// and label.
 			details, err := w.ListTxns(t.Context(), TxQuery{
 				EndHeight: -1,
 				Account:   tc.account,
+				Label:     tc.label,
 			})
 
 			// Assert: Only txns matching the account's owned edges are

@@ -287,6 +287,89 @@ WHERE
     AND t.block_height <= cast(sqlc.arg('end_height') AS INTEGER)
 ORDER BY t.block_height, t.confirmed_order, t.id;
 
+-- name: ListLabeledTransactionsWithoutBlock :many
+-- Lists the transaction rows with no confirming block whose label equals a
+-- non-empty label exactly.
+--
+-- How:
+-- - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+--   label's rows.
+-- - Selects the same columns in the same order, so the Go code can convert its
+--   row type to that query's.
+-- Performance:
+-- - The literal `tx_label != ''` repeats the partial label index predicate, so
+--   the planner can seek that index.
+-- - Without planner statistics, SQLite walks the unmined-history index for its
+--   order and checks the label on every row. The unary `+` on the leading
+--   ORDER BY key makes it seek the label index and sort the few matches
+--   instead.
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+LEFT JOIN wallet_blocks AS b
+    ON
+        t.wallet_id = b.wallet_id
+        AND t.block_height = b.block_height
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_label = cast(sqlc.arg('label') AS TEXT)
+    AND t.tx_label != ''
+    AND t.block_height IS NULL
+ORDER BY +t.received_time DESC, t.id DESC;
+
+-- name: ListLabeledTransactionsByHeightRange :many
+-- Lists the confirmed transactions in the provided height range whose label
+-- equals a non-empty label exactly.
+--
+-- How:
+-- - Same rows and order as ListTransactionsByHeightRange, keeping only the
+--   label's rows.
+-- - Selects the same columns in the same order, so the Go code can convert its
+--   row type to that query's.
+-- Performance:
+-- - The literal `tx_label != ''` repeats the partial label index predicate, so
+--   the planner can seek that index.
+-- - Without planner statistics, SQLite scans the block-range index and checks
+--   the label on every row in the range. The unary `+` on the height bounds
+--   and on the leading ORDER BY key makes it seek the label index and sort the
+--   few matches instead. Both are needed: either alone still leads SQLite to
+--   the block-range index.
+-- - The plan is fixed, so a label shared by many rows, such as a fixed sweep
+--   label, reads all of the wallet's rows with that label before the height
+--   bounds drop the ones outside the range.
+SELECT
+    t.id,
+    t.tx_hash,
+    t.raw_tx,
+    t.received_time,
+    t.block_height,
+    b.header_hash AS block_hash,
+    b.block_timestamp,
+    t.is_coinbase,
+    t.tx_status,
+    t.tx_label
+FROM transactions AS t
+INNER JOIN wallet_blocks AS b
+    ON
+        t.block_height = b.block_height
+        AND t.wallet_id = b.wallet_id
+WHERE
+    t.wallet_id = sqlc.arg('wallet_id')
+    AND t.tx_label = cast(sqlc.arg('label') AS TEXT)
+    AND t.tx_label != ''
+    AND +t.block_height >= cast(sqlc.arg('start_height') AS INTEGER)
+    AND +t.block_height <= cast(sqlc.arg('end_height') AS INTEGER)
+ORDER BY +t.block_height, t.confirmed_order, t.id;
+
 -- name: ListOwnedOutputsByTxIDs :many
 -- ListOwnedOutputsByTxIDs lists wallet-owned outputs created by the selected
 -- transaction rows.
