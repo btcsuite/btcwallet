@@ -292,6 +292,29 @@ BENCH_PACKAGE=./wallet/bench \
   case=<case> duration=<duration>
 ```
 
+### ListTxns label collection
+
+The label lookup measures only the maintained backends, because legacy kvdb
+has no label filter. The saved wallets carry no labels, so each run labels
+every tx of its private copy before timing. With K=maintained kvdb,
+P=PostgreSQL and S=SQLite, every dataset runs one three-second pass in each of
+the six orders `KPS PSK SKP KSP SPK PKS`, so each backend occupies every
+position twice. Each pass also runs the full listing, so both requests come
+from the same source and session. Odd passes run the label lookup first and
+even passes run the full listing first. Select each leaf explicitly:
+
+```sh
+# Maintained kvdb selects 1-After; the SQL backends share ./wallet/bench.
+# Drop "Label" from the pattern to select the full listing.
+BENCH_PACKAGE=./wallet \
+  BENCH_CASE='^BenchmarkListTxnsLabelAPI$/^matched$/^<case>$/^1-After$' \
+  make bench method=list-txns-label db=kvdb case=<case> duration=3s
+BENCH_PACKAGE=./wallet/bench \
+  BENCH_CASE='^BenchmarkListTxnsLabel$/^<case>$' \
+  make bench method=list-txns-label db=<postgres|sqlite> case=<case> \
+  duration=3s
+```
+
 ## Persisted fixture reuse
 
 The volume `btcwallet-bench-fixtures`, mounted at `/fixtures`, saves datasets
