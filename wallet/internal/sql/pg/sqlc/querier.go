@@ -412,6 +412,33 @@ type Querier interface {
 	ListConflictingTransactions(ctx context.Context, arg ListConflictingTransactionsParams) ([]ListConflictingTransactionsRow, error)
 	// Lists all key scopes for a wallet, ordered by ID.
 	ListKeyScopesByWallet(ctx context.Context, walletID int64) ([]ListKeyScopesByWalletRow, error)
+	// Lists the confirmed transactions in the provided height range whose label
+	// equals a non-empty label exactly.
+	//
+	// How:
+	// - Same rows and order as ListTransactionsByHeightRange, keeping only the
+	//   label's rows.
+	// - Selects the same columns in the same order, so the Go code can convert its
+	//   row type to that query's.
+	// Performance:
+	// - The literal `tx_label != ''` repeats the partial label index predicate, so
+	//   the planner can seek that index for any label, including in generic plans,
+	//   and sorts only the matching rows. With a bound label it may still prefer
+	//   the block-range index for a common label over a short range.
+	ListLabeledTransactionsByHeightRange(ctx context.Context, arg ListLabeledTransactionsByHeightRangeParams) ([]ListLabeledTransactionsByHeightRangeRow, error)
+	// Lists the transaction rows with no confirming block whose label equals a
+	// non-empty label exactly.
+	//
+	// How:
+	// - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+	//   label's rows.
+	// - Selects the same columns in the same order, so the Go code can convert its
+	//   row type to that query's.
+	// Performance:
+	// - The literal `tx_label != ''` repeats the partial label index predicate, so
+	//   the planner can seek that index for any label, including in generic plans,
+	//   and sorts only the matching rows.
+	ListLabeledTransactionsWithoutBlock(ctx context.Context, arg ListLabeledTransactionsWithoutBlockParams) ([]ListLabeledTransactionsWithoutBlockRow, error)
 	// Lists the outputs a recovery rescan must keep watching for one wallet.
 	// Use the funding raw_tx to recover each on-chain output script,
 	// including bare multisig credits whose owning address uses a different

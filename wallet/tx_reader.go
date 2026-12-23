@@ -48,6 +48,11 @@ type TxQuery struct {
 
 	// Account filters to txns touching the named account; empty lists all.
 	Account string
+
+	// Label filters to txns whose label equals it exactly, case-sensitively;
+	// empty lists all. It combines with Account, and filtering keeps the
+	// order of the remaining txns.
+	Label string
 }
 
 // TxReader provides an interface for querying tx history.
@@ -380,7 +385,8 @@ func (w *Wallet) handleListTxns(r listTxnsReq) {
 }
 
 // listTxDetails loads detailed transactions over the requested wallet range,
-// applies any optional account filter, and builds full wallet responses.
+// applies any optional account filter, and builds full wallet responses. The
+// store applies the label filter, so non-matching rows are never returned here.
 func (w *Wallet) listTxDetails(ctx context.Context, query TxQuery,
 	currentHeight int32) ([]*TxDetail, error) {
 
@@ -388,6 +394,7 @@ func (w *Wallet) listTxDetails(ctx context.Context, query TxQuery,
 		WalletID:    w.id,
 		StartHeight: query.StartHeight,
 		EndHeight:   query.EndHeight,
+		Label:       query.Label,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list tx details: %w", err)

@@ -503,3 +503,19 @@ func outputsToWatchViewExists(t *testing.T, dbConn *sql.DB) bool {
 
 	return count > 0
 }
+
+// txLabelIndexExists checks SQLite's catalog for the transaction label index.
+func txLabelIndexExists(t *testing.T, dbConn *sql.DB) bool {
+	t.Helper()
+
+	var count int
+
+	err := dbConn.QueryRowContext(
+		t.Context(),
+		"SELECT COUNT(*) FROM sqlite_master "+
+			"WHERE type = 'index' AND name = 'idx_transactions_by_label'",
+	).Scan(&count)
+	require.NoError(t, err)
+
+	return count > 0
+}

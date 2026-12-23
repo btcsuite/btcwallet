@@ -410,6 +410,42 @@ type Querier interface {
 	ListConflictingTransactions(ctx context.Context, arg ListConflictingTransactionsParams) ([]ListConflictingTransactionsRow, error)
 	// Lists all key scopes for a wallet, ordered by ID.
 	ListKeyScopesByWallet(ctx context.Context, walletID int64) ([]ListKeyScopesByWalletRow, error)
+	// Lists the confirmed transactions in the provided height range whose label
+	// equals a non-empty label exactly.
+	//
+	// How:
+	// - Same rows and order as ListTransactionsByHeightRange, keeping only the
+	//   label's rows.
+	// - Selects the same columns in the same order, so the Go code can convert its
+	//   row type to that query's.
+	// Performance:
+	// - The literal `tx_label != ''` repeats the partial label index predicate, so
+	//   the planner can seek that index.
+	// - Without planner statistics, SQLite scans the block-range index and checks
+	//   the label on every row in the range. The unary `+` on the height bounds
+	//   and on the leading ORDER BY key makes it seek the label index and sort the
+	//   few matches instead. Both are needed: either alone still leads SQLite to
+	//   the block-range index.
+	// - The plan is fixed, so a label shared by many rows, such as a fixed sweep
+	//   label, reads all of the wallet's rows with that label before the height
+	//   bounds drop the ones outside the range.
+	ListLabeledTransactionsByHeightRange(ctx context.Context, arg ListLabeledTransactionsByHeightRangeParams) ([]ListLabeledTransactionsByHeightRangeRow, error)
+	// Lists the transaction rows with no confirming block whose label equals a
+	// non-empty label exactly.
+	//
+	// How:
+	// - Same rows and order as ListTransactionsWithoutBlock, keeping only the
+	//   label's rows.
+	// - Selects the same columns in the same order, so the Go code can convert its
+	//   row type to that query's.
+	// Performance:
+	// - The literal `tx_label != ''` repeats the partial label index predicate, so
+	//   the planner can seek that index.
+	// - Without planner statistics, SQLite walks the unmined-history index for its
+	//   order and checks the label on every row. The unary `+` on the leading
+	//   ORDER BY key makes it seek the label index and sort the few matches
+	//   instead.
+	ListLabeledTransactionsWithoutBlock(ctx context.Context, arg ListLabeledTransactionsWithoutBlockParams) ([]ListLabeledTransactionsWithoutBlockRow, error)
 	// Lists the outputs a recovery rescan must keep watching for one wallet.
 	// Use the funding raw_tx to recover each on-chain output script,
 	// including bare multisig credits whose owning address uses a different
