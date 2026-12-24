@@ -401,25 +401,41 @@ func getCurrentNet(client *rpcclient.Client) (wire.BitcoinNet, error) {
 // NewBitcoindClient returns a bitcoind client using the current bitcoind
 // connection. This allows us to share the same connection using multiple
 // clients.
-func (c *BitcoindConn) NewBitcoindClient() *BitcoindClient {
+func (c *BitcoindConn) NewBitcoindClient() (*BitcoindClient, error) {
+	clientCfg := rpcclient.ConnConfig{
+		Host:                 c.cfg.Host,
+		User:                 c.cfg.User,
+		Pass:                 c.cfg.Pass,
+		DisableAutoReconnect: false,
+		DisableConnectOnNew:  true,
+		DisableTLS:           true,
+		HTTPPostMode:         true,
+	}
+
+	batchClients, err := newBatchClientPool(clientCfg)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create batch client: %w", err)
+	}
+
 	return &BitcoindClient{
 		quit: make(chan struct{}),
 
 		id: atomic.AddUint64(&c.rescanClientCounter, 1),
 
-		chainConn: c,
+		chainConn:    c,
+		batchClients: batchClients,
 
 		watchedAddresses: make(map[string]struct{}),
 		watchedOutPoints: make(map[wire.OutPoint]struct{}),
 		watchedTxs:       make(map[chainhash.Hash]struct{}),
 
-		notificationQueue: NewConcurrentQueue(20),
+		notificationQueue: NewConcurrentQueue(legacyPreActivationCap),
 		txNtfns:           make(chan *wire.MsgTx, 1000),
 		blockNtfns:        make(chan *wire.MsgBlock, 100),
 
 		mempool:        make(map[chainhash.Hash]struct{}),
 		expiredMempool: make(map[int32]map[chainhash.Hash]struct{}),
-	}
+	}, nil
 }
 
 // AddClient adds a client to the set of active rescan clients of the current
@@ -446,11 +462,12 @@ func (c *BitcoindConn) RemoveClient(id uint64) {
 	delete(c.rescanClients, id)
 }
 
-// isBlockPrunedErr determines if the error returned by the GetBlock RPC
-// corresponds to the requested block being pruned.
+// isBlockPrunedErr determines if the error returned by the GetBlock RPC,
+// possibly wrapped, corresponds to the requested block being pruned.
 func isBlockPrunedErr(err error) bool {
-	rpcErr, ok := err.(*btcjson.RPCError)
-	return ok && rpcErr.Code == btcjson.ErrRPCMisc &&
+	var rpcErr *btcjson.RPCError
+
+	return errors.As(err, &rpcErr) && rpcErr.Code == btcjson.ErrRPCMisc &&
 		rpcErr.Message == errBlockPrunedStr
 }
 

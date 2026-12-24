@@ -17,7 +17,7 @@ const semanticAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr
 // versioning 2.0.0 spec (http://semver.org/).
 const (
 	appMajor uint = 0
-	appMinor uint = 15
+	appMinor uint = 19
 	appPatch uint = 1
 
 	// appPreRelease MUST only contain characters from semanticAlphabet
@@ -26,7 +26,7 @@ const (
 	// reject a malformed arrangement of valid characters, such as a
 	// trailing or doubled '.', so the value must also be a well-formed
 	// dot-separated list of non-empty identifiers.
-	appPreRelease = "alpha"
+	appPreRelease = ""
 )
 
 // appBuild is defined as a variable so it can be overridden during the build

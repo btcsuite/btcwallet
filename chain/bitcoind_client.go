@@ -4,8 +4,10 @@ import (
 	"container/list"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +15,10 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/gcs"
+	"github.com/btcsuite/btcd/btcutil/v2/gcs/builder"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
@@ -21,11 +26,19 @@ import (
 	"github.com/davecgh/go-spew/spew"
 )
 
+// maxGetBlocksRPCBatchSize bounds each full-block reply so scans avoid
+// replaying multi-gigabyte batches after an HTTP timeout.
+const maxGetBlocksRPCBatchSize = 100
+
 var (
 	// ErrBitcoindClientShuttingDown is an error returned when we attempt
 	// to receive a notification for a specific item and the bitcoind client
 	// is in the middle of shutting down.
 	ErrBitcoindClientShuttingDown = errors.New("client is shutting down")
+
+	// ErrOnlyBasicFilters is an error returned when a filter type other
+	// than basic is requested.
+	ErrOnlyBasicFilters = errors.New("only basic filters are supported")
 )
 
 // BitcoindClient represents a persistent client connection to a bitcoind server
@@ -35,7 +48,6 @@ type BitcoindClient struct {
 	// notifications to the caller. This must be used atomically.
 	notifyBlocks uint32
 
-	started int32 // To be used atomically.
 	stopped int32 // To be used atomically.
 
 	// birthday is the earliest time for which we should begin scanning the
@@ -50,7 +62,13 @@ type BitcoindClient struct {
 	// the RPC and ZMQ connections to a bitcoind node.
 	chainConn *BitcoindConn
 
+	// batchClients provides isolated HTTP POST batch RPC clients so
+	// concurrent callers avoid shared batchList corruption and POST
+	// serialization.
+	batchClients *batchClientPool
+
 	// bestBlock keeps track of the tip of the current best chain.
+	// bestBlockMtx also orders notification queue startup with retirement.
 	bestBlockMtx sync.RWMutex
 	bestBlock    waddrmgr.BlockStamp
 
@@ -82,15 +100,17 @@ type BitcoindClient struct {
 	// NOTE: This requires the watchMtx to be held.
 	expiredMempool map[int32]map[chainhash.Hash]struct{}
 
-	// notificationQueue is a concurrent unbounded queue that handles
-	// dispatching notifications to the subscriber of this client.
-	//
-	// TODO: Rather than leaving this as an unbounded queue for all types of
-	// notifications, try dropping ones where a later enqueued notification
-	// can fully invalidate one waiting to be processed. For example,
-	// BlockConnected notifications for greater block heights can remove the
-	// need to process earlier notifications still waiting to be processed.
+	// notificationQueue dispatches legacy notifications to callers of
+	// Notifications(). Before Notifications() or Rescan() is called, it
+	// retains at most legacyPreActivationCap entries in its output channel
+	// and drops later notifications; once activated, it overflows into an
+	// unbounded FIFO list that must be drained continually.
 	notificationQueue *ConcurrentQueue
+	eventStream       *chainEventStream
+
+	// legacyNotificationsActive enables unbounded overflow once
+	// Notifications() or Rescan() is called.
+	legacyNotificationsActive atomic.Bool
 
 	// txNtfns is a channel through which transaction events will be
 	// retrieved from the backing bitcoind connection, either via ZMQ or
@@ -114,6 +134,56 @@ func (c *BitcoindClient) BackEnd() string {
 	return "bitcoind"
 }
 
+// GetCFilter returns a compact filter for the given block hash and filter
+// type.
+//
+// NOTE: This is part of the chain.Interface interface.
+func (c *BitcoindClient) GetCFilter(hash *chainhash.Hash,
+	filterType wire.FilterType) (*gcs.Filter, error) {
+
+	if filterType != wire.GCSFilterRegular {
+		return nil, ErrOnlyBasicFilters
+	}
+
+	// The getblockfilter RPC takes the block hash and the filter type.
+	// Filter type defaults to "basic" if omitted, but we specify it for
+	// clarity.
+	params := []json.RawMessage{
+		json.RawMessage(fmt.Sprintf("%q", hash.String())),
+		json.RawMessage(fmt.Sprintf("%q", "basic")),
+	}
+
+	resp, err := c.chainConn.client.RawRequest("getblockfilter", params)
+	if err != nil {
+		return nil, c.MapRPCErr(err)
+	}
+
+	var res struct {
+		Filter string `json:"filter"`
+		Header string `json:"header"`
+	}
+
+	err = json.Unmarshal(resp, &res)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal filter: %w", err)
+	}
+
+	filterBytes, err := hex.DecodeString(res.Filter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode filter: %w", err)
+	}
+
+	filter, err := gcs.FromNBytes(
+		builder.DefaultP, builder.DefaultM, filterBytes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create filter from bytes: %w",
+			err)
+	}
+
+	return filter, nil
+}
+
 // GetBestBlock returns the highest block known to bitcoind.
 func (c *BitcoindClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	bcinfo, err := c.chainConn.client.GetBlockChainInfo()
@@ -127,6 +197,73 @@ func (c *BitcoindClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	}
 
 	return hash, bcinfo.Blocks, nil
+}
+
+// GetBestBlockStamp returns bitcoind's best block stamp from one
+// getblockchaininfo reply on v23+, or via a header lookup on older versions.
+func (c *BitcoindClient) GetBestBlockStamp(
+	ctx context.Context) (*waddrmgr.BlockStamp, error) {
+
+	return c.bestBlockStamp(ctx.Err)
+}
+
+// bestBlockStamp returns bitcoind's best block stamp from one getblockchaininfo
+// reply on v23+, or via a header lookup on older versions, consulting
+// checkCancel before each RPC when non-nil.
+func (c *BitcoindClient) bestBlockStamp(
+	checkCancel func() error) (*waddrmgr.BlockStamp, error) {
+
+	if checkCancel == nil {
+		checkCancel = func() error { return nil }
+	}
+
+	// Abort before issuing an RPC when the caller already canceled.
+	err := checkCancel()
+	if err != nil {
+		return nil, err
+	}
+
+	// Read raw JSON so we capture v23+ time alongside canonical fields.
+	raw, err := c.chainConn.client.RawRequest("getblockchaininfo", nil)
+	if err != nil {
+		return nil, fmt.Errorf("getblockchaininfo: %w", err)
+	}
+
+	var info struct {
+		btcjson.GetBlockChainInfoResult
+
+		Time int64 `json:"time"`
+	}
+
+	err = json.Unmarshal(raw, &info)
+	if err != nil {
+		return nil, fmt.Errorf("decode getblockchaininfo: %w", err)
+	}
+
+	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("parse best block hash: %w", err)
+	}
+
+	// Pre-v23 bitcoind omits time, so fall back to GetBlockHeaderVerbose.
+	tipTime := info.Time
+	if tipTime == 0 {
+		err = checkCancel()
+		if err != nil {
+			return nil, err
+		}
+
+		header, err := c.chainConn.client.GetBlockHeaderVerbose(hash)
+		if err != nil {
+			return nil, fmt.Errorf("get best block header: %w", err)
+		}
+
+		tipTime = header.Time
+	}
+
+	return &waddrmgr.BlockStamp{
+		Height: info.Blocks, Hash: *hash, Timestamp: time.Unix(tipTime, 0),
+	}, nil
 }
 
 // GetBlockHeight returns the height for the hash, if known, or returns an
@@ -174,15 +311,12 @@ func (c *BitcoindClient) GetBlockHeaderVerbose(
 // IsCurrent returns whether the chain backend considers its view of the network
 // as "current".
 func (c *BitcoindClient) IsCurrent() bool {
-	bestHash, _, err := c.GetBestBlock()
+	best, err := c.bestBlockStamp(nil)
 	if err != nil {
 		return false
 	}
-	bestHeader, err := c.GetBlockHeader(bestHash)
-	if err != nil {
-		return false
-	}
-	return bestHeader.Timestamp.After(time.Now().Add(-isCurrentDelta))
+
+	return best.Timestamp.After(time.Now().Add(-isCurrentDelta))
 }
 
 // GetRawTransactionVerbose returns a TxRawResult from the tx hash.
@@ -281,11 +415,22 @@ func (c *BitcoindClient) SubmitPackage(txns []*wire.MsgTx,
 	return result, nil
 }
 
-// Notifications returns a channel to retrieve notifications from.
+// Notifications returns a channel to retrieve notifications from and activates
+// unbounded overflow buffering; see Interface.Notifications for the contract.
 //
 // NOTE: This is part of the chain.Interface interface.
 func (c *BitcoindClient) Notifications() <-chan interface{} {
+	// Enable unbounded overflow now that a legacy consumer is reading.
+	c.legacyNotificationsActive.Store(true)
+
 	return c.notificationQueue.ChanOut()
+}
+
+// SubscribeChainEvents enrolls a reader on the started BitcoindClient.
+func (c *BitcoindClient) SubscribeChainEvents(
+	ctx context.Context) EventSubscription {
+
+	return c.eventStream.subscribe(ctx)
 }
 
 // NotifyReceived allows the chain backend to notify the caller whenever a
@@ -300,6 +445,23 @@ func (c *BitcoindClient) NotifyReceived(addrs []address.Address) error {
 	return nil
 }
 
+// WatchAddrsFromTip adds addresses to bitcoind's existing in-memory
+// notification filter and starts block notifications without invoking either
+// historical rescan entry point. Reusing the filter maps also makes repeated
+// registrations idempotent.
+func (c *BitcoindClient) WatchAddrsFromTip(ctx context.Context,
+	addrs []address.Address) error {
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	c.updateWatchedFilters(addrs)
+
+	return c.NotifyBlocks()
+}
+
 // NotifySpent allows the chain backend to notify the caller whenever a
 // transaction spends any of the given outpoints.
 func (c *BitcoindClient) NotifySpent(outPoints []*wire.OutPoint) error {
@@ -309,7 +471,9 @@ func (c *BitcoindClient) NotifySpent(outPoints []*wire.OutPoint) error {
 	_ = c.NotifyBlocks()
 
 	// Now we do a quick check in current mempool to see if we already have
-	// txes that spends the given outpoints.
+	// txes that spends the given outpoints. A tx that spends several of
+	// them is fetched and delivered only once.
+	seen := make(map[chainhash.Hash]struct{})
 	for _, op := range outPoints {
 		op := op
 
@@ -319,6 +483,12 @@ func (c *BitcoindClient) NotifySpent(outPoints []*wire.OutPoint) error {
 			// Nothing found, continue to check the next.
 			continue
 		}
+
+		if _, ok := seen[txid]; ok {
+			continue
+		}
+
+		seen[txid] = struct{}{}
 
 		// Found the tx that spends the input, now we fetch the raw tx
 		// and send notification.
@@ -369,22 +539,14 @@ func (c *BitcoindClient) NotifyBlocks() error {
 	// Re-evaluate our known best block since it's possible that blocks have
 	// occurred between now and when the client was created. This ensures we
 	// don't detect a new notified block as a potential reorg.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	best, err := c.bestBlockStamp(nil)
 	if err != nil {
 		atomic.StoreUint32(&c.notifyBlocks, 0)
 		return fmt.Errorf("unable to retrieve best block: %w", err)
 	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		atomic.StoreUint32(&c.notifyBlocks, 0)
-		return fmt.Errorf("unable to retrieve header for best block: "+
-			"%w", err)
-	}
 
 	c.bestBlockMtx.Lock()
-	c.bestBlock.Hash = *bestHash
-	c.bestBlock.Height = bestHeight
-	c.bestBlock.Timestamp = time.Unix(bestHeader.Time, 0)
+	c.bestBlock = *best
 	c.bestBlockMtx.Unlock()
 
 	// Include the client in the set of rescan clients of the backing
@@ -493,6 +655,8 @@ func (c *BitcoindClient) RescanBlocks(
 
 // Rescan rescans from the block with the given hash until the current block,
 // after adding the passed addresses and outpoints to the client's watch list.
+// Calling Rescan activates unbounded legacy Notifications() buffering; drain
+// Notifications() per its contract.
 func (c *BitcoindClient) Rescan(blockHash *chainhash.Hash,
 	addresses []address.Address,
 	outPoints map[wire.OutPoint]address.Address) error {
@@ -501,6 +665,9 @@ func (c *BitcoindClient) Rescan(blockHash *chainhash.Hash,
 	if blockHash == nil {
 		return errors.New("rescan requires a starting block hash")
 	}
+
+	// Enable unbounded legacy buffering before rescan emits completion.
+	c.legacyNotificationsActive.Store(true)
 
 	// We'll then update our filters with the given outpoints and addresses.
 	c.updateWatchedFilters(addresses)
@@ -522,38 +689,54 @@ func (c *BitcoindClient) Rescan(blockHash *chainhash.Hash,
 
 // Start initializes the bitcoind rescan client using the backing bitcoind
 // connection and starts all goroutines necessary in order to process rescans
-// and ZMQ notifications.
+// and ZMQ notifications. Concurrent starts launch a single queue worker.
+// A failed tip lookup leaves startup retryable.
 //
 // NOTE: This is part of the chain.Interface interface.
-func (c *BitcoindClient) Start(_ context.Context) error {
-	if !atomic.CompareAndSwapInt32(&c.started, 0, 1) {
+func (c *BitcoindClient) Start(ctx context.Context) error {
+	// A repeat start must succeed even if later tip RPCs would fail.
+	c.bestBlockMtx.RLock()
+	started := c.eventStream != nil
+	c.bestBlockMtx.RUnlock()
+
+	if started {
 		return nil
 	}
 
-	// Start the notification queue and immediately dispatch a
-	// ClientConnected notification to the caller. This is needed as some of
-	// the callers will require this notification before proceeding.
-	c.notificationQueue.Start()
-	c.notificationQueue.ChanIn() <- ClientConnected{}
-
-	// Retrieve the best block of the chain.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	// Resolve the tip first so a failed RPC leaves the queue untouched.
+	best, err := c.GetBestBlockStamp(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to retrieve best block: %w", err)
 	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		return fmt.Errorf("unable to retrieve header for best block: "+
-			"%w", err)
-	}
 
 	c.bestBlockMtx.Lock()
-	c.bestBlock = waddrmgr.BlockStamp{
-		Hash:      *bestHash,
-		Height:    bestHeight,
-		Timestamp: time.Unix(bestHeader.Time, 0),
+	defer c.bestBlockMtx.Unlock()
+
+	// Another caller may have published the worker during the tip RPCs.
+	if c.eventStream != nil {
+		return nil
 	}
-	c.bestBlockMtx.Unlock()
+
+	// Stop may have retired the queue while startup was reading the tip.
+	if atomic.LoadInt32(&c.stopped) != 0 {
+		return ErrBitcoindClientShuttingDown
+	}
+
+	c.bestBlock = *best
+
+	stream := newChainEventStream(c.chainConn.cfg.ChainParams, c)
+
+	// The startup marker predates enrollment. Seed it in the FIFO so
+	// only future intake can publish to subscribers.
+	c.notificationQueue.enqueue(ClientConnected{}, true)
+	c.wg.Go(func() {
+		defer stream.close()
+
+		c.notificationQueue.run(
+			stream, c.chainConn.quit, &c.legacyNotificationsActive,
+		)
+	})
+	c.eventStream = stream
 
 	return nil
 }
@@ -569,11 +752,18 @@ func (c *BitcoindClient) Stop() {
 
 	close(c.quit)
 
+	// Retire the queue under the startup publication barrier before
+	// waiting for the RPC client to shut down.
+	c.bestBlockMtx.Lock()
+	c.notificationQueue.Stop()
+	c.bestBlockMtx.Unlock()
+
 	// Remove this client's reference from the bitcoind connection to
 	// prevent sending notifications to it after it's been stopped.
 	c.chainConn.RemoveClient(c.id)
 
-	c.notificationQueue.Stop()
+	c.batchClients.Shutdown()
+	c.batchClients.WaitForShutdown()
 }
 
 // WaitForShutdown blocks until the client has finished disconnecting and all
@@ -656,22 +846,30 @@ func (c *BitcoindClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
 	return &bestBlock, nil
 }
 
+// enqueueNotification submits a native event while its queue owner can still
+// receive it. Connection shutdown can retire the owner before NotifyBlocks
+// adds the client to the set that gets stopped directly.
+func (c *BitcoindClient) enqueueNotification(event any) {
+	select {
+	case c.notificationQueue.ChanIn() <- event:
+	case <-c.quit:
+	case <-c.chainConn.quit:
+	}
+}
+
 // onBlockConnected is a callback that's executed whenever a new block has been
 // detected. This will queue a BlockConnected notification to the caller.
 func (c *BitcoindClient) onBlockConnected(hash *chainhash.Hash, height int32,
 	timestamp time.Time) {
 
 	if c.shouldNotifyBlocks() {
-		select {
-		case c.notificationQueue.ChanIn() <- BlockConnected{
+		c.enqueueNotification(BlockConnected{
 			Block: wtxmgr.Block{
 				Hash:   *hash,
 				Height: height,
 			},
 			Time: timestamp,
-		}:
-		case <-c.quit:
-		}
+		})
 	}
 }
 
@@ -684,8 +882,9 @@ func (c *BitcoindClient) onFilteredBlockConnected(height int32,
 	header *wire.BlockHeader, relevantTxs []*wtxmgr.TxRecord) {
 
 	if c.shouldNotifyBlocks() {
-		select {
-		case c.notificationQueue.ChanIn() <- FilteredBlockConnected{
+		// Preserve header.PrevBlock so subscribers can verify live
+		// parent continuity without issuing an extra header RPC.
+		c.enqueueNotification(FilteredBlockConnected{
 			Block: &wtxmgr.BlockMeta{
 				Block: wtxmgr.Block{
 					Hash:   header.BlockHash(),
@@ -693,10 +892,9 @@ func (c *BitcoindClient) onFilteredBlockConnected(height int32,
 				},
 				Time: header.Timestamp,
 			},
+			PrevBlock:   header.PrevBlock,
 			RelevantTxs: relevantTxs,
-		}:
-		case <-c.quit:
-		}
+		})
 	}
 }
 
@@ -707,16 +905,13 @@ func (c *BitcoindClient) onBlockDisconnected(hash *chainhash.Hash, height int32,
 	timestamp time.Time) {
 
 	if c.shouldNotifyBlocks() {
-		select {
-		case c.notificationQueue.ChanIn() <- BlockDisconnected{
+		c.enqueueNotification(BlockDisconnected{
 			Block: wtxmgr.Block{
 				Hash:   *hash,
 				Height: height,
 			},
 			Time: timestamp,
-		}:
-		case <-c.quit:
-		}
+		})
 	}
 }
 
@@ -734,13 +929,10 @@ func (c *BitcoindClient) onRelevantTx(tx *wtxmgr.TxRecord,
 		return
 	}
 
-	select {
-	case c.notificationQueue.ChanIn() <- RelevantTx{
+	c.enqueueNotification(RelevantTx{
 		TxRecord: tx,
 		Block:    block,
-	}:
-	case <-c.quit:
-	}
+	})
 }
 
 // onRescanProgress is a callback that's executed whenever a rescan is in
@@ -749,14 +941,11 @@ func (c *BitcoindClient) onRelevantTx(tx *wtxmgr.TxRecord,
 func (c *BitcoindClient) onRescanProgress(hash *chainhash.Hash, height int32,
 	timestamp time.Time) {
 
-	select {
-	case c.notificationQueue.ChanIn() <- &RescanProgress{
+	c.enqueueNotification(&RescanProgress{
 		Hash:   *hash,
 		Height: height,
 		Time:   timestamp,
-	}:
-	case <-c.quit:
-	}
+	})
 }
 
 // onRescanFinished is a callback that's executed whenever a rescan has
@@ -765,14 +954,11 @@ func (c *BitcoindClient) onRescanProgress(hash *chainhash.Hash, height int32,
 func (c *BitcoindClient) onRescanFinished(hash *chainhash.Hash, height int32,
 	timestamp time.Time) {
 
-	select {
-	case c.notificationQueue.ChanIn() <- &RescanFinished{
+	c.enqueueNotification(&RescanFinished{
 		Hash:   hash,
 		Height: height,
 		Time:   timestamp,
-	}:
-	case <-c.quit:
-	}
+	})
 }
 
 // reorg processes a reorganization during chain synchronization. This is
@@ -851,7 +1037,8 @@ func (c *BitcoindClient) reorg(currentBlock waddrmgr.BlockStamp,
 		}
 
 		currentBlock.Height--
-		currentBlock.Hash = currentHeader.PrevBlock
+		// Keep the identity of the header just loaded, not its parent.
+		currentBlock.Hash = *prevBlock
 		currentBlock.Timestamp = currentHeader.Timestamp
 
 		// Store the correct block in our list in order to notify it
@@ -962,18 +1149,9 @@ func (c *BitcoindClient) rescan(start chainhash.Hash) error {
 	// the height, as the hash can change during a reorganization, which we
 	// catch by testing connectivity from known blocks to the previous
 	// block.
-	bestHash, bestHeight, err := c.GetBestBlock()
+	bestBlock, err := c.bestBlockStamp(nil)
 	if err != nil {
 		return err
-	}
-	bestHeader, err := c.GetBlockHeaderVerbose(bestHash)
-	if err != nil {
-		return err
-	}
-	bestBlock := waddrmgr.BlockStamp{
-		Hash:      *bestHash,
-		Height:    bestHeight,
-		Timestamp: time.Unix(bestHeader.Time, 0),
 	}
 
 	// Create a list of headers sorted in forward order. We'll use this in
@@ -1114,22 +1292,16 @@ func (c *BitcoindClient) rescan(start chainhash.Hash) error {
 		// blocks. If it has, update the best known block and continue
 		// to rescan to that point.
 		if i == bestBlock.Height {
-			bestHash, bestHeight, err = c.GetBestBlock()
+			bestBlock, err = c.bestBlockStamp(nil)
 			if err != nil {
 				return err
 			}
-			bestHeader, err = c.GetBlockHeaderVerbose(bestHash)
-			if err != nil {
-				return err
-			}
-
-			bestBlock.Hash = *bestHash
-			bestBlock.Height = bestHeight
-			bestBlock.Timestamp = time.Unix(bestHeader.Time, 0)
 		}
 	}
 
-	c.onRescanFinished(bestHash, bestHeight, time.Unix(bestHeader.Time, 0))
+	c.onRescanFinished(
+		&bestBlock.Hash, bestBlock.Height, bestBlock.Timestamp,
+	)
 
 	return nil
 }
@@ -1185,8 +1357,13 @@ func (c *BitcoindClient) filterBlock(block *wire.MsgBlock, height int32,
 		// transaction.
 		blockDetails.Index = i
 		txDetails := btcutil.NewTx(tx)
+
+		// We disable individual transaction notifications here because
+		// the full set of relevant transactions will be dispatched
+		// atomically via FilteredBlockConnected at the end of block
+		// processing.
 		isRelevant, rec, err := c.filterTx(
-			txDetails, blockDetails, notify,
+			txDetails, blockDetails, false,
 		)
 		if err != nil {
 			log.Warnf("Unable to filter transaction %v: %v",
@@ -1349,8 +1526,9 @@ func (c *BitcoindClient) filterTx(txDetails *btcutil.Tx,
 		c.mempool[*txDetails.Hash()] = struct{}{}
 	}
 
-	c.onRelevantTx(rec, blockDetails)
-
+	if notify {
+		c.onRelevantTx(rec, blockDetails)
+	}
 	return true, rec, nil
 }
 
@@ -1415,4 +1593,159 @@ func (c *BitcoindClient) updateWatchedFilters(update any) {
 			c.watchedTxs[*txid] = struct{}{}
 		}
 	}
+}
+
+// GetBlockHashes returns a slice of block hashes for the given height range.
+func (c *BitcoindClient) GetBlockHashes(startHeight,
+	endHeight int64) ([]chainhash.Hash, error) {
+
+	return c.batchClients.getBlockHashes(startHeight, endHeight)
+}
+
+// decodeBitcoindCFilter decodes a raw getblockfilter JSON response into a GCS
+// filter.
+func decodeBitcoindCFilter(resp json.RawMessage) (*gcs.Filter, error) {
+	var res struct {
+		Filter string `json:"filter"`
+		Header string `json:"header"`
+	}
+
+	err := json.Unmarshal(resp, &res)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal cfilter: %w", err)
+	}
+
+	filterBytes, err := hex.DecodeString(res.Filter)
+	if err != nil {
+		return nil, fmt.Errorf("decode cfilter: %w", err)
+	}
+
+	filter, err := gcs.FromNBytes(
+		builder.DefaultP, builder.DefaultM, filterBytes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("parse cfilter: %w", err)
+	}
+
+	return filter, nil
+}
+
+// GetCFilters returns a slice of filters for the given block hashes.
+func (c *BitcoindClient) GetCFilters(hashes []chainhash.Hash,
+	filterType wire.FilterType) ([]*gcs.Filter, error) {
+
+	if filterType != wire.GCSFilterRegular {
+		return nil, ErrOnlyBasicFilters
+	}
+
+	var filters []*gcs.Filter
+
+	// Run the batch on an isolated client to avoid shared batchList races.
+	err := c.batchClients.withClient(func(client *rpcclient.Client) error {
+		filters = make([]*gcs.Filter, 0, len(hashes))
+		futures := make([]rpcclient.FutureRawResult, 0, len(hashes))
+
+		for _, hash := range hashes {
+			params := []json.RawMessage{
+				json.RawMessage(
+					fmt.Sprintf("%q", hash.String()),
+				),
+				json.RawMessage(fmt.Sprintf("%q", "basic")),
+			}
+			futures = append(futures, client.RawRequestAsync(
+				"getblockfilter", params,
+			))
+		}
+
+		err := client.Send()
+		if err != nil {
+			return fmt.Errorf("batch send: %w", err)
+		}
+
+		for _, f := range futures {
+			// Guard Receive against empty futures after shutdown.
+			err = c.batchClients.checkFutureReady(f)
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			resp, err := f.Receive()
+			if err != nil {
+				return fmt.Errorf("receive cfilter: %w", err)
+			}
+
+			filter, err := decodeBitcoindCFilter(resp)
+			if err != nil {
+				return err
+			}
+
+			filters = append(filters, filter)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return filters, nil
+}
+
+// GetBlocks returns full blocks in hash order and bounds each Core RPC batch
+// so it can consume the reply before requesting the next chunk.
+func (c *BitcoindClient) GetBlocks(hashes []chainhash.Hash) (
+	[]*wire.MsgBlock, error) {
+
+	// Use the pool's ordinary path for a single batch, including empty
+	// inputs, which retain the pool's existing error behavior.
+	if len(hashes) <= maxGetBlocksRPCBatchSize {
+		return c.getBlockBatch(hashes)
+	}
+
+	// Wait for each isolated batch before queuing the next and discard the
+	// accumulated blocks if any chunk fails.
+	blocks := make([]*wire.MsgBlock, 0, len(hashes))
+	for chunk := range slices.Chunk(hashes, maxGetBlocksRPCBatchSize) {
+		batch, err := c.getBlockBatch(chunk)
+		if err != nil {
+			return nil, err
+		}
+
+		blocks = append(blocks, batch...)
+	}
+
+	return blocks, nil
+}
+
+// getBlockBatch fetches one batch of full blocks in hash order. The batched
+// getblock call cannot serve blocks a pruned backend has discarded, so when
+// it reports one, the batch is fetched again block by block through
+// BitcoindConn.GetBlock, which requests pruned blocks from the backend's peers.
+func (c *BitcoindClient) getBlockBatch(hashes []chainhash.Hash) (
+	[]*wire.MsgBlock, error) {
+
+	blocks, err := c.batchClients.getBlocks(hashes)
+	if err == nil || !isBlockPrunedErr(err) {
+		return blocks, err
+	}
+
+	blocks = make([]*wire.MsgBlock, 0, len(hashes))
+	for i := range hashes {
+		block, err := c.chainConn.GetBlock(&hashes[i])
+		if err != nil {
+			return nil, fmt.Errorf("get block %v: %w", hashes[i],
+				err)
+		}
+
+		blocks = append(blocks, block)
+	}
+
+	return blocks, nil
+}
+
+// GetBlockHeaders returns a slice of block headers for the given block hashes.
+func (c *BitcoindClient) GetBlockHeaders(hashes []chainhash.Hash) (
+	[]*wire.BlockHeader, error) {
+
+	return c.batchClients.getBlockHeaders(hashes)
 }
