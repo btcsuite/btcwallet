@@ -343,13 +343,9 @@ func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 		Height: 1,
 	}
 
-	testBlockHeader := &wire.BlockHeader{Timestamp: time.Unix(1, 0)}
-
 	mockCS.On("Start").Return(nil).Once()
 	mockCS.On("Stop").Return(nil).Once()
 	mockCS.On("BestBlock").Return(testBestBlock, nil).Maybe()
-	mockCS.On("GetBlockHeader", mock.Anything).
-		Return(testBlockHeader, nil).Maybe()
 
 	// sendMsg writes a message to the buffered message channel.
 	sendMsg := func(s string) {
@@ -657,10 +653,10 @@ func TestNeutrinoClientRescanActivatesLegacyQueue(t *testing.T) {
 
 	service.On("Start").Return(nil).Once()
 	service.On("BestBlock").Return(&headerfs.BlockStamp{
-		Hash:   tip,
-		Height: 20,
+		Hash:      tip,
+		Height:    20,
+		Timestamp: header.Timestamp,
 	}, nil).Twice()
-	service.On("GetBlockHeader", &tip).Return(header, nil).Once()
 	t.Cleanup(func() {
 		client.Stop()
 		client.WaitForShutdown()
@@ -686,13 +682,65 @@ func TestNeutrinoClientRescanActivatesLegacyQueue(t *testing.T) {
 	legacy := client.Notifications()
 
 	// Assert: after the 20-item startup prefix, RescanFinished arrives with
-	// the tip hash and height.
+	// the tip hash, height, and time.
 	drainLegacyDisconnectPrefix(t, legacy)
 
 	fin, ok := waitLegacyNotification(t, legacy).(*RescanFinished)
 	require.True(t, ok, "expected *RescanFinished")
 	require.Equal(t, &tip, fin.Hash)
 	require.Equal(t, int32(20), fin.Height)
+	require.Equal(t, header.Timestamp, fin.Time)
+
+	service.AssertExpectations(t)
+}
+
+// TestNeutrinoClientRescanTipRolledBack verifies that Rescan starts at the tip
+// BestBlock returned even if a rollback removes that tip's header right after
+// the BestBlock call. The stamp already carries the hash and time Rescan needs,
+// so a second read by hash must not be able to fail the start.
+func TestNeutrinoClientRescanTipRolledBack(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Script the notification handler's startup BestBlock read and
+	// the one from Rescan, and fail every header lookup as the store does
+	// once the rollback has removed the header.
+	tip := &headerfs.BlockStamp{
+		Hash:      chainhash.Hash{7},
+		Height:    700,
+		Timestamp: time.Unix(1_800_000_000, 0),
+	}
+
+	client := newMockNeutrinoClient()
+	service, ok := client.CS.(*mockChainService)
+	require.True(t, ok)
+	service.On("Start").Return(nil).Once()
+	service.On("BestBlock").Return(tip, nil).Twice()
+	service.On("GetBlockHeader", &tip.Hash).Return(
+		(*wire.BlockHeader)(nil), errors.New("header not found"),
+	).Maybe()
+	t.Cleanup(func() {
+		client.Stop()
+		client.WaitForShutdown()
+	})
+
+	startFenced(t, client)
+
+	legacy := client.Notifications()
+	require.IsType(t, ClientConnected{}, waitLegacyNotification(t, legacy))
+
+	// Act: Start a rescan from the tip that was just rolled back.
+	err := client.Rescan(&tip.Hash, nil, nil)
+
+	// Assert: The rescan starts and RescanFinished carries the stamp.
+	require.NoError(t, err)
+
+	fin, ok := waitLegacyNotification(t, legacy).(*RescanFinished)
+	require.True(t, ok, "expected *RescanFinished")
+	require.Equal(t, &RescanFinished{
+		Hash:   &tip.Hash,
+		Height: tip.Height,
+		Time:   tip.Timestamp,
+	}, fin)
 
 	service.AssertExpectations(t)
 }
@@ -1067,7 +1115,7 @@ func TestNeutrinoClientNotifyReceivedBestBlockError(t *testing.T) {
 // newStopTestClient builds a mock NeutrinoClient and joins/asserts on cleanup.
 func newStopTestClient(t *testing.T, height int32,
 	rescans ...*mockRescan) (*NeutrinoClient, *mockChainService,
-	*wire.BlockHeader, *headerfs.BlockStamp, <-chan error) {
+	*headerfs.BlockStamp, <-chan error) {
 
 	t.Helper()
 
@@ -1097,7 +1145,7 @@ func newStopTestClient(t *testing.T, height int32,
 		}
 	})
 
-	return c, svc, hdr, tip, make(chan error, 1)
+	return c, svc, tip, make(chan error, 1)
 }
 
 // startFenced starts client and waits for notificationHandler's startup sync.
@@ -1144,9 +1192,8 @@ func requireRescanCleared(t *testing.T, client *NeutrinoClient) bool {
 // signals entered per entry and blocks until release runs (also registered on
 // cleanup before newStopTestClient's WaitForShutdown runs).
 func startPausedRescan(t *testing.T, c *NeutrinoClient,
-	svc *mockChainService, rescan *mockRescan, hdr *wire.BlockHeader,
-	tip *headerfs.BlockStamp, errCh <-chan error,
-	waitCalls int) (<-chan struct{}, func()) {
+	svc *mockChainService, rescan *mockRescan, tip *headerfs.BlockStamp,
+	errCh <-chan error, waitCalls int) (<-chan struct{}, func()) {
 
 	t.Helper()
 
@@ -1156,7 +1203,6 @@ func startPausedRescan(t *testing.T, c *NeutrinoClient,
 
 	svc.On("Start").Return(nil).Once()
 	svc.On("BestBlock").Return(tip, nil).Twice()
-	svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Once()
 	rescan.On("Start").Return(errCh).Once()
 	rescan.On("WaitForShutdown").Run(func(mock.Arguments) {
 		entered <- struct{}{}
@@ -1175,8 +1221,8 @@ func TestNeutrinoClientStopCancelsRescan(t *testing.T) {
 
 	// Arrange: Start an active scan whose WaitForShutdown blocks on release.
 	rm := &mockRescan{}
-	c, svc, hdr, tip, errCh := newStopTestClient(t, 10, rm)
-	entered, release := startPausedRescan(t, c, svc, rm, hdr, tip, errCh, 2)
+	c, svc, tip, errCh := newStopTestClient(t, 10, rm)
+	entered, release := startPausedRescan(t, c, svc, rm, tip, errCh, 2)
 	svc.On("BestBlock").Return(tip, nil).Once()
 
 	c.clientMtx.Lock()
@@ -1233,9 +1279,9 @@ func TestNeutrinoClientStopDuringRescanRestart(t *testing.T) {
 
 		// Arrange: Hold rescan1's WaitForShutdown during restart.
 		r1, r2 := &mockRescan{}, &mockRescan{}
-		c, svc, hdr, tip, errCh := newStopTestClient(t, 10, r1, r2)
+		c, svc, tip, errCh := newStopTestClient(t, 10, r1, r2)
 		entered, release := startPausedRescan(
-			t, c, svc, r1, hdr, tip, errCh, 2,
+			t, c, svc, r1, tip, errCh, 2,
 		)
 
 		// Act: Trigger replacement Rescan, wait for it to reach the
@@ -1286,10 +1332,9 @@ func TestNeutrinoClientStopDuringRescanRestart(t *testing.T) {
 
 		// Arrange: Replace an active scan with an at-tip Rescan.
 		r1, r2 := &mockRescan{}, &mockRescan{}
-		c, svc, hdr, tip, errCh := newStopTestClient(t, 20, r1, r2)
+		c, svc, tip, errCh := newStopTestClient(t, 20, r1, r2)
 		svc.On("Start").Return(nil).Once()
 		svc.On("BestBlock").Return(tip, nil).Times(3)
-		svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Twice()
 		r1.On("Start").Return(errCh).Once()
 		r1.On("WaitForShutdown").Return().Once()
 		r2.On("Start").Return(errCh).Once()
@@ -1337,7 +1382,7 @@ func TestNeutrinoClientStoppedRunCannotLaunchRescanAfterRestart(t *testing.T) {
 			// Arrange: Block gen-1 Rescan in BestBlock until gen 2
 			// starts, registering cleanup release before spawning.
 			rm := &mockRescan{}
-			c, svc, hdr, tip, _ := newStopTestClient(t, 30, rm)
+			c, svc, tip, _ := newStopTestClient(t, 30, rm)
 			entered, release := make(chan struct{}), make(chan struct{})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(releaseOnce)
@@ -1349,7 +1394,6 @@ func TestNeutrinoClientStoppedRunCannotLaunchRescanAfterRestart(t *testing.T) {
 				<-release
 			}).Return(tip, nil).Once()
 			svc.On("BestBlock").Return(tip, nil).Once()
-			svc.On("GetBlockHeader", &tip.Hash).Return(hdr, nil).Once()
 			startFenced(t, c)
 
 			// Act: Stop gen-1 mid-BestBlock, start gen 2, release.
@@ -1404,7 +1448,7 @@ func TestNeutrinoClientStopConcurrentNotifyReceived(t *testing.T) {
 		rescans[i] = &mockRescan{}
 	}
 
-	c, svc, _, tip, errCh := newStopTestClient(t, 40, rescans...)
+	c, svc, tip, errCh := newStopTestClient(t, 40, rescans...)
 	svc.On("Start").Return(nil).Times(iterations)
 	svc.On("BestBlock").Return(tip, nil).Times(2 * iterations)
 	svc.On("BestBlock").Return(tip, nil).Maybe()

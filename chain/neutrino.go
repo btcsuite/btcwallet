@@ -576,16 +576,11 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 	if err != nil {
 		return fmt.Errorf("can't get chain service's best block: %w", err)
 	}
-	header, err := s.CS.GetBlockHeader(&bestBlock.Hash)
-	if err != nil {
-		return fmt.Errorf("can't get block header for hash %v: %w",
-			bestBlock.Hash, err)
-	}
 
 	// If the wallet is already fully caught up, or the rescan has started
 	// with state that indicates a "fresh" wallet, we'll send a
 	// notification indicating the rescan has "finished".
-	if header.BlockHash() == *startHash {
+	if bestBlock.Hash == *startHash {
 		if !s.lockIfActive(runQuit) {
 			return nil
 		}
@@ -599,7 +594,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash,
 		case runEnqueue <- &RescanFinished{
 			Hash:   startHash,
 			Height: bestBlock.Height,
-			Time:   header.Timestamp,
+			Time:   bestBlock.Timestamp,
 		}:
 		case <-runQuit:
 			return nil
